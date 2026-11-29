@@ -111,9 +111,9 @@ export interface ChannelFeed {
  * Parse a YouTube channel Atom feed
  * (`https://www.youtube.com/feeds/videos.xml?channel_id=…`).
  *
- * Tolerates both namespaced (`yt:videoId`, `yt:published`) and plain
- * (`id`, `published`) entry fields — the id is additionally recovered from
- * the entry's watch-page link when neither field is present.
+ * Accepts the real YouTube entry shape (`yt:videoId` plus plain
+ * `id`/`published`) and tolerates a missing id field by recovering it from
+ * the entry's watch-page link.
  */
 export function parseChannelFeed(xml: string): ChannelFeed {
   const $ = cheerioLoad(xml, { xmlMode: true });
@@ -130,10 +130,9 @@ export function parseChannelFeed(xml: string): ChannelFeed {
       }
       return undefined;
     };
-    // Namespaced fields first, plain fields as fallback.
     const ytVideoIdEl = child('yt:videoid');
     const plainIdEl = child('id');
-    const publishedEl = child('yt:published') ?? child('published');
+    const publishedEl = child('published');
     const descEl = child('media:description');
     const thumbEl = child('media:thumbnail');
     const linkEl = child('link');
