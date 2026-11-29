@@ -715,7 +715,7 @@ description fallback, so a BotGuard outage can never break ingestion.
 
 | Export | Signature | Notes |
 |---|---|---|
-| `mintWebPoToken` | `(videoId) → Promise<string \| null>` | Mints the per-video WebPO `pot` token (WAA challenge → BotGuard interpreter in jsdom → snapshot → WAA `GenerateIT` → `WebPoMinter`). The attestation is cached until the integrity token's own TTL (~12 h, capped at 24 h); only the cheap per-video mint runs each call. Never throws (`null` = the description fallback) |
+| `mintWebPoToken` | `(videoId) → Promise<string \| null>` | Mints the per-video WebPO `pot` token (WAA challenge → BotGuard interpreter in jsdom → snapshot → WAA `GenerateIT` → `WebPoMinter`); each attestation request carries a 30 s `AbortSignal.timeout`. The attestation is cached until the integrity token's own TTL (~12 h, capped at 24 h) or a failed mint, so only the cheap per-video mint runs each call. Never throws (`null` = the description fallback) |
 | `TIMEDTEXT_FINGERPRINT_QUERY` | const string | The web client fingerprint query (`c=WEB&cver=…&cplatform=DESKTOP&xorb=2…`) the gated timedtext request must carry, verified against a real browser's request |
 
 `sites/youtube-channel.ts` is the shared module every channel site points at

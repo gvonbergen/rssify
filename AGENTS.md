@@ -143,12 +143,12 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   the SAME signed URL only when the plain body is empty — the retry is
   lazy so un-gated videos cost nothing extra, and `mintWebPoToken` never throws
   (null → the description fallback). Don't hand-build or cache per-video pots
-  elsewhere: the attestation is cached until its ~12 h TTL inside the module,
-  so the per-video mint is the only per-call work. In `auto` language mode the
-  summary language follows the video's spoken/default audio language when known
-  (else the chosen caption track's language); the transcript text may come
-  from another
-  (volunteer/translated) language's track when no matching track exists. A
+  elsewhere: the attestation is cached inside the module until its ~12 h TTL or
+  a failed mint, so the per-video mint is the only per-call work. In `auto`
+  language mode the summary language follows the video's spoken/default audio
+  language when known (else the chosen caption track's language); the
+  transcript text may come from another (volunteer/translated) language's track
+  when no matching track exists. A
   transcript that fits one request is a single LLM call; a
   longer one is chunked and its chunk summaries synthesized so all sections are
   covered — any chunk failure is a description fallback, never a silent prefix
