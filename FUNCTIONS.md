@@ -42,7 +42,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | `src/delete-article.ts` | `rssify delete-article` — deletes one item row + its own artifacts (tombstone staging, DB-commit rollback) |
 | `src/scraper.ts` | Scrape engine: discovery loop, parse phase, persist, paywall/ad filters, quality tracking, rate limiting |
 | `src/clean.ts` | Readability cleaning, ad-block stripping, metadata extraction, image stripping |
-| `src/extract/generic.ts` | Generic scraper used by all `sites/<site>.ts` modules |
+| `src/extract/generic.ts` | Generic scraper used by the generic `sites/<site>.ts` modules |
 | `src/extract/discover.ts` | Layout-agnostic candidate discovery + follow-link crawling |
 | `src/extract/profile.ts` | Auto-adaptive site profile generation + re-probe |
 | `src/llm.ts` | OpenAI-compatible LLM endpoint resolution (`backends.llm` / `defaults.llm`) + `llmChat` |
@@ -57,7 +57,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | `src/logger.ts` | pino logger + `ROOT` |
 | `src/loader.ts`, `src/loader-hook.ts` | `.js`→`.ts` relative-import resolution for site modules |
 | `src/backends/` | `camofox`, `firecrawl`, `plain` fetch adapters |
-| `sites/<site>.ts` + `.config.json` | Per-site scraper module + sidecar config (all currently generic) |
+| `sites/<site>.ts` + `.config.json` | Per-site scraper module + sidecar config of a generic site; `youtube-channel` sites share `sites/youtube-channel.ts` ([§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)) |
 
 ---
 
@@ -68,7 +68,7 @@ All commands open the DB via `withDb()` (creates config if missing). Invoke:
 
 | Command | Description | Options |
 |---|---|---|
-| `add <url>` | Register a site (new domain: auto-extract, pi escalation if needed; existing domain: add a section). **New sites require `-n/--name`.** | `-n, --name <name>` |
+| `add <url>` | Register a site (new domain: auto-extract, pi escalation if needed; existing domain: add a section). A YouTube channel URL registers an explicit `youtube-channel` source instead (no pi, see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)). **New sites require `-n/--name`.** | `-n, --name <name>` |
 | `rename <site> <name>` | Set site display name (feed `<title>`). | |
 | `list` | Table of sites: sections, schedule, last scrape, status, item count. | |
 | `delay <site> [lower] [upper]` | View/set per-site random scrape-delay band (seconds). | |
@@ -122,7 +122,7 @@ editing by hand (the CLI commands below update the DB; `remove` deletes the file
 |---|---|---|
 | `title` | string | Feed title (lifted to DB `sites.title` at add; display name owned by user) |
 | `description` | string | Feed description |
-| `template` | string | `"generic"` for all auto-adaptive sites (`GENERIC_TEMPLATE`) |
+| `template` | string | `"generic"` for auto-adaptive sites (`GENERIC_TEMPLATE`), `"youtube-channel"` for explicit channel sources (`YOUTUBE_CHANNEL_TEMPLATE` — generic maintenance skips them) |
 | `ignore_images` | boolean | Per-site picture stripping (CLI: `rssify images`) |
 | `scrape_delay` | `{ lower_sec, upper_sec }` | Per-site random delay band (CLI: `rssify delay`) |
 | `llm` | `{ priority?: string[]; language?: string }` | Per-feed YouTube-summarization override: endpoint order and/or language (see [§18b](#18b-srcllmts--llm-endpoints--chat)) |
@@ -191,8 +191,11 @@ adapters — network access only via the injected `backends`.
 
 ## 6. Scraper-module contract
 
-Every site has a module `sites/<site>.ts` exporting `default { site, discover, parse }`.
-All currently-registered sites are thin wrappers around the generic scraper:
+Every site has a module exporting `default { site, discover, parse }`: a generic site
+through its own `sites/<site>.ts` (normally a thin wrapper around the generic
+scraper), a `youtube-channel` site through the shared `sites/youtube-channel.ts`
+(see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)). A
+generic module looks like:
 
 ```ts
 import { createGenericScraper } from '../src/extract/generic.ts';
@@ -804,7 +807,8 @@ data/<site>/<hash>.meta.json       # optional { author?, bylineImage?, metadata?
 data/<site>/<hash>.llm.json        # LEGACY LLM-extraction sidecar (subsystem removed) — still cleaned up by delete-article
 data/_add_snapshot_*.html          # temporary snapshots during `rssify add` (deleted after)
 logs/rssify.log                    # pino JSON logs
-sites/<site>.ts, .config.json      # scraper module + sidecar config
+sites/<site>.ts, .config.json      # generic scraper module + sidecar config
+                                   # (channel sites share sites/youtube-channel.ts)
 config.yaml, .env                  # global config + secrets
 ```
 

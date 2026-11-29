@@ -138,7 +138,7 @@ controlled separately by `defaults.feed_item_limit`.
 
 | Command | Purpose |
 |---|---|
-| `rssify add <url>` | Register a site — the app auto-discovers the layout; pi is optional escalation |
+| `rssify add <url>` | Register a site — the app auto-discovers the layout; pi is optional escalation (a YouTube channel URL becomes a `youtube-channel` source, see [YouTube channels](#youtube-channels-transcript--llm-summary)) |
 | `rssify list` | Registered sites, sections, schedule, last scrape, item count |
 | `rssify scrape <site> [section] [--force]` | Manual scrape now |
 | `rssify serve [--port] [--host]` | HTTP server + in-process scheduler |
@@ -317,7 +317,8 @@ where the site's scraping limit is.
 ```
 config.yaml             # backends, defaults (secrets live in .env)
 .env                    # secrets (never committed)
-sites/<site>.ts         # pi-authored scraper modules (+ .config.json)
+sites/<site>.ts         # per-site scraper modules (+ .config.json); the app ships
+                       # sites/googlenews.ts + sites/youtube-channel.ts
 data/state.sqlite       # registry & items (SQLite)
 data/<site>/<hash>.html # cleaned main-content HTML (the content artifact)
 data/<site>/<hash>.raw.html # raw page HTML saved alongside (defaults.store_raw) so
@@ -344,5 +345,7 @@ via `buildBackends`; scheduler/modules/feeds stay untouched.
 
 ## Workspace / generated files
 
-`data/`, `logs/`, `.env`, `node_modules/`, and `sites/` are git-ignored —
-scraper modules and content are environment-specific per-installation.
+`data/`, `logs/`, `.env`, `node_modules/`, and generated `sites/*` files are
+git-ignored — scraper modules and content are environment-specific
+per-installation. Only the app-shipped `sites/googlenews.ts` and
+`sites/youtube-channel.ts` are tracked.
