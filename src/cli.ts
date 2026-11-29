@@ -708,9 +708,6 @@ program
           if ((!row.title || row.title === 'Untitled') && meta.title) {
             updates.title = meta.title;
           }
-          if (!row.author && meta.author) {
-            updates.author = meta.author;
-          }
           const keys = Object.keys(updates);
           if (keys.length === 0) {
             same++;
@@ -729,7 +726,6 @@ program
               ? `date=${new Date(updates.published_at as number).toISOString()}`
               : '',
             updates.title ? `title` : '',
-            updates.author ? `author` : '',
           ].filter(Boolean);
           console.log(`updated [${bits.join(', ')}] ${row.url}`);
         } catch (e) {

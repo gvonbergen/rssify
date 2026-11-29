@@ -141,8 +141,10 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   silent prefix summary. All LLM config is resolved centrally by
   `resolveLlmEndpoints` (src/llm.ts): `backends.llm` defines named endpoints,
   `defaults.llm.priority`/`language` order/default them, and per-feed
-  `config_json.llm` overrides. `llmChat` throws so the caller advances to the
-  next endpoint; `backends.llm: []` disables summarization (description only).
+  `config_json.llm` overrides. Configured endpoints are never silently disabled:
+  a default priority list naming unconfigured endpoints falls back to config
+  order. `llmChat` throws so the caller advances to the next endpoint;
+  `backends.llm: []` disables summarization (description only).
   The generic `reprofile`/`reprocess` commands skip `template: youtube-channel`
   sites: they must never rewrite the channel config or replace stored
   summaries. `rssify add <channel>` reuses an existing registration by the
@@ -153,10 +155,8 @@ This file is the project's committed home for project-intrinsic agent knowledge:
 - `sites/youtube-channel.ts` returns `cleaned: true` with pre-built
   summary/description HTML; LLM output and the description are untrusted plain
   text and are wrapped unconditionally via `textToHtml`, never passed through
-  as HTML. The thumbnail rides as `metadata.image`, and the channel name as the
-  item author — the `items.author` column (idempotent migration) is what
-  surfaces `<dc:creator>` in the RSS; keep it in sync in scrape
-  (`persistArticle`) and `reprocess`.
+  as HTML. The thumbnail rides as `metadata.image`; the channel name is site
+  metadata, not a per-item column.
 - Boilerplate trimming (`stripBoilerplateBlocks`, src/clean.ts) removes short
   blocks (< 600 chars AND < half the document text) matching
   `defaults.boilerplate_markers` / per-site `extract.boilerplateMarkers`.

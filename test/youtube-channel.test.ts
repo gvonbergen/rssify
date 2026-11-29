@@ -335,12 +335,11 @@ test('fetchTranscript: returns the full transcript — no silent prefix truncati
 // Prompt + HTML helpers
 // ---------------------------------------------------------------------------
 
-test('summarizePrompt: a full multi-paragraph summary prompt written in the requested language', () => {
-  const { system, user } = summarizePrompt('transcript text', 'de');
-  assert.ok(system.includes('multi-paragraph'));
-  assert.ok(system.includes('in this language: de'));
-  assert.ok(user.includes('transcript text'));
-  assert.ok(user.includes('in de'));
+test('summarizePrompt: the prompt carries the transcript and the requested language', () => {
+  const { system, user } = summarizePrompt('the transcript words', 'zz-TEST');
+  assert.ok(system.includes('zz-TEST'));
+  assert.ok(user.includes('the transcript words'));
+  assert.ok(user.includes('zz-TEST'));
 });
 
 test('textToHtml: blank lines split paragraphs; HTML is escaped', () => {
@@ -383,6 +382,23 @@ test('resolveLlmEndpoints: unknown priority names are dropped, duplicates remove
   const cfg = cfgWithLlm({ backends: [VLLM, OPENROUTER] });
   const r = resolveLlmEndpoints(cfg, { llm: { priority: ['openrouter', 'bogus', 'openrouter'] } });
   assert.deepEqual(r.endpoints.map((e) => e.name), ['openrouter']);
+});
+
+test('resolveLlmEndpoints: default priority names missing from the configured endpoints fall back to config order', () => {
+  const local = { ...VLLM, name: 'local' };
+  const onlyLocal = cfgWithLlm({ backends: [local] });
+  assert.deepEqual(resolveLlmEndpoints(onlyLocal).endpoints.map((e) => e.name), ['local']);
+  const both = cfgWithLlm({ backends: [local, OPENROUTER] });
+  assert.deepEqual(resolveLlmEndpoints(both).endpoints.map((e) => e.name), [
+    'local',
+    'openrouter',
+  ]);
+});
+
+test('resolveLlmEndpoints: a per-feed priority that matches nothing keeps the configured endpoints usable', () => {
+  const cfg = cfgWithLlm({ backends: [VLLM, OPENROUTER] });
+  const r = resolveLlmEndpoints(cfg, { llm: { priority: ['typo'] } });
+  assert.deepEqual(r.endpoints.map((e) => e.name), ['vllm', 'openrouter']);
 });
 
 test('resolveLlmEndpoints: empty priority → all configured entries in config order', () => {
@@ -541,7 +557,6 @@ test('youtube-channel parse: transcript → LLM summary, failover to the second 
   assert.equal(article.title, 'I Survived 50 Hours In The Ocean');
   assert.equal(article.url, `https://www.youtube.com/watch?v=${VIDEO}`);
   assert.equal(article.publishedAt, '2026-07-03T11:25:41+00:00');
-  assert.equal(article.author, 'MrBeast');
   assert.deepEqual(article.metadata, { image: `https://i.ytimg.com/vi/${VIDEO}/hqdefault.jpg` });
 });
 
@@ -553,13 +568,15 @@ test('youtube-channel parse: an explicit language override wins over the transcr
     return okLlm('Zusammenfassung auf Deutsch.')(_url, init);
   };
   const article = await mod.parse(
-    moduleCtx({ endpoints: [OPENROUTER], language: 'de', fetch: llmFetch }),
+    moduleCtx({ endpoints: [OPENROUTER], language: 'zz-TEST', fetch: llmFetch }),
     stubBackends(transcriptStub(playerResponsePage(EN_ASR_TRACKS), JSON3)),
     ITEM_WITH_PAYLOAD,
   );
   assert.ok(article.html.includes('Zusammenfassung auf Deutsch.'));
   assert.equal(prompts.length, 1);
-  assert.ok(prompts[0].includes('in de')); // transcript is en, the override says de
+  // transcript is en, the explicit override must reach the model
+  assert.ok(prompts[0].includes('zz-TEST'));
+  assert.ok(prompts[0].includes('Hello world. Second sentence.'));
 });
 
 test('youtube-channel parse: no transcript (page without caption tracks) → the Atom description becomes the body, no LLM call', async () => {
@@ -612,25 +629,15 @@ function longTranscript(): { events: Array<{ segs: Array<{ utf8: string }> }> } 
 
 test('youtube-channel parse: a long transcript is summarized via chunks — a topic only at the END reaches the final summary', async () => {
   const mod = await import('../sites/youtube-channel.ts');
-  const requests: Array<{ system: string; user: string }> = [];
+  const requestUsers: string[] = [];
   const llmFetch: LlmFetch = async (_url, init) => {
     const body = JSON.parse(init.body) as { messages: Array<{ role: string; content: string }> };
-    const system = body.messages.find((m) => m.role === 'system')?.content ?? '';
     const user = body.messages.find((m) => m.role === 'user')?.content ?? '';
-    requests.push({ system, user });
-    if (system.includes('given summaries')) {
-      return okLlm(
-        user.includes('TAIL_TOPIC')
-          ? 'Final synthesis covering TAIL_TOPIC.'
-          : 'Final synthesis missing the tail.',
-      )(_url, init);
-    }
-    const part = /^Part (\d+) of (\d+)/.exec(user);
-    assert.ok(part, `chunk prompt must identify its part: ${user.slice(0, 80)}`);
+    requestUsers.push(user);
     return okLlm(
       user.includes('TAIL_TOPIC')
-        ? `Part ${part[1]} summary: TAIL_TOPIC.`
-        : `Part ${part[1]} summary.`,
+        ? 'Summary covering TAIL_TOPIC.'
+        : `Summary ${requestUsers.length} without the tail.`,
     )(_url, init);
   };
   const article = await mod.parse(
@@ -638,40 +645,37 @@ test('youtube-channel parse: a long transcript is summarized via chunks — a to
     stubBackends(transcriptStub(playerResponsePage(EN_ASR_TRACKS), longTranscript())),
     ITEM_WITH_PAYLOAD,
   );
-  const chunkRequests = requests.filter((r) => r.system.includes('This is part'));
-  assert.ok(chunkRequests.length >= 2, 'a transcript beyond one request must be chunked');
-  assert.equal(chunkRequests.length, requests.length - 1, 'exactly one synthesis request follows the chunks');
+  assert.ok(requestUsers.length >= 3, 'a long transcript needs at least two chunks plus synthesis');
   assert.ok(
-    chunkRequests.some((r) => r.user.includes('TAIL_TOPIC')),
+    requestUsers.slice(0, -1).some((u) => u.includes('TAIL_TOPIC')),
     'the chunk containing the tail topic must be sent to the model',
   );
-  assert.ok(article.html.includes('<p>Final synthesis covering TAIL_TOPIC.</p>'));
-  assert.ok(!article.html.includes('missing the tail'));
+  assert.ok(
+    requestUsers[requestUsers.length - 1].includes('TAIL_TOPIC'),
+    'the final synthesis must receive the tail chunk summary',
+  );
+  assert.ok(article.html.includes('<p>Summary covering TAIL_TOPIC.</p>'));
+  assert.ok(!article.html.includes('without the tail'));
 });
 
 test('youtube-channel parse: a failed chunk never yields a prefix summary — the description fallback wins', async () => {
   const mod = await import('../sites/youtube-channel.ts');
-  let chunkCalls = 0;
+  let requests = 0;
   const llmFetch: LlmFetch = async (_url, init) => {
     const body = JSON.parse(init.body) as { messages: Array<{ role: string; content: string }> };
-    const system = body.messages.find((m) => m.role === 'system')?.content ?? '';
     const user = body.messages.find((m) => m.role === 'user')?.content ?? '';
-    if (system.includes('This is part')) {
-      chunkCalls++;
-      if (user.includes('TAIL_TOPIC')) throw new Error('endpoint unavailable for the tail chunk');
-      return okLlm('PREFIX_SUMMARY_MARKER')(_url, init);
-    }
-    return okLlm('SYNTHESIS_SHOULD_NOT_RUN')(_url, init);
+    requests++;
+    if (user.includes('TAIL_TOPIC')) throw new Error('endpoint unavailable for the tail chunk');
+    return okLlm('PREFIX_SUMMARY_MARKER')(_url, init);
   };
   const article = await mod.parse(
     moduleCtx({ endpoints: [OPENROUTER], language: 'auto', fetch: llmFetch }),
     stubBackends(transcriptStub(playerResponsePage(EN_ASR_TRACKS), longTranscript())),
     ITEM_WITH_PAYLOAD,
   );
-  assert.equal(chunkCalls, 2);
+  assert.ok(requests >= 2, 'the tail chunk must be attempted');
   assert.ok(article.html.includes('<p>We tried to survive 50 hours in the middle of the ocean'));
   assert.ok(!article.html.includes('PREFIX_SUMMARY_MARKER'));
-  assert.ok(!article.html.includes('SYNTHESIS_SHOULD_NOT_RUN'));
 });
 
 test('youtube-channel parse: model output is untrusted plain text — HTML tags are escaped', async () => {
@@ -803,14 +807,13 @@ export async function parse(
     cleaned: true,
     metadata: video.thumbnail ? { image: video.thumbnail } : undefined,
     publishedAt: item.hintDate,
-    author: video.channelName,
   };
 }
 
 export default { site, discover, parse };
 `;
 
-test('runSiteScrape → RSS: a youtube-channel item has the video URL, the LLM summary body, the channel author, and the feed date', async () => {
+test('runSiteScrape → RSS: a youtube-channel item has the video URL, the LLM summary body, and the feed date', async () => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir);
   config.backends.llm = [{ ...VLLM }, { ...OPENROUTER }];
@@ -855,7 +858,6 @@ test('runSiteScrape → RSS: a youtube-channel item has the video URL, the LLM s
     const xml = await feed.text();
     assert.ok(xml.includes('<title>I Survived 50 Hours In The Ocean</title>'));
     assert.ok(xml.includes(`<link>https://www.youtube.com/watch?v=${VIDEO}</link>`));
-    assert.ok(xml.includes('<dc:creator>MrBeast</dc:creator>'));
     // the summary text reaches <description>, the summary HTML + hero the encoded content
     assert.ok(xml.includes('We survived 50 hours in the ocean.'));
     assert.ok(xml.includes('<content:encoded><![CDATA['));

@@ -909,7 +909,7 @@ async function youtubeChannelAdd(
 
   insertSite(db, {
     site: ident,
-    url: 'https://www.youtube.com',
+    url: `https://www.youtube.com/channel/${channelId}`,
     title: name,
     description: `YouTube channel: ${channelName} (${channelId})`,
     schedule: config.defaults.schedule,

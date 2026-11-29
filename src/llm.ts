@@ -70,10 +70,12 @@ export const defaultLlmFetch: LlmFetch = async (url, init) => {
  * Resolve the ordered, usable LLM endpoints for one site. Precedence mirrors
  * the fetch-engine cascade (src/engines.ts): per-feed config_json
  * `llm.priority` (an array of `backends.llm` names) replaces the global
- * `defaults.llm.priority`; names that resolve to nothing (not configured, or
- * the entry lacks name/base_url/model) are dropped; duplicates are removed.
- * An empty priority list means "all configured entries in config order" (a
- * single-entry backends.llm works with no priority at all).
+ * `defaults.llm.priority`; duplicates are removed. Configured endpoints are
+ * never silently disabled: the global default list falls back to config order
+ * when it names endpoints the user did not configure, and a per-feed list that
+ * resolves to nothing does the same. An empty priority list means "all
+ * configured entries in config order" (a single-entry backends.llm works with
+ * no priority at all).
  *
  * The result may be an empty list — that is the normal, supported state for
  * installs with no LLM endpoints configured: the caller falls back to
@@ -106,30 +108,39 @@ export function resolveLlmEndpoints(
 
   const perSite = siteConfig?.['llm'] as Record<string, unknown> | undefined;
   let priority = config.defaults.llm?.priority;
+  let priorityFromSite = false;
   const globalLanguage = config.defaults.llm?.language;
   let language =
     typeof globalLanguage === 'string' && globalLanguage.trim() !== ''
       ? globalLanguage.trim()
       : 'auto';
   if (perSite && typeof perSite === 'object') {
-    if (Array.isArray(perSite['priority'])) priority = perSite['priority'];
+    if (Array.isArray(perSite['priority'])) {
+      priority = perSite['priority'];
+      priorityFromSite = true;
+    }
     if (typeof perSite['language'] === 'string' && (perSite['language'] as string).trim() !== '') {
       language = (perSite['language'] as string).trim();
     }
   }
 
-  let endpoints = entries;
+  let endpoints: LlmEndpointConfig[] = entries;
   if (Array.isArray(priority) && priority.length > 0) {
-    endpoints = [];
+    const matched: LlmEndpointConfig[] = [];
     const seen = new Set<string>();
+    let unmatched = 0;
     for (const raw of priority) {
       if (typeof raw !== 'string' || raw.trim() === '' || seen.has(raw)) continue;
       const hit = entries.find((e) => e.name === raw);
       if (hit) {
-        endpoints.push(hit);
+        matched.push(hit);
         seen.add(raw);
+      } else {
+        unmatched++;
       }
     }
+    const staleDefaultPriority = !priorityFromSite && unmatched > 0;
+    endpoints = staleDefaultPriority || matched.length === 0 ? entries : matched;
   }
   return { endpoints, language };
 }

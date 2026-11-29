@@ -972,7 +972,6 @@ export async function persistArticle(
       content_path: contentPath,
       content_hash: sha1(content),
       raw_path: rawPath,
-      author: author ?? null,
     });
   } catch (e) {
     // Race: another worker inserted the same URL between our dedupe scan and

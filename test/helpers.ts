@@ -73,7 +73,6 @@ export function itemRow(site = 'example', hash = 'hash-1', contentPath = '/tmp/m
     content_path: contentPath,
     content_hash: `content-${hash}`,
     raw_path: null,
-    author: null,
   };
 }
 

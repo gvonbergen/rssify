@@ -189,7 +189,6 @@ export async function parse(
     // The Atom <published> is the authoritative feed date (same pattern as
     // the googlenews feed source).
     publishedAt: item.hintDate || undefined,
-    author: video.channelName || undefined,
   };
 }
 

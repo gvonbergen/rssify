@@ -460,7 +460,7 @@ Tables (all created idempotently by `openDb`):
 |---|---|---|
 | `sites` | `site PK, url, title, description, schedule, config_json, module_path, private, created_at, last_scrape_at, last_scrape_status, last_error` | `config_json` = all per-site knobs |
 | `sections` | `site FK→sites, section, index_url, title, description, created_at` | PK `(site, section)`; cascade delete |
-| `items` | `site FK→sites, hash, url, title, published_at, first_seen, content_path, content_hash, raw_path, author` | PK `(site, hash)`; index on `(site, first_seen DESC)`; `author` added by migration, surfaced as RSS `<dc:creator>` |
+| `items` | `site FK→sites, hash, url, title, published_at, first_seen, content_path, content_hash, raw_path` | PK `(site, hash)`; index on `(site, first_seen DESC)` |
 | `item_sections` | `site, section, hash` | PK `(site, section, hash)`; FKs → items + sections, cascade |
 | `scrape_runs` | `id PK AUTOINCREMENT, site, started_at, finished_at, status, discovered, new_items, error, log_excerpt, quality_json` | quality_json added by migration |
 | `scratch_kv` | `site, key, value` | PK `(site, key)`; per-site module persistence |
@@ -667,7 +667,7 @@ never touch the network.
 | `LlmResponse` | interface | `{ status; ok; text() }` |
 | `LlmFetch` | type | `(url, init) → Promise<LlmResponse>` |
 | `defaultLlmFetch` | const | `globalThis.fetch`-backed default (AbortController timeout) |
-| `resolveLlmEndpoints` | `(config, siteConfig?) → { endpoints: LlmEndpointConfig[]; language: string }` | Resolves `backends.llm` in `defaults.llm.priority` order; per-feed `config_json.llm.priority`/`llm.language` override; unknown/malformed/duplicate names dropped; fills each endpoint's `request_timeout_ms` from the default |
+| `resolveLlmEndpoints` | `(config, siteConfig?) → { endpoints: LlmEndpointConfig[]; language: string }` | Resolves `backends.llm` in `defaults.llm.priority` order; per-feed `config_json.llm.priority`/`llm.language` override; malformed/duplicate names dropped, and a default list that names unconfigured endpoints (or a per-feed list matching nothing) falls back to config order so endpoints are never silently disabled; fills each endpoint's `request_timeout_ms` from the default |
 | `llmChat` | `(endpoint, { system, user, fetch? }) → Promise<string>` | POST `{base_url}/chat/completions` (adds `/chat/completions` only when absent); Bearer `api_key`; throws on transport error, non-2xx, non-JSON, or empty content so the caller advances to the next endpoint |
 
 ---
@@ -708,8 +708,8 @@ covered. Any chunk/endpoint failure or the chunk bound falls back to the video
 description (or a “no transcript” note), never a prefix summary. LLM output and
 the description are untrusted plain text, escaped via `textToHtml`. It returns
 `Article` with `cleaned: true`, pre-built summary/description HTML, the
-thumbnail as `metadata.image`, the Atom `<published>` as `publishedAt`, and the
-channel name as `author` (→ RSS `<dc:creator>`).
+thumbnail as `metadata.image`, and the Atom `<published>` as `publishedAt`.
+The channel name lives in the site metadata, not on each item.
 
 `rssify add <channel-url>` (`src/add.ts`) detects the channel, resolves the
 `UC…` id, validates the feed, and registers the site with per-site
