@@ -16,7 +16,11 @@ import { buildBackends, engineGuide, type EngineName } from './backends/index.ts
 import { getSection, getSite, insertSection, insertSite, type Db } from './db.ts';
 import { extractMetadata, openAttributedDom } from './clean.ts';
 import { cleanHtmlAsync } from './cleanRunner.ts';
-import { genericModuleSource, profileFromSnapshot } from './extract/profile.ts';
+import {
+  genericModuleSource,
+  profileFromSnapshot,
+  YOUTUBE_CHANNEL_TEMPLATE,
+} from './extract/profile.ts';
 import { isValidIdentifier, nowMs, resolveHref, slugify } from './util.ts';
 import { resolveLlmEndpoints, type LlmEndpointConfig } from './llm.ts';
 import {
@@ -861,9 +865,9 @@ async function youtubeChannelAdd(
   const sectionRef: SectionRef = { section: 'videos', indexUrl: feedUrl };
   const configJson: Record<string, unknown> = {
     // 'youtube-channel' (not 'generic') → runSiteScrape's reprofile
-    // self-heal never rewrites this module: it is an explicit source, not
-    // a scraped site.
-    template: 'youtube-channel',
+    // self-heal and the generic reprocess/reprofile commands never rewrite
+    // this module: it is an explicit source, not a scraped site.
+    template: YOUTUBE_CHANNEL_TEMPLATE,
     youtube: { channelId, handle: handle ?? null, name: channelName },
     // Explicit source: no URL blacklist (the items ARE this channel's watch
     // pages — the global youtube.com default would skip all of them), and a

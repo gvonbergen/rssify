@@ -6,10 +6,14 @@ import type {
   SectionRef,
 } from '../src/contract.ts';
 import {
+  MAX_TRANSCRIPT_CHUNKS,
+  chunkSummaryPrompt,
+  chunkTranscript,
   extractVideoId,
   fetchTranscript,
   parseChannelFeed,
   summarizePrompt,
+  synthesizePrompt,
   textToHtml,
   type ChannelFeedVideo,
 } from '../src/youtube.ts';
@@ -29,12 +33,16 @@ import { llmChat } from '../src/llm.ts';
  *   2. summarize it with the app-resolved LLM endpoints (ctx.llm — global
  *      backends.llm + defaults.llm, per-feed override via config_json `llm`),
  *      in the video's own language ('auto' = the transcript's language code;
- *      an explicit override wins), in a FULL multi-paragraph summary;
+ *      an explicit override wins), in a FULL multi-paragraph summary. A
+ *      transcript that fits one request stays one call; a longer one is
+ *      chunked and its summaries synthesized, so later topics are never
+ *      silently dropped;
  *   3. on transcript or LLM failure, fall back to the video's own
  *      description (the Atom media:description carried in the payload) — the
  *      feed keeps updating no matter what.
  *
- * The summary/description is returned as pre-built `<p>` HTML with
+ * LLM output and the description are untrusted PLAIN TEXT: both are escaped
+ * through textToHtml. The body is returned as pre-built `<p>` HTML with
  * `cleaned: true` (the persistArticle cleaned path stores it verbatim), and
  * the Atom entry's thumbnail rides along as metadata.image (the og:image
  * hero recovery injects it into the stored content).
@@ -64,6 +72,32 @@ export async function discover(
   }));
 }
 
+async function summarizeWithFailover(
+  ctx: ScraperContext,
+  llm: NonNullable<ScraperContext['llm']>,
+  system: string,
+  user: string,
+): Promise<string> {
+  let lastError: unknown;
+  for (const endpoint of llm.endpoints) {
+    try {
+      const text = await llmChat(endpoint, { system, user, fetch: llm.fetch });
+      ctx.logger.info(
+        { endpoint: endpoint.name, model: endpoint.model, chars: text.length },
+        'summarized video',
+      );
+      return text;
+    } catch (e) {
+      lastError = e;
+      ctx.logger.warn(
+        { endpoint: endpoint.name, err: String(e) },
+        'llm endpoint failed — trying next in priority order',
+      );
+    }
+  }
+  throw lastError ?? new Error('no usable llm endpoint');
+}
+
 export async function parse(
   ctx: ScraperContext,
   backends: Backends,
@@ -85,24 +119,43 @@ export async function parse(
         const llm = ctx.llm;
         if (llm && llm.endpoints.length > 0) {
           // 'auto' → the transcript's language code; an explicit code (per-feed
-          // override or global default) wins.
+          // override or global default) wins and is used for every request.
           const language = llm.language === 'auto' ? transcript.language : llm.language;
-          const { system, user } = summarizePrompt(transcript.text, language);
-          // Failover in priority order: the first working endpoint wins.
-          for (const endpoint of llm.endpoints) {
-            try {
-              body = await llmChat(endpoint, { system, user, fetch: llm.fetch });
-              ctx.logger.info(
-                { endpoint: endpoint.name, model: endpoint.model, language, chars: body.length },
-                'summarized video',
-              );
-              break;
-            } catch (e) {
+          try {
+            const chunks = chunkTranscript(transcript.text);
+            if (chunks.length > MAX_TRANSCRIPT_CHUNKS) {
               ctx.logger.warn(
-                { endpoint: endpoint.name, err: String(e) },
-                'llm endpoint failed — trying next in priority order',
+                {
+                  videoId,
+                  chars: transcript.text.length,
+                  chunks: chunks.length,
+                  limit: MAX_TRANSCRIPT_CHUNKS,
+                },
+                'transcript exceeds the chunk limit — falling back to the video description (a prefix summary is never emitted)',
               );
+            } else if (chunks.length === 1) {
+              const { system, user } = summarizePrompt(chunks[0], language);
+              body = await summarizeWithFailover(ctx, llm, system, user);
+            } else {
+              const chunkSummaries: string[] = [];
+              for (let i = 0; i < chunks.length; i++) {
+                const { system, user } = chunkSummaryPrompt(
+                  chunks[i],
+                  language,
+                  i + 1,
+                  chunks.length,
+                );
+                chunkSummaries.push(await summarizeWithFailover(ctx, llm, system, user));
+              }
+              const { system, user } = synthesizePrompt(chunkSummaries, language);
+              body = await summarizeWithFailover(ctx, llm, system, user);
             }
+          } catch (e) {
+            body = '';
+            ctx.logger.warn(
+              { videoId, err: String(e) },
+              'full transcript summarization failed — falling back to the video description (a prefix summary is never emitted)',
+            );
           }
         } else {
           ctx.logger.info({ videoId }, 'no llm endpoint configured — falling back to the video description');
@@ -115,9 +168,9 @@ export async function parse(
     }
   }
 
-  // LLMs may return plain text even though they are asked for HTML — wrap it
-  // into paragraphs so the reading column renders it.
-  if (body && !/<[\w!]/.test(body)) body = textToHtml(body);
+  // Model output and the fallback description are untrusted plain text: escape
+  // them unconditionally (never pass HTML through the cleaned path).
+  if (body) body = textToHtml(body);
   if (!body) {
     body =
       description !== ''

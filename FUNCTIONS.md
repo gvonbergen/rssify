@@ -75,8 +75,8 @@ All commands open the DB via `withDb()` (creates config if missing). Invoke:
 | `limit <site> [n\|none]` | View/set per-site discovery candidate cap (`extract.max`). | |
 | `follow <site> [action]` | View/set pagination-follow: `on \| off \| until404 \| <depth 0-8> \| none`. | |
 | `images <site> [action]` | View/set picture stripping: `on \| off \| none`. Applied at serve time. | |
-| `reprofile <site>` | Re-fetch index, re-detect extraction mode, update saved profile. | |
-| `reprocess <site>` | Re-clean **stored items from saved raw HTML** (no re-scrape). Updates content hash, title; page date only when plausible (`<= first_seen + 1 day`), and an implausible future `published_at` is reset to `first_seen`. | `--refetch` (re-fetch pages instead of using raw) |
+| `reprofile <site>` | Re-fetch index, re-detect extraction mode, update saved profile. Skips explicit `youtube-channel` sources (never rewrites their channel config). | |
+| `reprocess <site>` | Re-clean **stored items from saved raw HTML** (no re-scrape). Updates content hash, title; page date only when plausible (`<= first_seen + 1 day`), and an implausible future `published_at` is reset to `first_seen`. Skips explicit `youtube-channel` sources (never replaces their stored summaries). | `--refetch` (re-fetch pages instead of using raw) |
 | `scrape <site> [section]` | Manual scrape; `<site>` may be `<site>/<section>`. | `--force` |
 | `serve` | Start HTTP server + scheduler. | `--port`, `--host`, `--all`, `--limit <n>` |
 | `remove <site> [section]` | Unregister site (deletes `sites/<site>.ts` + `.config.json`; keeps `data/` unless `--purge`) or one section. | `--purge` |
@@ -254,9 +254,10 @@ Internal helpers (not exported): `collectAnchors`, `collectJson`, `usable`,
 | Export | Signature | Notes |
 |---|---|---|
 | `GENERIC_TEMPLATE` | const `'generic'` | Marker for auto-generated site modules |
+| `YOUTUBE_CHANNEL_TEMPLATE` | const `'youtube-channel'` | Marker for explicit YouTube channel sources (generic maintenance skips it) |
 | `profileFromSnapshot` | `(opts) → Record<string, unknown>` | Builds a sidecar config from a fetched index page: detects mode, bakes only knobs differing from defaults (so later `defaults.*` changes still govern) |
 | `genericModuleSource` | `(site: string) → string` | Source of the thin generic site module |
-| `reprofileSite` | `(db, config, site, log) → Promise<DiscoveryMode \| null>` | Refetches index, re-detects mode, updates saved `config_json`; null when nothing changed / no index |
+| `reprofileSite` | `(db, config, site, log) → Promise<DiscoveryMode \| 'skipped' \| null>` | Refetches index, re-detects mode, updates saved `config_json`; `'skipped'` for an explicit `youtube-channel` source; null when nothing changed / no index |
 
 ---
 
@@ -687,18 +688,26 @@ timedtext flow (watch page → `ytInitialPlayerResponse` → caption tracks →
 | `ChannelFeed` | interface | `{ feedTitle; authorName; videos: ChannelFeedVideo[] }` (feed order, newest first) |
 | `parseChannelFeed` | `(xml) → ChannelFeed` | XML-tolerant (works without the `yt:` namespace); `media:description`/`media:thumbnail` |
 | `extractYtInitialJson` | `(html, name) → string \| null` | Balanced-brace scanner (survives braces/escapes inside string values) |
-| `fetchTranscript` | `(videoId, get, opts?) → Promise<{ text; language } \| null>` | Never throws (returns `null`); manual caption track preferred over `kind: 'asr'`; truncates to `opts.maxChars` (default 24000) |
-| `summarizePrompt` | `(transcript, language) → { system; user }` | Full multi-paragraph-summary prompt, written in `language` |
+| `fetchTranscript` | `(videoId, get) → Promise<{ text; language } \| null>` | Never throws (returns `null`); manual caption track preferred over `kind: 'asr'`; returns the FULL transcript |
+| `TRANSCRIPT_CHUNK_CHARS` | const `24000` | Max transcript characters per summarization request |
+| `MAX_TRANSCRIPT_CHUNKS` | const `32` | Hard chunk bound; exceeding it is a failure (description fallback, never a prefix summary) |
+| `chunkTranscript` | `(text, maxChars?) → string[]` | Consecutive chunks at sentence/word boundaries; concatenate back to the full transcript |
+| `summarizePrompt` | `(transcript, language) → { system; user }` | Single-request full multi-paragraph-summary prompt, written in `language` |
+| `chunkSummaryPrompt` | `(chunk, language, index, total) → { system; user }` | Per-chunk summary prompt (same language, part index/total) |
+| `synthesizePrompt` | `(summaries, language) → { system; user }` | Combines consecutive chunk summaries into one complete video summary |
 | `textToHtml` | `(text) → string` | Plain text → escaped `<p>` paragraphs (blank-line split) |
 
 `sites/youtube-channel.ts` is the shared module every channel site points at
 (`module_path = 'sites/youtube-channel.ts'`). `discover` fetches the Atom feed via
 `backends.plain.fetch` and returns newest-first items whose `payload` is the full
-feed entry; `parse` fetches the transcript, summarizes it through
+feed entry; `parse` fetches the transcript and summarizes it through
 `ctx.llm.endpoints` in priority order (language `auto` → the transcript's, an
-explicit code wins), and falls back to the video description (or a “no
-transcript” note) when the transcript or every endpoint is unavailable. It
-returns `Article` with `cleaned: true`, pre-built summary/description HTML, the
+explicit code wins). A transcript that fits one request is a single call; a
+longer one is chunked and its chunk summaries synthesized, so every section is
+covered. Any chunk/endpoint failure or the chunk bound falls back to the video
+description (or a “no transcript” note), never a prefix summary. LLM output and
+the description are untrusted plain text, escaped via `textToHtml`. It returns
+`Article` with `cleaned: true`, pre-built summary/description HTML, the
 thumbnail as `metadata.image`, the Atom `<published>` as `publishedAt`, and the
 channel name as `author` (→ RSS `<dc:creator>`).
 
@@ -741,11 +750,11 @@ source type). Single-video URLs are rejected with a friendly error.
 | `deriveSectionId` | `(url) → string` | Last path segment slugified, fallback `index` |
 | `AddSnapshot` | interface | `{ url; title; text; links; html; htmlPath }` |
 | `piPrompt` | `(opts) → string` | Prompt handed to `pi` (contract + snapshot + rules) |
-| `dryRun` | `(opts) → Promise<{ candidates; article }>` | Side-effect-free: discover + parse first valid candidate (up to 3 tries), no DB/file/AI writes |
+| `dryRun` | `(opts) → Promise<{ candidates; article }>` | Discovers + parses the first valid candidate (up to 3 tries) without DB/file writes; for `youtube-channel` it resolves transcript + LLM calls (the add-time best-effort check), so AI calls (but no DB/file writes) may occur |
 | `AddResult` | interface | `{ site; section; newDomain; log }` |
 | `add` | `(db, config, url, name?) → Promise<AddResult>` | Main registration entry |
 | `YOUTUBE_CHANNEL_MODULE` | const | `'sites/youtube-channel.ts'` — module for every channel site |
-| `detectYouTubeChannelUrl` | `(url) → boolean` | True for a `youtube.com` channel page (`/channel/UC…`, `/@handle`, …) |
+| `detectYouTubeChannelUrl` | `(url) → { channelId: string \| null; handle: string \| null } \| null` | Known channel parts for a `youtube.com` channel page (`/channel/UC…`, `/@handle`, …); null otherwise |
 | `isYouTubeVideoUrl` | `(url) → boolean` | True for a single watch/shorts/embed/live video URL (rejected by `add`) |
 
 Internal: `buildAddSnapshot`, `extractTitle`, `prettyHost`, `buildLinkInventory`,

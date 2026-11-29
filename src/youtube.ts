@@ -213,17 +213,14 @@ interface CaptionTrack {
  * 3. GET the track's `baseUrl` with `fmt=json3` and join the segment text.
  *
  * Returns null on any failure mode (unfetchable page, no caption tracks,
- * empty text) — the caller falls back to the video's description. The
- * returned text is truncated to `maxChars` (default 24000) to keep the LLM
- * prompt bounded; `language` is the chosen track's language code.
+ * empty text) — the caller falls back to the video's description, or chunks
+ * the full transcript for long videos. `language` is the chosen track's
+ * language code.
  */
 export async function fetchTranscript(
   videoId: string,
   get: (url: string) => Promise<string>,
-  opts?: { maxChars?: number },
 ): Promise<{ text: string; language: string } | null> {
-  const maxChars = opts?.maxChars ?? 24_000;
-
   let pageHtml: string;
   try {
     pageHtml = await get(`https://www.youtube.com/watch?v=${videoId}`);
@@ -272,14 +269,85 @@ export async function fetchTranscript(
     typeof track.languageCode === 'string' && track.languageCode.trim() !== ''
       ? track.languageCode.trim()
       : 'en';
-  return { text: text.slice(0, maxChars), language };
+  return { text, language };
 }
 
+/** Max characters sent in one transcript request. */
+export const TRANSCRIPT_CHUNK_CHARS = 24_000;
+/** Hard bound on a chunked summarization run (full coverage or a failure). */
+export const MAX_TRANSCRIPT_CHUNKS = 32;
+
 /**
- * The summarization prompt: a FULL, multi-paragraph summary of the video (no
- * teaser truncation — that is the point of this source), written in the
- * video's language: the transcript's language code for the 'auto' default,
- * or the configured override (a language code like 'en' or 'de').
+ * Split a transcript into consecutive chunks at sentence (or word) boundaries
+ * when it does not fit one request. The chunks concatenate back to the whole
+ * transcript — no prefix is ever dropped.
+ */
+export function chunkTranscript(
+  text: string,
+  maxChars = TRANSCRIPT_CHUNK_CHARS,
+): string[] {
+  let rest = text.trim();
+  if (rest === '') return [];
+  const chunks: string[] = [];
+  while (rest.length > maxChars) {
+    const window = rest.slice(0, maxChars);
+    const sentence = Math.max(
+      window.lastIndexOf('. '),
+      window.lastIndexOf('! '),
+      window.lastIndexOf('? '),
+    );
+    let cut = sentence >= maxChars / 2 ? sentence + 1 : window.lastIndexOf(' ');
+    if (cut <= 0) cut = maxChars;
+    chunks.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest !== '') chunks.push(rest);
+  return chunks;
+}
+
+export function chunkSummaryPrompt(
+  chunk: string,
+  language: string,
+  index: number,
+  total: number,
+): { system: string; user: string } {
+  const system = [
+    'You are an expert summarizer of video content.',
+    `This is part ${index} of ${total} of one video's transcript.`,
+    'Write a faithful, complete summary of every main topic, argument, example and conclusion in THIS part, in the order they appear.',
+    'Do not invent facts that are not in the transcript. No bullet points, headings, or quotes.',
+    `The summary must be written in this language: ${language}.`,
+  ].join(' ');
+  const user =
+    `Part ${index} of ${total} of the video transcript:\n\n${chunk}\n\n` +
+    `Now write the complete summary of this part, in ${language}.`;
+  return { system, user };
+}
+
+/** Combine consecutive chunk summaries into one complete video summary. */
+export function synthesizePrompt(
+  summaries: string[],
+  language: string,
+): { system: string; user: string } {
+  const system = [
+    'You are an expert summarizer of video content.',
+    'You are given summaries of consecutive parts of one video, in order.',
+    'Write one complete, faithful, multi-paragraph summary of the whole video.',
+    'Cover every main topic, argument, example and conclusion, in the order they appear.',
+    'Do not invent facts that are not in the summaries. No bullet points, headings, or quotes.',
+    `The summary must be written in this language: ${language}.`,
+  ].join(' ');
+  const user =
+    `Summaries of the video's parts, in order:\n\n${summaries.join('\n\n')}\n\n` +
+    `Now write the complete multi-paragraph summary of the whole video, in ${language}.`;
+  return { system, user };
+}
+/**
+ * The single-request summarization prompt: a FULL, multi-paragraph summary of
+ * the video (no teaser truncation — that is the point of this source),
+ * written in the video's language: the transcript's language code for the
+ * 'auto' default, or the configured override (a language code like 'en' or
+ * 'de').
  */
 export function summarizePrompt(
   transcript: string,

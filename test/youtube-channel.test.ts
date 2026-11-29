@@ -260,13 +260,12 @@ test('fetchTranscript: empty json3 payload (no segments) → null', async () => 
   assert.equal(t, null);
 });
 
-test('fetchTranscript: maxChars truncates the transcript (default 24000, overridable)', async () => {
-  const long = { events: [{ t: 0, d: 9, segs: [{ utf8: 'x'.repeat(30_000) }] }] };
+test('fetchTranscript: returns the full transcript — no silent prefix truncation', async () => {
+  const long = { events: [{ t: 0, d: 9, segs: [{ utf8: 'x'.repeat(30_000) }, { utf8: ' TAIL_TOPIC' }] }] };
   const t = await fetchTranscript(VIDEO, transcriptStub(playerResponsePage(EN_ASR_TRACKS), long));
   assert.ok(t);
-  assert.equal(t!.text.length, 24_000);
-  const short = await fetchTranscript(VIDEO, transcriptStub(playerResponsePage(EN_ASR_TRACKS), long), { maxChars: 10 });
-  assert.equal(short!.text.length, 10);
+  assert.equal(t!.text.length, 30_011);
+  assert.ok(t!.text.endsWith('TAIL_TOPIC'));
 });
 
 // ---------------------------------------------------------------------------
@@ -529,6 +528,115 @@ test('youtube-channel parse: no LLM endpoints configured at all → the descript
     ITEM_WITH_PAYLOAD,
   );
   assert.ok(article.html.includes('<p>We tried to survive 50 hours in the middle of the ocean'));
+});
+
+const LONG_PREFIX =
+  'This is a stretch of the opening discussion with ordinary sentences. '.repeat(400);
+const TAIL_TOPIC = 'In the final minutes we cover the TAIL_TOPIC in detail.';
+
+function longTranscript(): { events: Array<{ segs: Array<{ utf8: string }> }> } {
+  return { events: [{ segs: [{ utf8: `${LONG_PREFIX}${TAIL_TOPIC}` }] }] };
+}
+
+test('youtube-channel parse: a long transcript is summarized via chunks — a topic only at the END reaches the final summary', async () => {
+  const mod = await import('../sites/youtube-channel.ts');
+  const requests: Array<{ system: string; user: string }> = [];
+  const llmFetch: LlmFetch = async (_url, init) => {
+    const body = JSON.parse(init.body) as { messages: Array<{ role: string; content: string }> };
+    const system = body.messages.find((m) => m.role === 'system')?.content ?? '';
+    const user = body.messages.find((m) => m.role === 'user')?.content ?? '';
+    requests.push({ system, user });
+    if (system.includes('given summaries')) {
+      return okLlm(
+        user.includes('TAIL_TOPIC')
+          ? 'Final synthesis covering TAIL_TOPIC.'
+          : 'Final synthesis missing the tail.',
+      )(_url, init);
+    }
+    const part = /^Part (\d+) of (\d+)/.exec(user);
+    assert.ok(part, `chunk prompt must identify its part: ${user.slice(0, 80)}`);
+    return okLlm(
+      user.includes('TAIL_TOPIC')
+        ? `Part ${part[1]} summary: TAIL_TOPIC.`
+        : `Part ${part[1]} summary.`,
+    )(_url, init);
+  };
+  const article = await mod.parse(
+    moduleCtx({ endpoints: [OPENROUTER], language: 'auto', fetch: llmFetch }),
+    stubBackends(transcriptStub(playerResponsePage(EN_ASR_TRACKS), longTranscript())),
+    ITEM_WITH_PAYLOAD,
+  );
+  const chunkRequests = requests.filter((r) => r.system.includes('This is part'));
+  assert.ok(chunkRequests.length >= 2, 'a transcript beyond one request must be chunked');
+  assert.equal(chunkRequests.length, requests.length - 1, 'exactly one synthesis request follows the chunks');
+  assert.ok(
+    chunkRequests.some((r) => r.user.includes('TAIL_TOPIC')),
+    'the chunk containing the tail topic must be sent to the model',
+  );
+  assert.ok(article.html.includes('<p>Final synthesis covering TAIL_TOPIC.</p>'));
+  assert.ok(!article.html.includes('missing the tail'));
+});
+
+test('youtube-channel parse: a failed chunk never yields a prefix summary — the description fallback wins', async () => {
+  const mod = await import('../sites/youtube-channel.ts');
+  let chunkCalls = 0;
+  const llmFetch: LlmFetch = async (_url, init) => {
+    const body = JSON.parse(init.body) as { messages: Array<{ role: string; content: string }> };
+    const system = body.messages.find((m) => m.role === 'system')?.content ?? '';
+    const user = body.messages.find((m) => m.role === 'user')?.content ?? '';
+    if (system.includes('This is part')) {
+      chunkCalls++;
+      if (user.includes('TAIL_TOPIC')) throw new Error('endpoint unavailable for the tail chunk');
+      return okLlm('PREFIX_SUMMARY_MARKER')(_url, init);
+    }
+    return okLlm('SYNTHESIS_SHOULD_NOT_RUN')(_url, init);
+  };
+  const article = await mod.parse(
+    moduleCtx({ endpoints: [OPENROUTER], language: 'auto', fetch: llmFetch }),
+    stubBackends(transcriptStub(playerResponsePage(EN_ASR_TRACKS), longTranscript())),
+    ITEM_WITH_PAYLOAD,
+  );
+  assert.equal(chunkCalls, 2);
+  assert.ok(article.html.includes('<p>We tried to survive 50 hours in the middle of the ocean'));
+  assert.ok(!article.html.includes('PREFIX_SUMMARY_MARKER'));
+  assert.ok(!article.html.includes('SYNTHESIS_SHOULD_NOT_RUN'));
+});
+
+test('youtube-channel parse: model output is untrusted plain text — HTML tags are escaped', async () => {
+  const mod = await import('../sites/youtube-channel.ts');
+  const injected = 'Summary <script>alert("x")</script>\n\n<img src=x onerror=alert(1)>';
+  const article = await mod.parse(
+    moduleCtx({ endpoints: [OPENROUTER], language: 'auto', fetch: okLlm(injected) }),
+    stubBackends(transcriptStub(playerResponsePage(EN_ASR_TRACKS), JSON3)),
+    ITEM_WITH_PAYLOAD,
+  );
+  assert.ok(article.html.includes('&lt;script&gt;alert("x")&lt;/script&gt;'));
+  assert.ok(article.html.includes('&lt;img src=x onerror=alert(1)&gt;'));
+  assert.ok(!article.html.includes('<script>'));
+  assert.ok(!article.html.includes('<img'));
+});
+
+test('youtube-channel parse: the description fallback is untrusted plain text too — HTML tags are escaped', async () => {
+  const mod = await import('../sites/youtube-channel.ts');
+  const item: DiscoveredItem = {
+    ...ITEM_WITH_PAYLOAD,
+    payload: {
+      ...(ITEM_WITH_PAYLOAD.payload as Partial<ChannelFeedVideo>),
+      description: 'Description <script>alert(1)</script> <img src=x onerror=alert(2)>',
+    },
+  };
+  const article = await mod.parse(
+    moduleCtx({ endpoints: [OPENROUTER], language: 'auto' }),
+    stubBackends(async (url) => {
+      if (url.includes('/watch?v=')) return playerResponsePage(undefined);
+      throw new Error(`unexpected url ${url}`);
+    }),
+    item,
+  );
+  assert.ok(article.html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  assert.ok(article.html.includes('&lt;img src=x onerror=alert(2)&gt;'));
+  assert.ok(!article.html.includes('<script>'));
+  assert.ok(!article.html.includes('<img'));
 });
 
 // ---------------------------------------------------------------------------

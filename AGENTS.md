@@ -133,16 +133,24 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   pi-authored) polls the channel's native Atom feed
   (`/feeds/videos.xml?channel_id=UC…`, keyless) and, per new video, fetches the
   keyless timedtext transcript, summarizes it via `ctx.llm` and falls back to
-  the Atom `media:description`. All LLM config is resolved centrally by
+  the Atom `media:description`. A transcript that fits one request is a single
+  LLM call; a longer one is chunked and its chunk summaries synthesized so all
+  sections are covered — any chunk failure is a description fallback, never a
+  silent prefix summary. All LLM config is resolved centrally by
   `resolveLlmEndpoints` (src/llm.ts): `backends.llm` defines named endpoints,
   `defaults.llm.priority`/`language` order/default them, and per-feed
   `config_json.llm` overrides. `llmChat` throws so the caller advances to the
   next endpoint; `backends.llm: []` disables summarization (description only).
+  The generic `reprofile`/`reprocess` commands skip `template: youtube-channel`
+  sites: they must never rewrite the channel config or replace stored
+  summaries.
 - `sites/youtube-channel.ts` returns `cleaned: true` with pre-built
-  summary/description HTML (LLM plain text is wrapped via `textToHtml`), the
-  thumbnail as `metadata.image`, and the channel name as the item author — the
-  `items.author` column (idempotent migration) is what surfaces `<dc:creator>`
-  in the RSS; keep it in sync in scrape (`persistArticle`) and `reprocess`.
+  summary/description HTML; LLM output and the description are untrusted plain
+  text and are wrapped unconditionally via `textToHtml`, never passed through
+  as HTML. The thumbnail rides as `metadata.image`, and the channel name as the
+  item author — the `items.author` column (idempotent migration) is what
+  surfaces `<dc:creator>` in the RSS; keep it in sync in scrape
+  (`persistArticle`) and `reprocess`.
 - Boilerplate trimming (`stripBoilerplateBlocks`, src/clean.ts) removes short
   blocks (< 600 chars AND < half the document text) matching
   `defaults.boilerplate_markers` / per-site `extract.boilerplateMarkers`.
