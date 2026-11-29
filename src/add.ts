@@ -800,14 +800,6 @@ async function authorViaPi(
   throw new Error('add failed after retries');
 }
 
-/** Fetch a page through the named engine (plain for everything but the
- * two API/browser backends). */
-async function fetchViaEngine(backends: Backends, engine: EngineName, url: string): Promise<string> {
-  if (engine === 'firecrawl') return (await backends.firecrawl.scrape(url, {})).html;
-  if (engine === 'camofox') return backends.camofox.fetch(url, {});
-  return backends.plain.fetch(url, {});
-}
-
 /**
  * `rssify add <channel-url>` for the youtube-channel source type (no pi,
  * no generic discovery):
@@ -830,7 +822,6 @@ async function youtubeChannelAdd(
 ): Promise<AddResult> {
   log.push('add: YouTube channel URL — creating an explicit `youtube-channel` source (no generic discovery, no pi)');
   const backends = buildBackends(config);
-  const engine = config.defaults.engine;
 
   const detected = detectYouTubeChannelUrl(url)!;
   let channelId = detected.channelId;
@@ -842,15 +833,14 @@ async function youtubeChannelAdd(
   const registered = channelId ? findYouTubeChannelSite(db, channelId) : undefined;
   if (registered) return alreadyRegistered(registered);
 
-  if (!channelId || !handle) {
+  if (!channelId) {
     log.push(`add: fetching channel page ${url} …`);
     try {
-      const html = await fetchViaEngine(backends, engine, url);
-      if (!channelId) channelId = extractChannelId(url, html);
+      const html = await backends.plain.fetch(url);
+      channelId = extractChannelId(url, html);
       if (!handle) handle = extractChannelHandle(html);
     } catch (e) {
-      if (!channelId) throw new Error(`could not resolve the channel id (UC…) from ${url}: ${String(e)}`);
-      log.push(`add: channel page fetch failed (${String(e)}) — continuing with the id from the URL`);
+      throw new Error(`could not resolve the channel id (UC…) from ${url}: ${String(e)}`);
     }
   }
   if (!channelId) throw new Error(`no channel id (UC…) found at ${url}`);
@@ -938,7 +928,7 @@ async function youtubeChannelAdd(
       configInputs: configJson,
       backends,
       logBuf: log,
-      engine,
+      engine: config.defaults.engine,
       discoverMax: config.defaults.discover_max,
       follow: config.defaults.follow,
       followDepth: config.defaults.follow_depth,

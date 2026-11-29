@@ -150,9 +150,11 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   `backends.llm: []` disables summarization (description only).
   The generic `reprofile`/`reprocess` commands skip `template: youtube-channel`
   sites: they must never rewrite the channel config or replace stored
-  summaries. `rssify add <channel>` reuses an existing registration by the
-  resolved canonical `config_json.youtube.channelId`, and unsupported
-  YouTube URL shapes are rejected instead of becoming empty generic feeds.
+  summaries. `rssify add <channel>` resolves `/@handle` pages with plain HTTP
+  (cleaned engines drop the canonical/embedded channel metadata), reuses an
+  existing registration by the resolved canonical
+  `config_json.youtube.channelId`, and rejects unsupported YouTube URL shapes
+  instead of becoming empty generic feeds.
   `rssify remove` deletes a module only when the site owns `sites/<site>.ts`,
   so the shared `youtube-channel.ts` survives.
 - `sites/youtube-channel.ts` returns `cleaned: true` with pre-built

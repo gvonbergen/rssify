@@ -715,7 +715,8 @@ summary/description HTML, the thumbnail as `metadata.image`, and the Atom
 channel name lives in the site metadata, not on each item.
 
 `rssify add <channel-url>` (`src/add.ts`) detects the channel, resolves the
-`UC…` id, validates the feed, and registers the site with per-site
+`UC…` id (a `/@handle` page is fetched with plain HTTP so its canonical link
+and embedded JSON survive), validates the feed, and registers the site with per-site
 `extract: { urlBlacklist: [], skipUrlPatterns: [], enginePriority: ['plain'] }`
 (the global YouTube blacklist is deliberately disabled for this explicit
 source type). Re-adding a channel is detected by its canonical

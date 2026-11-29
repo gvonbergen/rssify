@@ -23,7 +23,7 @@ import {
 } from '../src/youtube.ts';
 import type { Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
 import { add } from '../src/add.ts';
-import { insertSection, insertSite } from '../src/db.ts';
+import { getSite, insertSection, insertSite } from '../src/db.ts';
 import { runSiteScrape } from '../src/scraper.ts';
 import { createApp } from '../src/server.ts';
 import {
@@ -948,6 +948,60 @@ test('add rejects unsupported YouTube URL shapes instead of creating an empty ge
     const rows = db.prepare('SELECT site FROM sites').all();
     assert.deepEqual(rows, []);
   } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('add resolves an @handle channel id from the plain channel page, not the cleaned engine', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  const originalFetch = globalThis.fetch;
+  const handleUrl = 'https://www.youtube.com/@MrBeast';
+  const xml = readFileSync(join(FIXTURES, 'youtube-channel-feed.xml'), 'utf8');
+  const channelPage =
+    `<html><head><link rel="canonical" href="https://www.youtube.com/channel/${CHANNEL}"></head>` +
+    '<body><script>{"canonicalBaseUrl":"/@MrBeast"}</script></body></html>';
+  const fetched: string[] = [];
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    fetched.push(url);
+    if (url === handleUrl) {
+      return new Response(channelPage, {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    if (url.includes('/feeds/videos.xml')) {
+      return new Response(xml, {
+        status: 200,
+        headers: { 'content-type': 'application/atom+xml' },
+      });
+    }
+    if (url.includes('/watch?v=')) {
+      return new Response('<html><body>no player response</body></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  }) as typeof fetch;
+  try {
+    const result = await add(db, config, handleUrl, 'MrBeast');
+    assert.equal(result.site, 'youtube-mrbeast');
+    const site = getSite(db, result.site);
+    assert.ok(site);
+    assert.equal(site!.url, `https://www.youtube.com/channel/${CHANNEL}`);
+    assert.deepEqual(
+      (JSON.parse(site!.config_json) as { youtube: unknown }).youtube,
+      { channelId: CHANNEL, handle: '@MrBeast', name: 'MrBeast' },
+    );
+    assert.ok(fetched.includes(handleUrl));
+    assert.ok(fetched.includes(`https://www.youtube.com/feeds/videos.xml?channel_id=${CHANNEL}`));
+    assert.ok(!fetched.some((url) => url.includes('/v2/scrape')));
+    assert.ok(!result.log.some((line) => /dry run warning/.test(line)));
+  } finally {
+    globalThis.fetch = originalFetch;
     db.close();
     await removeTempDir(dir);
   }
