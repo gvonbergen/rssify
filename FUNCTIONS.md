@@ -79,7 +79,7 @@ All commands open the DB via `withDb()` (creates config if missing). Invoke:
 | `reprocess <site>` | Re-clean **stored items from saved raw HTML** (no re-scrape). Updates content hash, title; page date only when plausible (`<= first_seen + 1 day`), and an implausible future `published_at` is reset to `first_seen`. Skips explicit `youtube-channel` sources (never replaces their stored summaries). | `--refetch` (re-fetch pages instead of using raw) |
 | `scrape <site> [section]` | Manual scrape; `<site>` may be `<site>/<section>`. | `--force` |
 | `serve` | Start HTTP server + scheduler. | `--port`, `--host`, `--all`, `--limit <n>` |
-| `remove <site> [section]` | Unregister site (deletes `sites/<site>.ts` + `.config.json`; keeps `data/` unless `--purge`) or one section. | `--purge` |
+| `remove <site> [section]` | Unregister site (deletes `sites/<site>.ts` + `.config.json` only when the site owns that module path; keeps `data/` unless `--purge`) or one section. | `--purge` |
 | `delete-article <site> <hash>` | Delete exactly one item plus its cleaned/raw/metadata artifacts (legacy `.llm.json` files are cleaned up too if present). Copy the full 40-character hash from a listing's `/<site>/item/<hash>` link; site/section state is preserved. | |
 | `logs <site>` | Recent scrape runs + tail of `logs/rssify.log` for the site. | `--tail <n>` (default 50) |
 | `config show` | Print merged config (secrets masked). | |
@@ -508,12 +508,12 @@ then `${VAR}` env expansion. Secrets (`*api_key*`) live in `.env`
 
 | Export | Signature | Notes |
 |---|---|---|
-| `CONFIG_PATH`, `ENV_PATH` | consts | `config.yaml`, `.env` at project root |
+| `CONFIG_PATH`, `ENV_PATH` | consts | Default `config.yaml`, `.env` paths at project root |
 | `AppConfig` + sub-interfaces | interfaces | `server`, `backends.{camofox,firecrawl,plain,llm}`, `defaults`, `storage` |
 | `DEFAULT_CONFIG` | const | See below |
 | `loadEnvFile` | `() → Record<string, string>` | Minimal `.env` parser |
-| `loadConfig` | `() → AppConfig` | deep-merge defaults + disk + env expansion |
-| `ensureConfig` | `()` | Writes default `config.yaml` + `.env` if missing |
+| `loadConfig` | `(paths?) → AppConfig` | deep-merge defaults + disk + env expansion; explicit paths or `RSSIFY_CONFIG_PATH`/`RSSIFY_ENV_PATH` overrides |
+| `ensureConfig` | `(paths?)` | Writes default `config.yaml` + `.env` if missing (honors the same path overrides) |
 | `configGet` | `(dotted path) → unknown` | |
 | `configSet` | `(path, value) → string \| null` | Secrets → `.env`; otherwise YAML write; returns env key name when secret |
 
@@ -688,7 +688,7 @@ timedtext flow (watch page → `ytInitialPlayerResponse` → caption tracks →
 | `ChannelFeed` | interface | `{ feedTitle; authorName; videos: ChannelFeedVideo[] }` (feed order, newest first) |
 | `parseChannelFeed` | `(xml) → ChannelFeed` | XML-tolerant (works without the `yt:` namespace); `media:description`/`media:thumbnail` |
 | `extractYtInitialJson` | `(html, name) → string \| null` | Balanced-brace scanner (survives braces/escapes inside string values) |
-| `fetchTranscript` | `(videoId, get) → Promise<{ text; language } \| null>` | Never throws (returns `null`); manual caption track preferred over `kind: 'asr'`; returns the FULL transcript |
+| `fetchTranscript` | `(videoId, get) → Promise<{ text; language } \| null>` | Never throws (returns `null`); prefers the video's default audio language, then a manual caption track over `kind: 'asr'`; returns the FULL transcript |
 | `TRANSCRIPT_CHUNK_CHARS` | const `24000` | Max transcript characters per summarization request |
 | `MAX_TRANSCRIPT_CHUNKS` | const `32` | Hard chunk bound; exceeding it is a failure (description fallback, never a prefix summary) |
 | `chunkTranscript` | `(text, maxChars?) → string[]` | Consecutive chunks at sentence/word boundaries; concatenate back to the full transcript |
@@ -711,11 +711,15 @@ the description are untrusted plain text, escaped via `textToHtml`. It returns
 thumbnail as `metadata.image`, the Atom `<published>` as `publishedAt`, and the
 channel name as `author` (→ RSS `<dc:creator>`).
 
-`rssify add <channel-url>` (`src/add.ts`) detects the channel, requires
-`-n/--name`, resolves the `UC…` id, validates the feed, and registers the site
-with per-site `extract: { urlBlacklist: [], skipUrlPatterns: [], enginePriority: ['plain'] }`
+`rssify add <channel-url>` (`src/add.ts`) detects the channel, resolves the
+`UC…` id, validates the feed, and registers the site with per-site
+`extract: { urlBlacklist: [], skipUrlPatterns: [], enginePriority: ['plain'] }`
 (the global YouTube blacklist is deliberately disabled for this explicit
-source type). Single-video URLs are rejected with a friendly error.
+source type). Re-adding a channel is detected by its canonical
+`config_json.youtube.channelId` and reports the existing site instead of
+creating a duplicate. Single-video and unsupported YouTube URL shapes are
+rejected with a friendly error; a display name is required only for a new
+channel feed.
 
 ---
 

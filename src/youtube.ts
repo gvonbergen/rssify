@@ -204,12 +204,59 @@ interface CaptionTrack {
   kind?: string;
 }
 
+interface AudioTrack {
+  captionTrackIndices?: number[];
+  defaultCaptionTrackIndex?: number;
+}
+
+interface PlayerResponse {
+  videoDetails?: { defaultAudioLanguage?: string };
+  captions?: {
+    playerCaptionsTracklistRenderer?: {
+      captionTracks?: CaptionTrack[];
+      audioTracks?: AudioTrack[];
+      defaultAudioTrackIndex?: number;
+    };
+  };
+}
+
+function normalizedLanguage(value: unknown): string {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
+function sameLanguage(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return a.split('-')[0] === b.split('-')[0];
+}
+
+function preferredAudioLanguage(json: PlayerResponse, tracks: CaptionTrack[]): string {
+  const renderer = json.captions?.playerCaptionsTracklistRenderer;
+  const fromVideo = normalizedLanguage(json.videoDetails?.defaultAudioLanguage);
+  if (fromVideo) return fromVideo;
+  const audioIndex = renderer?.defaultAudioTrackIndex;
+  const audio = typeof audioIndex === 'number' ? renderer?.audioTracks?.[audioIndex] : undefined;
+  const captionIndex = audio?.defaultCaptionTrackIndex ?? audio?.captionTrackIndices?.[0];
+  if (typeof captionIndex === 'number') {
+    return normalizedLanguage(tracks[captionIndex]?.languageCode);
+  }
+  return '';
+}
+
+function pickCaptionTrack(candidates: CaptionTrack[]): CaptionTrack | undefined {
+  return (
+    candidates.find((t) => t && !t.kind) ??
+    candidates.find((t) => t && t.kind === 'asr') ??
+    candidates[0]
+  );
+}
+
 /**
  * Fetch a video's transcript (keyless, no API key):
  * 1. GET the watch page (the injected `get` — the site module's plain fetch);
  * 2. read `ytInitialPlayerResponse.captions.playerCaptionsTracklistRenderer`
- *    caption tracks — a manually created track is preferred over the
- *    auto-generated (`kind: 'asr'`) one, the first track as last resort;
+ *    caption tracks — prefer the video's spoken/default audio language, then
+ *    a manually created track over the auto-generated (`kind: 'asr'`) one;
  * 3. GET the track's `baseUrl` with `fmt=json3` and join the segment text.
  *
  * Returns null on any failure mode (unfetchable page, no caption tracks,
@@ -229,20 +276,21 @@ export async function fetchTranscript(
   }
   const jsonText = extractYtInitialJson(pageHtml, 'ytInitialPlayerResponse');
   if (!jsonText) return null;
-  let json: {
-    captions?: { playerCaptionsTracklistRenderer?: { captionTracks?: CaptionTrack[] } };
-  };
+  let json: PlayerResponse;
   try {
     json = JSON.parse(jsonText);
   } catch {
     return null;
   }
-  const tracks = json.captions?.playerCaptionsTracklistRenderer?.captionTracks;
-  if (!Array.isArray(tracks) || tracks.length === 0) return null;
-  const track =
-    tracks.find((t) => t && !t.kind) ??
-    tracks.find((t) => t && t.kind === 'asr') ??
-    tracks[0];
+  const rawTracks = json.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+  if (!Array.isArray(rawTracks)) return null;
+  const preferred = preferredAudioLanguage(json, rawTracks);
+  const tracks = rawTracks.filter((t): t is CaptionTrack => !!t?.baseUrl);
+  if (tracks.length === 0) return null;
+  const matching = preferred
+    ? tracks.filter((t) => sameLanguage(normalizedLanguage(t.languageCode), preferred))
+    : [];
+  const track = pickCaptionTrack(matching.length > 0 ? matching : tracks);
   if (!track?.baseUrl) return null;
 
   let payload: string;
@@ -265,10 +313,7 @@ export async function fetchTranscript(
   }
   const text = parts.join('').replace(/\s+/g, ' ').trim();
   if (!text) return null;
-  const language =
-    typeof track.languageCode === 'string' && track.languageCode.trim() !== ''
-      ? track.languageCode.trim()
-      : 'en';
+  const language = normalizedLanguage(track.languageCode) || preferred || 'en';
   return { text, language };
 }
 

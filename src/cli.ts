@@ -864,26 +864,33 @@ program
   .option('--purge', 'additionally delete data/<site>/ from disk')
   .action(async (site: string, section: string | undefined, opts: { purge?: boolean }) => {
     await withDb((db, config) => {
-      if (!getSite(db, site)) {
+      const row = getSite(db, site);
+      if (!row) {
         console.error(`unknown site '${site}'`);
         process.exitCode = 1;
         return;
       }
       if (section) {
-        if (!getSite(db, site)) return;
         deleteSection(db, site, section);
         deleteOrphanItems(db, site);
         console.log(`removed section '${section}' from '${site}'`);
         return;
       }
       deleteSite(db, site);
-      rmSync(join(ROOT, 'sites', `${site}.ts`), { force: true });
-      rmSync(join(ROOT, 'sites', `${site}.config.json`), { force: true });
+      const ownsModule = row.module_path === `sites/${site}.ts`;
+      if (ownsModule) {
+        rmSync(join(ROOT, 'sites', `${site}.ts`), { force: true });
+        rmSync(join(ROOT, 'sites', `${site}.config.json`), { force: true });
+      }
       if (opts.purge) {
         rmSync(join(ROOT, config.storage.data_dir, site), { recursive: true, force: true });
-        console.log(`removed site '${site}' (module + sidecar + data purged)`);
+        console.log(
+          `removed site '${site}' (${ownsModule ? 'module + sidecar + ' : ''}data purged)`,
+        );
       } else {
-        console.log(`removed site '${site}' (module + sidecar deleted; data/<site>/ kept on disk)`);
+        console.log(
+          `removed site '${site}' (${ownsModule ? 'module + sidecar deleted; ' : ''}data/<site>/ kept on disk)`,
+        );
       }
     });
   });

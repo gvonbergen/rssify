@@ -106,14 +106,15 @@ export function resolveLlmEndpoints(
 
   const perSite = siteConfig?.['llm'] as Record<string, unknown> | undefined;
   let priority = config.defaults.llm?.priority;
-  let language = 'auto';
-  if (typeof config.defaults.llm?.language === 'string') {
-    language = config.defaults.llm.language;
-  }
+  const globalLanguage = config.defaults.llm?.language;
+  let language =
+    typeof globalLanguage === 'string' && globalLanguage.trim() !== ''
+      ? globalLanguage.trim()
+      : 'auto';
   if (perSite && typeof perSite === 'object') {
     if (Array.isArray(perSite['priority'])) priority = perSite['priority'];
     if (typeof perSite['language'] === 'string' && (perSite['language'] as string).trim() !== '') {
-      language = perSite['language'] as string;
+      language = (perSite['language'] as string).trim();
     }
   }
 

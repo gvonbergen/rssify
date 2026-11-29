@@ -249,7 +249,9 @@ RSSify item: the video is the link, the summary is the body, and the thumbnail
 is the article hero. Items show up in both the RSS feed and the cleaned article
 view like any other article.
 
-A single-video URL is rejected — pass the channel page (or its `@handle`).
+A single-video or otherwise unsupported YouTube URL is rejected — pass the
+channel page (or its `@handle`). Re-adding the same channel reports the existing
+feed instead of creating a duplicate site.
 
 ### LLM endpoints (`backends.llm` + `defaults.llm`)
 

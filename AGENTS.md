@@ -133,7 +133,9 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   pi-authored) polls the channel's native Atom feed
   (`/feeds/videos.xml?channel_id=UC…`, keyless) and, per new video, fetches the
   keyless timedtext transcript, summarizes it via `ctx.llm` and falls back to
-  the Atom `media:description`. A transcript that fits one request is a single
+  the Atom `media:description`. In `auto` language mode the transcript track
+  follows the video's spoken/default audio language rather than an arbitrary
+  volunteer subtitle track. A transcript that fits one request is a single
   LLM call; a longer one is chunked and its chunk summaries synthesized so all
   sections are covered — any chunk failure is a description fallback, never a
   silent prefix summary. All LLM config is resolved centrally by
@@ -143,7 +145,11 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   next endpoint; `backends.llm: []` disables summarization (description only).
   The generic `reprofile`/`reprocess` commands skip `template: youtube-channel`
   sites: they must never rewrite the channel config or replace stored
-  summaries.
+  summaries. `rssify add <channel>` reuses an existing registration by the
+  resolved canonical `config_json.youtube.channelId`, and unsupported
+  YouTube URL shapes are rejected instead of becoming empty generic feeds.
+  `rssify remove` deletes a module only when the site owns `sites/<site>.ts`,
+  so the shared `youtube-channel.ts` survives.
 - `sites/youtube-channel.ts` returns `cleaned: true` with pre-built
   summary/description HTML; LLM output and the description are untrusted plain
   text and are wrapped unconditionally via `textToHtml`, never passed through

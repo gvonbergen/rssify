@@ -22,9 +22,18 @@ import {
   type ChannelFeedVideo,
 } from '../src/youtube.ts';
 import type { Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+import { add } from '../src/add.ts';
+import { insertSection, insertSite } from '../src/db.ts';
 import { runSiteScrape } from '../src/scraper.ts';
 import { createApp } from '../src/server.ts';
-import { makeTempDir, openTempDb, removeTempDir, seedSite } from './helpers.ts';
+import {
+  makeTempDir,
+  openTempDb,
+  removeTempDir,
+  sectionRow,
+  seedSite,
+  siteRow,
+} from './helpers.ts';
 
 const FIXTURES = join(import.meta.dirname, 'fixtures');
 const VIDEO = 'e6XxDsL6DIM';
@@ -44,13 +53,30 @@ const OPENROUTER: LlmEndpointConfig = {
 
 // --- transcript fixtures (keyless timedtext flow) ---
 
-function playerResponsePage(captions?: Array<{ baseUrl: string; kind?: string; languageCode?: string }>): string {
+function playerResponsePage(
+  captions?: Array<{ baseUrl: string; kind?: string; languageCode?: string }>,
+  extras: {
+    defaultAudioLanguage?: string;
+    defaultAudioTrackIndex?: number;
+    audioTracks?: Array<{ captionTrackIndices?: number[]; defaultCaptionTrackIndex?: number }>;
+  } = {},
+): string {
+  const { defaultAudioLanguage, ...rendererExtras } = extras;
   const json = {
-    videoDetails: { videoId: VIDEO, title: 'I Survived 50 Hours In The Ocean' },
+    videoDetails: {
+      videoId: VIDEO,
+      title: 'I Survived 50 Hours In The Ocean',
+      ...(defaultAudioLanguage ? { defaultAudioLanguage } : {}),
+    },
     captions:
       captions === undefined
         ? {}
-        : { playerCaptionsTracklistRenderer: { captionTracks: captions } },
+        : {
+            playerCaptionsTracklistRenderer: {
+              captionTracks: captions,
+              ...rendererExtras,
+            },
+          },
     // braces + an escaped quote inside a string value: the balanced-brace
     // scanner must survive them.
     description: { text: 'a { brace } and "quoted" { value' },
@@ -235,6 +261,43 @@ test('fetchTranscript: asr-only tracks are used when no manual track exists', as
   assert.equal(t!.language, 'en');
 });
 
+test('fetchTranscript: prefers the video default audio language over an arbitrary manual subtitle track', async () => {
+  let requestedTrack = '';
+  const get = transcriptStub(
+    playerResponsePage(GERMAN_TRACKS, { defaultAudioLanguage: 'en' }),
+    JSON3,
+  );
+  const t = await fetchTranscript(VIDEO, async (url) => {
+    if (url.includes('fmt=json3')) requestedTrack = url;
+    return get(url);
+  });
+  assert.ok(t);
+  assert.equal(t!.language, 'en');
+  assert.match(requestedTrack, /lang=en/);
+});
+
+test('fetchTranscript: defaultAudioTrackIndex identifies the spoken language when videoDetails has none', async () => {
+  const tracks = [
+    { baseUrl: 'https://www.youtube.com/api/timedtext?v=ID&lang=de', languageCode: 'de' },
+    { baseUrl: 'https://www.youtube.com/api/timedtext?v=ID&lang=fr', languageCode: 'fr' },
+  ];
+  const t = await fetchTranscript(
+    VIDEO,
+    transcriptStub(
+      playerResponsePage(tracks, {
+        defaultAudioTrackIndex: 1,
+        audioTracks: [
+          { captionTrackIndices: [0] },
+          { captionTrackIndices: [1], defaultCaptionTrackIndex: 1 },
+        ],
+      }),
+      JSON3,
+    ),
+  );
+  assert.ok(t);
+  assert.equal(t!.language, 'fr');
+});
+
 test('fetchTranscript: no caption tracks → null (no transcript, not an error)', async () => {
   const t = await fetchTranscript(VIDEO, transcriptStub(playerResponsePage(undefined), JSON3));
   assert.equal(t, null);
@@ -346,6 +409,15 @@ test('resolveLlmEndpoints: per-feed language override wins; the global default p
   assert.equal(resolveLlmEndpoints(cfg).language, 'auto');
   const cfgFr = cfgWithLlm({ backends: [VLLM], defaults: { llm: { ...DEFAULT_CONFIG.defaults.llm, language: 'fr' } } });
   assert.equal(resolveLlmEndpoints(cfgFr).language, 'fr');
+  const cfgBlank = cfgWithLlm({
+    backends: [VLLM],
+    defaults: { llm: { ...DEFAULT_CONFIG.defaults.llm, language: '   ' } },
+  });
+  assert.equal(resolveLlmEndpoints(cfgBlank).language, 'auto');
+  assert.equal(
+    resolveLlmEndpoints(cfgBlank, { llm: { language: '  de  ' } }).language,
+    'de',
+  );
 });
 
 test('resolveLlmEndpoints: the global default request timeout propagates to endpoints without their own', () => {
@@ -798,6 +870,57 @@ test('runSiteScrape → RSS: a youtube-channel item has the video URL, the LLM s
     );
   } finally {
     await rm(FAKE_MODULE, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('add rejects unsupported YouTube URL shapes instead of creating an empty generic feed', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    await assert.rejects(
+      add(db, config, 'https://www.youtube.com/user/legacy-name', 'Legacy'),
+      /unsupported YouTube URL/,
+    );
+    await assert.rejects(
+      add(db, config, 'https://www.youtube.com/playlist?list=PL123', 'Playlist'),
+      /unsupported YouTube URL/,
+    );
+    const rows = db.prepare('SELECT site FROM sites').all();
+    assert.deepEqual(rows, []);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('add reuses an existing youtube-channel registration by canonical channel id', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    insertSite(db, {
+      ...siteRow('yt-existing'),
+      module_path: 'sites/youtube-channel.ts',
+      config_json: JSON.stringify({
+        template: 'youtube-channel',
+        youtube: { channelId: CHANNEL, handle: '@MrBeast', name: 'MrBeast' },
+        extract: { urlBlacklist: [], skipUrlPatterns: [], enginePriority: ['plain'] },
+      }),
+    });
+    insertSection(db, {
+      ...sectionRow('yt-existing', 'videos'),
+      index_url: `https://www.youtube.com/feeds/videos.xml?channel_id=${CHANNEL}`,
+    });
+
+    const result = await add(db, config, `https://www.youtube.com/channel/${CHANNEL}`);
+    assert.equal(result.site, 'yt-existing');
+    assert.equal(result.section, 'videos');
+    assert.equal(result.newDomain, false);
+    assert.ok(result.log.some((line) => /already registered/.test(line)));
+    const rows = db.prepare('SELECT site FROM sites').all();
+    assert.deepEqual(rows, [{ site: 'yt-existing' }]);
+  } finally {
+    db.close();
     await removeTempDir(dir);
   }
 });

@@ -272,6 +272,16 @@ export function isYouTubeVideoUrl(url: string): boolean {
   return u.pathname === '/watch' || /^\/(?:shorts|embed|live)\//.test(u.pathname);
 }
 
+/** Any YouTube-owned URL, including shapes this explicit source cannot ingest. */
+function isYouTubeUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname;
+    return /(^|\.)youtube\.com$/i.test(host) || /(^|\.)youtu\.be$/i.test(host);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Live log: an array proxy that also echoes each line as it is pushed, so
  * `rssify add` shows progress instead of printing everything at the end.
@@ -493,16 +503,16 @@ export async function add(db: Db, config: AppConfig, url: string, name?: string)
   // site record backed by the shared youtube-channel module — neither the
   // existing-domain section logic (mode B) nor the generic discovery applies.
   if (detectYouTubeChannelUrl(url)) {
-    if (!name || !name.trim()) {
-      throw new Error(
-        'a display name is required for a new YouTube channel feed — pass it with --name (e.g. `rssify add https://www.youtube.com/@handle --name "My Channel"`)',
-      );
-    }
-    return await youtubeChannelAdd(db, config, url, name, log);
+    return await youtubeChannelAdd(db, config, url, name?.trim() ?? '', log);
   }
   if (isYouTubeVideoUrl(url)) {
     throw new Error(
       'that is a single video, not a channel — pass the channel page (https://www.youtube.com/@handle or /channel/UC…) to subscribe to its videos',
+    );
+  }
+  if (isYouTubeUrl(url)) {
+    throw new Error(
+      'unsupported YouTube URL — pass a channel page (https://www.youtube.com/@handle or /channel/UC…) to subscribe to its videos',
     );
   }
 
@@ -825,6 +835,13 @@ async function youtubeChannelAdd(
   const detected = detectYouTubeChannelUrl(url)!;
   let channelId = detected.channelId;
   let handle = detected.handle;
+  const alreadyRegistered = (existingSite: string): AddResult => {
+    log.push(`add: channel ${channelId} is already registered as site '${existingSite}' — no duplicate created`);
+    return { site: existingSite, section: 'videos', newDomain: false, log };
+  };
+  const registered = channelId ? findYouTubeChannelSite(db, channelId) : undefined;
+  if (registered) return alreadyRegistered(registered);
+
   if (!channelId || !handle) {
     log.push(`add: fetching channel page ${url} …`);
     try {
@@ -838,6 +855,14 @@ async function youtubeChannelAdd(
   }
   if (!channelId) throw new Error(`no channel id (UC…) found at ${url}`);
   log.push(`add: channel ${channelId}${handle ? ` (${handle})` : ''}`);
+
+  const existingChannel = findYouTubeChannelSite(db, channelId);
+  if (existingChannel) return alreadyRegistered(existingChannel);
+  if (!name) {
+    throw new Error(
+      'a display name is required for a new YouTube channel feed — pass it with --name (e.g. `rssify add https://www.youtube.com/@handle --name "My Channel"`)',
+    );
+  }
 
   const feedUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`;
   log.push(`add: checking the channel feed ${feedUrl}`);
@@ -860,7 +885,13 @@ async function youtubeChannelAdd(
   let base = handle ? slugify(handle.replace(/^@/, '')) : slugify(channelId.toLowerCase());
   if (!isValidIdentifier(base)) base = 'channel';
   let ident = `youtube-${base}`;
-  for (let n = 2; getSite(db, ident); n++) ident = `youtube-${base}-${n}`;
+  for (
+    let n = 2;
+    getSite(db, ident) || RESERVED.has(ident) || existsSync(join(ROOT, 'sites', `${ident}.ts`));
+    n++
+  ) {
+    ident = `youtube-${base}-${n}`;
+  }
 
   const sectionRef: SectionRef = { section: 'videos', indexUrl: feedUrl };
   const configJson: Record<string, unknown> = {
@@ -879,7 +910,7 @@ async function youtubeChannelAdd(
   insertSite(db, {
     site: ident,
     url: 'https://www.youtube.com',
-    title: name.trim(),
+    title: name,
     description: `YouTube channel: ${channelName} (${channelId})`,
     schedule: config.defaults.schedule,
     config_json: JSON.stringify(configJson),
@@ -929,6 +960,20 @@ function deriveBaseIdent(url: string): string {
   const labels = host.split('.');
   const main = labels.length > 2 ? labels.slice(-2)[0] : labels[0];
   return slugify(main || host) || 'site';
+}
+
+function findYouTubeChannelSite(db: Db, channelId: string): string | undefined {
+  const rows = db.prepare('SELECT site, config_json FROM sites').all() as { site: string; config_json: string }[];
+  for (const row of rows) {
+    try {
+      const cfg = JSON.parse(row.config_json || '{}') as Record<string, unknown>;
+      const youtube = cfg['youtube'] as Record<string, unknown> | undefined;
+      if (youtube && youtube['channelId'] === channelId) return row.site;
+    } catch {
+      /* malformed config_json cannot identify a channel */
+    }
+  }
+  return undefined;
 }
 
 function findSiteForUrl(db: Db, url: string): { site: string; module_path: string; config_json: string } | undefined {

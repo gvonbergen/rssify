@@ -212,10 +212,7 @@ export function withRateLimit(backends: Backends, band: DelayBand, site: string,
       }
     };
 
-  // Spread the original object so any extra keys (e.g. source-specific
-  // transports) pass through the rate limiter unchanged.
   return {
-    ...backends,
     camofox: { fetch: wrapFetch((u, o) => backends.camofox.fetch(u, o as never)) },
     firecrawl: { scrape: wrapScrape((u, o) => backends.firecrawl.scrape(u, o as never)) },
     plain: { fetch: wrapFetch((u, o) => backends.plain.fetch(u, o as never)) },

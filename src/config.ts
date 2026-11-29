@@ -209,6 +209,21 @@ export interface ConfigPaths {
   envPath?: string;
 }
 
+/**
+ * Resolve config file locations: explicit paths win, then the process-level
+ * RSSIFY_CONFIG_PATH / RSSIFY_ENV_PATH overrides, then the repo defaults.
+ * The env override keeps tests and child CLI runs off the developer's root
+ * config.yaml.
+ */
+function resolveConfigPaths(paths: ConfigPaths): Required<ConfigPaths> {
+  const envConfig = process.env.RSSIFY_CONFIG_PATH?.trim();
+  const envEnv = process.env.RSSIFY_ENV_PATH?.trim();
+  return {
+    configPath: paths.configPath ?? (envConfig ? envConfig : CONFIG_PATH),
+    envPath: paths.envPath ?? (envEnv ? envEnv : ENV_PATH),
+  };
+}
+
 /** Minimal .env parser → map. */
 export function loadEnvFile(path = ENV_PATH): Record<string, string> {
   if (!existsSync(path)) return {};
@@ -253,25 +268,27 @@ function walk(obj: unknown, env: Record<string, string>): unknown {
 
 /** Deep-merge defaults with config.yaml, expanding ${VAR}. */
 export function loadConfig(paths: ConfigPaths = {}): AppConfig {
-  const configPath = paths.configPath ?? CONFIG_PATH;
-  const env = { ...loadEnvFile(paths.envPath ?? ENV_PATH) };
+  const resolved = resolveConfigPaths(paths);
+  const env = { ...loadEnvFile(resolved.envPath) };
   let disk: unknown = {};
-  if (existsSync(configPath)) {
-    disk = YAML.parse(readFileSync(configPath, 'utf8')) ?? {};
+  if (existsSync(resolved.configPath)) {
+    disk = YAML.parse(readFileSync(resolved.configPath, 'utf8')) ?? {};
   }
   const merged = deepMerge(structuredClone(DEFAULT_CONFIG) as unknown, disk);
   return walk(merged, env) as AppConfig;
 }
 
 /** Ensure config.yaml + .env exist with defaults on first run. */
-export function ensureConfig(): void {
-  mkdirSync(ROOT, { recursive: true });
-  if (!existsSync(CONFIG_PATH)) {
-    writeFileSync(CONFIG_PATH, YAML.stringify(DEFAULT_CONFIG), 'utf8');
+export function ensureConfig(paths: ConfigPaths = {}): void {
+  const resolved = resolveConfigPaths(paths);
+  mkdirSync(dirname(resolved.configPath), { recursive: true });
+  if (!existsSync(resolved.configPath)) {
+    writeFileSync(resolved.configPath, YAML.stringify(DEFAULT_CONFIG), 'utf8');
   }
-  if (!existsSync(ENV_PATH)) {
+  mkdirSync(dirname(resolved.envPath), { recursive: true });
+  if (!existsSync(resolved.envPath)) {
     writeFileSync(
-      ENV_PATH,
+      resolved.envPath,
       '# RSSify secrets — never commit this file.\nCAMOFOX_ACCESS_KEY=\nFIRECRAWL_API_KEY=\n',
       'utf8',
     );
@@ -335,8 +352,9 @@ export function configGet(path: string, paths: ConfigPaths = {}): unknown {
  * `paths` exists so callers can safely target an isolated config directory.
  */
 export function configSet(path: string, value: string, paths: ConfigPaths = {}): string | null {
-  const configPath = paths.configPath ?? CONFIG_PATH;
-  const envPath = paths.envPath ?? ENV_PATH;
+  const resolved = resolveConfigPaths(paths);
+  const configPath = resolved.configPath;
+  const envPath = resolved.envPath;
   // Secrets → .env
   if (/\.(api_key|access_key)$/.test(path) || /KEY/.test(path)) {
     const secretKeys: Record<string, string> = {
