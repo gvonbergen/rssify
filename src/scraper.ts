@@ -37,6 +37,7 @@ import type {
   SiteScraper,
 } from './contract.ts';
 import { resolveEnginePriority, filterConfiguredEngines } from './engines.ts';
+import { resolveLlmEndpoints } from './llm.ts';
 import { looksLikeJunkBody } from './quality.ts';
 import {
   matchSkipPatterns,
@@ -86,6 +87,7 @@ function makeContext(
     followDepth: config.defaults.follow_depth,
     followUntil404: config.defaults.follow_until_404,
     waitMs: config.defaults.wait_ms,
+    llm: resolveLlmEndpoints(config, configInputs),
   };
 }
 
@@ -210,7 +212,10 @@ export function withRateLimit(backends: Backends, band: DelayBand, site: string,
       }
     };
 
+  // Spread the original object so any extra keys (e.g. source-specific
+  // transports) pass through the rate limiter unchanged.
   return {
+    ...backends,
     camofox: { fetch: wrapFetch((u, o) => backends.camofox.fetch(u, o as never)) },
     firecrawl: { scrape: wrapScrape((u, o) => backends.firecrawl.scrape(u, o as never)) },
     plain: { fetch: wrapFetch((u, o) => backends.plain.fetch(u, o as never)) },
@@ -970,6 +975,7 @@ export async function persistArticle(
       content_path: contentPath,
       content_hash: sha1(content),
       raw_path: rawPath,
+      author: author ?? null,
     });
   } catch (e) {
     // Race: another worker inserted the same URL between our dedupe scan and

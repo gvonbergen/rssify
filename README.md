@@ -227,6 +227,64 @@ expanded audit) identified the failure classes these safeguards address:
   restored as a hero figure (http(s) URLs only). Text-only feeds strip it at
   serve time as usual; `rssify reprocess` applies the same rule.
 
+## YouTube channels (transcript → LLM summary)
+
+A YouTube channel is a first-class source type: `rssify add` recognizes a
+channel URL, resolves its `UC…` id, and polls the channel's **native Atom feed**
+(`https://www.youtube.com/feeds/videos.xml?channel_id=UC…`) on the normal
+schedule — no YouTube Data API key.
+
+```sh
+# Channel page (URL or @handle page) — an explicit display name is required:
+rssify add https://www.youtube.com/@MrBeast -n MrBeast
+rssify list
+```
+
+For each new video RSSify fetches the **keyless timedtext transcript** (watch
+page → `ytInitialPlayerResponse` → caption tracks → `json3`), asks a configured
+**OpenAI-compatible LLM** for a full multi-paragraph summary in the video's
+language, and falls back to the video's own `media:description` whenever the
+transcript or every LLM endpoint is unavailable. The result is an ordinary
+RSSify item: the video is the link, the summary is the body, and the thumbnail
+is the article hero. Items show up in both the RSS feed and the cleaned article
+view like any other article.
+
+A single-video URL is rejected — pass the channel page (or its `@handle`).
+
+### LLM endpoints (`backends.llm` + `defaults.llm`)
+
+Named endpoints are declared under `backends.llm` and ordered by
+`defaults.llm.priority` (default: local vLLM first, OpenRouter as failover).
+The first working endpoint wins; a transport error, non-2xx, non-JSON, or empty
+response advances to the next one.
+
+```yaml
+backends:
+  llm:
+    - name: vllm
+      base_url: http://127.0.0.1:8000/v1
+      model: your-local-model
+    - name: openrouter
+      base_url: https://openrouter.ai/api/v1
+      api_key: ${OPENROUTER_API_KEY}   # key lives in .env
+      model: openai/gpt-4o-mini
+
+defaults:
+  llm:
+    priority: [vllm, openrouter]   # endpoint order (failover)
+    language: auto                 # auto = the transcript's language; or 'de', 'en', …
+    request_timeout_ms: 120000
+```
+
+`backends.llm: []` disables summarization entirely (every video then falls back
+to its description).
+
+Per feed, override the order and/or language in the site's `config_json`:
+
+```jsonc
+{ "llm": { "priority": ["openrouter", "vllm"], "language": "de" } }
+```
+
 ## Politely pacing requests (`scrape_delay`)
 
 Sites rate-limit scrapers, so RSSify can insert a **random delay** between requests
@@ -270,6 +328,9 @@ src/                    # the app (config, db, backends, scraper, scheduler, ser
 - `camofox` — stealth Firefox REST API (raw page HTML; app cleans it).
 - `firecrawl` — cloud or self-hosted (returns already-cleaned HTML).
 - `plain` — plain `fetch` + Readability for simple/static pages.
+- `llm` — named OpenAI-compatible `/chat/completions` endpoints (local vLLM,
+  OpenRouter, …) used by the `youtube-channel` source type to summarize video
+  transcripts; see [YouTube channels](#youtube-channels-transcript--llm-summary).
 
 Engines are tried in priority order per article page (see the fetch cascade
 above); discovery stays on the primary engine.

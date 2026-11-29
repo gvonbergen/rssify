@@ -48,6 +48,7 @@ async function withFixture<T>(
         content_path: join(dir, `${i}.html`),
         content_hash: null,
         raw_path: null,
+        author: null,
       });
     }
     return await fn(db, config);

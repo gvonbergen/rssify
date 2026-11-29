@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Realistic YouTube channel Atom feed (newest 15; here: 3 entries, newest first). -->
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/" xmlns="http://www.w3.org/2005/Atom">
+  <id>yt:channel:UCX6OcaQzarpRNIcoPKGivGg</id>
+  <yt:channelId>UCX6OcaQzarpRNIcoPKGivGg</yt:channelId>
+  <title>MrBeast</title>
+  <link rel="alternate" type="text/html" href="https://www.youtube.com/channel/UCX6OcaQzarpRNIcoPKGivGg"/>
+  <author>
+    <name>MrBeast</name>
+    <uri>https://www.youtube.com/channel/UCX6OcaQzarpRNIcoPKGivGg</uri>
+  </author>
+  <updated>2026-07-03T11:25:41+00:00</updated>
+  <entry>
+    <id>yt:video:e6XxDsL6DIM</id>
+    <yt:videoId>e6XxDsL6DIM</yt:videoId>
+    <yt:published>2026-07-03T11:25:41+00:00</yt:published>
+    <title>I Survived 50 Hours In The Ocean</title>
+    <link rel="alternate" type="text/html" href="https://www.youtube.com/watch?v=e6XxDsL6DIM"/>
+    <author>
+      <name>MrBeast</name>
+      <uri>https://www.youtube.com/channel/UCX6OcaQzarpRNIcoPKGivGg</uri>
+    </author>
+    <summary>50 hours in the ocean.</summary>
+    <media:group>
+      <media:community>
+        <media:stars count="1234567" avg="4.9" score="12345670" max="5"/>
+        <media:statistics views="89000000"/>
+      </media:community>
+      <media:content url="https://www.youtube.com/v/e6XxDsL6DIM" type="application/x-shockwave-flash"/>
+      <media:thumbnail url="https://i.ytimg.com/vi/e6XxDsL6DIM/hqdefault.jpg"/>
+      <media:description>We tried to survive 50 hours in the middle of the ocean, with no food and no sleep.</media:description>
+    </media:group>
+  </entry>
+  <entry>
+    <id>yt:video:V8VgBVlH9Y8</id>
+    <yt:videoId>V8VgBVlH9Y8</yt:videoId>
+    <yt:published>2026-07-01T10:00:00+00:00</yt:published>
+    <title>Last to Leave Wins $500,000</title>
+    <link rel="alternate" type="text/html" href="https://www.youtube.com/watch?v=V8VgBVlH9Y8"/>
+    <author>
+      <name>MrBeast</name>
+      <uri>https://www.youtube.com/channel/UCX6OcaQzarpRNIcoPKGivGg</uri>
+    </author>
+    <summary>Win $500,000.</summary>
+    <media:group>
+      <media:community>
+        <media:stars count="987654" avg="4.8" score="9876540" max="5"/>
+        <media:statistics views="56000000"/>
+      </media:community>
+      <media:content url="https://www.youtube.com/v/V8VgBVlH9Y8" type="application/x-shockwave-flash"/>
+      <media:thumbnail url="https://i.ytimg.com/vi/V8VgBVlH9Y8/hqdefault.jpg"/>
+      <media:description>Our most expensive video ever. The last person to leave the island wins half a million dollars.</media:description>
+    </media:group>
+  </entry>
+  <entry>
+    <id>yt:video:Ks-_1hmWs9k</id>
+    <yt:videoId>Ks-_1hmWs9k</yt:videoId>
+    <yt:published>2026-06-28T09:30:00+00:00</yt:published>
+    <title>World's Largest LEGO Tower</title>
+    <link rel="alternate" type="text/html" href="https://www.youtube.com/watch?v=Ks-_1hmWs9k"/>
+    <author>
+      <name>MrBeast</name>
+      <uri>https://www.youtube.com/channel/UCX6OcaQzarpRNIcoPKGivGg</uri>
+    </author>
+    <summary>LEGO tower.</summary>
+    <media:group>
+      <media:community>
+        <media:stars count="456789" avg="4.7" score="4567890" max="5"/>
+        <media:statistics views="21000000"/>
+      </media:community>
+      <media:content url="https://www.youtube.com/v/Ks-_1hmWs9k" type="application/x-shockwave-flash"/>
+      <media:thumbnail url="https://i.ytimg.com/vi/Ks-_1hmWs9k/hqdefault.jpg"/>
+      <media:description>We built the world's tallest LEGO tower and the first to reach the top gets a million dollars.</media:description>
+    </media:group>
+  </entry>
+</feed>

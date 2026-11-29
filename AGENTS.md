@@ -124,8 +124,25 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   BEFORE any fetch in runSiteScrape and re-checked on the resolved canonical
   URL in persistArticle; every skip logs the matched entry/pattern. Per-site
   `extract.urlBlacklist` / `extract.skipUrlPatterns` REPLACE the global
-  lists (empty array disables). Do not solve YouTube with a specialized
-  extractor — the requested mechanism is the blacklist.
+  lists (empty array disables). The blacklist still excludes youtube.com from
+  GENERIC ingestion; the explicit `youtube-channel` source type below is the
+  one sanctioned exception (per-site empty blacklist), not a specialized
+  extractor bolted onto generic scraping.
+- YouTube channels are an explicit source type, not generic scraping: one
+  shared module `sites/youtube-channel.ts` (chosen at add time, never
+  pi-authored) polls the channel's native Atom feed
+  (`/feeds/videos.xml?channel_id=UC…`, keyless) and, per new video, fetches the
+  keyless timedtext transcript, summarizes it via `ctx.llm` and falls back to
+  the Atom `media:description`. All LLM config is resolved centrally by
+  `resolveLlmEndpoints` (src/llm.ts): `backends.llm` defines named endpoints,
+  `defaults.llm.priority`/`language` order/default them, and per-feed
+  `config_json.llm` overrides. `llmChat` throws so the caller advances to the
+  next endpoint; `backends.llm: []` disables summarization (description only).
+- `sites/youtube-channel.ts` returns `cleaned: true` with pre-built
+  summary/description HTML (LLM plain text is wrapped via `textToHtml`), the
+  thumbnail as `metadata.image`, and the channel name as the item author — the
+  `items.author` column (idempotent migration) is what surfaces `<dc:creator>`
+  in the RSS; keep it in sync in scrape (`persistArticle`) and `reprocess`.
 - Boilerplate trimming (`stripBoilerplateBlocks`, src/clean.ts) removes short
   blocks (< 600 chars AND < half the document text) matching
   `defaults.boilerplate_markers` / per-site `extract.boilerplateMarkers`.

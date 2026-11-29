@@ -393,6 +393,7 @@ export function createApp(db: Db, config: AppConfig, opts: { feedLimit?: number 
           pubDate,
           description,
           contentHtml,
+          author: it.author ?? undefined,
         } as FeedItem;
       })
       .filter((i) => i);

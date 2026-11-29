@@ -20,6 +20,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | Understand the scrape pipeline | [Scrape lifecycle](#11-scrape-lifecycle-srcscraperts) |
 | Write/extend a site module (`sites/<site>.ts`) | [Scraper-module contract](#6-scraper-module-contract) + [§5 `src/contract.ts`](#5-srccontractts--scraper-module-contract) |
 | Tune per-site extraction (mode, max, follow, ad/paywall, images…) | [Site config_json knobs](#4-site-config_json-knobs) |
+| Add/configure YouTube channels (transcript → LLM summary) | [§18b `src/llm.ts`](#18b-srcllmts--llm-endpoints--chat), [§18c `src/youtube.ts`](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels) |
 | Fix extraction quality / paywall / ad-box issues | [§11 `persistArticle`](#11-scrape-lifecycle-srcscraperts), [§10 `src/clean.ts`](#10-srccleants--cleaning-metadata-filters), [§10c worker cleaning](#10c-srccleanrunnerts--worker-bounded-cleaning), [reprocess command](#2-cli-commands) |
 | Understand the fetch cascade and engine priority | [§11 `runSiteScrape`](#11-scrape-lifecycle-srcscraperts), [§13 `engine_priority`](#13-global-config-configyaml-env) |
 | Understand junk/gate-body detection | [§10b `src/quality.ts`](#10b-srcqualityts--junk-body-classification) |
@@ -44,6 +45,8 @@ without re-reading the whole codebase. Written from the source (verified against
 | `src/extract/generic.ts` | Generic scraper used by all `sites/<site>.ts` modules |
 | `src/extract/discover.ts` | Layout-agnostic candidate discovery + follow-link crawling |
 | `src/extract/profile.ts` | Auto-adaptive site profile generation + re-probe |
+| `src/llm.ts` | OpenAI-compatible LLM endpoint resolution (`backends.llm` / `defaults.llm`) + `llmChat` |
+| `src/youtube.ts` | YouTube channel Atom feed / transcript / prompt helpers |
 | `src/contract.ts` | TypeScript contract for scraper modules (`SiteScraper`, `Backends`, …) |
 | `src/db.ts` | SQLite schema + all queries |
 | `src/config.ts` | config.yaml + .env loading, deep-merge, `config set` |
@@ -122,7 +125,11 @@ editing by hand (the CLI commands below update the DB; `remove` deletes the file
 | `template` | string | `"generic"` for all auto-adaptive sites (`GENERIC_TEMPLATE`) |
 | `ignore_images` | boolean | Per-site picture stripping (CLI: `rssify images`) |
 | `scrape_delay` | `{ lower_sec, upper_sec }` | Per-site random delay band (CLI: `rssify delay`) |
+| `llm` | `{ priority?: string[]; language?: string }` | Per-feed YouTube-summarization override: endpoint order and/or language (see [§18b](#18b-srcllmts--llm-endpoints--chat)) |
 | `extract` | object | See below |
+
+For `youtube-channel` sites the top-level `youtube` key carries the resolved
+`channelId`/`handle`/`name` set at add time.
 
 ### `extract` keys (consumed by `createGenericScraper` / `persistArticle`)
 
@@ -169,10 +176,10 @@ adapters — network access only via the injected `backends`.
 |---|---|---|
 | `Logger` | interface | pino-shaped logger (`info/warn/error/debug`, optional `child`) |
 | `SectionRef` | interface | `{ section: string; indexUrl: string }` |
-| `DiscoveredItem` | interface | `{ url; hintTitle?; hintDate? }` |
+| `DiscoveredItem` | interface | `{ url; hintTitle?; hintDate?; payload? }` — `payload` carries source-specific data (e.g. the full Atom feed entry) into `parse` |
 | `Article` | interface | `{ url; title; html; cleaned?; metadata?; publishedAt?; author?; bylineImage? }` — `cleaned: true` = firecrawl path (html already main-content), unset = raw page for readability |
 | `ScraperKV` | interface | per-site kv: `get/set/del` (backed by `scratch_kv` table) |
-| `ScraperContext` | interface | `{ logger, config, kv, engine, discoverMax, follow, followDepth, followUntil404, waitMs }` |
+| `ScraperContext` | interface | `{ logger, config, kv, engine, discoverMax, follow, followDepth, followUntil404, waitMs, llm? }` — `llm` is the app-resolved `{ endpoints, language, fetch? }` for summarization |
 | `FirecrawlResult` | interface | `{ html; metadata }` |
 | `CamofoxFetchOpts` | interface | `{ waitMs?; evaluateJs? }` |
 | `PlainFetchOpts` | interface | `{ headers? }` |
@@ -452,7 +459,7 @@ Tables (all created idempotently by `openDb`):
 |---|---|---|
 | `sites` | `site PK, url, title, description, schedule, config_json, module_path, private, created_at, last_scrape_at, last_scrape_status, last_error` | `config_json` = all per-site knobs |
 | `sections` | `site FK→sites, section, index_url, title, description, created_at` | PK `(site, section)`; cascade delete |
-| `items` | `site FK→sites, hash, url, title, published_at, first_seen, content_path, content_hash, raw_path` | PK `(site, hash)`; index on `(site, first_seen DESC)` |
+| `items` | `site FK→sites, hash, url, title, published_at, first_seen, content_path, content_hash, raw_path, author` | PK `(site, hash)`; index on `(site, first_seen DESC)`; `author` added by migration, surfaced as RSS `<dc:creator>` |
 | `item_sections` | `site, section, hash` | PK `(site, section, hash)`; FKs → items + sections, cascade |
 | `scrape_runs` | `id PK AUTOINCREMENT, site, started_at, finished_at, status, discovered, new_items, error, log_excerpt, quality_json` | quality_json added by migration |
 | `scratch_kv` | `site, key, value` | PK `(site, key)`; per-site module persistence |
@@ -501,7 +508,7 @@ then `${VAR}` env expansion. Secrets (`*api_key*`) live in `.env`
 | Export | Signature | Notes |
 |---|---|---|
 | `CONFIG_PATH`, `ENV_PATH` | consts | `config.yaml`, `.env` at project root |
-| `AppConfig` + sub-interfaces | interfaces | `server`, `backends.{camofox,firecrawl,plain}`, `defaults`, `storage` |
+| `AppConfig` + sub-interfaces | interfaces | `server`, `backends.{camofox,firecrawl,plain,llm}`, `defaults`, `storage` |
 | `DEFAULT_CONFIG` | const | See below |
 | `loadEnvFile` | `() → Record<string, string>` | Minimal `.env` parser |
 | `loadConfig` | `() → AppConfig` | deep-merge defaults + disk + env expansion |
@@ -531,6 +538,13 @@ then `${VAR}` env expansion. Secrets (`*api_key*`) live in `.env`
 | `url_blacklist` | `['youtube.com','youtu.be']` | `config_json.extract.urlBlacklist` REPLACES the list (empty array disables) |
 | `skip_url_patterns` | `[]` | `config_json.extract.skipUrlPatterns` REPLACES the list |
 | `boilerplate_markers` | audit-derived list (see `config.example.yaml`) | `config_json.extract.boilerplateMarkers` REPLACES the list |
+| `llm.priority` | `['vllm','openrouter']` | ORDER of `backends.llm` names for youtube summarization failover; per-feed `config_json.llm.priority` REPLACES it (unknown names dropped) |
+| `llm.language` | `auto` | Summary language; `auto` = the transcript's language. Per-feed `config_json.llm.language` overrides |
+| `llm.request_timeout_ms` | `120000` | Default per-endpoint request timeout (endpoint's own `request_timeout_ms` wins) |
+
+`backends.llm`: named OpenAI-compatible endpoints `{ name, base_url, model, api_key?, request_timeout_ms? }`;
+used only by the `youtube-channel` source type (see [§18b](#18b-srcllmts--llm-endpoints--chat)).
+The OpenRouter key lives in `.env` (`OPENROUTER_API_KEY`), never in `config.yaml`.
 
 `storage`: `data_dir: ./data`, `db_path: ./data/state.sqlite`, `keep_content_forever: true`.
 
@@ -640,6 +654,62 @@ Internal: `esc`, `cdata` (safe `]]>` splitting).
 
 ---
 
+## 18b. `src/llm.ts` — LLM endpoints + chat
+
+The OpenAI-compatible LLM layer used only by the `youtube-channel` source type.
+Pure and injectable: `llmChat` takes an optional `fetch` (`LlmFetch`), so tests
+never touch the network.
+
+| Export | Signature | Notes |
+|---|---|---|
+| `LlmEndpointConfig` | interface | `{ name; base_url; model; api_key?; request_timeout_ms? }` |
+| `LlmResponse` | interface | `{ status; ok; text() }` |
+| `LlmFetch` | type | `(url, init) → Promise<LlmResponse>` |
+| `defaultLlmFetch` | const | `globalThis.fetch`-backed default (AbortController timeout) |
+| `resolveLlmEndpoints` | `(config, siteConfig?) → { endpoints: LlmEndpointConfig[]; language: string }` | Resolves `backends.llm` in `defaults.llm.priority` order; per-feed `config_json.llm.priority`/`llm.language` override; unknown/malformed/duplicate names dropped; fills each endpoint's `request_timeout_ms` from the default |
+| `llmChat` | `(endpoint, { system, user, fetch? }) → Promise<string>` | POST `{base_url}/chat/completions` (adds `/chat/completions` only when absent); Bearer `api_key`; throws on transport error, non-2xx, non-JSON, or empty content so the caller advances to the next endpoint |
+
+---
+
+## 18c. `src/youtube.ts` + `sites/youtube-channel.ts` — YouTube channels
+
+`src/youtube.ts` is pure/plain-HTTP (no YouTube Data API key): the channel's
+native Atom feed is the polled source, and transcripts come from the keyless
+timedtext flow (watch page → `ytInitialPlayerResponse` → caption tracks →
+`baseUrl` + `&fmt=json3`).
+
+| Export | Signature | Notes |
+|---|---|---|
+| `extractChannelId` | `(url, html?) → string \| null` | `UC…` from a `/channel/UC…` URL; else from a fetched YouTube page's canonical link / `channelId` / `externalId` JSON fields |
+| `extractChannelHandle` | `(html) → string \| null` | `@handle` from `canonicalBaseUrl` in page JSON |
+| `extractVideoId` | `(url) → string \| null` | 11-char id from `watch?v=`, `/shorts/`, `/embed/`, `/live/` on a `youtube.com` host |
+| `ChannelFeedVideo` | interface | `{ videoId; title; url; published; description; thumbnail; channelName }` |
+| `ChannelFeed` | interface | `{ feedTitle; authorName; videos: ChannelFeedVideo[] }` (feed order, newest first) |
+| `parseChannelFeed` | `(xml) → ChannelFeed` | XML-tolerant (works without the `yt:` namespace); `media:description`/`media:thumbnail` |
+| `extractYtInitialJson` | `(html, name) → string \| null` | Balanced-brace scanner (survives braces/escapes inside string values) |
+| `fetchTranscript` | `(videoId, get, opts?) → Promise<{ text; language } \| null>` | Never throws (returns `null`); manual caption track preferred over `kind: 'asr'`; truncates to `opts.maxChars` (default 24000) |
+| `summarizePrompt` | `(transcript, language) → { system; user }` | Full multi-paragraph-summary prompt, written in `language` |
+| `textToHtml` | `(text) → string` | Plain text → escaped `<p>` paragraphs (blank-line split) |
+
+`sites/youtube-channel.ts` is the shared module every channel site points at
+(`module_path = 'sites/youtube-channel.ts'`). `discover` fetches the Atom feed via
+`backends.plain.fetch` and returns newest-first items whose `payload` is the full
+feed entry; `parse` fetches the transcript, summarizes it through
+`ctx.llm.endpoints` in priority order (language `auto` → the transcript's, an
+explicit code wins), and falls back to the video description (or a “no
+transcript” note) when the transcript or every endpoint is unavailable. It
+returns `Article` with `cleaned: true`, pre-built summary/description HTML, the
+thumbnail as `metadata.image`, the Atom `<published>` as `publishedAt`, and the
+channel name as `author` (→ RSS `<dc:creator>`).
+
+`rssify add <channel-url>` (`src/add.ts`) detects the channel, requires
+`-n/--name`, resolves the `UC…` id, validates the feed, and registers the site
+with per-site `extract: { urlBlacklist: [], skipUrlPatterns: [], enginePriority: ['plain'] }`
+(the global YouTube blacklist is deliberately disabled for this explicit
+source type). Single-video URLs are rejected with a friendly error.
+
+---
+
 ## 19. `src/logger.ts`, `src/loader*.ts`
 
 | Export | Signature | Notes |
@@ -674,17 +744,22 @@ Internal: `esc`, `cdata` (safe `]]>` splitting).
 | `dryRun` | `(opts) → Promise<{ candidates; article }>` | Side-effect-free: discover + parse first valid candidate (up to 3 tries), no DB/file/AI writes |
 | `AddResult` | interface | `{ site; section; newDomain; log }` |
 | `add` | `(db, config, url, name?) → Promise<AddResult>` | Main registration entry |
+| `YOUTUBE_CHANNEL_MODULE` | const | `'sites/youtube-channel.ts'` — module for every channel site |
+| `detectYouTubeChannelUrl` | `(url) → boolean` | True for a `youtube.com` channel page (`/channel/UC…`, `/@handle`, …) |
+| `isYouTubeVideoUrl` | `(url) → boolean` | True for a single watch/shorts/embed/live video URL (rejected by `add`) |
 
 Internal: `buildAddSnapshot`, `extractTitle`, `prettyHost`, `buildLinkInventory`,
 `liveLog`, `runPi`, `snapshotSiteFiles`, `newlyWrittenFiles`, `sidecarConfig`,
 `loadScraperFor`, `dryRunContext`, `parseFirstValid`, `tryGenericAdd`,
-`authorViaPi`, `deriveBaseIdent`, `findSiteForUrl`, `prettify`.
+`authorViaPi`, `deriveBaseIdent`, `findSiteForUrl`, `prettify`, `youtubeChannelAdd`
+(YouTube channel registration; see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)).
 
 ---
 
 ## 21. Site modules (`sites/`)
 
-All registered sites are generic wrappers (see [§6](#6-scraper-module-contract)):
+Generic sites are thin wrappers around the generic scraper (see [§6](#6-scraper-module-contract));
+`youtube-channel` sites share one dedicated module (see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)):
 
 | Site | Module | Config highlights |
 |---|---|---|
@@ -698,6 +773,7 @@ All registered sites are generic wrappers (see [§6](#6-scraper-module-contract)
 | `paymentsdive` | `sites/paymentsdive.ts` | generic |
 | `thepaypers` | `sites/thepaypers.ts` | generic |
 | `visa` | `sites/visa.ts` | generic |
+| `youtube-channel` (per channel) | `sites/youtube-channel.ts` (shared) | `template: youtube-channel`, `youtube.{channelId,handle,name}`, `extract.{urlBlacklist:[],skipUrlPatterns:[],enginePriority:['plain']}`, optional `llm.{priority,language}`; Atom feed discovery + transcript→LLM summary (see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)) |
 
 ---
 

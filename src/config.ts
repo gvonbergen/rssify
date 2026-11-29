@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import YAML from 'yaml';
 import { ROOT } from './logger.ts';
+import type { LlmEndpointConfig } from './llm.ts';
 
 export const CONFIG_PATH = join(ROOT, 'config.yaml');
 export const ENV_PATH = join(ROOT, '.env');
@@ -28,6 +29,16 @@ export interface AppConfig {
     camofox: BackendCamofoxConfig;
     firecrawl: BackendFirecrawlConfig;
     plain: BackendPlainConfig;
+    /**
+     * Named LLM endpoints (OpenAI-compatible /chat/completions) — a local
+     * vLLM instance and/or OpenRouter — used by the youtube-channel source
+     * type to summarize video transcripts. `[]` (the default) means no LLM:
+     * youtube channels then fall back to the video's own description. The
+     * ORDER in which a site's requests are sent is `defaults.llm.priority`
+     * (per-feed override: the site's config_json `llm.priority`); an
+     * endpoint's api_key belongs in .env, never in config.yaml.
+     */
+    llm: LlmEndpointConfig[];
   };
   defaults: {
     schedule: string;
@@ -58,6 +69,20 @@ export interface AppConfig {
      *  whole host. Empty by default. Per-site override: config_json
      *  `extract.skipUrlPatterns` REPLACES this list. */
     skip_url_patterns: string[];
+    /**
+     * LLM settings for the youtube-channel summarization (src/llm.ts):
+     * `priority` is the ORDER of `backends.llm` names — local vLLM first,
+     * OpenRouter as failover by default; `language` is the summary language
+     * ('auto' = follow the video's transcript language, or an explicit code
+     * like 'en'/'de'); `request_timeout_ms` is the default LLM request
+     * timeout (a per-endpoint request_timeout_ms wins). Per-feed override in
+     * the site's config_json: `"llm": { "priority": [...], "language": "de" }`.
+     */
+    llm: {
+      priority: string[];
+      language: string;
+      request_timeout_ms: number;
+    };
     /** Recurring boilerplate block markers trimmed from cleaned article HTML
      *  (consent banners, "Preferred Sources" widgets, "Advt" ad labels, app
      *  promos, © footer plates, related-content tails). Blocks whose own text
@@ -131,6 +156,7 @@ export const DEFAULT_CONFIG: AppConfig = {
       request_timeout_ms: 60000,
       user_agent: '',
     },
+    llm: [],
   },
   defaults: {
     schedule: '0 */6 * * *',
@@ -138,6 +164,11 @@ export const DEFAULT_CONFIG: AppConfig = {
     engine_priority: ['plain', 'camofox', 'firecrawl'],
     url_blacklist: ['youtube.com', 'youtu.be'],
     skip_url_patterns: [],
+    llm: {
+      priority: ['vllm', 'openrouter'],
+      language: 'auto',
+      request_timeout_ms: 120000,
+    },
     boilerplate_markers: [
       'add to google preferred sources',
       'appears first in google search top stories',
