@@ -73,7 +73,7 @@ export interface AppConfig {
      * LLM settings for the youtube-channel summarization (src/llm.ts):
      * `priority` is the ORDER of `backends.llm` names — local vLLM first,
      * OpenRouter as failover by default; `language` is the summary language
-     * ('auto' = follow the video's transcript language, or an explicit code
+     * ('auto' = follow the video's spoken/default audio language, or an explicit code
      * like 'en'/'de'); `request_timeout_ms` is the default LLM request
      * timeout (a per-endpoint request_timeout_ms wins). Per-feed override in
      * the site's config_json: `"llm": { "priority": [...], "language": "de" }`.

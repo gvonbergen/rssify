@@ -260,8 +260,8 @@ function pickCaptionTrack(candidates: CaptionTrack[]): CaptionTrack | undefined 
  *
  * Returns null on any failure mode (unfetchable page, no caption tracks,
  * empty text) — the caller falls back to the video's description, or chunks
- * the full transcript for long videos. `language` is the chosen track's
- * language code.
+ * the full transcript for long videos. `language` is the spoken/default audio
+ * language when the page exposes it, else the chosen track's language code.
  */
 export async function fetchTranscript(
   videoId: string,
@@ -312,7 +312,7 @@ export async function fetchTranscript(
   }
   const text = parts.join('').replace(/\s+/g, ' ').trim();
   if (!text) return null;
-  const language = normalizedLanguage(track.languageCode) || preferred || 'en';
+  const language = preferred || normalizedLanguage(track.languageCode) || 'en';
   return { text, language };
 }
 
@@ -389,9 +389,9 @@ export function synthesizePrompt(
 /**
  * The single-request summarization prompt: a FULL, multi-paragraph summary of
  * the video (no teaser truncation — that is the point of this source),
- * written in the video's language: the transcript's language code for the
- * 'auto' default, or the configured override (a language code like 'en' or
- * 'de').
+ * written in the video's language: the spoken/default audio language for the
+ * 'auto' default (falling back to the transcript track), or the configured
+ * override (a language code like 'en' or 'de').
  */
 export function summarizePrompt(
   transcript: string,

@@ -540,7 +540,7 @@ then `${VAR}` env expansion. Secrets (`*api_key*`) live in `.env`
 | `skip_url_patterns` | `[]` | `config_json.extract.skipUrlPatterns` REPLACES the list |
 | `boilerplate_markers` | audit-derived list (see `config.example.yaml`) | `config_json.extract.boilerplateMarkers` REPLACES the list |
 | `llm.priority` | `['vllm','openrouter']` | ORDER of `backends.llm` names for youtube summarization failover; per-feed `config_json.llm.priority` REPLACES it (unknown names dropped) |
-| `llm.language` | `auto` | Summary language; `auto` = the transcript's language. Per-feed `config_json.llm.language` overrides |
+| `llm.language` | `auto` | Summary language; `auto` = the video's spoken/default audio language when known, else the transcript track's language. Per-feed `config_json.llm.language` overrides |
 | `llm.request_timeout_ms` | `120000` | Default per-endpoint request timeout (endpoint's own `request_timeout_ms` wins) |
 
 `backends.llm`: named OpenAI-compatible endpoints `{ name, base_url, model, api_key?, request_timeout_ms? }`;
@@ -688,7 +688,7 @@ timedtext flow (watch page → `ytInitialPlayerResponse` → caption tracks →
 | `ChannelFeed` | interface | `{ feedTitle; authorName; videos: ChannelFeedVideo[] }` (feed order, newest first) |
 | `parseChannelFeed` | `(xml) → ChannelFeed` | XML-tolerant (works without the `yt:` namespace); `media:description`/`media:thumbnail` |
 | `extractYtInitialJson` | `(html, name) → string \| null` | Balanced-brace scanner (survives braces/escapes inside string values) |
-| `fetchTranscript` | `(videoId, get) → Promise<{ text; language } \| null>` | Never throws (returns `null`); prefers the video's default audio language, then a manual caption track over `kind: 'asr'`; returns the FULL transcript |
+| `fetchTranscript` | `(videoId, get) → Promise<{ text; language } \| null>` | Never throws (returns `null`); uses the best available transcript text, preferring a track in the video's default audio language; `language` is that spoken/default language when known, else the chosen track's code; returns the FULL transcript |
 | `TRANSCRIPT_CHUNK_CHARS` | const `24000` | Max transcript characters per summarization request |
 | `MAX_TRANSCRIPT_CHUNKS` | const `32` | Hard chunk bound; exceeding it is a failure (description fallback, never a prefix summary) |
 | `chunkTranscript` | `(text, maxChars?) → string[]` | Consecutive chunks at sentence/word boundaries; concatenate back to the full transcript |
@@ -701,15 +701,18 @@ timedtext flow (watch page → `ytInitialPlayerResponse` → caption tracks →
 (`module_path = 'sites/youtube-channel.ts'`). `discover` fetches the Atom feed via
 `backends.plain.fetch` and returns newest-first items whose `payload` is the full
 feed entry; `parse` fetches the transcript and summarizes it through
-`ctx.llm.endpoints` in priority order (language `auto` → the transcript's, an
-explicit code wins). A transcript that fits one request is a single call; a
+`ctx.llm.endpoints` in priority order (language `auto` → the video's
+spoken/default audio language when known, else the transcript track's language;
+an explicit code wins). A transcript that fits one request is a single call; a
 longer one is chunked and its chunk summaries synthesized, so every section is
 covered. Any chunk/endpoint failure or the chunk bound falls back to the video
-description (or a “no transcript” note), never a prefix summary. LLM output and
-the description are untrusted plain text, escaped via `textToHtml`. It returns
-`Article` with `cleaned: true`, pre-built summary/description HTML, the
-thumbnail as `metadata.image`, and the Atom `<published>` as `publishedAt`.
-The channel name lives in the site metadata, not on each item.
+description (or a “no transcript” note), never a prefix summary. That
+description fallback is the item body for good — it is not automatically
+regenerated later. LLM output and the description are untrusted plain text,
+escaped via `textToHtml`. It returns `Article` with `cleaned: true`, pre-built
+summary/description HTML, the thumbnail as `metadata.image`, and the Atom
+`<published>` as `publishedAt` (clamped to the one-day discovery window). The
+channel name lives in the site metadata, not on each item.
 
 `rssify add <channel-url>` (`src/add.ts`) detects the channel, resolves the
 `UC…` id, validates the feed, and registers the site with per-site

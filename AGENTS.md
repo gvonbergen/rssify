@@ -57,10 +57,11 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   `published_at ?? first_seen` (ordering in `recentItems`, rendering in
   `articleItemHtml`/`siteFeedHtml`, all in `src/server.ts`).
   `published_at` must never be more than a day after `first_seen`: `choosePublishedDate`
-  (src/extract/generic.ts) clamps at scrape time, and `rssify reprocess` (src/cli.ts)
-  mirrors that clamp (never writes an implausible future page date) and heals an
-  already-polluted future `published_at` back to `first_seen` (regression tests in
-  tests/feed-date-source.test.ts).
+  (src/extract/generic.ts) clamps at scrape time, `sites/youtube-channel.ts` applies
+  the same one-day window to the Atom `<published>`, and `rssify reprocess`
+  (src/cli.ts) mirrors that clamp (never writes an implausible future page date)
+  and heals an already-polluted future `published_at` back to `first_seen`
+  (regression tests in tests/feed-date-source.test.ts).
 
 ## Cleaning pipeline
 
@@ -133,12 +134,14 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   pi-authored) polls the channel's native Atom feed
   (`/feeds/videos.xml?channel_id=UC…`, keyless) and, per new video, fetches the
   keyless timedtext transcript, summarizes it via `ctx.llm` and falls back to
-  the Atom `media:description`. In `auto` language mode the transcript track
-  follows the video's spoken/default audio language rather than an arbitrary
-  volunteer subtitle track. A transcript that fits one request is a single
-  LLM call; a longer one is chunked and its chunk summaries synthesized so all
-  sections are covered — any chunk failure is a description fallback, never a
-  silent prefix summary. All LLM config is resolved centrally by
+  the Atom `media:description`. In `auto` language mode both the transcript
+  track and the summary language follow the video's spoken/default audio
+  language when known (else the track's language), never an arbitrary volunteer
+  subtitle track. A transcript that fits one request is a single LLM call; a
+  longer one is chunked and its chunk summaries synthesized so all sections are
+  covered — any chunk failure is a description fallback, never a silent prefix
+  summary. The description fallback is stored as the item body and is not
+  regenerated later. All LLM config is resolved centrally by
   `resolveLlmEndpoints` (src/llm.ts): `backends.llm` defines named endpoints,
   `defaults.llm.priority`/`language` order/default them, and per-feed
   `config_json.llm` overrides. Configured endpoints are never silently disabled:

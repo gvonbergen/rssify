@@ -79,7 +79,7 @@ defaults:
   # `priority` is the ORDER of the names in backends.llm — local vLLM first,
   # OpenRouter as failover; a failed call (network error, non-2xx, non-JSON,
   # empty content) advances to the next endpoint. `language`: 'auto' = write
-  # the full summary in the video's transcript language (auto-detected), or
+  # the full summary in the video's spoken/default audio language (auto-detected), or
   # an explicit code like 'en'/'de' to override. Per-feed override in the
   # site's config_json: {"llm": {"priority": ["openrouter", "vllm"], "language": "de"}}.
   llm:

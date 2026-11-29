@@ -298,6 +298,24 @@ test('fetchTranscript: defaultAudioTrackIndex identifies the spoken language whe
   assert.equal(t!.language, 'fr');
 });
 
+test('fetchTranscript: the spoken default audio language wins even when only a translated track exists', async () => {
+  let requestedTrack = '';
+  const get = transcriptStub(
+    playerResponsePage(EN_ASR_TRACKS, { defaultAudioLanguage: 'de' }),
+    JSON3,
+  );
+  const t = await fetchTranscript(VIDEO, async (url) => {
+    if (url.includes('fmt=json3')) requestedTrack = url;
+    return get(url);
+  });
+  assert.ok(t);
+  // The text still comes from the available (English) track, but the summary
+  // language is the video's spoken language.
+  assert.equal(t!.text, 'Hello world. Second sentence.');
+  assert.equal(t!.language, 'de');
+  assert.match(requestedTrack, /lang=en/);
+});
+
 test('fetchTranscript: no caption tracks → null (no transcript, not an error)', async () => {
   const t = await fetchTranscript(VIDEO, transcriptStub(playerResponsePage(undefined), JSON3));
   assert.equal(t, null);
@@ -577,6 +595,45 @@ test('youtube-channel parse: an explicit language override wins over the transcr
   // transcript is en, the explicit override must reach the model
   assert.ok(prompts[0].includes('zz-TEST'));
   assert.ok(prompts[0].includes('Hello world. Second sentence.'));
+});
+
+test('youtube-channel parse: auto language uses the spoken language, not a translated track', async () => {
+  const mod = await import('../sites/youtube-channel.ts');
+  const prompts: string[] = [];
+  const llmFetch: LlmFetch = async (_url, init) => {
+    prompts.push(init.body);
+    return okLlm('Summary.')(_url, init);
+  };
+  await mod.parse(
+    moduleCtx({ endpoints: [OPENROUTER], language: 'auto', fetch: llmFetch }),
+    stubBackends(
+      transcriptStub(
+        playerResponsePage(EN_ASR_TRACKS, { defaultAudioLanguage: 'zz-TEST' }),
+        JSON3,
+      ),
+    ),
+    ITEM_WITH_PAYLOAD,
+  );
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0].includes('zz-test'));
+});
+
+test('youtube-channel parse: a future Atom published date is clamped to the discovery window', async () => {
+  const mod = await import('../sites/youtube-channel.ts');
+  const future = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  const article = await mod.parse(
+    moduleCtx(),
+    stubBackends(async (url) => {
+      if (url.includes('/watch?v=')) return playerResponsePage(undefined);
+      throw new Error(`unexpected url ${url}`);
+    }),
+    { ...ITEM_WITH_PAYLOAD, hintDate: future },
+  );
+  assert.ok(article.publishedAt);
+  const published = Date.parse(article.publishedAt!);
+  assert.ok(Number.isFinite(published));
+  assert.ok(published <= Date.now() + 24 * 60 * 60 * 1000);
+  assert.notEqual(article.publishedAt, future);
 });
 
 test('youtube-channel parse: no transcript (page without caption tracks) → the Atom description becomes the body, no LLM call', async () => {

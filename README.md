@@ -243,11 +243,13 @@ rssify list
 For each new video RSSify fetches the **keyless timedtext transcript** (watch
 page → `ytInitialPlayerResponse` → caption tracks → `json3`), asks a configured
 **OpenAI-compatible LLM** for a full multi-paragraph summary in the video's
-language, and falls back to the video's own `media:description` whenever the
-transcript or every LLM endpoint is unavailable. The result is an ordinary
-RSSify item: the video is the link, the summary is the body, and the thumbnail
-is the article hero. Items show up in both the RSS feed and the cleaned article
-view like any other article.
+spoken/default audio language (an explicit language override still wins), and
+falls back to the video's own `media:description` whenever the transcript or
+every LLM endpoint is unavailable. That description fallback is the item body
+for good — it is not automatically re-summarized later. The result is an
+ordinary RSSify item: the video is the link, the summary is the body, and the
+thumbnail is the article hero. Items show up in both the RSS feed and the
+cleaned article view like any other article.
 
 A single-video or otherwise unsupported YouTube URL is rejected — pass the
 channel page (or its `@handle`). Re-adding the same channel reports the existing
@@ -274,7 +276,7 @@ backends:
 defaults:
   llm:
     priority: [vllm, openrouter]   # endpoint order (failover)
-    language: auto                 # auto = the transcript's language; or 'de', 'en', …
+    language: auto                 # auto = the video's spoken/default audio language; or 'de', 'en', …
     request_timeout_ms: 120000
 ```
 

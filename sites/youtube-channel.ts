@@ -32,8 +32,9 @@ import { llmChat } from '../src/llm.ts';
  *      ytInitialPlayerResponse caption tracks → json3);
  *   2. summarize it with the app-resolved LLM endpoints (ctx.llm — global
  *      backends.llm + defaults.llm, per-feed override via config_json `llm`),
- *      in the video's own language ('auto' = the transcript's language code;
- *      an explicit override wins), in a FULL multi-paragraph summary. A
+ *      in the video's own language ('auto' = the spoken/default audio language
+ *      when known, else the transcript track's language; an explicit override
+ *      wins), in a FULL multi-paragraph summary. A
  *      transcript that fits one request stays one call; a longer one is
  *      chunked and its summaries synthesized, so later topics are never
  *      silently dropped;
@@ -118,8 +119,9 @@ export async function parse(
       if (transcript) {
         const llm = ctx.llm;
         if (llm && llm.endpoints.length > 0) {
-          // 'auto' → the transcript's language code; an explicit code (per-feed
-          // override or global default) wins and is used for every request.
+          // 'auto' → the video's spoken/default audio language when known, else
+          // the transcript track's language; an explicit code (per-feed override
+          // or global default) wins and is used for every request.
           const language = llm.language === 'auto' ? transcript.language : llm.language;
           try {
             const chunks = chunkTranscript(transcript.text);
@@ -178,6 +180,16 @@ export async function parse(
         : '<p>No transcript available for this video.</p>';
   }
 
+  const now = Date.now();
+  const oneDayMs = 24 * 60 * 60 * 1000;
+  let publishedAt = item.hintDate || undefined;
+  if (publishedAt) {
+    const t = Date.parse(publishedAt);
+    if (Number.isFinite(t) && t > now + oneDayMs) {
+      publishedAt = new Date(now).toISOString();
+    }
+  }
+
   return {
     url: item.url,
     title: item.hintTitle || video.title || 'Untitled',
@@ -186,9 +198,9 @@ export async function parse(
     // The thumbnail feeds the og:image hero recovery in persistArticle
     // (withHeroImage) — the stored article view shows the video's thumbnail.
     metadata: video.thumbnail ? { image: video.thumbnail } : undefined,
-    // The Atom <published> is the authoritative feed date (same pattern as
-    // the googlenews feed source).
-    publishedAt: item.hintDate || undefined,
+    // The Atom <published> is the authoritative feed date, clamped by the
+    // same one-day discovery window as the generic scrape path.
+    publishedAt,
   };
 }
 
