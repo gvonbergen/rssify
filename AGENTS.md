@@ -134,7 +134,17 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   pi-authored) polls the channel's native Atom feed
   (`/feeds/videos.xml?channel_id=UC…`, keyless) and, per new video, fetches the
   keyless timedtext transcript, summarizes it via `ctx.llm` and falls back to
-  the Atom `media:description`. In `auto` language mode the summary language
+  the Atom `media:description`. The timedtext fetch is pot-gated: some signed
+  caption URLs (the `exp=xpe` variant) answer a plain request with HTTP 200 +
+  a 0-byte body, and only a request carrying a client-computed `pot` token
+  (BotGuard WebPO attestation, content-bound to the video id) plus the web
+  client fingerprint query returns the json3. `src/youtube-pot.ts` (bgutils-js,
+  no browser) mints that token, and `fetchTranscript` (src/youtube.ts) retries
+  the SAME signed URL only when the plain body is empty — the retry is
+  lazy so un-gated videos cost nothing extra, and `mintWebPoToken` never throws
+  (null → the description fallback). Don't hand-build or cache per-video pots
+  elsewhere: the attestation is cached ~24 h inside the module, the per-video
+  mint is the only per-call work. In `auto` language mode the summary language
   follows the video's spoken/default audio language when known (else the chosen
   caption track's language); the transcript text may come from another
   (volunteer/translated) language's track when no matching track exists. A
