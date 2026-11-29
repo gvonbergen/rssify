@@ -54,6 +54,12 @@ interface Attestation {
   expiresAt: number;
 }
 
+/** Bound each WAA/BotGuard attestation request (fetch's default is 300 s). */
+const ATTESTATION_FETCH_TIMEOUT_MS = 30_000;
+
+const timedFetch: typeof fetch = (input, init) =>
+  fetch(input, { ...init, signal: AbortSignal.timeout(ATTESTATION_FETCH_TIMEOUT_MS) });
+
 let cached: Attestation | null = null;
 let running: Promise<WebPoMinter> | null = null;
 let globalsInstalled = false;
@@ -88,7 +94,10 @@ async function attest(): Promise<WebPoMinter> {
   if (running) return running;
   running = (async () => {
     ensureBotGuardGlobals();
-    const challenge = await getChallenge({ fetchFunction: fetch, requestKey: BG_REQUEST_KEY });
+    const challenge = await getChallenge({
+      fetchFunction: timedFetch,
+      requestKey: BG_REQUEST_KEY,
+    });
     const interpreter = challenge.interpreterJavascript?.privateDoNotAccessOrElseSafeScriptWrappedValue;
     if (!interpreter) throw new Error('BotGuard challenge has no interpreter script');
     new Function(interpreter)();
@@ -99,7 +108,7 @@ async function attest(): Promise<WebPoMinter> {
     });
     const webPoSignalOutput: WebPoSignalOutput = [];
     const botguardResponse = await client.snapshot({ webPoSignalOutput });
-    const itResponse = await fetch(buildURL('GenerateIT', true), {
+    const itResponse = await timedFetch(buildURL('GenerateIT', true), {
       method: 'POST',
       headers: getHeaders(),
       body: JSON.stringify([BG_REQUEST_KEY, botguardResponse]),
@@ -150,6 +159,7 @@ export async function mintWebPoToken(videoId: string): Promise<string | null> {
     }
     return await minter.mintAsWebsafeString(videoId);
   } catch (e) {
+    cached = null;
     console.warn(`[rssify] WebPO pot minting failed for ${videoId}: ${String(e)}`);
     return null;
   }

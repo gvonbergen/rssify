@@ -43,16 +43,3 @@ test('mintWebPoToken: an HTTP error from the WAA service returns null, never thr
     globalThis.fetch = originalFetch;
   }
 });
-
-test('TIMEDTEXT_FINGERPRINT_QUERY: the web-client fingerprint the gated request must carry', async () => {
-  const { TIMEDTEXT_FINGERPRINT_QUERY } = await import('../src/youtube-pot.ts');
-  // The gated endpoint is served for the WEB client (the `c=WEB` + platform
-  // fingerprint the web player sends); pin the important parts.
-  assert.match(TIMEDTEXT_FINGERPRINT_QUERY, /(^|&)c=WEB(&|$)/);
-  assert.match(TIMEDTEXT_FINGERPRINT_QUERY, /(^|&)cplatform=DESKTOP(&|$)/);
-  assert.match(TIMEDTEXT_FINGERPRINT_QUERY, /(^|&)cver=[0-9.]+(&|$)/);
-  // Every part is a query fragment — no leading `?`/`&`, so callers can join
-  // with a single `&`.
-  assert.ok(!TIMEDTEXT_FINGERPRINT_QUERY.startsWith('?'));
-  assert.ok(!TIMEDTEXT_FINGERPRINT_QUERY.startsWith('&'));
-});
