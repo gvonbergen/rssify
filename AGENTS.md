@@ -134,10 +134,11 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   pi-authored) polls the channel's native Atom feed
   (`/feeds/videos.xml?channel_id=UC…`, keyless) and, per new video, fetches the
   keyless timedtext transcript, summarizes it via `ctx.llm` and falls back to
-  the Atom `media:description`. In `auto` language mode both the transcript
-  track and the summary language follow the video's spoken/default audio
-  language when known (else the track's language), never an arbitrary volunteer
-  subtitle track. A transcript that fits one request is a single LLM call; a
+  the Atom `media:description`. In `auto` language mode the summary language
+  follows the video's spoken/default audio language when known (else the chosen
+  caption track's language); the transcript text may come from another
+  (volunteer/translated) language's track when no matching track exists. A
+  transcript that fits one request is a single LLM call; a
   longer one is chunked and its chunk summaries synthesized so all sections are
   covered — any chunk failure is a description fallback, never a silent prefix
   summary. The description fallback is stored as the item body and is not

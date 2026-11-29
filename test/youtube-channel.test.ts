@@ -5,6 +5,7 @@ import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DEFAULT_CONFIG, type AppConfig } from '../src/config.ts';
 import {
+  defaultLlmFetch,
   llmChat,
   resolveLlmEndpoints,
   type LlmEndpointConfig,
@@ -527,6 +528,50 @@ test('llmChat: non-2xx, non-JSON, and empty content all throw (so failover advan
   await assert.rejects(llmChat(VLLM, { system: 's', user: 'u', fetch: nonJson }), /non-JSON/);
   const empty: LlmFetch = async () => ({ status: 200, ok: true, text: async () => '{"choices":[{"message":{"content":""}}]}' });
   await assert.rejects(llmChat(VLLM, { system: 's', user: 'u', fetch: empty }), /empty content/);
+});
+
+test('defaultLlmFetch: the timeout stays live until the response body is read', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url, init) => {
+    const signal = (init as RequestInit | undefined)?.signal;
+    return {
+      status: 200,
+      ok: true,
+      text: () =>
+        new Promise<string>((_resolve, reject) => {
+          if (!signal) return reject(new Error('missing request signal'));
+          if (signal.aborted) return reject(signal.reason);
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        }),
+    } as Response;
+  }) as typeof fetch;
+  try {
+    const res = await defaultLlmFetch('http://llm.test/v1/chat/completions', {
+      method: 'POST',
+      headers: {},
+      body: '{}',
+      timeoutMs: 20,
+    });
+    const settled = res.text().then(
+      () => false,
+      () => true,
+    );
+    const timedOut = await Promise.race([
+      settled,
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 250)),
+    ]);
+    assert.equal(timedOut, true, 'a stalled body must be aborted by the request timeout');
+    const llmRejected = await Promise.race([
+      llmChat({ ...VLLM, request_timeout_ms: 20 }, { system: 's', user: 'u' }).then(
+        () => false,
+        () => true,
+      ),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 250)),
+    ]);
+    assert.equal(llmRejected, true, 'llmChat must throw so failover advances when the body stalls');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 // ---------------------------------------------------------------------------

@@ -666,7 +666,7 @@ never touch the network.
 | `LlmEndpointConfig` | interface | `{ name; base_url; model; api_key?; request_timeout_ms? }` |
 | `LlmResponse` | interface | `{ status; ok; text() }` |
 | `LlmFetch` | type | `(url, init) → Promise<LlmResponse>` |
-| `defaultLlmFetch` | const | `globalThis.fetch`-backed default (AbortController timeout) |
+| `defaultLlmFetch` | const | `globalThis.fetch`-backed default with an `AbortSignal.timeout` covering headers and the response body |
 | `resolveLlmEndpoints` | `(config, siteConfig?) → { endpoints: LlmEndpointConfig[]; language: string }` | Resolves `backends.llm` in `defaults.llm.priority` order; per-feed `config_json.llm.priority`/`llm.language` override; malformed/duplicate names dropped, and a default list that names unconfigured endpoints (or a per-feed list matching nothing) falls back to config order so endpoints are never silently disabled; fills each endpoint's `request_timeout_ms` from the default |
 | `llmChat` | `(endpoint, { system, user, fetch? }) → Promise<string>` | POST `{base_url}/chat/completions` (adds `/chat/completions` only when absent); Bearer `api_key`; throws on transport error, non-2xx, non-JSON, or empty content so the caller advances to the next endpoint |
 

@@ -47,23 +47,18 @@ export type LlmFetch = (
 ) => Promise<LlmResponse>;
 
 /**
- * Default transport: global fetch with an AbortController timeout. Used when
- * no injectable fetch is available (production path in the site module).
+ * Default transport: global fetch with a single AbortSignal timeout that stays
+ * live through the response body read. Used when no injectable fetch is
+ * available (production path in the site module).
  */
 export const defaultLlmFetch: LlmFetch = async (url, init) => {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), init.timeoutMs ?? 120_000);
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: init.headers,
-      body: init.body,
-      signal: controller.signal,
-    });
-    return { status: res.status, ok: res.ok, text: () => res.text() };
-  } finally {
-    clearTimeout(timer);
-  }
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: init.headers,
+    body: init.body,
+    signal: AbortSignal.timeout(init.timeoutMs ?? 120_000),
+  });
+  return { status: res.status, ok: res.ok, text: () => res.text() };
 };
 
 /**
