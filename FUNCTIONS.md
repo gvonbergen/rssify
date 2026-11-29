@@ -20,6 +20,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | Understand the scrape pipeline | [Scrape lifecycle](#11-scrape-lifecycle-srcscraperts) |
 | Write/extend a site module (`sites/<site>.ts`) | [Scraper-module contract](#6-scraper-module-contract) + [§5 `src/contract.ts`](#5-srccontractts--scraper-module-contract) |
 | Tune per-site extraction (mode, max, follow, ad/paywall, images…) | [Site config_json knobs](#4-site-config_json-knobs) |
+| Add/configure YouTube channels (transcript → LLM summary) | [§18b `src/llm.ts`](#18b-srcllmts--llm-endpoints--chat), [§18c `src/youtube.ts`](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels) |
 | Fix extraction quality / paywall / ad-box issues | [§11 `persistArticle`](#11-scrape-lifecycle-srcscraperts), [§10 `src/clean.ts`](#10-srccleants--cleaning-metadata-filters), [§10c worker cleaning](#10c-srccleanrunnerts--worker-bounded-cleaning), [reprocess command](#2-cli-commands) |
 | Understand the fetch cascade and engine priority | [§11 `runSiteScrape`](#11-scrape-lifecycle-srcscraperts), [§13 `engine_priority`](#13-global-config-configyaml-env) |
 | Understand junk/gate-body detection | [§10b `src/quality.ts`](#10b-srcqualityts--junk-body-classification) |
@@ -41,9 +42,11 @@ without re-reading the whole codebase. Written from the source (verified against
 | `src/delete-article.ts` | `rssify delete-article` — deletes one item row + its own artifacts (tombstone staging, DB-commit rollback) |
 | `src/scraper.ts` | Scrape engine: discovery loop, parse phase, persist, paywall/ad filters, quality tracking, rate limiting |
 | `src/clean.ts` | Readability cleaning, ad-block stripping, metadata extraction, image stripping |
-| `src/extract/generic.ts` | Generic scraper used by all `sites/<site>.ts` modules |
+| `src/extract/generic.ts` | Generic scraper used by the generic `sites/<site>.ts` modules |
 | `src/extract/discover.ts` | Layout-agnostic candidate discovery + follow-link crawling |
 | `src/extract/profile.ts` | Auto-adaptive site profile generation + re-probe |
+| `src/llm.ts` | OpenAI-compatible LLM endpoint resolution (`backends.llm` / `defaults.llm`) + `llmChat` |
+| `src/youtube.ts` | YouTube channel Atom feed / transcript / prompt helpers |
 | `src/contract.ts` | TypeScript contract for scraper modules (`SiteScraper`, `Backends`, …) |
 | `src/db.ts` | SQLite schema + all queries |
 | `src/config.ts` | config.yaml + .env loading, deep-merge, `config set` |
@@ -54,7 +57,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | `src/logger.ts` | pino logger + `ROOT` |
 | `src/loader.ts`, `src/loader-hook.ts` | `.js`→`.ts` relative-import resolution for site modules |
 | `src/backends/` | `camofox`, `firecrawl`, `plain` fetch adapters |
-| `sites/<site>.ts` + `.config.json` | Per-site scraper module + sidecar config (all currently generic) |
+| `sites/<site>.ts` + `.config.json` | Per-site scraper module + sidecar config of a generic site; `youtube-channel` sites share `sites/youtube-channel.ts` ([§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)) |
 
 ---
 
@@ -65,18 +68,18 @@ All commands open the DB via `withDb()` (creates config if missing). Invoke:
 
 | Command | Description | Options |
 |---|---|---|
-| `add <url>` | Register a site (new domain: auto-extract, pi escalation if needed; existing domain: add a section). **New sites require `-n/--name`.** | `-n, --name <name>` |
+| `add <url>` | Register a site (new domain: auto-extract, pi escalation if needed; existing domain: add a section). A YouTube channel URL registers an explicit `youtube-channel` source instead (no pi, see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)). **New sites require `-n/--name`.** | `-n, --name <name>` |
 | `rename <site> <name>` | Set site display name (feed `<title>`). | |
 | `list` | Table of sites: sections, schedule, last scrape, status, item count. | |
 | `delay <site> [lower] [upper]` | View/set per-site random scrape-delay band (seconds). | |
 | `limit <site> [n\|none]` | View/set per-site discovery candidate cap (`extract.max`). | |
 | `follow <site> [action]` | View/set pagination-follow: `on \| off \| until404 \| <depth 0-8> \| none`. | |
 | `images <site> [action]` | View/set picture stripping: `on \| off \| none`. Applied at serve time. | |
-| `reprofile <site>` | Re-fetch index, re-detect extraction mode, update saved profile. | |
-| `reprocess <site>` | Re-clean **stored items from saved raw HTML** (no re-scrape). Updates content hash, title; page date only when plausible (`<= first_seen + 1 day`), and an implausible future `published_at` is reset to `first_seen`. | `--refetch` (re-fetch pages instead of using raw) |
+| `reprofile <site>` | Re-fetch index, re-detect extraction mode, update saved profile. Skips explicit `youtube-channel` sources (never rewrites their channel config). | |
+| `reprocess <site>` | Re-clean **stored items from saved raw HTML** (no re-scrape). Updates content hash, title; page date only when plausible (`<= first_seen + 1 day`), and an implausible future `published_at` is reset to `first_seen`. Skips explicit `youtube-channel` sources (never replaces their stored summaries). | `--refetch` (re-fetch pages instead of using raw) |
 | `scrape <site> [section]` | Manual scrape; `<site>` may be `<site>/<section>`. | `--force` |
 | `serve` | Start HTTP server + scheduler. | `--port`, `--host`, `--all`, `--limit <n>` |
-| `remove <site> [section]` | Unregister site (deletes `sites/<site>.ts` + `.config.json`; keeps `data/` unless `--purge`) or one section. | `--purge` |
+| `remove <site> [section]` | Unregister site (deletes `sites/<site>.ts` + `.config.json` only when the site owns that module path; keeps `data/` unless `--purge`) or one section. | `--purge` |
 | `delete-article <site> <hash>` | Delete exactly one item plus its cleaned/raw/metadata artifacts (legacy `.llm.json` files are cleaned up too if present). Copy the full 40-character hash from a listing's `/<site>/item/<hash>` link; site/section state is preserved. | |
 | `logs <site>` | Recent scrape runs + tail of `logs/rssify.log` for the site. | `--tail <n>` (default 50) |
 | `config show` | Print merged config (secrets masked). | |
@@ -119,10 +122,14 @@ editing by hand (the CLI commands below update the DB; `remove` deletes the file
 |---|---|---|
 | `title` | string | Feed title (lifted to DB `sites.title` at add; display name owned by user) |
 | `description` | string | Feed description |
-| `template` | string | `"generic"` for all auto-adaptive sites (`GENERIC_TEMPLATE`) |
+| `template` | string | `"generic"` for auto-adaptive sites (`GENERIC_TEMPLATE`), `"youtube-channel"` for explicit channel sources (`YOUTUBE_CHANNEL_TEMPLATE` — generic maintenance skips them) |
 | `ignore_images` | boolean | Per-site picture stripping (CLI: `rssify images`) |
 | `scrape_delay` | `{ lower_sec, upper_sec }` | Per-site random delay band (CLI: `rssify delay`) |
+| `llm` | `{ priority?: string[]; language?: string }` | Per-feed YouTube-summarization override: endpoint order and/or language (see [§18b](#18b-srcllmts--llm-endpoints--chat)) |
 | `extract` | object | See below |
+
+For `youtube-channel` sites the top-level `youtube` key carries the resolved
+`channelId`/`handle`/`name` set at add time.
 
 ### `extract` keys (consumed by `createGenericScraper` / `persistArticle`)
 
@@ -169,10 +176,10 @@ adapters — network access only via the injected `backends`.
 |---|---|---|
 | `Logger` | interface | pino-shaped logger (`info/warn/error/debug`, optional `child`) |
 | `SectionRef` | interface | `{ section: string; indexUrl: string }` |
-| `DiscoveredItem` | interface | `{ url; hintTitle?; hintDate? }` |
+| `DiscoveredItem` | interface | `{ url; hintTitle?; hintDate?; payload? }` — `payload` carries source-specific data (e.g. the full Atom feed entry) into `parse` |
 | `Article` | interface | `{ url; title; html; cleaned?; metadata?; publishedAt?; author?; bylineImage? }` — `cleaned: true` = firecrawl path (html already main-content), unset = raw page for readability |
 | `ScraperKV` | interface | per-site kv: `get/set/del` (backed by `scratch_kv` table) |
-| `ScraperContext` | interface | `{ logger, config, kv, engine, discoverMax, follow, followDepth, followUntil404, waitMs }` |
+| `ScraperContext` | interface | `{ logger, config, kv, engine, discoverMax, follow, followDepth, followUntil404, waitMs, llm? }` — `llm` is the app-resolved `{ endpoints, language, fetch? }` for summarization |
 | `FirecrawlResult` | interface | `{ html; metadata }` |
 | `CamofoxFetchOpts` | interface | `{ waitMs?; evaluateJs? }` |
 | `PlainFetchOpts` | interface | `{ headers? }` |
@@ -184,8 +191,11 @@ adapters — network access only via the injected `backends`.
 
 ## 6. Scraper-module contract
 
-Every site has a module `sites/<site>.ts` exporting `default { site, discover, parse }`.
-All currently-registered sites are thin wrappers around the generic scraper:
+Every site has a module exporting `default { site, discover, parse }`: a generic site
+through its own `sites/<site>.ts` (normally a thin wrapper around the generic
+scraper), a `youtube-channel` site through the shared `sites/youtube-channel.ts`
+(see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)). A
+generic module looks like:
 
 ```ts
 import { createGenericScraper } from '../src/extract/generic.ts';
@@ -247,9 +257,10 @@ Internal helpers (not exported): `collectAnchors`, `collectJson`, `usable`,
 | Export | Signature | Notes |
 |---|---|---|
 | `GENERIC_TEMPLATE` | const `'generic'` | Marker for auto-generated site modules |
+| `YOUTUBE_CHANNEL_TEMPLATE` | const `'youtube-channel'` | Marker for explicit YouTube channel sources (generic maintenance skips it) |
 | `profileFromSnapshot` | `(opts) → Record<string, unknown>` | Builds a sidecar config from a fetched index page: detects mode, bakes only knobs differing from defaults (so later `defaults.*` changes still govern) |
 | `genericModuleSource` | `(site: string) → string` | Source of the thin generic site module |
-| `reprofileSite` | `(db, config, site, log) → Promise<DiscoveryMode \| null>` | Refetches index, re-detects mode, updates saved `config_json`; null when nothing changed / no index |
+| `reprofileSite` | `(db, config, site, log) → Promise<DiscoveryMode \| 'skipped' \| null>` | Refetches index, re-detects mode, updates saved `config_json`; `'skipped'` for an explicit `youtube-channel` source; null when nothing changed / no index |
 
 ---
 
@@ -500,12 +511,12 @@ then `${VAR}` env expansion. Secrets (`*api_key*`) live in `.env`
 
 | Export | Signature | Notes |
 |---|---|---|
-| `CONFIG_PATH`, `ENV_PATH` | consts | `config.yaml`, `.env` at project root |
-| `AppConfig` + sub-interfaces | interfaces | `server`, `backends.{camofox,firecrawl,plain}`, `defaults`, `storage` |
+| `CONFIG_PATH`, `ENV_PATH` | consts | Default `config.yaml`, `.env` paths at project root |
+| `AppConfig` + sub-interfaces | interfaces | `server`, `backends.{camofox,firecrawl,plain,llm}`, `defaults`, `storage` |
 | `DEFAULT_CONFIG` | const | See below |
 | `loadEnvFile` | `() → Record<string, string>` | Minimal `.env` parser |
-| `loadConfig` | `() → AppConfig` | deep-merge defaults + disk + env expansion |
-| `ensureConfig` | `()` | Writes default `config.yaml` + `.env` if missing |
+| `loadConfig` | `(paths?) → AppConfig` | deep-merge defaults + disk + env expansion; explicit paths or `RSSIFY_CONFIG_PATH`/`RSSIFY_ENV_PATH` overrides |
+| `ensureConfig` | `(paths?)` | Writes default `config.yaml` + `.env` if missing (honors the same path overrides) |
 | `configGet` | `(dotted path) → unknown` | |
 | `configSet` | `(path, value) → string \| null` | Secrets → `.env`; otherwise YAML write; returns env key name when secret |
 
@@ -531,6 +542,13 @@ then `${VAR}` env expansion. Secrets (`*api_key*`) live in `.env`
 | `url_blacklist` | `['youtube.com','youtu.be']` | `config_json.extract.urlBlacklist` REPLACES the list (empty array disables) |
 | `skip_url_patterns` | `[]` | `config_json.extract.skipUrlPatterns` REPLACES the list |
 | `boilerplate_markers` | audit-derived list (see `config.example.yaml`) | `config_json.extract.boilerplateMarkers` REPLACES the list |
+| `llm.priority` | `['vllm','openrouter']` | ORDER of `backends.llm` names for youtube summarization failover; per-feed `config_json.llm.priority` REPLACES it (unknown names dropped) |
+| `llm.language` | `auto` | Summary language; `auto` = the video's spoken/default audio language when known, else the transcript track's language. Per-feed `config_json.llm.language` overrides |
+| `llm.request_timeout_ms` | `120000` | Default per-endpoint request timeout (endpoint's own `request_timeout_ms` wins) |
+
+`backends.llm`: named OpenAI-compatible endpoints `{ name, base_url, model, api_key?, request_timeout_ms? }`;
+used only by the `youtube-channel` source type (see [§18b](#18b-srcllmts--llm-endpoints--chat)).
+The OpenRouter key lives in `.env` (`OPENROUTER_API_KEY`), never in `config.yaml`.
 
 `storage`: `data_dir: ./data`, `db_path: ./data/state.sqlite`, `keep_content_forever: true`.
 
@@ -640,6 +658,78 @@ Internal: `esc`, `cdata` (safe `]]>` splitting).
 
 ---
 
+## 18b. `src/llm.ts` — LLM endpoints + chat
+
+The OpenAI-compatible LLM layer used only by the `youtube-channel` source type.
+Pure and injectable: `llmChat` takes an optional `fetch` (`LlmFetch`), so tests
+never touch the network.
+
+| Export | Signature | Notes |
+|---|---|---|
+| `LlmEndpointConfig` | interface | `{ name; base_url; model; api_key?; request_timeout_ms? }` |
+| `LlmResponse` | interface | `{ status; ok; text() }` |
+| `LlmFetch` | type | `(url, init) → Promise<LlmResponse>` |
+| `defaultLlmFetch` | const | `globalThis.fetch`-backed default with an `AbortSignal.timeout` covering headers and the response body |
+| `resolveLlmEndpoints` | `(config, siteConfig?) → { endpoints: LlmEndpointConfig[]; language: string }` | Resolves `backends.llm` in `defaults.llm.priority` order; per-feed `config_json.llm.priority`/`llm.language` override; malformed/duplicate names dropped, and a default list that names unconfigured endpoints (or a per-feed list matching nothing) falls back to config order so endpoints are never silently disabled; fills each endpoint's `request_timeout_ms` from the default |
+| `llmChat` | `(endpoint, { system, user, fetch? }) → Promise<string>` | POST `{base_url}/chat/completions` (adds `/chat/completions` only when absent); Bearer `api_key`; throws on transport error, non-2xx, non-JSON, or empty content so the caller advances to the next endpoint |
+
+---
+
+## 18c. `src/youtube.ts` + `sites/youtube-channel.ts` — YouTube channels
+
+`src/youtube.ts` is pure/plain-HTTP (no YouTube Data API key): the channel's
+native Atom feed is the polled source, and transcripts come from the keyless
+timedtext flow (watch page → `ytInitialPlayerResponse` → caption tracks →
+`baseUrl` + `&fmt=json3`).
+
+| Export | Signature | Notes |
+|---|---|---|
+| `extractChannelId` | `(url, html?) → string \| null` | `UC…` from a `/channel/UC…` URL; else from a fetched YouTube page's canonical link / `channelId` / `externalId` JSON fields |
+| `extractChannelHandle` | `(html) → string \| null` | `@handle` from `canonicalBaseUrl` in page JSON |
+| `extractVideoId` | `(url) → string \| null` | 11-char id from `watch?v=`, `/shorts/`, `/embed/`, `/live/` on a `youtube.com` host |
+| `ChannelFeedVideo` | interface | `{ videoId; title; url; published; description; thumbnail; channelName }` |
+| `ChannelFeed` | interface | `{ feedTitle; authorName; videos: ChannelFeedVideo[] }` (feed order, newest first) |
+| `parseChannelFeed` | `(xml) → ChannelFeed` | XML-tolerant (works without the `yt:` namespace); `media:description`/`media:thumbnail` |
+| `extractYtInitialJson` | `(html, name) → string \| null` | Balanced-brace scanner (survives braces/escapes inside string values) |
+| `fetchTranscript` | `(videoId, get) → Promise<{ text; language } \| null>` | Never throws (returns `null`); uses the best available transcript text, preferring a track in the video's default audio language; `language` is that spoken/default language when known, else the chosen track's code; returns the FULL transcript |
+| `TRANSCRIPT_CHUNK_CHARS` | const `24000` | Max transcript characters per summarization request |
+| `MAX_TRANSCRIPT_CHUNKS` | const `32` | Hard chunk bound; exceeding it is a failure (description fallback, never a prefix summary) |
+| `chunkTranscript` | `(text, maxChars?) → string[]` | Consecutive chunks at sentence/word boundaries; concatenate back to the full transcript |
+| `summarizePrompt` | `(transcript, language) → { system; user }` | Single-request full multi-paragraph-summary prompt, written in `language` |
+| `chunkSummaryPrompt` | `(chunk, language, index, total) → { system; user }` | Per-chunk summary prompt (same language, part index/total) |
+| `synthesizePrompt` | `(summaries, language) → { system; user }` | Combines consecutive chunk summaries into one complete video summary |
+| `textToHtml` | `(text) → string` | Plain text → escaped `<p>` paragraphs (blank-line split) |
+
+`sites/youtube-channel.ts` is the shared module every channel site points at
+(`module_path = 'sites/youtube-channel.ts'`). `discover` fetches the Atom feed via
+`backends.plain.fetch` and returns newest-first items whose `payload` is the full
+feed entry; `parse` fetches the transcript and summarizes it through
+`ctx.llm.endpoints` in priority order (language `auto` → the video's
+spoken/default audio language when known, else the transcript track's language;
+an explicit code wins). A transcript that fits one request is a single call; a
+longer one is chunked and its chunk summaries synthesized, so every section is
+covered. Any chunk/endpoint failure or the chunk bound falls back to the video
+description (or a “no transcript” note), never a prefix summary. That
+description fallback is the item body for good — it is not automatically
+regenerated later. LLM output and the description are untrusted plain text,
+escaped via `textToHtml`. It returns `Article` with `cleaned: true`, pre-built
+summary/description HTML, the thumbnail as `metadata.image`, and the Atom
+`<published>` as `publishedAt` (clamped to the one-day discovery window). The
+channel name lives in the site metadata, not on each item.
+
+`rssify add <channel-url>` (`src/add.ts`) detects the channel, resolves the
+`UC…` id (a `/@handle` page is fetched with plain HTTP so its canonical link
+and embedded JSON survive), validates the feed, and registers the site with per-site
+`extract: { urlBlacklist: [], skipUrlPatterns: [], enginePriority: ['plain'] }`
+(the global YouTube blacklist is deliberately disabled for this explicit
+source type). Re-adding a channel is detected by its canonical
+`config_json.youtube.channelId` and reports the existing site instead of
+creating a duplicate. Single-video and unsupported YouTube URL shapes are
+rejected with a friendly error; a display name is required only for a new
+channel feed.
+
+---
+
 ## 19. `src/logger.ts`, `src/loader*.ts`
 
 | Export | Signature | Notes |
@@ -671,20 +761,25 @@ Internal: `esc`, `cdata` (safe `]]>` splitting).
 | `deriveSectionId` | `(url) → string` | Last path segment slugified, fallback `index` |
 | `AddSnapshot` | interface | `{ url; title; text; links; html; htmlPath }` |
 | `piPrompt` | `(opts) → string` | Prompt handed to `pi` (contract + snapshot + rules) |
-| `dryRun` | `(opts) → Promise<{ candidates; article }>` | Side-effect-free: discover + parse first valid candidate (up to 3 tries), no DB/file/AI writes |
+| `dryRun` | `(opts) → Promise<{ candidates; article }>` | Discovers + parses the first valid candidate (up to 3 tries) without DB/file writes; for `youtube-channel` it resolves transcript + LLM calls (the add-time best-effort check), so AI calls (but no DB/file writes) may occur |
 | `AddResult` | interface | `{ site; section; newDomain; log }` |
 | `add` | `(db, config, url, name?) → Promise<AddResult>` | Main registration entry |
+| `YOUTUBE_CHANNEL_MODULE` | const | `'sites/youtube-channel.ts'` — module for every channel site |
+| `detectYouTubeChannelUrl` | `(url) → { channelId: string \| null; handle: string \| null } \| null` | Known channel parts for a `youtube.com` channel page (`/channel/UC…`, `/@handle`, …); null otherwise |
+| `isYouTubeVideoUrl` | `(url) → boolean` | True for a single watch/shorts/embed/live video URL (rejected by `add`) |
 
 Internal: `buildAddSnapshot`, `extractTitle`, `prettyHost`, `buildLinkInventory`,
 `liveLog`, `runPi`, `snapshotSiteFiles`, `newlyWrittenFiles`, `sidecarConfig`,
 `loadScraperFor`, `dryRunContext`, `parseFirstValid`, `tryGenericAdd`,
-`authorViaPi`, `deriveBaseIdent`, `findSiteForUrl`, `prettify`.
+`authorViaPi`, `deriveBaseIdent`, `findSiteForUrl`, `prettify`, `youtubeChannelAdd`
+(YouTube channel registration; see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)).
 
 ---
 
 ## 21. Site modules (`sites/`)
 
-All registered sites are generic wrappers (see [§6](#6-scraper-module-contract)):
+Generic sites are thin wrappers around the generic scraper (see [§6](#6-scraper-module-contract));
+`youtube-channel` sites share one dedicated module (see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)):
 
 | Site | Module | Config highlights |
 |---|---|---|
@@ -698,6 +793,7 @@ All registered sites are generic wrappers (see [§6](#6-scraper-module-contract)
 | `paymentsdive` | `sites/paymentsdive.ts` | generic |
 | `thepaypers` | `sites/thepaypers.ts` | generic |
 | `visa` | `sites/visa.ts` | generic |
+| `youtube-channel` (per channel) | `sites/youtube-channel.ts` (shared) | `template: youtube-channel`, `youtube.{channelId,handle,name}`, `extract.{urlBlacklist:[],skipUrlPatterns:[],enginePriority:['plain']}`, optional `llm.{priority,language}`; Atom feed discovery + transcript→LLM summary (see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)) |
 
 ---
 
@@ -711,7 +807,8 @@ data/<site>/<hash>.meta.json       # optional { author?, bylineImage?, metadata?
 data/<site>/<hash>.llm.json        # LEGACY LLM-extraction sidecar (subsystem removed) — still cleaned up by delete-article
 data/_add_snapshot_*.html          # temporary snapshots during `rssify add` (deleted after)
 logs/rssify.log                    # pino JSON logs
-sites/<site>.ts, .config.json      # scraper module + sidecar config
+sites/<site>.ts, .config.json      # generic scraper module + sidecar config
+                                   # (channel sites share sites/youtube-channel.ts)
 config.yaml, .env                  # global config + secrets
 ```
 

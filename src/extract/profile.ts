@@ -7,6 +7,9 @@ import { fetchHtml } from './generic.ts';
 /** Marker used to identify machine-generated (auto-adapting) site modules. */
 export const GENERIC_TEMPLATE = 'generic';
 
+/** The explicit YouTube channel source template (never generic maintenance). */
+export const YOUTUBE_CHANNEL_TEMPLATE = 'youtube-channel';
+
 /**
  * Build the sidecar config for a site the app realizes on its own: a generic
  * extraction profile derived from the fetched index page (no pi, no hand JS).
@@ -71,14 +74,15 @@ export default { site, discover, parse };
 /**
  * Live re-probe: refetch the site's index, re-detect its extraction mode, and
  * update the saved config_json. Only meaningful for generic sites. Returns the
- * new mode, or null if there's nothing to re-probe / nothing changed.
+ * new mode, 'skipped' for an explicit youtube-channel source, or null if
+ * there's nothing to re-probe / nothing changed.
  */
 export async function reprofileSite(
   db: Db,
   config: AppConfig,
   site: string,
   log: { info(msg: string): void; warn(msg: string): void },
-): Promise<DiscoveryMode | null> {
+): Promise<DiscoveryMode | 'skipped' | null> {
   const row = getSite(db, site);
   if (!row) return null;
   let cfg: Record<string, unknown> = {};
@@ -86,6 +90,12 @@ export async function reprofileSite(
     cfg = JSON.parse(row.config_json || '{}');
   } catch {
     cfg = {};
+  }
+  if (cfg.template === YOUTUBE_CHANNEL_TEMPLATE) {
+    log.warn(
+      `reprofile ${site}: skipped — explicit youtube-channel source (generic reprofiling would replace its channel config)`,
+    );
+    return 'skipped';
   }
   const sections = listSections(db, site);
   const indexUrl = sections[0]?.index_url;

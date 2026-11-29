@@ -8,6 +8,7 @@ config.yaml
 config.local.yaml
 sites/*
 !sites/googlenews.ts
+!sites/youtube-channel.ts
 
 docker-compose.yml
 

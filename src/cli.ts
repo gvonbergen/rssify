@@ -28,7 +28,7 @@ import {
 } from './db.ts';
 import { add, RESERVED } from './add.ts';
 import { runSiteScrape, withRateLimit, buildBackends, delayBandMs } from './scraper.ts';
-import { reprofileSite } from './extract/profile.ts';
+import { reprofileSite, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
 import { createApp } from './server.ts';
 import { Scheduler } from './scheduler.ts';
 import { logger, siteLogger, type Logger, ROOT } from './logger.ts';
@@ -569,6 +569,7 @@ program
         info: (m: string) => console.log(m),
         warn: (m: string) => console.warn(m),
       });
+      if (mode === 'skipped') return;
       if (mode === null) process.exitCode = 1;
     });
   });
@@ -580,9 +581,22 @@ program
   .option('--refetch', 're-fetches each item through the engine (for sites scraped without saved raw)')
   .action(async (site: string, opts: { refetch?: boolean }) => {
     await withDb(async (db, config) => {
-      if (!getSite(db, site)) {
+      const siteRow = getSite(db, site);
+      if (!siteRow) {
         console.error(`no such site: ${site}`);
         process.exitCode = 1;
+        return;
+      }
+      let siteCfg: Record<string, unknown> = {};
+      try {
+        siteCfg = JSON.parse(siteRow.config_json ?? '{}');
+      } catch {
+        siteCfg = {};
+      }
+      if (siteCfg['template'] === YOUTUBE_CHANNEL_TEMPLATE) {
+        console.log(
+          `reprocess: skipping '${site}' — explicit youtube-channel source (its stored transcript/LLM summaries are not re-cleaned from HTML)`,
+        );
         return;
       }
       // Without --refetch, only items saved with raw HTML can be reprocessed
@@ -603,13 +617,6 @@ program
         return;
       }
       const log: Logger = siteLogger(site);
-      const siteRow = getSite(db, site);
-      let siteCfg: Record<string, unknown> = {};
-      try {
-        siteCfg = JSON.parse(siteRow?.config_json ?? '{}');
-      } catch {
-        siteCfg = {};
-      }
       const band = delayBandMs(siteCfg, config.defaults.scrape_delay);
       const backends = withRateLimit(buildBackends(config, log), band, site, log);
       let changed = 0;
@@ -853,26 +860,33 @@ program
   .option('--purge', 'additionally delete data/<site>/ from disk')
   .action(async (site: string, section: string | undefined, opts: { purge?: boolean }) => {
     await withDb((db, config) => {
-      if (!getSite(db, site)) {
+      const row = getSite(db, site);
+      if (!row) {
         console.error(`unknown site '${site}'`);
         process.exitCode = 1;
         return;
       }
       if (section) {
-        if (!getSite(db, site)) return;
         deleteSection(db, site, section);
         deleteOrphanItems(db, site);
         console.log(`removed section '${section}' from '${site}'`);
         return;
       }
       deleteSite(db, site);
-      rmSync(join(ROOT, 'sites', `${site}.ts`), { force: true });
-      rmSync(join(ROOT, 'sites', `${site}.config.json`), { force: true });
+      const ownsModule = row.module_path === `sites/${site}.ts`;
+      if (ownsModule) {
+        rmSync(join(ROOT, 'sites', `${site}.ts`), { force: true });
+        rmSync(join(ROOT, 'sites', `${site}.config.json`), { force: true });
+      }
       if (opts.purge) {
         rmSync(join(ROOT, config.storage.data_dir, site), { recursive: true, force: true });
-        console.log(`removed site '${site}' (module + sidecar + data purged)`);
+        console.log(
+          `removed site '${site}' (${ownsModule ? 'module + sidecar + ' : ''}data purged)`,
+        );
       } else {
-        console.log(`removed site '${site}' (module + sidecar deleted; data/<site>/ kept on disk)`);
+        console.log(
+          `removed site '${site}' (${ownsModule ? 'module + sidecar deleted; ' : ''}data/<site>/ kept on disk)`,
+        );
       }
     });
   });

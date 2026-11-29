@@ -16,8 +16,19 @@ import { buildBackends, engineGuide, type EngineName } from './backends/index.ts
 import { getSection, getSite, insertSection, insertSite, type Db } from './db.ts';
 import { extractMetadata, openAttributedDom } from './clean.ts';
 import { cleanHtmlAsync } from './cleanRunner.ts';
-import { genericModuleSource, profileFromSnapshot } from './extract/profile.ts';
+import {
+  genericModuleSource,
+  profileFromSnapshot,
+  YOUTUBE_CHANNEL_TEMPLATE,
+} from './extract/profile.ts';
 import { isValidIdentifier, nowMs, resolveHref, slugify } from './util.ts';
+import { resolveLlmEndpoints, type LlmEndpointConfig } from './llm.ts';
+import {
+  extractChannelHandle,
+  extractChannelId,
+  parseChannelFeed,
+  type ChannelFeed,
+} from './youtube.ts';
 import type {
   Article,
   Backends,
@@ -28,6 +39,11 @@ import type {
 } from './contract.ts';
 
 export const PI_BIN = process.env.PI_BIN ?? '/opt/homebrew/bin/pi';
+
+/** Shared module implementing the `youtube-channel` source type: every
+ * `rssify add <channel-url>` creates its own site row (config_json carries
+ * the channel id) pointing at this single module — no pi, no per-site file. */
+export const YOUTUBE_CHANNEL_MODULE = 'sites/youtube-channel.ts';
 
 /** Reserved route names that can never be site or section identifiers. */
 export const RESERVED = new Set(['health', 'opml', 'item', 'status']);
@@ -220,6 +236,53 @@ return only article URLs reachable from the given index URL — never crawl the 
 }
 
 /**
+ * Recognize a YouTube channel URL: `/channel/UC…` (the id is right there) or
+ * `/@handle` (the id must be resolved from the fetched page). Returns the
+ * known parts, or null for any non-channel URL.
+ */
+export function detectYouTubeChannelUrl(
+  url: string,
+): { channelId: string | null; handle: string | null } | null {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return null;
+  }
+  if (!/(^|\.)youtube\.com$/i.test(u.hostname)) return null;
+  const ch = u.pathname.match(/^\/channel\/(UC[A-Za-z0-9_-]{22})/);
+  if (ch) return { channelId: ch[1], handle: null };
+  const h = u.pathname.match(/^\/@([A-Za-z0-9._-]+)(?:\/|$)/);
+  if (h) return { channelId: null, handle: `@${h[1]}` };
+  return null;
+}
+
+/**
+ * True for a single-video URL (watch/shorts/embed/live) — not a channel page.
+ * `add` uses this for a friendlier error than the generic flow's failure.
+ */
+export function isYouTubeVideoUrl(url: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return false;
+  }
+  if (!/(^|\.)youtube\.com$/i.test(u.hostname)) return false;
+  return u.pathname === '/watch' || /^\/(?:shorts|embed|live)\//.test(u.pathname);
+}
+
+/** Any YouTube-owned URL, including shapes this explicit source cannot ingest. */
+function isYouTubeUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname;
+    return /(^|\.)youtube\.com$/i.test(host) || /(^|\.)youtu\.be$/i.test(host);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Live log: an array proxy that also echoes each line as it is pushed, so
  * `rssify add` shows progress instead of printing everything at the end.
  */
@@ -332,6 +395,7 @@ function dryRunContext(
   follow: boolean,
   followDepth: number,
   followUntil404: boolean,
+  llm?: { endpoints: LlmEndpointConfig[]; language: string },
 ): ScraperContext {
   return {
     logger: {
@@ -352,12 +416,15 @@ function dryRunContext(
     followDepth,
     followUntil404,
     waitMs: 0,
+    ...(llm ? { llm } : {}),
   };
 }
 
 /**
  * Side-effect-free dry run: load module, discover on the initial section, then
- * parse ONE candidate. No DB writes, no content files, no AI call.
+ * parse ONE candidate. No DB writes, no content files; an LLM-consuming
+ * module (youtube-channel) may make its transcript/LLM calls — that is the
+ * point of validating the pipeline at add time.
  */
 export async function dryRun(opts: {
   site: string;
@@ -371,6 +438,7 @@ export async function dryRun(opts: {
   follow?: boolean;
   followDepth?: number;
   followUntil404?: boolean;
+  llm?: { endpoints: LlmEndpointConfig[]; language: string };
 }): Promise<{ candidates: DiscoveredItem[]; article: Article }> {
   const scraper = await loadScraperFor(opts.site, opts.modulePath);
   const ctx = dryRunContext(
@@ -382,6 +450,7 @@ export async function dryRun(opts: {
     opts.follow ?? true,
     opts.followDepth ?? 3,
     opts.followUntil404 ?? false,
+    opts.llm,
   );
   const candidates = await scraper.discover(ctx, opts.backends, opts.section);
   if (!candidates || candidates.length === 0) {
@@ -429,6 +498,24 @@ export interface AddResult {
  */
 export async function add(db: Db, config: AppConfig, url: string, name?: string): Promise<AddResult> {
   const log: string[] = liveLog();
+
+  // A YouTube channel URL is an explicit source type: it gets a dedicated
+  // site record backed by the shared youtube-channel module — neither the
+  // existing-domain section logic (mode B) nor the generic discovery applies.
+  if (detectYouTubeChannelUrl(url)) {
+    return await youtubeChannelAdd(db, config, url, name?.trim() ?? '', log);
+  }
+  if (isYouTubeVideoUrl(url)) {
+    throw new Error(
+      'that is a single video, not a channel — pass the channel page (https://www.youtube.com/@handle or /channel/UC…) to subscribe to its videos',
+    );
+  }
+  if (isYouTubeUrl(url)) {
+    throw new Error(
+      'unsupported YouTube URL — pass a channel page (https://www.youtube.com/@handle or /channel/UC…) to subscribe to its videos',
+    );
+  }
+
   const existingSite = findSiteForUrl(db, url);
   // The site name is user-owned and never auto-discovered, so new sites
   // require --name. Adding a subcategory to an already-registered site is
@@ -713,6 +800,149 @@ async function authorViaPi(
   throw new Error('add failed after retries');
 }
 
+/**
+ * `rssify add <channel-url>` for the youtube-channel source type (no pi,
+ * no generic discovery):
+ *  1. resolve the UC… channel id — from the URL (`/channel/UC…`) or from the
+ *     fetched channel page (`/@handle` → canonical link / channelId field);
+ *  2. validate the channel's native Atom feed (the polled source);
+ *  3. commit one site row (config_json: the channel id + an explicit-source
+ *     extract block that disables the URL blacklist and the engine cascade)
+ *     and a single 'videos' section pointing at the feed URL;
+ *  4. best-effort dry run (discover + parse one video, exercising the
+ *     transcript + LLM path) — a failure only warns: the video description
+ *     is the designed fallback, so the add stands on the validated feed.
+ */
+async function youtubeChannelAdd(
+  db: Db,
+  config: AppConfig,
+  url: string,
+  name: string,
+  log: string[],
+): Promise<AddResult> {
+  log.push('add: YouTube channel URL — creating an explicit `youtube-channel` source (no generic discovery, no pi)');
+  const backends = buildBackends(config);
+
+  const detected = detectYouTubeChannelUrl(url)!;
+  let channelId = detected.channelId;
+  let handle = detected.handle;
+  const alreadyRegistered = (existingSite: string): AddResult => {
+    log.push(`add: channel ${channelId} is already registered as site '${existingSite}' — no duplicate created`);
+    return { site: existingSite, section: 'videos', newDomain: false, log };
+  };
+  const registered = channelId ? findYouTubeChannelSite(db, channelId) : undefined;
+  if (registered) return alreadyRegistered(registered);
+
+  if (!channelId) {
+    log.push(`add: fetching channel page ${url} …`);
+    try {
+      const html = await backends.plain.fetch(url);
+      channelId = extractChannelId(url, html);
+      if (!handle) handle = extractChannelHandle(html);
+    } catch (e) {
+      throw new Error(`could not resolve the channel id (UC…) from ${url}: ${String(e)}`);
+    }
+  }
+  if (!channelId) throw new Error(`no channel id (UC…) found at ${url}`);
+  log.push(`add: channel ${channelId}${handle ? ` (${handle})` : ''}`);
+
+  const existingChannel = findYouTubeChannelSite(db, channelId);
+  if (existingChannel) return alreadyRegistered(existingChannel);
+  if (!name) {
+    throw new Error(
+      'a display name is required for a new YouTube channel feed — pass it with --name (e.g. `rssify add https://www.youtube.com/@handle --name "My Channel"`)',
+    );
+  }
+
+  const feedUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`;
+  log.push(`add: checking the channel feed ${feedUrl}`);
+  let feed: ChannelFeed;
+  try {
+    const xml = await backends.plain.fetch(feedUrl, {
+      headers: { accept: 'application/atom+xml, application/xml;q=0.9, */*;q=0.8' },
+    });
+    feed = parseChannelFeed(xml);
+  } catch (e) {
+    throw new Error(`could not fetch the channel feed: ${String(e)}`);
+  }
+  if (feed.videos.length === 0) {
+    throw new Error(`the channel feed has no video entries (${feed.feedTitle || channelId})`);
+  }
+  const channelName = feed.authorName;
+  log.push(`add: feed OK — ${feed.videos.length} video(s), channel "${channelName}"`);
+
+  // Site id: youtube-<handle> (or the lowercased channel id), deduped.
+  let base = handle ? slugify(handle.replace(/^@/, '')) : slugify(channelId.toLowerCase());
+  if (!isValidIdentifier(base)) base = 'channel';
+  let ident = `youtube-${base}`;
+  for (
+    let n = 2;
+    getSite(db, ident) || RESERVED.has(ident) || existsSync(join(ROOT, 'sites', `${ident}.ts`));
+    n++
+  ) {
+    ident = `youtube-${base}-${n}`;
+  }
+
+  const sectionRef: SectionRef = { section: 'videos', indexUrl: feedUrl };
+  const configJson: Record<string, unknown> = {
+    // 'youtube-channel' (not 'generic') → runSiteScrape's reprofile
+    // self-heal and the generic reprocess/reprofile commands never rewrite
+    // this module: it is an explicit source, not a scraped site.
+    template: YOUTUBE_CHANNEL_TEMPLATE,
+    youtube: { channelId, handle: handle ?? null, name: channelName },
+    // Explicit source: no URL blacklist (the items ARE this channel's watch
+    // pages — the global youtube.com default would skip all of them), and a
+    // single plain engine (no cascade re-fetching a watch page whose body is
+    // an LLM summary).
+    extract: { urlBlacklist: [], skipUrlPatterns: [], enginePriority: ['plain'] },
+  };
+
+  insertSite(db, {
+    site: ident,
+    url: `https://www.youtube.com/channel/${channelId}`,
+    title: name,
+    description: `YouTube channel: ${channelName} (${channelId})`,
+    schedule: config.defaults.schedule,
+    config_json: JSON.stringify(configJson),
+    module_path: YOUTUBE_CHANNEL_MODULE,
+    private: 0,
+    created_at: nowMs(),
+  });
+  insertSection(db, {
+    site: ident,
+    section: 'videos',
+    index_url: feedUrl,
+    title: 'Videos',
+    description: '',
+    created_at: nowMs(),
+  });
+  log.push(`Registered YouTube channel site '${ident}' (module ${YOUTUBE_CHANNEL_MODULE})`);
+
+  // Best-effort dry run: exercises the transcript + LLM path for one video.
+  // A failure only warns — the video description is the designed fallback.
+  try {
+    const dry = await dryRun({
+      site: ident,
+      modulePath: YOUTUBE_CHANNEL_MODULE,
+      section: sectionRef,
+      configInputs: configJson,
+      backends,
+      logBuf: log,
+      engine: config.defaults.engine,
+      discoverMax: config.defaults.discover_max,
+      follow: config.defaults.follow,
+      followDepth: config.defaults.follow_depth,
+      followUntil404: config.defaults.follow_until_404,
+      llm: resolveLlmEndpoints(config, configJson),
+    });
+    log.push(`dry run: parsed "${dry.article.title}" (${dry.article.html.length} chars)`);
+  } catch (e) {
+    log.push(`dry run warning: ${String(e)}`);
+  }
+
+  return { site: ident, section: 'videos', newDomain: true, log };
+}
+
 function deriveBaseIdent(url: string): string {
   const host = new URL(url).hostname.replace(/^www\./i, '');
   // Use the registrable domain (last two labels), not the subdomain:
@@ -720,6 +950,20 @@ function deriveBaseIdent(url: string): string {
   const labels = host.split('.');
   const main = labels.length > 2 ? labels.slice(-2)[0] : labels[0];
   return slugify(main || host) || 'site';
+}
+
+function findYouTubeChannelSite(db: Db, channelId: string): string | undefined {
+  const rows = db.prepare('SELECT site, config_json FROM sites').all() as { site: string; config_json: string }[];
+  for (const row of rows) {
+    try {
+      const cfg = JSON.parse(row.config_json || '{}') as Record<string, unknown>;
+      const youtube = cfg['youtube'] as Record<string, unknown> | undefined;
+      if (youtube && youtube['channelId'] === channelId) return row.site;
+    } catch {
+      /* malformed config_json cannot identify a channel */
+    }
+  }
+  return undefined;
 }
 
 function findSiteForUrl(db: Db, url: string): { site: string; module_path: string; config_json: string } | undefined {

@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import YAML from 'yaml';
 import { ROOT } from './logger.ts';
+import type { LlmEndpointConfig } from './llm.ts';
 
 export const CONFIG_PATH = join(ROOT, 'config.yaml');
 export const ENV_PATH = join(ROOT, '.env');
@@ -28,6 +29,16 @@ export interface AppConfig {
     camofox: BackendCamofoxConfig;
     firecrawl: BackendFirecrawlConfig;
     plain: BackendPlainConfig;
+    /**
+     * Named LLM endpoints (OpenAI-compatible /chat/completions) — a local
+     * vLLM instance and/or OpenRouter — used by the youtube-channel source
+     * type to summarize video transcripts. `[]` (the default) means no LLM:
+     * youtube channels then fall back to the video's own description. The
+     * ORDER in which a site's requests are sent is `defaults.llm.priority`
+     * (per-feed override: the site's config_json `llm.priority`); an
+     * endpoint's api_key belongs in .env, never in config.yaml.
+     */
+    llm: LlmEndpointConfig[];
   };
   defaults: {
     schedule: string;
@@ -58,6 +69,20 @@ export interface AppConfig {
      *  whole host. Empty by default. Per-site override: config_json
      *  `extract.skipUrlPatterns` REPLACES this list. */
     skip_url_patterns: string[];
+    /**
+     * LLM settings for the youtube-channel summarization (src/llm.ts):
+     * `priority` is the ORDER of `backends.llm` names — local vLLM first,
+     * OpenRouter as failover by default; `language` is the summary language
+     * ('auto' = follow the video's spoken/default audio language, or an explicit code
+     * like 'en'/'de'); `request_timeout_ms` is the default LLM request
+     * timeout (a per-endpoint request_timeout_ms wins). Per-feed override in
+     * the site's config_json: `"llm": { "priority": [...], "language": "de" }`.
+     */
+    llm: {
+      priority: string[];
+      language: string;
+      request_timeout_ms: number;
+    };
     /** Recurring boilerplate block markers trimmed from cleaned article HTML
      *  (consent banners, "Preferred Sources" widgets, "Advt" ad labels, app
      *  promos, © footer plates, related-content tails). Blocks whose own text
@@ -131,6 +156,7 @@ export const DEFAULT_CONFIG: AppConfig = {
       request_timeout_ms: 60000,
       user_agent: '',
     },
+    llm: [],
   },
   defaults: {
     schedule: '0 */6 * * *',
@@ -138,6 +164,11 @@ export const DEFAULT_CONFIG: AppConfig = {
     engine_priority: ['plain', 'camofox', 'firecrawl'],
     url_blacklist: ['youtube.com', 'youtu.be'],
     skip_url_patterns: [],
+    llm: {
+      priority: ['vllm', 'openrouter'],
+      language: 'auto',
+      request_timeout_ms: 120000,
+    },
     boilerplate_markers: [
       'add to google preferred sources',
       'appears first in google search top stories',
@@ -176,6 +207,21 @@ export const DEFAULT_CONFIG: AppConfig = {
 export interface ConfigPaths {
   configPath?: string;
   envPath?: string;
+}
+
+/**
+ * Resolve config file locations: explicit paths win, then the process-level
+ * RSSIFY_CONFIG_PATH / RSSIFY_ENV_PATH overrides, then the repo defaults.
+ * The env override keeps tests and child CLI runs off the developer's root
+ * config.yaml.
+ */
+function resolveConfigPaths(paths: ConfigPaths): Required<ConfigPaths> {
+  const envConfig = process.env.RSSIFY_CONFIG_PATH?.trim();
+  const envEnv = process.env.RSSIFY_ENV_PATH?.trim();
+  return {
+    configPath: paths.configPath ?? (envConfig ? envConfig : CONFIG_PATH),
+    envPath: paths.envPath ?? (envEnv ? envEnv : ENV_PATH),
+  };
 }
 
 /** Minimal .env parser → map. */
@@ -222,25 +268,27 @@ function walk(obj: unknown, env: Record<string, string>): unknown {
 
 /** Deep-merge defaults with config.yaml, expanding ${VAR}. */
 export function loadConfig(paths: ConfigPaths = {}): AppConfig {
-  const configPath = paths.configPath ?? CONFIG_PATH;
-  const env = { ...loadEnvFile(paths.envPath ?? ENV_PATH) };
+  const resolved = resolveConfigPaths(paths);
+  const env = { ...loadEnvFile(resolved.envPath) };
   let disk: unknown = {};
-  if (existsSync(configPath)) {
-    disk = YAML.parse(readFileSync(configPath, 'utf8')) ?? {};
+  if (existsSync(resolved.configPath)) {
+    disk = YAML.parse(readFileSync(resolved.configPath, 'utf8')) ?? {};
   }
   const merged = deepMerge(structuredClone(DEFAULT_CONFIG) as unknown, disk);
   return walk(merged, env) as AppConfig;
 }
 
 /** Ensure config.yaml + .env exist with defaults on first run. */
-export function ensureConfig(): void {
-  mkdirSync(ROOT, { recursive: true });
-  if (!existsSync(CONFIG_PATH)) {
-    writeFileSync(CONFIG_PATH, YAML.stringify(DEFAULT_CONFIG), 'utf8');
+export function ensureConfig(paths: ConfigPaths = {}): void {
+  const resolved = resolveConfigPaths(paths);
+  mkdirSync(dirname(resolved.configPath), { recursive: true });
+  if (!existsSync(resolved.configPath)) {
+    writeFileSync(resolved.configPath, YAML.stringify(DEFAULT_CONFIG), 'utf8');
   }
-  if (!existsSync(ENV_PATH)) {
+  mkdirSync(dirname(resolved.envPath), { recursive: true });
+  if (!existsSync(resolved.envPath)) {
     writeFileSync(
-      ENV_PATH,
+      resolved.envPath,
       '# RSSify secrets — never commit this file.\nCAMOFOX_ACCESS_KEY=\nFIRECRAWL_API_KEY=\n',
       'utf8',
     );
@@ -304,8 +352,9 @@ export function configGet(path: string, paths: ConfigPaths = {}): unknown {
  * `paths` exists so callers can safely target an isolated config directory.
  */
 export function configSet(path: string, value: string, paths: ConfigPaths = {}): string | null {
-  const configPath = paths.configPath ?? CONFIG_PATH;
-  const envPath = paths.envPath ?? ENV_PATH;
+  const resolved = resolveConfigPaths(paths);
+  const configPath = resolved.configPath;
+  const envPath = resolved.envPath;
   // Secrets → .env
   if (/\.(api_key|access_key)$/.test(path) || /KEY/.test(path)) {
     const secretKeys: Record<string, string> = {

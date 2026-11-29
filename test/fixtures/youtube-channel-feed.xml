@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Realistic YouTube channel Atom feed (newest 15; here: 3 entries, newest first). -->
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/" xmlns="http://www.w3.org/2005/Atom">
+  <id>yt:channel:UCX6OcaQzarpRNIcoPKGivGg</id>
+  <yt:channelId>UCX6OcaQzarpRNIcoPKGivGg</yt:channelId>
+  <title>MrBeast</title>
+  <link rel="alternate" type="text/html" href="https://www.youtube.com/channel/UCX6OcaQzarpRNIcoPKGivGg"/>
+  <author>
+    <name>MrBeast</name>
+    <uri>https://www.youtube.com/channel/UCX6OcaQzarpRNIcoPKGivGg</uri>
+  </author>
+  <published>2024-01-01T00:00:00+00:00</published>
+  <updated>2026-07-03T11:25:41+00:00</updated>
+  <entry>
+    <id>yt:video:e6XxDsL6DIM</id>
+    <yt:videoId>e6XxDsL6DIM</yt:videoId>
+    <yt:channelId>UCX6OcaQzarpRNIcoPKGivGg</yt:channelId>
+    <title>I Survived 50 Hours In The Ocean</title>
+    <link rel="alternate" type="text/html" href="https://www.youtube.com/watch?v=e6XxDsL6DIM"/>
+    <author>
+      <name>MrBeast</name>
+      <uri>https://www.youtube.com/channel/UCX6OcaQzarpRNIcoPKGivGg</uri>
+    </author>
+    <published>2026-07-03T11:25:41+00:00</published>
+    <updated>2026-07-04T08:00:00+00:00</updated>
+    <media:group>
+      <media:title>I Survived 50 Hours In The Ocean</media:title>
+      <media:content url="https://www.youtube.com/v/e6XxDsL6DIM?version=3" type="application/x-shockwave-flash"/>
+      <media:thumbnail url="https://i.ytimg.com/vi/e6XxDsL6DIM/hqdefault.jpg" width="480" height="360"/>
+      <media:description>We tried to survive 50 hours in the middle of the ocean, with no food and no sleep.</media:description>
+      <media:community>
+        <media:starRating count="1234567" average="4.9" min="1" max="5"/>
+        <media:statistics views="89000000"/>
+      </media:community>
+    </media:group>
+  </entry>
+  <entry>
+    <id>yt:video:V8VgBVlH9Y8</id>
+    <yt:videoId>V8VgBVlH9Y8</yt:videoId>
+    <yt:channelId>UCX6OcaQzarpRNIcoPKGivGg</yt:channelId>
+    <title>Last to Leave Wins $500,000</title>
+    <link rel="alternate" type="text/html" href="https://www.youtube.com/watch?v=V8VgBVlH9Y8"/>
+    <author>
+      <name>MrBeast</name>
+      <uri>https://www.youtube.com/channel/UCX6OcaQzarpRNIcoPKGivGg</uri>
+    </author>
+    <published>2026-07-01T10:00:00+00:00</published>
+    <updated>2026-07-02T08:00:00+00:00</updated>
+    <media:group>
+      <media:title>Last to Leave Wins $500,000</media:title>
+      <media:content url="https://www.youtube.com/v/V8VgBVlH9Y8?version=3" type="application/x-shockwave-flash"/>
+      <media:thumbnail url="https://i.ytimg.com/vi/V8VgBVlH9Y8/hqdefault.jpg" width="480" height="360"/>
+      <media:description>Our most expensive video ever. The last person to leave the island wins half a million dollars.</media:description>
+      <media:community>
+        <media:starRating count="987654" average="4.8" min="1" max="5"/>
+        <media:statistics views="56000000"/>
+      </media:community>
+    </media:group>
+  </entry>
+  <entry>
+    <id>yt:video:Ks-_1hmWs9k</id>
+    <yt:videoId>Ks-_1hmWs9k</yt:videoId>
+    <yt:channelId>UCX6OcaQzarpRNIcoPKGivGg</yt:channelId>
+    <title>World's Largest LEGO Tower</title>
+    <link rel="alternate" type="text/html" href="https://www.youtube.com/watch?v=Ks-_1hmWs9k"/>
+    <author>
+      <name>MrBeast</name>
+      <uri>https://www.youtube.com/channel/UCX6OcaQzarpRNIcoPKGivGg</uri>
+    </author>
+    <published>2026-06-28T09:30:00+00:00</published>
+    <updated>2026-06-29T08:00:00+00:00</updated>
+    <media:group>
+      <media:title>World's Largest LEGO Tower</media:title>
+      <media:content url="https://www.youtube.com/v/Ks-_1hmWs9k?version=3" type="application/x-shockwave-flash"/>
+      <media:thumbnail url="https://i.ytimg.com/vi/Ks-_1hmWs9k/hqdefault.jpg" width="480" height="360"/>
+      <media:description>We built the world's tallest LEGO tower and the first to reach the top gets a million dollars.</media:description>
+      <media:community>
+        <media:starRating count="456789" average="4.7" min="1" max="5"/>
+        <media:statistics views="21000000"/>
+      </media:community>
+    </media:group>
+  </entry>
+</feed>

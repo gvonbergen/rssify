@@ -18,6 +18,21 @@ backends:
     base_url: https://api.firecrawl.dev
     api_key: ${FIRECRAWL_API_KEY}
     request_timeout_ms: 60000
+  # Named LLM endpoints (OpenAI-compatible /chat/completions), used by the
+  # youtube-channel source type to summarize video transcripts: a local vLLM
+  # instance first, OpenRouter as failover (see defaults.llm.priority below).
+  # `llm: []` disables LLM summarization (youtube items then fall back to the
+  # video's own description). The OpenRouter key lives in .env, never here.
+  llm:
+    - name: vllm
+      base_url: http://127.0.0.1:8000/v1
+      model: your-local-model
+      request_timeout_ms: 120000
+    - name: openrouter
+      base_url: https://openrouter.ai/api/v1
+      api_key: ${OPENROUTER_API_KEY}
+      model: openai/gpt-4o-mini
+      request_timeout_ms: 120000
 defaults:
   schedule: 0 */6 * * *
   engine: camofox
@@ -60,6 +75,17 @@ defaults:
   # banning whole hosts. Empty by default. Per-site override:
   # {"extract": {"skipUrlPatterns": ["cnbc.com/quote/*"]}}.
   skip_url_patterns: []
+  # YouTube channel summarization (the youtube-channel source type):
+  # `priority` is the ORDER of the names in backends.llm — local vLLM first,
+  # OpenRouter as failover; a failed call (network error, non-2xx, non-JSON,
+  # empty content) advances to the next endpoint. `language`: 'auto' = write
+  # the full summary in the video's spoken/default audio language (auto-detected), or
+  # an explicit code like 'en'/'de' to override. Per-feed override in the
+  # site's config_json: {"llm": {"priority": ["openrouter", "vllm"], "language": "de"}}.
+  llm:
+    priority: [vllm, openrouter]
+    language: auto
+    request_timeout_ms: 120000
   # Recurring boilerplate blocks trimmed from cleaned articles (consent
   # banners, "Preferred Sources" widgets, "Advt" labels, app promos, © footer
   # plates, related-content tails). Only SHORT blocks (< 600 chars, < half

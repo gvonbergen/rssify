@@ -9,6 +9,8 @@
  * `.ts` extensions on relative imports.
  */
 
+import type { LlmEndpointConfig, LlmFetch } from './llm.ts';
+
 /** Type of a structured-logger like pino. */
 export interface Logger {
   info(...args: unknown[]): void;
@@ -29,6 +31,13 @@ export interface DiscoveredItem {
   url: string;
   hintTitle?: string;
   hintDate?: string;
+  /**
+   * Module-owned payload passed through from discover() to parse() (the app
+   * never interprets it). Feed-based sources (e.g. youtube-channel) use it to
+   * carry feed-entry fields — description, thumbnail — that the destination
+   * page alone does not provide.
+   */
+  payload?: unknown;
 }
 
 /**
@@ -89,6 +98,21 @@ export interface ScraperContext {
    *  `extract.waitMs`. Passed to JS-capable engines when fetching article
    *  pages so lazy-loaded bodies are present before extraction. */
   waitMs: number;
+  /**
+   * App-resolved LLM settings for this site (global `backends.llm` +
+   * `defaults.llm`, per-feed override in the site's config_json `llm`):
+   * `endpoints` in priority order (= failover order) and the summary
+   * `language` ('auto' = follow the source content's language, or an explicit
+   * code like 'en'/'de'). `fetch` is the injectable chat/completions
+   * transport (tests stub it; production uses the global fetch). Only
+   * LLM-consuming sources (youtube-channel) use this; all other modules
+   * ignore it.
+   */
+  llm?: {
+    endpoints: LlmEndpointConfig[];
+    language: string;
+    fetch?: LlmFetch;
+  };
 }
 
 /**

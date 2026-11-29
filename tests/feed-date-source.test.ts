@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import YAML from 'yaml';
-import { CONFIG_PATH, ENV_PATH } from '../src/config.ts';
 import { createApp } from '../src/server.ts';
 import type { AppConfig } from '../src/config.ts';
 import { insertItem, type Db } from '../src/db.ts';
@@ -129,9 +127,16 @@ test('undated items (published_at NULL) sink to the bottom on feed and overviews
   }
 });
 
-async function runCli(args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
+async function runCli(
+  args: string[],
+  env: Record<string, string>,
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, args, { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, args, {
+      cwd: process.cwd(),
+      env: { ...process.env, ...env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d: Buffer) => (stdout += d.toString()));
@@ -139,6 +144,20 @@ async function runCli(args: string[]): Promise<{ status: number | null; stdout: 
     child.on('error', reject);
     child.on('close', (code) => resolve({ status: code, stdout, stderr }));
   });
+}
+
+async function writeCliConfig(dir: string): Promise<Record<string, string>> {
+  const configPath = join(dir, 'config.yaml');
+  const envPath = join(dir, '.env');
+  await writeFile(
+    configPath,
+    YAML.stringify({
+      storage: { data_dir: join(dir, 'data'), db_path: join(dir, 'state.sqlite') },
+    }),
+    'utf8',
+  );
+  await writeFile(envPath, '', 'utf8');
+  return { RSSIFY_CONFIG_PATH: configPath, RSSIFY_ENV_PATH: envPath };
 }
 
 test('reprocess never writes a future in-text page date into published_at', async () => {
@@ -149,26 +168,10 @@ test('reprocess never writes a future in-text page date into published_at', asyn
   // reprocess write let Date.parse() of that string replace published_at,
   // bubbling the item to the top of feed and overview.
   const dir = await makeTempDir();
-  // The CLI loads ROOT/config.yaml and ROOT/.env at fixed paths, so the test
-  // temporarily points them at this isolated temp dir. Preserve whatever a
-  // developer has there and put it back afterwards.
-  const preserved = await Promise.all(
-    [CONFIG_PATH, ENV_PATH].map(async (p) => ({
-      path: p,
-      existed: existsSync(p),
-      original: existsSync(p) ? await readFile(p, 'utf8') : null,
-    })),
-  );
   try {
     // No AI extraction is configured anymore (subsystem removed); this
     // isolates the meta.publishedAt (page metadata) write path.
-    await writeFile(
-      CONFIG_PATH,
-      YAML.stringify({
-        storage: { data_dir: join(dir, 'data'), db_path: join(dir, 'state.sqlite') },
-      }),
-      'utf8',
-    );
+    const cliEnv = await writeCliConfig(dir);
     const { db } = openTempDb(dir);
     const siteDir = join(dir, 'data', 'example');
     await mkdir(siteDir, { recursive: true });
@@ -207,7 +210,7 @@ test('reprocess never writes a future in-text page date into published_at', asyn
     insertItem(db, pastItem);
     db.close();
 
-    const run = await runCli(['src/cli.ts', 'reprocess', 'example']);
+    const run = await runCli(['src/cli.ts', 'reprocess', 'example'], cliEnv);
     assert.equal(run.status, 0, `${run.stderr} ${run.stdout}`);
 
     const reopened = openTempDb(dir);
@@ -226,10 +229,6 @@ test('reprocess never writes a future in-text page date into published_at', asyn
       reopened.db.close();
     }
   } finally {
-    for (const p of preserved) {
-      if (p.existed && p.original !== null) await writeFile(p.path, p.original, 'utf8');
-      else if (!p.existed) await rm(p.path, { force: true });
-    }
     await removeTempDir(dir);
   }
 });
@@ -243,21 +242,8 @@ test('reprocess heals an already-polluted future published_at back to first_seen
   // heal branch must reset it to first_seen. A near-first_seen date (what the
   // Google Alerts Atom <published> hint stores) is NOT pollution and must stay.
   const dir = await makeTempDir();
-  const preserved = await Promise.all(
-    [CONFIG_PATH, ENV_PATH].map(async (p) => ({
-      path: p,
-      existed: existsSync(p),
-      original: existsSync(p) ? await readFile(p, 'utf8') : null,
-    })),
-  );
   try {
-    await writeFile(
-      CONFIG_PATH,
-      YAML.stringify({
-        storage: { data_dir: join(dir, 'data'), db_path: join(dir, 'state.sqlite') },
-      }),
-      'utf8',
-    );
+    const cliEnv = await writeCliConfig(dir);
     const { db } = openTempDb(dir);
     const siteDir = join(dir, 'data', 'example');
     await mkdir(siteDir, { recursive: true });
@@ -298,7 +284,7 @@ test('reprocess heals an already-polluted future published_at back to first_seen
     insertItem(db, rssItem);
     db.close();
 
-    const run = await runCli(['src/cli.ts', 'reprocess', 'example']);
+    const run = await runCli(['src/cli.ts', 'reprocess', 'example'], cliEnv);
     assert.equal(run.status, 0, `${run.stderr} ${run.stdout}`);
 
     const reopened = openTempDb(dir);
@@ -321,10 +307,6 @@ test('reprocess heals an already-polluted future published_at back to first_seen
       reopened.db.close();
     }
   } finally {
-    for (const p of preserved) {
-      if (p.existed && p.original !== null) await writeFile(p.path, p.original, 'utf8');
-      else if (!p.existed) await rm(p.path, { force: true });
-    }
     await removeTempDir(dir);
   }
 });

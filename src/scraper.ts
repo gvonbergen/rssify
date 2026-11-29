@@ -37,6 +37,7 @@ import type {
   SiteScraper,
 } from './contract.ts';
 import { resolveEnginePriority, filterConfiguredEngines } from './engines.ts';
+import { resolveLlmEndpoints } from './llm.ts';
 import { looksLikeJunkBody } from './quality.ts';
 import {
   matchSkipPatterns,
@@ -86,6 +87,7 @@ function makeContext(
     followDepth: config.defaults.follow_depth,
     followUntil404: config.defaults.follow_until_404,
     waitMs: config.defaults.wait_ms,
+    llm: resolveLlmEndpoints(config, configInputs),
   };
 }
 
