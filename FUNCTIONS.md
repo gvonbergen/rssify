@@ -47,6 +47,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | `src/extract/profile.ts` | Auto-adaptive site profile generation + re-probe |
 | `src/llm.ts` | OpenAI-compatible LLM endpoint resolution (`backends.llm` / `defaults.llm`) + `llmChat` |
 | `src/youtube.ts` | YouTube channel Atom feed / transcript / prompt helpers |
+| `src/youtube-pot.ts` | BotGuard WebPO `pot` token minting for gated timedtext requests ([§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)) |
 | `src/contract.ts` | TypeScript contract for scraper modules (`SiteScraper`, `Backends`, …) |
 | `src/db.ts` | SQLite schema + all queries |
 | `src/config.ts` | config.yaml + .env loading, deep-merge, `config set` |
@@ -677,10 +678,18 @@ never touch the network.
 
 ## 18c. `src/youtube.ts` + `sites/youtube-channel.ts` — YouTube channels
 
-`src/youtube.ts` is pure/plain-HTTP (no YouTube Data API key): the channel's
+`src/youtube.ts` is plain-HTTP (no YouTube Data API key): the channel's
 native Atom feed is the polled source, and transcripts come from the keyless
 timedtext flow (watch page → `ytInitialPlayerResponse` → caption tracks →
-`baseUrl` + `&fmt=json3`).
+`baseUrl` + `&fmt=json3`). Some signed timedtext URLs are GATED: they carry
+the `exp=xpe` experiment flag and answer a plain request with HTTP 200 and an
+empty body — a real browser's request additionally carries a client-computed
+`pot` token (BotGuard WebPO attestation, content-bound to the video id; minted
+without a browser by `src/youtube-pot.ts` via `bgutils-js`) plus a static web
+client fingerprint query. `fetchTranscript` detects the empty (gated)
+response and retries the SAME signed URL with the minted pot; any failure
+mode (no captions, no mint, empty retry) yields `null` → the video
+description fallback, so a BotGuard outage can never break ingestion.
 
 | Export | Signature | Notes |
 |---|---|---|
@@ -691,7 +700,9 @@ timedtext flow (watch page → `ytInitialPlayerResponse` → caption tracks →
 | `ChannelFeed` | interface | `{ feedTitle; authorName; videos: ChannelFeedVideo[] }` (feed order, newest first) |
 | `parseChannelFeed` | `(xml) → ChannelFeed` | XML-tolerant (works without the `yt:` namespace); `media:description`/`media:thumbnail` |
 | `extractYtInitialJson` | `(html, name) → string \| null` | Balanced-brace scanner (survives braces/escapes inside string values) |
-| `fetchTranscript` | `(videoId, get) → Promise<{ text; language } \| null>` | Never throws (returns `null`); uses the best available transcript text, preferring a track in the video's default audio language; `language` is that spoken/default language when known, else the chosen track's code; returns the FULL transcript |
+| `fetchTranscript` | `(videoId, get, deps?) → Promise<{ text; language } \| null>` | Never throws (returns `null`); uses the best available transcript text, preferring a track in the video's default audio language; `language` is that spoken/default language when known, else the chosen track's code; returns the FULL transcript. `deps.mintPotToken` (optional) is called only when the plain timedtext response is empty (the gated `exp=xpe` endpoint) to mint the BotGuard WebPO `pot` token; the retry reuses the same signed URL + the fingerprint query + `&pot=…&potc=1` (cookies not required) |
+| `FetchTranscriptDeps` | interface | `{ mintPotToken?: (videoId) → Promise<string \| null> }` — optional; the site module passes the real `mintWebPoToken` |
+| `joinJson3Events` | `(payload) → string` | Joins `timedtext` json3 segment `utf8` text; `''` for empty / non-JSON / segment-less payloads (the gated-response shape) |
 | `TRANSCRIPT_CHUNK_CHARS` | const `24000` | Max transcript characters per summarization request |
 | `MAX_TRANSCRIPT_CHUNKS` | const `32` | Hard chunk bound; exceeding it is a failure (description fallback, never a prefix summary) |
 | `chunkTranscript` | `(text, maxChars?) → string[]` | Consecutive chunks at sentence/word boundaries; concatenate back to the full transcript |
@@ -700,13 +711,22 @@ timedtext flow (watch page → `ytInitialPlayerResponse` → caption tracks →
 | `synthesizePrompt` | `(summaries, language) → { system; user }` | Combines consecutive chunk summaries into one complete video summary |
 | `textToHtml` | `(text) → string` | Plain text → escaped `<p>` paragraphs (blank-line split) |
 
+`src/youtube-pot.ts` (BotGuard WebPO minting, `bgutils-js` + one jsdom window):
+
+| Export | Signature | Notes |
+|---|---|---|
+| `mintWebPoToken` | `(videoId) → Promise<string \| null>` | Mints the per-video WebPO `pot` token (WAA challenge → BotGuard interpreter in jsdom → snapshot → WAA `GenerateIT` → `WebPoMinter`); each attestation request carries a 30 s `AbortSignal.timeout`. The attestation is cached until the integrity token's own TTL (~12 h, capped at 24 h) or a failed mint, so only the cheap per-video mint runs each call. Never throws (`null` = the description fallback) |
+| `TIMEDTEXT_FINGERPRINT_QUERY` | const string | The web client fingerprint query (`c=WEB&cver=…&cplatform=DESKTOP&xorb=2…`) the gated timedtext request must carry, verified against a real browser's request |
+
 `sites/youtube-channel.ts` is the shared module every channel site points at
 (`module_path = 'sites/youtube-channel.ts'`). `discover` fetches the Atom feed via
 `backends.plain.fetch` and returns newest-first items whose `payload` is the full
 feed entry; `parse` fetches the transcript and summarizes it through
 `ctx.llm.endpoints` in priority order (language `auto` → the video's
 spoken/default audio language when known, else the transcript track's language;
-an explicit code wins). A transcript that fits one request is a single call; a
+an explicit code wins; the pot-gated transcript retry is wired in here via
+`deps.mintPotToken = mintWebPoToken` from `src/youtube-pot.ts`). A transcript
+that fits one request is a single call; a
 longer one is chunked and its chunk summaries synthesized, so every section is
 covered. Any chunk/endpoint failure or the chunk bound falls back to the video
 description (or a “no transcript” note), never a prefix summary. That

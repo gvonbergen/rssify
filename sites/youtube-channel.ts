@@ -17,6 +17,7 @@ import {
   textToHtml,
   type ChannelFeedVideo,
 } from '../src/youtube.ts';
+import { mintWebPoToken } from '../src/youtube-pot.ts';
 import { llmChat } from '../src/llm.ts';
 
 /**
@@ -29,7 +30,11 @@ import { llmChat } from '../src/llm.ts';
  *
  * For each new video, parse() builds the item body:
  *   1. fetch the transcript (keyless timedtext: watch page →
- *      ytInitialPlayerResponse caption tracks → json3);
+ *      ytInitialPlayerResponse caption tracks → json3; when the signed
+ *      timedtext endpoint is the gated `exp=xpe` variant that answers plain
+ *      HTTP with an empty body, the same URL is retried with a minted
+ *      BotGuard WebPO `pot` token (src/youtube-pot.ts) plus the web client
+ *      fingerprint — the exact shape of a real browser's request);
  *   2. summarize it with the app-resolved LLM endpoints (ctx.llm — global
  *      backends.llm + defaults.llm, per-feed override via config_json `llm`),
  *      in the video's own language ('auto' = the spoken/default audio language
@@ -115,6 +120,7 @@ export async function parse(
       const transcript = await fetchTranscript(
         videoId,
         (url) => backends.plain.fetch(url, { headers: { accept: 'application/json, */*' } }),
+        { mintPotToken: mintWebPoToken },
       );
       if (transcript) {
         const llm = ctx.llm;

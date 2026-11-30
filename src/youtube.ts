@@ -1,5 +1,6 @@
 import { load as cheerioLoad } from 'cheerio';
 import type { Element as CheerioElement } from 'domhandler';
+import { TIMEDTEXT_FINGERPRINT_QUERY } from './youtube-pot.ts';
 
 /**
  * YouTube channel source support (the `youtube-channel` source type).
@@ -9,7 +10,15 @@ import type { Element as CheerioElement } from 'domhandler';
  *    polled source (newest 15 videos, plain XML);
  *  - transcripts come from the keyless timedtext flow: watch page →
  *    `ytInitialPlayerResponse` → caption tracks → the track's `baseUrl` with
- *    `&fmt=json3`.
+ *    `&fmt=json3`. Some tracks are served by a GATED timedtext endpoint
+ *    (the signed URL carries the `exp=xpe` experiment flag and answers only
+ *    requests that also carry a client-computed `pot` token — a BotGuard
+ *    WebPO attestation minted per video, see `src/youtube-pot.ts` — plus the
+ *    web client fingerprint query). `fetchTranscript` detects the empty
+ *    (gated) response and retries with a minted token; when minting is
+ *    unavailable (or the retry is empty too) it returns null, and the caller
+ *    falls back to the video's own description — the same fallback as a video
+ *    without captions.
  *
  * The site module (sites/youtube-channel.ts) composes these: discover() reads
  * the Atom feed, parse() summarizes each new video's transcript with the
@@ -251,21 +260,65 @@ function pickCaptionTrack(candidates: CaptionTrack[]): CaptionTrack | undefined 
 }
 
 /**
+ * Options for {@link fetchTranscript}. All fields are optional; without a
+ * `mintPotToken` the function behaves exactly like the plain (ungated)
+ * timedtext flow.
+ */
+export interface FetchTranscriptDeps {
+  /**
+   * Mint the BotGuard WebPO `pot` token for a single video (content-bound to
+   * the video id) for the gated timedtext retry. Returns null when
+   * attestation is unavailable. The default (in the site module) is the real
+   * bgutils-js implementation from src/youtube-pot.ts.
+   */
+  mintPotToken?: (videoId: string) => Promise<string | null>;
+}
+
+/**
+ * Join the segment text of a `timedtext` json3 payload. Returns '' for an
+ * empty / non-JSON / segment-less payload (the gated-response shape and a
+ * caption-less track share it).
+ */
+export function joinJson3Events(payload: string): string {
+  if (!payload) return '';
+  let parsed: { events?: Array<{ segs?: Array<{ utf8?: unknown }> }> };
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    return '';
+  }
+  const parts: string[] = [];
+  for (const ev of Array.isArray(parsed.events) ? parsed.events : []) {
+    for (const seg of Array.isArray(ev?.segs) ? ev.segs : []) {
+      if (typeof seg?.utf8 === 'string') parts.push(seg.utf8);
+    }
+  }
+  return parts.join('').replace(/\s+/g, ' ').trim();
+}
+
+/**
  * Fetch a video's transcript (keyless, no API key):
  * 1. GET the watch page (the injected `get` — the site module's plain fetch);
  * 2. read `ytInitialPlayerResponse.captions.playerCaptionsTracklistRenderer`
  *    caption tracks — prefer the video's spoken/default audio language, then
  *    a manually created track over the auto-generated (`kind: 'asr'`) one;
  * 3. GET the track's `baseUrl` with `fmt=json3` and join the segment text.
+ *    When that response is empty (the gated `exp=xpe` endpoint answering
+ *    plain HTTP with a 200 + 0 bytes) and a `mintPotToken` is available, the
+ *    same signed URL is retried with the web client fingerprint query and
+ *    `&pot=<minted token>&potc=1` appended — the form a real browser's
+ *    request takes.
  *
  * Returns null on any failure mode (unfetchable page, no caption tracks,
- * empty text) — the caller falls back to the video's description, or chunks
- * the full transcript for long videos. `language` is the spoken/default audio
- * language when the page exposes it, else the chosen track's language code.
+ * empty text, empty gated retry) — the caller falls back to the video's
+ * description, or chunks the full transcript for long videos. `language` is
+ * the spoken/default audio language when the page exposes it, else the chosen
+ * track's language code.
  */
 export async function fetchTranscript(
   videoId: string,
   get: (url: string) => Promise<string>,
+  deps?: FetchTranscriptDeps,
 ): Promise<{ text: string; language: string } | null> {
   let pageHtml: string;
   try {
@@ -292,25 +345,35 @@ export async function fetchTranscript(
   const track = pickCaptionTrack(matching.length > 0 ? matching : tracks);
   if (!track?.baseUrl) return null;
 
+  const timedtextUrl = `${track.baseUrl}${track.baseUrl.includes('?') ? '&' : '?'}fmt=json3`;
   let payload: string;
   try {
-    payload = await get(`${track.baseUrl}${track.baseUrl.includes('?') ? '&' : '?'}fmt=json3`);
+    payload = await get(timedtextUrl);
   } catch {
     return null;
   }
-  let parsed: { events?: Array<{ segs?: Array<{ utf8?: unknown }> }> };
-  try {
-    parsed = JSON.parse(payload);
-  } catch {
-    return null;
-  }
-  const parts: string[] = [];
-  for (const ev of Array.isArray(parsed.events) ? parsed.events : []) {
-    for (const seg of Array.isArray(ev?.segs) ? ev.segs : []) {
-      if (typeof seg?.utf8 === 'string') parts.push(seg.utf8);
+  // The gated endpoint answers an unauthenticated plain request with an
+  // empty body (HTTP 200, 0 bytes). Retry with the client-computed pot token
+  // on the SAME signed URL — the only difference a real browser makes.
+  if (joinJson3Events(payload) === '' && deps?.mintPotToken) {
+    let pot: string | null = null;
+    try {
+      pot = await deps.mintPotToken(videoId);
+    } catch {
+      pot = null;
+    }
+    if (pot) {
+      try {
+        payload = await get(
+          `${timedtextUrl}&${TIMEDTEXT_FINGERPRINT_QUERY}` +
+          `&pot=${encodeURIComponent(pot)}&potc=1`
+        );
+      } catch {
+        // keep the original (empty) payload — same null result
+      }
     }
   }
-  const text = parts.join('').replace(/\s+/g, ' ').trim();
+  const text = joinJson3Events(payload);
   if (!text) return null;
   const language = preferred || normalizedLanguage(track.languageCode) || 'en';
   return { text, language };
