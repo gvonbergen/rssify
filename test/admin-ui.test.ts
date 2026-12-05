@@ -22,7 +22,8 @@
  *  - site pages post only the fields the user changed (untouched, inherited
  *    values never become per-feed overrides); global settings post all
  *  - site pages show the server-rendered values at load, replacing any the
- *    browser restored
+ *    browser restored; chip lists follow the rendered li.chip items
+ *  - uncommitted chip text blocks a save
  *  - logout navigates only on an ok answer; failures fill the alert
  *  - 400 {error, fields} fills .field-error spans + the alert (fields without
  *    a span are listed in the alert); success {ok} reloads
@@ -460,6 +461,64 @@ test('site config: reordering the LLM list updates the transport', async () => {
   submit(win, doc.querySelector('form[data-admin-form]'));
   await tick();
   assert.deepEqual(sent(calls).patch, { llmPriority: ['openrouter', 'vllm'] });
+});
+
+test('site config: a browser-restored hidden list gives way to the rendered chips', async () => {
+  const { win, calls } = loadAdmin('site-config.html', SITE_URL, {
+    restore: (doc) => {
+      doc.querySelector('input[name="adMarkers"]').value = '["ADVERTORIAL"]';
+      doc.querySelector('input[name="urlBlacklist"]').value = '["never.saved"]';
+    },
+  });
+  const doc = win.document;
+  const box = doc.querySelector('.chip-list[data-field="adMarkers"]');
+  const labels = Array.from(box.querySelectorAll('.chip-label'), (el: any) => el.textContent);
+  assert.deepEqual(labels, ['Anzeige', 'ADVERTORIAL']);
+  submit(win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.deepEqual(sent(calls), { patch: {} });
+  click(win, box.querySelectorAll('.chip-remove')[1]);
+  submit(win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.deepEqual(sent(calls), { patch: { adMarkers: ['Anzeige'] } });
+});
+
+test('uncommitted chip text blocks the save until it is cleared', async () => {
+  for (const [fixture, url, field] of [
+    ['site-config.html', SITE_URL, 'paywallMarkers'],
+    ['settings.html', 'http://localhost/admin/settings', 'skipUrlPatterns'],
+  ] as const) {
+    const { win, calls } = loadAdmin(fixture, url);
+    const doc = win.document;
+    const input = doc.querySelector(`.chip-list[data-field="${field}"] .chip-input`);
+    input.value = 'Abo';
+    submit(win, doc.querySelector('form[data-admin-form]'));
+    await tick();
+    assert.equal(calls.length, 0, field);
+    const alert = doc.querySelector('.admin-alert');
+    assert.equal(alert.hidden, false, field);
+    assert.equal(alert.textContent, `${field}: Uncommitted chip text — press Enter or add, or clear it`);
+    assert.equal(doc.activeElement, input, field);
+    assert.equal(input.value, 'Abo', field);
+    input.value = '  ';
+    submit(win, doc.querySelector('form[data-admin-form]'));
+    await tick();
+    assert.equal(calls.length, 1, field);
+    assert.equal(alert.hidden, true, field);
+  }
+});
+
+test('site config: an inherited list is omitted until it is edited', async () => {
+  const untouched = await saveAfter('site-config.html', (doc, win) => {
+    click(win, doc.querySelector('.chip-list[data-field="adMarkers"] .chip-remove'));
+  });
+  assert.deepEqual(untouched, { adMarkers: ['ADVERTORIAL'] });
+  const edited = await saveAfter('site-config.html', (doc, win) => {
+    const box = doc.querySelector('.chip-list[data-field="urlBlacklist"]');
+    box.querySelector('.chip-input').value = 'example.com';
+    click(win, box.querySelector('[data-chip-add]'));
+  });
+  assert.deepEqual(edited, { urlBlacklist: ['example.com'] });
 });
 
 /* ---------- global settings ---------- */

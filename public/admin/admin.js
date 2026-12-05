@@ -11,7 +11,7 @@
  *     · per-feed forms (action under /admin/sites/) send only fields that
  *       differ from the server-rendered value; a dotted group and
  *       follow + depth each count as one field. Global settings send all
- *     · disabled (inherited) controls are omitted
+ *     · disabled controls are omitted
  *     · checkboxes → booleans
  *     · number inputs → numbers; an EMPTY number input is omitted from the
  *       patch (blank = "no per-site override" on the site pages)
@@ -26,8 +26,9 @@
  * - button[data-admin-logout] → POST /admin/logout; go to the login page on an
  *   ok answer, otherwise stay and report the failure in the alert slot
  * - button[data-admin-refresh]→ reload
- * - chip lists: rendered from the hidden JSON input; add (Enter / button) and
- *   remove rewrite it
+ * - chip lists: read from the server-rendered li.chip items at load; the hidden
+ *   JSON input is rewritten from them then and on add (Enter / button) and
+ *   remove. Uncommitted .chip-input text blocks a save
  *
  * Login: the form with a name="password" field posts {password}; a JSON
  * answer fills the slots.
@@ -72,15 +73,6 @@
     setKey(target[head], dottedName.slice(i + 1), value);
   }
 
-  function readList(input) {
-    try {
-      const value = JSON.parse(input.value);
-      return Array.isArray(value) ? value : [];
-    } catch (e) {
-      return [];
-    }
-  }
-
   function collectPatch(form) {
     const patch = {};
 
@@ -88,7 +80,7 @@
     for (const list of qsa('.chip-list[data-field]', form)) {
       const input = qs('input[type="hidden"][name]', list);
       if (!input || input.disabled) continue;
-      setKey(patch, input.name, readList(input));
+      setKey(patch, input.name, JSON.parse(input.value));
     }
 
     // 2) reorder lists: the visible order is the source of truth.
@@ -219,56 +211,6 @@
     }
   }
 
-  /* ---------- forms ---------- */
-
-  for (const form of qsa('form[data-admin-form]')) {
-    const perFeed = new URL(form.action).pathname.startsWith('/admin/sites/');
-    if (perFeed) form.reset();
-    const rendered = perFeed ? collectPatch(form) : {};
-    form.addEventListener('submit', async (e) => {
-      e.preventDefault();
-
-      const pw = qs('input[name="password"]', form);
-      if (pw) {
-        // Login
-        clearFieldErrors(form);
-        showAlert('');
-        let res;
-        try {
-          res = await postJson(form.action, { password: pw.value });
-        } catch (err) {
-          showAlert('Network error: ' + (err && err.message ? err.message : String(err)));
-          return;
-        }
-        if (res.ok) {
-          // 302 is followed by fetch; land where the server pointed.
-          location.assign(res.url || form.action || '/admin/');
-          return;
-        }
-        if (isJson(res)) {
-          const data = await res.json().catch(() => ({}));
-          showErrors(typeof data.error === 'string' ? data.error : 'Incorrect password.', data.fields);
-          return;
-        }
-        if (await swapLoginPage(res)) return;
-        showAlert('Sign in failed (HTTP ' + res.status + ').');
-        return;
-      }
-
-      clearFieldErrors(form);
-      showAlert('');
-      const patch = collectPatch(form);
-      for (const key of Object.keys(patch)) {
-        if (JSON.stringify(patch[key]) === JSON.stringify(rendered[key])) delete patch[key];
-      }
-      if (Number.isNaN(patch.follow)) {
-        showErrors('', { follow: 'Follow depth must be a whole number from 0 to 8.' });
-        return;
-      }
-      await savePatch(form, { patch });
-    });
-  }
-
   /* ---------- per-field reset (POST {patch:{field:null}}) ---------- */
 
   for (const btn of qsa('button[data-reset-field]')) {
@@ -290,7 +232,7 @@
     const addBtn = qs('[data-chip-add]', list);
     if (!input || input.disabled || !ul) continue;
 
-    const items = readList(input);
+    const items = qsa('li.chip', ul).map((li) => li.firstChild.textContent);
     const sync = () => {
       input.value = JSON.stringify(items);
     };
@@ -311,6 +253,7 @@
       return li;
     };
     ul.replaceChildren(...items.map(chip));
+    sync();
 
     const add = (v) => {
       if (!v.trim()) return;
@@ -371,6 +314,69 @@
       });
     }
     sync();
+  }
+
+  /* ---------- forms ---------- */
+
+  for (const form of qsa('form[data-admin-form]')) {
+    const perFeed = new URL(form.action).pathname.startsWith('/admin/sites/');
+    if (perFeed) {
+      form.setAttribute('autocomplete', 'off');
+      form.reset();
+    }
+    const rendered = perFeed ? collectPatch(form) : {};
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+
+      const pw = qs('input[name="password"]', form);
+      if (pw) {
+        // Login
+        clearFieldErrors(form);
+        showAlert('');
+        let res;
+        try {
+          res = await postJson(form.action, { password: pw.value });
+        } catch (err) {
+          showAlert('Network error: ' + (err && err.message ? err.message : String(err)));
+          return;
+        }
+        if (res.ok) {
+          // 302 is followed by fetch; land where the server pointed.
+          location.assign(res.url || form.action || '/admin/');
+          return;
+        }
+        if (isJson(res)) {
+          const data = await res.json().catch(() => ({}));
+          showErrors(typeof data.error === 'string' ? data.error : 'Incorrect password.', data.fields);
+          return;
+        }
+        if (await swapLoginPage(res)) return;
+        showAlert('Sign in failed (HTTP ' + res.status + ').');
+        return;
+      }
+
+      clearFieldErrors(form);
+      showAlert('');
+      const pending = qsa('.chip-list[data-field] .chip-input', form).filter((el) => el.value.trim() !== '');
+      if (pending.length) {
+        const fields = {};
+        for (const el of pending) {
+          fields[el.closest('.chip-list').dataset.field] = 'Uncommitted chip text — press Enter or add, or clear it';
+        }
+        showErrors('', fields);
+        pending[0].focus();
+        return;
+      }
+      const patch = collectPatch(form);
+      for (const key of Object.keys(patch)) {
+        if (JSON.stringify(patch[key]) === JSON.stringify(rendered[key])) delete patch[key];
+      }
+      if (Number.isNaN(patch.follow)) {
+        showErrors('', { follow: 'Follow depth must be a whole number from 0 to 8.' });
+        return;
+      }
+      await savePatch(form, { patch });
+    });
   }
 
   /* ---------- follow-depth enable/disable (site controls) ---------- */
