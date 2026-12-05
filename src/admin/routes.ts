@@ -101,6 +101,8 @@ export function createAdminApp(
   // ---- authenticated ------------------------------------------------------
   app.use('*', requireAdmin(auth));
 
+  // POST-only by contract (a GET logout link would let CSRF end the
+  // session); the route is deliberately registered for POST only.
   app.post('/logout', (c) => {
     const token = adminTokenFromCookie(c.req.header('cookie'));
     auth.destroy(token);
