@@ -59,7 +59,7 @@
 </div>
 <div class="admin-field">
 <label>Fetch cascade order (first tries first)</label>
-<ul class="reorder-list" data-field="enginePriority">
+<ul class="reorder-list" data-field="enginePriority" data-initial='["plain","camofox","firecrawl"]'>
 <input type="hidden" name="enginePriority" value='["plain","camofox","firecrawl"]'>
 <li class="reorder-item" data-name="plain">
 <span class="reorder-name">plain</span>
@@ -142,7 +142,7 @@
 <legend>URL rules &amp; markers <span class="effect-chip">applies after server restart</span></legend>
 <div class="admin-field">
 <label>URL blacklist (skip before fetch)</label>
-<div class="chip-list" data-field="urlBlacklist">
+<div class="chip-list" data-field="urlBlacklist" data-initial='["youtube.com","youtu.be"]'>
 <input type="hidden" name="urlBlacklist" value='["youtube.com","youtu.be"]'>
 <ul class="chip-list-items">
 <li class="chip">youtube.com<button type="button" class="chip-remove" data-chip-remove aria-label="Remove youtube.com">&times;</button></li>
@@ -157,7 +157,7 @@
 </div>
 <div class="admin-field">
 <label>Skip URL patterns</label>
-<div class="chip-list" data-field="skipUrlPatterns">
+<div class="chip-list" data-field="skipUrlPatterns" data-initial='[]'>
 <input type="hidden" name="skipUrlPatterns" value='[]'>
 <ul class="chip-list-items"></ul>
 <span class="chip-add-row">
@@ -169,7 +169,7 @@
 </div>
 <div class="admin-field">
 <label>Boilerplate markers (global)</label>
-<div class="chip-list" data-field="boilerplateMarkers">
+<div class="chip-list" data-field="boilerplateMarkers" data-initial='["we use cookies"]'>
 <input type="hidden" name="boilerplateMarkers" value='["we use cookies"]'>
 <ul class="chip-list-items">
 <li class="chip">we use cookies<button type="button" class="chip-remove" data-chip-remove aria-label="Remove we use cookies">&times;</button></li>
@@ -248,7 +248,7 @@
 <legend>LLM endpoints <span class="effect-chip">applies after server restart</span></legend>
 <div class="admin-field">
 <label>Summarization endpoint order (tried in this order)</label>
-<ul class="reorder-list" data-field="llmPriority">
+<ul class="reorder-list" data-field="llmPriority" data-initial='["vllm","openrouter"]'>
 <input type="hidden" name="llmPriority" value='["vllm","openrouter"]'>
 <li class="reorder-item" data-name="vllm">
 <span class="reorder-name">vllm</span>

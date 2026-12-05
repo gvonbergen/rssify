@@ -26,7 +26,7 @@
 <form class="admin-form" method="post" action="/admin/sites/heise" data-admin-form>
 <div class="admin-field">
 <label>LLM endpoint order (per-feed)</label>
-<ul class="reorder-list" data-field="llmPriority">
+<ul class="reorder-list" data-field="llmPriority" data-initial='["vllm","openrouter"]'>
 <input type="hidden" name="llmPriority" value='["vllm","openrouter"]'>
 <li class="reorder-item" data-name="vllm">
 <span class="reorder-name">vllm</span>
@@ -52,7 +52,7 @@
 </div>
 <div class="admin-field">
 <label>Paywall markers</label>
-<div class="chip-list" data-field="paywallMarkers">
+<div class="chip-list" data-field="paywallMarkers" data-initial='[" ad "]'>
 <input type="hidden" name="paywallMarkers" value='[" ad "]'>
 <ul class="chip-list-items">
 <li class="chip"> ad <button type="button" class="chip-remove" data-chip-remove aria-label="Remove  ad ">&times;</button></li>
@@ -66,7 +66,7 @@
 </div>
 <div class="admin-field">
 <label>Ad markers</label>
-<div class="chip-list" data-field="adMarkers">
+<div class="chip-list" data-field="adMarkers" data-initial='["Anzeige","ADVERTORIAL"]'>
 <input type="hidden" name="adMarkers" value='["Anzeige","ADVERTORIAL"]'>
 <ul class="chip-list-items">
 <li class="chip">Anzeige<button type="button" class="chip-remove" data-chip-remove aria-label="Remove Anzeige">&times;</button></li>
@@ -81,7 +81,7 @@
 </div>
 <div class="admin-field">
 <label>Boilerplate markers (per-feed)</label>
-<div class="chip-list" data-field="boilerplateMarkers">
+<div class="chip-list" data-field="boilerplateMarkers" data-initial='["we use cookies"]'>
 <input type="hidden" name="boilerplateMarkers" value='["we use cookies"]'>
 <ul class="chip-list-items">
 <li class="chip">we use cookies<button type="button" class="chip-remove" data-chip-remove aria-label="Remove we use cookies">&times;</button></li>
@@ -95,9 +95,12 @@
 </div>
 <div class="admin-field">
 <label>URL blacklist (per-feed)</label>
-<div class="chip-list" data-field="urlBlacklist">
-<input type="hidden" name="urlBlacklist" value='[]'>
-<ul class="chip-list-items"></ul>
+<div class="chip-list" data-field="urlBlacklist" data-initial='["youtube.com","youtu.be"]'>
+<input type="hidden" name="urlBlacklist" value='["youtube.com","youtu.be"]'>
+<ul class="chip-list-items">
+<li class="chip">youtube.com<button type="button" class="chip-remove" data-chip-remove aria-label="Remove youtube.com">&times;</button></li>
+<li class="chip">youtu.be<button type="button" class="chip-remove" data-chip-remove aria-label="Remove youtu.be">&times;</button></li>
+</ul>
 <span class="chip-add-row">
 <input type="text" class="chip-input" placeholder="add url blacklist (per-feed)" aria-label="Add to URL blacklist (per-feed)">
 <button type="button" class="chip-add" data-chip-add aria-label="Add to URL blacklist (per-feed)">add</button>
@@ -107,7 +110,7 @@
 </div>
 <div class="admin-field">
 <label>Skip URL patterns (per-feed)</label>
-<div class="chip-list" data-field="skipUrlPatterns">
+<div class="chip-list" data-field="skipUrlPatterns" data-initial='[]'>
 <input type="hidden" name="skipUrlPatterns" value='[]'>
 <ul class="chip-list-items"></ul>
 <span class="chip-add-row">

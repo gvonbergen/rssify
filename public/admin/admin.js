@@ -9,8 +9,9 @@
  *   lists errors that have no span).
  *   Serialization rules:
  *     · per-feed forms (action under /admin/sites/) send only fields that
- *       differ from the server-rendered value; a dotted group and
- *       follow + depth each count as one field. Global settings send all
+ *       differ from the server-rendered value (for lists, their
+ *       data-initial JSON); a dotted group and follow + depth each count as
+ *       one field. Global settings send all
  *     · disabled controls are omitted
  *     · checkboxes → booleans
  *     · number inputs → numbers; an EMPTY number input is omitted from the
@@ -22,12 +23,13 @@
  *       group maps value "depth" to the numeric [data-follow-depth] value
  *       (FollowMode) — the depth input itself is never sent, and a blank or
  *       invalid depth blocks the save
- * - button[data-reset-field]  → POST {patch:{field:null}} to the form action
+ * - button[data-reset-field]  → POST {patch:{field:null}} to the form action;
+ *   blocked while the form has other unsaved edits
  * - button[data-admin-logout] → POST /admin/logout; go to the login page on an
  *   ok answer, otherwise stay and report the failure in the alert slot
  * - button[data-admin-refresh]→ reload
- * - chip lists: read from the server-rendered li.chip items at load; the hidden
- *   JSON input is rewritten from them then and on add (Enter / button) and
+ * - chip lists: start from the list's data-initial JSON; the hidden JSON input
+ *   is rewritten from that state at load and on add (Enter / button) and
  *   remove. Uncommitted .chip-input text blocks a save
  *
  * Login: the form with a name="password" field posts {password}; a JSON
@@ -211,18 +213,6 @@
     }
   }
 
-  /* ---------- per-field reset (POST {patch:{field:null}}) ---------- */
-
-  for (const btn of qsa('button[data-reset-field]')) {
-    btn.addEventListener('click', () => {
-      const form = btn.closest('form[data-admin-form]');
-      if (!form) return;
-      clearFieldErrors(form);
-      showAlert('');
-      savePatch(form, { patch: { [btn.dataset.resetField]: null } });
-    });
-  }
-
   /* ---------- chip lists ---------- */
 
   for (const list of qsa('.chip-list[data-field]')) {
@@ -232,7 +222,7 @@
     const addBtn = qs('[data-chip-add]', list);
     if (!input || input.disabled || !ul) continue;
 
-    const items = qsa('li.chip', ul).map((li) => li.firstChild.textContent);
+    const items = JSON.parse(list.dataset.initial);
     const sync = () => {
       input.value = JSON.stringify(items);
     };
@@ -324,7 +314,14 @@
       form.setAttribute('autocomplete', 'off');
       form.reset();
     }
-    const rendered = perFeed ? collectPatch(form) : {};
+    const rendered = collectPatch(form);
+    for (const list of qsa('[data-initial]', form)) {
+      const input = qs('input[type="hidden"][name]', list);
+      if (!input.disabled) setKey(rendered, input.name, JSON.parse(list.dataset.initial));
+    }
+    const differs = (patch, key) => JSON.stringify(patch[key]) !== JSON.stringify(rendered[key]);
+    const pendingChipInputs = () =>
+      qsa('.chip-list[data-field] .chip-input', form).filter((el) => el.value.trim() !== '');
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
 
@@ -357,7 +354,7 @@
 
       clearFieldErrors(form);
       showAlert('');
-      const pending = qsa('.chip-list[data-field] .chip-input', form).filter((el) => el.value.trim() !== '');
+      const pending = pendingChipInputs();
       if (pending.length) {
         const fields = {};
         for (const el of pending) {
@@ -368,8 +365,10 @@
         return;
       }
       const patch = collectPatch(form);
-      for (const key of Object.keys(patch)) {
-        if (JSON.stringify(patch[key]) === JSON.stringify(rendered[key])) delete patch[key];
+      if (perFeed) {
+        for (const key of Object.keys(patch)) {
+          if (!differs(patch, key)) delete patch[key];
+        }
       }
       if (Number.isNaN(patch.follow)) {
         showErrors('', { follow: 'Follow depth must be a whole number from 0 to 8.' });
@@ -377,6 +376,31 @@
       }
       await savePatch(form, { patch });
     });
+
+    for (const btn of qsa('button[data-reset-field]', form)) {
+      btn.addEventListener('click', () => {
+        const field = btn.dataset.resetField;
+        clearFieldErrors(form);
+        showAlert('');
+        const current = collectPatch(form);
+        const unsaved =
+          Object.keys({ ...rendered, ...current }).some((key) => key !== field && differs(current, key)) ||
+          pendingChipInputs().some((el) => el.closest('.chip-list').dataset.field !== field);
+        if (unsaved) {
+          const message = 'Save or clear your other unsaved edits before resetting this field.';
+          const span = qs('.field-error', btn.closest('.admin-field'));
+          showAlert(message);
+          if (span) {
+            span.textContent = message;
+            span.hidden = false;
+            span.tabIndex = -1;
+            span.focus();
+          }
+          return;
+        }
+        savePatch(form, { patch: { [field]: null } });
+      });
+    }
   }
 
   /* ---------- follow-depth enable/disable (site controls) ---------- */

@@ -22,12 +22,13 @@
  *  - site pages post only the fields the user changed (untouched, inherited
  *    values never become per-feed overrides); global settings post all
  *  - site pages show the server-rendered values at load, replacing any the
- *    browser restored; chip lists follow the rendered li.chip items
+ *    browser restored; lists are compared against their data-initial JSON
  *  - uncommitted chip text blocks a save
  *  - logout navigates only on an ok answer; failures fill the alert
  *  - 400 {error, fields} fills .field-error spans + the alert (fields without
  *    a span are listed in the alert); success {ok} reloads
- *  - [data-reset-field] posts {patch:{field:null}}
+ *  - [data-reset-field] posts {patch:{field:null}}, unless the form has other
+ *    unsaved edits: then nothing is sent and the edits stay
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -508,17 +509,71 @@ test('uncommitted chip text blocks the save until it is cleared', async () => {
   }
 });
 
-test('site config: an inherited list is omitted until it is edited', async () => {
-  const untouched = await saveAfter('site-config.html', (doc, win) => {
+test('site config: an untouched nonempty inherited list is omitted', async () => {
+  const patch = await saveAfter('site-config.html', (doc, win) => {
     click(win, doc.querySelector('.chip-list[data-field="adMarkers"] .chip-remove'));
   });
-  assert.deepEqual(untouched, { adMarkers: ['ADVERTORIAL'] });
-  const edited = await saveAfter('site-config.html', (doc, win) => {
+  assert.deepEqual(patch, { adMarkers: ['ADVERTORIAL'] });
+});
+
+test('site config: clearing a nonempty inherited list posts an intentional []', async () => {
+  const patch = await saveAfter('site-config.html', (doc, win) => {
     const box = doc.querySelector('.chip-list[data-field="urlBlacklist"]');
-    box.querySelector('.chip-input').value = 'example.com';
-    click(win, box.querySelector('[data-chip-add]'));
+    assert.equal(box.querySelectorAll('.chip').length, 2);
+    click(win, box.querySelector('.chip-remove'));
+    click(win, box.querySelector('.chip-remove'));
   });
-  assert.deepEqual(edited, { urlBlacklist: ['example.com'] });
+  assert.deepEqual(patch, { urlBlacklist: [] });
+});
+
+/* ---------- reset with unsaved edits ---------- */
+
+test('reset is blocked, and the edits kept, while the form has other unsaved edits', async () => {
+  const chips = (doc: any, field: string) => doc.querySelector(`.chip-list[data-field="${field}"]`);
+  const cases: [string, string, string, (doc: any, win: any) => void, (doc: any) => unknown, unknown][] = [
+    ['text', 'site-controls.html', 'scrapeDelay',
+      (doc) => (doc.querySelector('[name="title"]').value = 'unsaved'),
+      (doc) => doc.querySelector('[name="title"]').value, 'unsaved'],
+    ['blanked number', 'site-controls.html', 'scrapeDelay',
+      (doc) => (doc.querySelector('[name="waitMs"]').value = ''),
+      (doc) => doc.querySelector('[name="waitMs"]').value, ''],
+    ['reorder', 'site-controls.html', 'scrapeDelay',
+      (doc, win) => click(win, doc.querySelector('li[data-name="camofox"] [data-reorder="up"]')),
+      (doc) => doc.querySelector('.reorder-list li[data-name]').dataset.name, 'camofox'],
+    ['removed chip', 'site-config.html', 'llmLanguage',
+      (doc, win) => click(win, chips(doc, 'adMarkers').querySelector('.chip-remove')),
+      (doc) => chips(doc, 'adMarkers').querySelectorAll('.chip').length, 1],
+    ['pending chip text', 'site-config.html', 'llmLanguage',
+      (doc) => (chips(doc, 'paywallMarkers').querySelector('.chip-input').value = 'Abo'),
+      (doc) => chips(doc, 'paywallMarkers').querySelector('.chip-input').value, 'Abo'],
+  ];
+  for (const [label, fixture, field, edit, read, kept] of cases) {
+    const { win, calls, navs } = loadAdmin(fixture, SITE_URL);
+    const doc = win.document;
+    edit(doc, win);
+    const button = doc.querySelector(`button[data-reset-field="${field}"]`);
+    click(win, button);
+    await tick();
+    assert.equal(calls.length, 0, label);
+    assert.equal(navs.length, 0, label);
+    assert.deepEqual(read(doc), kept, label);
+    const span = button.closest('.admin-field').querySelector('.field-error');
+    assert.equal(span.hidden, false, label);
+    assert.equal(span.textContent, 'Save or clear your other unsaved edits before resetting this field.', label);
+    assert.equal(doc.activeElement, span, label);
+    const alert = doc.querySelector('.admin-alert');
+    assert.equal(alert.hidden, false, label);
+    assert.equal(alert.textContent, span.textContent, label);
+  }
+});
+
+test('reset proceeds when the only unsaved edit is in the field being reset', async () => {
+  const { win, calls } = loadAdmin('site-controls.html', SITE_URL);
+  win.document.querySelector('[name="scrapeDelay.lowerSec"]').value = '4';
+  click(win, win.document.querySelector('button[data-reset-field="scrapeDelay"]'));
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(sent(calls), { patch: { scrapeDelay: null } });
 });
 
 /* ---------- global settings ---------- */
