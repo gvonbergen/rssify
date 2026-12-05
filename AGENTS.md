@@ -211,7 +211,16 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   lane (served unauthenticated at `/public/admin/*`); page HTML is
   server-rendered in `src/admin/views.ts` — the hook contract between them is
   the markup in views.ts (forms with `data-admin-form`, `data-reset-field`,
-  `admin-status`/`admin-alert` slots).
+  `data-initial` on list editors, `admin-status`/`admin-alert` slots).
+- Per-feed REPLACEMENT lists (urlBlacklist/skipUrlPatterns/
+  boilerplateMarkers) always render what is in effect: an explicit override
+  shows the stored value (explicit `[]` included); the inherited state shows
+  the global EFFECTIVE baseline — never an empty placeholder — as editor
+  content AND `data-initial` (the client's edit-detection baseline; untouched
+  lists are omitted from the save patch). An intentional clear persists as an
+  explicit `[]`; Reset brings the effective baseline back. Don't render
+  `.value` for these in inherited state (it is `[]`) — pinned by
+  `test/admin-site-lists.test.ts`.
 
 ## Maintaining this file
 

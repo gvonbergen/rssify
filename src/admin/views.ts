@@ -556,6 +556,15 @@ ${fields}
 }
 
 function siteConfig(view: SiteSettings): string {
+  // Replacement lists (urlBlacklist/skipUrlPatterns/boilerplateMarkers): an
+  // explicit override shows exactly the stored value; the inherited state
+  // shows the ACTUAL inherited effective list (the global baseline), never
+  // an empty placeholder — that is also the data-initial the client uses to
+  // detect edits. adMarkers/paywallMarkers/enginePriority/llmPriority keep
+  // .value: they have no replacement-style global list (pick() already puts
+  // the inherited baseline in .value there).
+  const inheritedList = (s: SiteSetting<string[]>): string[] =>
+    s.source === 'site' ? s.value : s.effective;
   const fields = [
     view.llmPriority.value.length > 0 || view.llmPriority.source === 'site'
       ? reorderList(
@@ -589,28 +598,28 @@ ${reorderList('llmPriority', 'Set a per-feed order', [], 'Leave empty to inherit
     chipList(
       'boilerplateMarkers',
       'Boilerplate markers (per-feed)',
-      view.boilerplateMarkers.value,
+      inheritedList(view.boilerplateMarkers),
       view.boilerplateMarkers.source === 'site'
         ? 'This list REPLACES the global list for this feed.'
-        : 'Inherited from global settings; set a value here to replace it for this feed.',
+        : 'Inherited from global settings — the inherited list is shown below; edit it to replace this list for this feed.',
       { inherited: view.boilerplateMarkers.source === 'default', reset: view.boilerplateMarkers.source === 'site' },
     ),
     chipList(
       'urlBlacklist',
       'URL blacklist (per-feed)',
-      view.urlBlacklist.value,
+      inheritedList(view.urlBlacklist),
       view.urlBlacklist.source === 'site'
         ? 'This list REPLACES the global blacklist for this feed.'
-        : 'Inherited from global settings; set a value here to replace it for this feed.',
+        : 'Inherited from global settings — the inherited list is shown below; edit it to replace this list for this feed.',
       { inherited: view.urlBlacklist.source === 'default', reset: view.urlBlacklist.source === 'site' },
     ),
     chipList(
       'skipUrlPatterns',
       'Skip URL patterns (per-feed)',
-      view.skipUrlPatterns.value,
+      inheritedList(view.skipUrlPatterns),
       view.skipUrlPatterns.source === 'site'
         ? 'This list REPLACES the global list for this feed.'
-        : 'Inherited from global settings; set a value here to replace it for this feed.',
+        : 'Inherited from global settings — the inherited list is shown below; edit it to replace this list for this feed.',
       { inherited: view.skipUrlPatterns.source === 'default', reset: view.skipUrlPatterns.source === 'site' },
     ),
   ].join('\n');
