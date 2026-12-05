@@ -51,7 +51,8 @@ without re-reading the whole codebase. Written from the source (verified against
 | `src/contract.ts` | TypeScript contract for scraper modules (`SiteScraper`, `Backends`, …) |
 | `src/db.ts` | SQLite schema + all queries |
 | `src/config.ts` | config.yaml + .env loading, deep-merge, `config set` |
-| `src/server.ts` | Hono HTTP server (feeds, item pages, status, root) |
+| `src/server.ts` | Hono HTTP server (feeds, item pages, status, root, admin mount) |
+| `src/admin/` | Password-protected `/admin` dashboard: auth, routes, global/per-feed settings writers, views ([§24](#24-srcadmin--dashboard)) |
 | `src/rss.ts` | RSS 2.0 document builder |
 | `src/scheduler.ts` | In-process per-site staggered cron timers |
 | `src/cron.ts` | Cron validation + next-run computation |
@@ -84,7 +85,7 @@ All commands open the DB via `withDb()` (creates config if missing). Invoke:
 | `delete-article <site> <hash>` | Delete exactly one item plus its cleaned/raw/metadata artifacts (legacy `.llm.json` files are cleaned up too if present). Copy the full 40-character hash from a listing's `/<site>/item/<hash>` link; site/section state is preserved. | |
 | `logs <site>` | Recent scrape runs + tail of `logs/rssify.log` for the site. | `--tail <n>` (default 50) |
 | `config show` | Print merged config (secrets masked). | |
-| `config set <key> <value>` | Set dotted config path; `*api_key*`/`*KEY*` values go to `.env`. | |
+| `config set <key> <value>` | Set dotted config path; `*api_key*`/`*KEY*`/`admin.password` values go to `.env`. | |
 
 ---
 
@@ -101,6 +102,12 @@ Server built by `createApp(db, config, opts)` (`src/server.ts`), bound by `rssif
 | `GET /<site>/<section>` or `/<site>/<section>.xml` | Section-scoped RSS feed |
 | `GET /<site>/status` | JSON: site + per-section item counts, last scrape |
 | `GET /<site>/item/<hash>` or `/<hash>.html` | Cleaned article rendered through the shared article page shell (breadcrumb → `/feed/<site>/articles` article history, title, source link + date, shared typography/image constraints; body verbatim from `content_path` with inline img sizing neutralized); images stripped instead when `ignore_images` |
+| `GET /admin`, `GET /admin/` | Password-protected dashboard (feeds list); redirects to `/admin/login` when unauthenticated |
+| `GET /admin/login`, `POST /admin/login` | Login page / password submit (JSON or native urlencoded form) |
+| `POST /admin/logout` | Clear the admin session (POST only) |
+| `GET /admin/settings`, `POST /admin/settings` | Global-settings page / JSON `{patch}` save |
+| `GET /admin/sites/<site>`, `POST /admin/sites/<site>` | Per-feed controls/config/activity page / JSON `{patch}` save |
+| `GET /public/admin/*` | Admin dashboard CSS/JS assets (public, non-secret, allow-listed filenames) |
 | any other | 404 (the former `/item/<hash>/llm` route was removed with the unused LLM sidecar subsystem) |
 
 Feed item model: `<description>` = full article body text, `<content:encoded>` = full cleaned
@@ -261,7 +268,7 @@ Internal helpers (not exported): `collectAnchors`, `collectJson`, `usable`,
 | `YOUTUBE_CHANNEL_TEMPLATE` | const `'youtube-channel'` | Marker for explicit YouTube channel sources (generic maintenance skips it) |
 | `profileFromSnapshot` | `(opts) → Record<string, unknown>` | Builds a sidecar config from a fetched index page: detects mode, bakes only knobs differing from defaults (so later `defaults.*` changes still govern) |
 | `genericModuleSource` | `(site: string) → string` | Source of the thin generic site module |
-| `reprofileSite` | `(db, config, site, log) → Promise<DiscoveryMode \| 'skipped' \| null>` | Refetches index, re-detects mode, updates saved `config_json`; `'skipped'` for an explicit `youtube-channel` source; null when nothing changed / no index |
+| `reprofileSite` | `(db, config, site, log) → Promise<DiscoveryMode \| 'skipped' \| null>` | Refetches index, re-detects mode, updates saved `config_json` while preserving other per-feed `extract` overrides; `'skipped'` for an explicit `youtube-channel` source; null when nothing changed / no index |
 
 ---
 
@@ -506,7 +513,8 @@ Row interfaces: `SiteRow`, `SectionRow`, `ItemRow`, `RunRow`, `ScrapeQuality`.
 
 Loaded by `src/config.ts`; `DEFAULT_CONFIG` deep-merged with on-disk YAML,
 then `${VAR}` env expansion. Secrets (`*api_key*`) live in `.env`
-(`FIRECRAWL_API_KEY`, `CAMOFOX_ACCESS_KEY`).
+(`FIRECRAWL_API_KEY`, `CAMOFOX_ACCESS_KEY`, `ADMIN_PASSWORD`) — i.e. every
+`*api_key*`/`*KEY*` path plus `admin.password`.
 
 ### `src/config.ts` exports
 
@@ -514,12 +522,15 @@ then `${VAR}` env expansion. Secrets (`*api_key*`) live in `.env`
 |---|---|---|
 | `CONFIG_PATH`, `ENV_PATH` | consts | Default `config.yaml`, `.env` paths at project root |
 | `AppConfig` + sub-interfaces | interfaces | `server`, `backends.{camofox,firecrawl,plain,llm}`, `defaults`, `storage` |
+| `ConfigPaths` | interface | Optional `configPath` / `envPath` overrides accepted by the loaders and settings writers |
 | `DEFAULT_CONFIG` | const | See below |
 | `loadEnvFile` | `() → Record<string, string>` | Minimal `.env` parser |
 | `loadConfig` | `(paths?) → AppConfig` | deep-merge defaults + disk + env expansion; explicit paths or `RSSIFY_CONFIG_PATH`/`RSSIFY_ENV_PATH` overrides |
 | `ensureConfig` | `(paths?)` | Writes default `config.yaml` + `.env` if missing (honors the same path overrides) |
 | `configGet` | `(dotted path) → unknown` | |
-| `configSet` | `(path, value) → string \| null` | Secrets → `.env`; otherwise YAML write; returns env key name when secret |
+| `configSet` | `(path, value) → string \| null` | Secrets → `.env` (including `admin.password` → `ADMIN_PASSWORD`); otherwise YAML write; returns env key name when secret |
+| `resolveConfigPaths` | `(paths) → Required<ConfigPaths>` | Resolves explicit paths or `RSSIFY_CONFIG_PATH` / `RSSIFY_ENV_PATH` overrides |
+| `configWriteValue` | `(dotted path, value, paths?)` | Typed/list-aware YAML writer for the admin settings backend; writes values verbatim and refuses secret paths (`api_key`, `access_key`, `*KEY*`, `admin.password`) |
 
 ### `defaults` keys (with per-site override)
 
@@ -559,7 +570,7 @@ The OpenRouter key lives in `.env` (`OPENROUTER_API_KEY`), never in `config.yaml
 
 | Export | Signature | Notes |
 |---|---|---|
-| `createApp` | `(db, config, opts?: { feedLimit?: number }) → Hono` | Single catch-all route; see [HTTP routes](#3-http-routes). `feedLimit 0` = every stored RSS article; HTML index uses `defaults.website_item_limit` independently |
+| `createApp` | `(db, config, opts?: { feedLimit?: number; admin?: { paths: ConfigPaths } }) → Hono` | Public catch-all routes plus, when `opts.admin` is set, the admin dashboard mounted UNDER `/admin` (sub-app plus `/admin` and `/admin/` main-app routes) before the catch-all; `adminRouteCollision` disables the dashboard (with a warning) when a public feed/section already owns `/admin` or `/public/admin`. `feedLimit 0` = every stored RSS article; HTML index uses `defaults.website_item_limit` independently |
 | `ARTICLE_IMAGE_CSS` | constant | Reader constraint for article images (`article img { max-width:100% !important; height:auto !important }`), part of `ARTICLE_PAGE_CSS` — the shared article-page style source |
 | `neutralizeImgInlineSizing` | `(html) → string` | Strips sizing declarations — `width`/`height` and the logical `inline-size`/`block-size`, each with `min-`/`max-` variants — from `<img>` inline `style` attributes (quote- and paren-aware, `!important` or not), preserving unrelated declarations verbatim — inline `!important` sizing would otherwise outrank the reader CSS |
 | `storedBodyHtml` | `(doc) → string` | Extracts the verbatim `<body>` inner HTML of a stored cleaned document (the clean pipeline's full-document serialization); fragment-shaped stored files are returned verbatim |
@@ -755,6 +766,7 @@ channel feed.
 | Export | Signature | Notes |
 |---|---|---|
 | `ROOT` | const | Project root (parent of `src/`) |
+| `LOG_FILE` | const | `logs/rssify.log` (pino file destination path) |
 | `logger` | pino Logger | JSON to stdout + `logs/rssify.log` (sync file destination) |
 | `siteLogger` | `(site, extra?) → Logger` | Child logger bound to a site |
 | `loader.ts` `register` | — | Registers the `.js`→`.ts` import hook at CLI entry |
@@ -777,7 +789,7 @@ channel feed.
 | Export | Signature | Notes |
 |---|---|---|
 | `PI_BIN` | const | `process.env.PI_BIN ?? '/opt/homebrew/bin/pi'` |
-| `RESERVED` | Set | `health, opml, item, status` (never valid site/section ids) |
+| `RESERVED` | Set | `health, opml, item, status, admin` (never valid site/section ids) |
 | `deriveSectionId` | `(url) → string` | Last path segment slugified, fallback `index` |
 | `AddSnapshot` | interface | `{ url; title; text; links; html; htmlPath }` |
 | `piPrompt` | `(opts) → string` | Prompt handed to `pi` (contract + snapshot + rules) |
@@ -871,3 +883,75 @@ config.yaml, .env                  # global config + secrets
   (jsdom 29's per-window retention OOM-crashed a whole-backlog reprocess).
 - **Site modules must never import backend adapters**; all network access goes
   through the injected `backends` object.
+
+---
+
+## 24. `src/admin/` — dashboard
+
+Password-protected settings surface served by `createApp` (§14). Sessions are
+in-memory; the password is read from `.env` on every login; the cookie is
+HttpOnly + SameSite=Lax + `Path=/admin` (+Secure on https or an https
+`server.public_url`). Mutation services share the CLI's config_json keys.
+
+### `src/admin/auth.ts`
+
+| Export | Signature | Notes |
+|---|---|---|
+| `ADMIN_COOKIE` | const | Session cookie name (`rssify_admin`) |
+| `AdminAuth` | interface | `hasPassword`, `checkPassword`, `signIn`, `authenticate`, `signOut` |
+| `createAdminAuth` | `(paths?, publicUrl?) → AdminAuth` | Fresh `.env` password read, constant-time compare, 12 h sliding in-memory sessions, cookie issue/refresh/clear |
+| `requireAdmin` | `(auth) → middleware` | 302 to the login page for unauthenticated HTML GETs, 401 JSON for other methods |
+
+### `src/admin/routes.ts`
+
+| Export | Signature | Notes |
+|---|---|---|
+| `createAdminApp` | `(db, bootConfig, { paths, auth? }) → Hono` | Login/logout, dashboard data, global and per-feed page/save routes; save bodies must be JSON `{patch}` (native urlencoded posts are accepted only by the login route) |
+
+Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
+(field-error mapping), `isRecord`, `BAD_BODY`, `TABS`.
+
+### `src/admin/globalSettings.ts`
+
+| Export | Signature | Notes |
+|---|---|---|
+| `GlobalSettings` | interface | Flat non-secret global view + read-only LLM endpoint table/order |
+| `GlobalSettingsPatch` | type | Flat patch keys accepted by `POST /admin/settings` |
+| `ApplyGlobalResult` | interface | `{ changed }` — dotted config.yaml paths written by the save |
+| `LlmOrder`, `LlmEndpointView`, `FieldError` | interfaces/types | Usable/tried LLM endpoints, read-only endpoint info, validation errors |
+| `llmEndpointOrder` | `(config, siteConfig?) → LlmOrder` | Tried endpoints in runtime order, then remaining configured endpoints |
+| `stringList` | `(value, field, errors) → string[] \| null` | List-shape validation (non-empty strings) |
+| `validateGlobalPatch` | `(patch, config) → FieldError[]` | All-or-nothing validation against the current effective config |
+| `readGlobalSettings` | `(paths?) → GlobalSettings` | Effective (merged, env-expanded) view for the settings page |
+| `applyGlobalSettings` | `(patch, paths?) → { changed }` | Validate, skip unchanged effective values (preserving `${VAR}` refs), per-key YAML writes |
+
+### `src/admin/siteSettings.ts`
+
+| Export | Signature | Notes |
+|---|---|---|
+| `FollowMode` | type | `on`, `off`, `until404`, `depth`, or a depth `0–8` |
+| `SiteSetting<T>`, `SiteSettings` | interfaces | `{ value, source: 'site'\|'default', effective }` per-feed view plus LLM order |
+| `SiteSettingsPatch` | type | Per-feed patch keys; `null` resets to the inherited default |
+| `SiteSettingsRow`, `ApplySiteResult` | interface/type | Row-shape input (`site`, `title`, `schedule`, `config_json`) and `{ changed }` result of `applySiteSettings` |
+| `validateSitePatch` | `(patch, config) → FieldError[]` | CLI-parity validation (cron, caps, delay bounds, follow depth, lists, LLM names) |
+| `readSiteSettings` | `(db, site, config) → SiteSettings` | One site's stored view + inheritance/effective values |
+| `siteSettingsFromRow` | `(row, config) → SiteSettings` | Row-shaped equivalent used by reads, inserts and apply |
+| `applySiteSettings` | `(db, site, patch, config) → { changed }` | Validate then write the schedule column and config_json overrides; exactly one `updateSiteConfig` after all branches when anything changed |
+
+### `src/admin/views.ts`
+
+| Export | Signature | Notes |
+|---|---|---|
+| `loginPage` | `(error?, hint?) → string` | Password-only login page |
+| `dashboardPage` | `(db, config) → string` | Feeds table |
+| `settingsPage` | `(view: GlobalSettings) → string` | Global settings + LLM reorder + read-only endpoint table |
+| `Tab` | type | `'controls'`, `'config'` or `'activity'` |
+| `sitePage` | `(db, config, site, view, tab) → string` | Per-feed controls/config/activity tabs |
+| `logTail` | `(site, maxLines, file=LOG_FILE) → string` | Newest log lines attributed to exactly that site, from a bounded read of the log end |
+| `notFoundPage` | `(msg) → string` | Unknown-feed admin page |
+
+Internal: `shell`, `head`, `statusSlots`, `tableWrap`, `group`, `textField`,
+`checkField`, `selectField`, `reorderList`, `chipList`, `inheritBadge`,
+`resetButton`, `effectChip`, `siteControls`, `siteConfig`, `siteActivity`,
+`llmEndpointTable`, `readFileEnd`, `loggedSite`, `LOG_TAIL_BYTES`, `esc`,
+`fmtTime`.

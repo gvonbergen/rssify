@@ -114,21 +114,32 @@ export async function reprofileSite(
   }
   const cands = discoverCandidates(html, indexUrl, { max: 400 });
   const mode = detectMode(cands) ?? 'auto';
-  const prev = cfg.extract as { mode?: string; max?: number; follow?: boolean; followDepth?: number; followUntil404?: boolean } | undefined;
-  const prevMode = prev?.mode;
+  const prevRaw = cfg.extract;
+  const prev =
+    prevRaw && typeof prevRaw === 'object' && !Array.isArray(prevRaw)
+      ? (prevRaw as Record<string, unknown>)
+      : undefined;
+  const prevMode = typeof prev?.['mode'] === 'string' ? prev['mode'] : undefined;
   if (mode !== prevMode || cfg.template !== GENERIC_TEMPLATE) {
-    const effectiveMax = prev?.max ?? config.defaults.discover_max;
-    const extract: Record<string, unknown> = {
-      mode,
-      // Bake a knob only when it differs from the instance default, so a
-      // later `defaults.*` change still governs unless the site explicitly
-      // overrides it.
-      ...(effectiveMax === config.defaults.discover_max ? {} : { max: effectiveMax }),
-      ...(prev?.follow === undefined || prev.follow === config.defaults.follow ? {} : { follow: prev.follow }),
-      ...(prev?.followDepth === undefined || prev.followDepth === config.defaults.follow_depth ? {} : { followDepth: prev.followDepth }),
-      ...(prev?.followUntil404 === undefined || prev.followUntil404 === config.defaults.follow_until_404 ? {} : { followUntil404: prev.followUntil404 }),
-      hint: `auto-detected: ${mode} (${cands.length} candidates)`,
+    // Preserve the per-feed overrides an operator saved through the admin
+    // (markers, blacklists, engine priority, …); only the auto-detected
+    // knobs below are recomputed.
+    const extract: Record<string, unknown> = { ...(prev ?? {}), mode };
+    const effectiveMax = typeof prev?.['max'] === 'number' ? prev['max'] : config.defaults.discover_max;
+    // Bake a knob only when it differs from the instance default, so a
+    // later `defaults.*` change still governs unless the site explicitly
+    // overrides it.
+    if (effectiveMax === config.defaults.discover_max) delete extract.max;
+    else extract.max = effectiveMax;
+    const keepKnob = (key: string, def: unknown) => {
+      const value = prev?.[key];
+      if (value === undefined || value === def) delete extract[key];
+      else extract[key] = value;
     };
+    keepKnob('follow', config.defaults.follow);
+    keepKnob('followDepth', config.defaults.follow_depth);
+    keepKnob('followUntil404', config.defaults.follow_until_404);
+    extract.hint = `auto-detected: ${mode} (${cands.length} candidates)`;
     const merged: Record<string, unknown> = { ...cfg, template: GENERIC_TEMPLATE, extract };
     updateSiteConfig(db, site, JSON.stringify(merged));
     log.info(`reprofile ${site}: mode '${prevMode ?? '(none)'}' -> '${mode}' (${cands.length} candidates)`);
