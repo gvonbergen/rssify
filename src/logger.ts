@@ -9,7 +9,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 export const ROOT = join(HERE, '..');
 
 const logDir = join(ROOT, 'logs');
-const logFile = join(logDir, 'rssify.log');
+export const LOG_FILE = join(logDir, 'rssify.log');
 
 /**
  * Root logger: structured JSON to stdout and appended to logs/rssify.log.
@@ -25,7 +25,7 @@ const logStream = process.env.RSSIFY_TEST === '1'
         // sync:true avoids the async worker-thread destination, which raced an
         // immediate process.exit (e.g. `--version`) and printed a spurious
         // "sonic boom is not ready yet" warning.
-        { stream: pino.destination({ dest: logFile, append: true, sync: true }) },
+        { stream: pino.destination({ dest: LOG_FILE, append: true, sync: true }) },
       ]);
     })();
 

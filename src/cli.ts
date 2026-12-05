@@ -811,8 +811,9 @@ program
       }
     }
     const db = openDb(config);
-    // Admin dashboard is always mounted at /admin; it is inert until an
-    // admin password is configured (rssify config set admin.password <pw>).
+    // Admin dashboard is mounted at /admin (unless an existing feed owns that
+    // path); it is inert until an admin password is configured
+    // (rssify config set admin.password <pw>).
     const app = createApp(db, config, { ...(feedLimit !== undefined ? { feedLimit } : {}), admin: { paths: {} } });
     const scheduler = new Scheduler(db, config);
     scheduler.start();

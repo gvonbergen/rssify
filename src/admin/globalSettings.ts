@@ -6,18 +6,18 @@
  * endpoint keys) are never read back, displayed, or writable from the admin
  * — they live in .env and are only surfaced as set/not-set booleans.
  *
- * All writes are single-key, list-aware (`configWriteValue`), so a save
- * touches exactly the keys the user changed and never rewrites unrelated
+ * All writes are single-key, list-aware (`configWriteValue`), and a submitted
+ * value equal to the effective one is skipped, so a save touches exactly the
+ * keys the user changed (keeping `${VAR}` references) and never rewrites unrelated
  * YAML. Validation is all-or-nothing: every field is validated before any
  * write happens, so a bad patch can never leave a half-saved config.
  */
-import { configWriteValue, loadConfig, type AppConfig, type ConfigPaths } from '../config.ts';
+import { isDeepStrictEqual } from 'node:util';
+import { configGet, configWriteValue, loadConfig, type AppConfig, type ConfigPaths } from '../config.ts';
 import { validateCron } from '../cron.ts';
-import { DEFAULT_WEBSITE_ITEM_LIMIT, MAX_WEBSITE_ITEM_LIMIT } from '../server.ts';
-import type { LlmEndpointConfig } from '../llm.ts';
-
-export const ENGINES = ['plain', 'camofox', 'firecrawl'] as const;
-export type Engine = (typeof ENGINES)[number];
+import { ENGINE_NAMES, type EngineName } from '../engines.ts';
+import { MAX_WEBSITE_ITEM_LIMIT } from '../server.ts';
+import { resolveLlmEndpoints, type LlmEndpointConfig } from '../llm.ts';
 
 export interface LlmEndpointView {
   name: string;
@@ -34,8 +34,8 @@ export interface GlobalSettings {
   websiteItemLimit: number;
   feedItemLimit: number;
   keepContentForever: boolean;
-  engine: Engine;
-  enginePriority: Engine[];
+  engine: EngineName;
+  enginePriority: EngineName[];
   scrapeConcurrency: number;
   scrapeDelayLowerSec: number;
   scrapeDelayUpperSec: number;
@@ -57,6 +57,20 @@ export interface GlobalSettings {
   llmLanguage: string;
   llmRequestTimeoutMs: number;
   llmEndpoints: LlmEndpointView[];
+  llmOrder: LlmOrder;
+}
+
+export interface LlmOrder {
+  /** Every usable endpoint: the tried ones in runtime order, then the rest in config order. */
+  order: string[];
+  /** The endpoints runtime currently tries, in order. */
+  tried: string[];
+}
+
+export function llmEndpointOrder(config: AppConfig, siteConfig?: Record<string, unknown>): LlmOrder {
+  const names = (site?: Record<string, unknown>) => resolveLlmEndpoints(config, site).endpoints.map((e) => e.name);
+  const tried = [...new Set(names(siteConfig))];
+  return { order: [...new Set([...tried, ...names({ llm: { priority: [] } })])], tried };
 }
 
 export interface FieldError {
@@ -74,8 +88,8 @@ export type GlobalSettingsPatch = {
   websiteItemLimit?: number;
   feedItemLimit?: number;
   keepContentForever?: boolean;
-  engine?: Engine;
-  enginePriority?: Engine[];
+  engine?: EngineName;
+  enginePriority?: EngineName[];
   scrapeConcurrency?: number;
   scrapeDelayLowerSec?: number;
   scrapeDelayUpperSec?: number;
@@ -110,7 +124,7 @@ function isNonNegativeNumber(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0;
 }
 
-function stringList(value: unknown, field: string, errors: FieldError[]): string[] | null {
+export function stringList(value: unknown, field: string, errors: FieldError[]): string[] | null {
   if (!Array.isArray(value) || value.some((s) => typeof s !== 'string' || s.trim() === '')) {
     errors.push({ field, message: 'must be a list of non-empty strings' });
     return null;
@@ -161,11 +175,11 @@ export function validateGlobalPatch(patch: GlobalSettingsPatch, config: AppConfi
     errors.push({ field: 'feedItemLimit', message: 'must be an integer between 1 and 100000' });
   if (p.keepContentForever !== undefined && typeof p.keepContentForever !== 'boolean')
     errors.push({ field: 'keepContentForever', message: 'must be true or false' });
-  if (p.engine !== undefined && !ENGINES.includes(p.engine))
-    errors.push({ field: 'engine', message: `must be one of: ${ENGINES.join(', ')}` });
+  if (p.engine !== undefined && !ENGINE_NAMES.includes(p.engine))
+    errors.push({ field: 'engine', message: `must be one of: ${ENGINE_NAMES.join(', ')}` });
   if (p.enginePriority !== undefined) {
-    if (!Array.isArray(p.enginePriority) || p.enginePriority.length > ENGINES.length || !p.enginePriority.every((e) => ENGINES.includes(e)))
-      errors.push({ field: 'enginePriority', message: `entries must be drawn from: ${ENGINES.join(', ')} (no duplicates, order matters)` });
+    if (!Array.isArray(p.enginePriority) || p.enginePriority.length > ENGINE_NAMES.length || !p.enginePriority.every((e) => ENGINE_NAMES.includes(e)))
+      errors.push({ field: 'enginePriority', message: `entries must be drawn from: ${ENGINE_NAMES.join(', ')} (no duplicates, order matters)` });
     else if (new Set(p.enginePriority).size !== p.enginePriority.length)
       errors.push({ field: 'enginePriority', message: 'contains duplicate engines' });
   }
@@ -175,9 +189,14 @@ export function validateGlobalPatch(patch: GlobalSettingsPatch, config: AppConfi
     errors.push({ field: 'scrapeDelayLowerSec', message: 'must be a number ≥ 0' });
   if (p.scrapeDelayUpperSec !== undefined && !isNonNegativeNumber(p.scrapeDelayUpperSec))
     errors.push({ field: 'scrapeDelayUpperSec', message: 'must be a number ≥ 0' });
-  if (p.scrapeDelayLowerSec !== undefined && p.scrapeDelayUpperSec !== undefined && isNonNegativeNumber(p.scrapeDelayLowerSec) && isNonNegativeNumber(p.scrapeDelayUpperSec)) {
-    if (p.scrapeDelayLowerSec > p.scrapeDelayUpperSec)
-      errors.push({ field: 'scrapeDelayLowerSec', message: 'lower bound must not exceed the upper bound' });
+  if (p.scrapeDelayLowerSec !== undefined || p.scrapeDelayUpperSec !== undefined) {
+    const lower = p.scrapeDelayLowerSec ?? config.defaults.scrape_delay.lower_sec;
+    const upper = p.scrapeDelayUpperSec ?? config.defaults.scrape_delay.upper_sec;
+    if (Number(lower) > Number(upper))
+      errors.push({
+        field: p.scrapeDelayLowerSec !== undefined ? 'scrapeDelayLowerSec' : 'scrapeDelayUpperSec',
+        message: 'lower bound must not exceed the upper bound',
+      });
   }
   if (p.discoverMax !== undefined && (!isPositiveInt(p.discoverMax) || p.discoverMax > 100_000))
     errors.push({ field: 'discoverMax', message: 'must be a positive integer (≤ 100000)' });
@@ -295,12 +314,17 @@ export function readGlobalSettings(paths: ConfigPaths = {}): GlobalSettings {
     llmLanguage: cfg.defaults.llm.language,
     llmRequestTimeoutMs: cfg.defaults.llm.request_timeout_ms,
     llmEndpoints,
+    llmOrder: llmEndpointOrder(cfg),
   };
 }
 
 export interface ApplyGlobalResult {
   /** Dotted config.yaml paths written by this save (in write order). */
   changed: string[];
+}
+
+function sameValue(current: unknown, next: unknown): boolean {
+  return typeof next === 'object' ? isDeepStrictEqual(current, next) : String(current ?? '') === String(next);
 }
 
 /**
@@ -328,16 +352,8 @@ export function applyGlobalSettings(
   if (p.engine !== undefined) w.push(['defaults.engine', p.engine]);
   if (p.enginePriority !== undefined) w.push(['defaults.engine_priority', p.enginePriority]);
   if (p.scrapeConcurrency !== undefined) w.push(['defaults.scrape_concurrency', p.scrapeConcurrency]);
-  if (p.scrapeDelayLowerSec !== undefined || p.scrapeDelayUpperSec !== undefined) {
-    const cur = cfg.defaults.scrape_delay;
-    w.push([
-      'defaults.scrape_delay',
-      {
-        lower_sec: p.scrapeDelayLowerSec ?? cur.lower_sec,
-        upper_sec: p.scrapeDelayUpperSec ?? cur.upper_sec,
-      },
-    ]);
-  }
+  if (p.scrapeDelayLowerSec !== undefined) w.push(['defaults.scrape_delay.lower_sec', p.scrapeDelayLowerSec]);
+  if (p.scrapeDelayUpperSec !== undefined) w.push(['defaults.scrape_delay.upper_sec', p.scrapeDelayUpperSec]);
   if (p.discoverMax !== undefined) w.push(['defaults.discover_max', p.discoverMax]);
   if (p.follow !== undefined) w.push(['defaults.follow', p.follow]);
   if (p.followDepth !== undefined) w.push(['defaults.follow_depth', p.followDepth]);
@@ -357,11 +373,12 @@ export function applyGlobalSettings(
   if (p.firecrawlRequestTimeoutMs !== undefined) w.push(['backends.firecrawl.request_timeout_ms', p.firecrawlRequestTimeoutMs]);
   if (p.plainUserAgent !== undefined) w.push(['backends.plain.user_agent', p.plainUserAgent]);
   if (p.plainRequestTimeoutMs !== undefined) w.push(['backends.plain.request_timeout_ms', p.plainRequestTimeoutMs]);
-  if (p.llmPriority !== undefined) w.push(['defaults.llm.priority', p.llmPriority]);
+  // The reorder editor submits its rendered order even when untouched.
+  if (p.llmPriority !== undefined && !isDeepStrictEqual(p.llmPriority, llmEndpointOrder(cfg).order))
+    w.push(['defaults.llm.priority', p.llmPriority]);
   if (p.llmLanguage !== undefined) w.push(['defaults.llm.language', p.llmLanguage]);
   if (p.llmRequestTimeoutMs !== undefined) w.push(['defaults.llm.request_timeout_ms', p.llmRequestTimeoutMs]);
-  for (const [key, value] of w) configWriteValue(key, value, paths);
-  return { changed: w.map(([key]) => key) };
+  const writes = w.filter(([key, value]) => !sameValue(configGet(key, paths), value));
+  for (const [key, value] of writes) configWriteValue(key, value, paths);
+  return { changed: writes.map(([key]) => key) };
 }
-
-export { DEFAULT_WEBSITE_ITEM_LIMIT };

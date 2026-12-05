@@ -162,6 +162,25 @@ cleaned, raw, and metadata files. It does not alter the site, sections,
 schedule, or configuration. `rssify remove` retains its existing whole-site or
 section meaning.
 
+## Admin dashboard (`/admin`)
+
+`rssify serve` mounts a password-protected settings dashboard. Set the password
+with `rssify config set admin.password <password>` (stored in `.env`). Sessions
+are in memory and expire after 12 h without activity. The session cookie is
+marked `Secure` on https requests and whenever `server.public_url` is https
+(`X-Forwarded-Proto` is not trusted).
+
+It edits non-secret global settings (applied after a server restart) and
+per-feed settings (applied at the next scrape; schedules re-arm on restart).
+`server.host`, `server.port`, `server.domain`, `storage.data_dir` and
+`storage.db_path` have no admin controls or endpoints in v1: change them in
+`config.yaml` or with `rssify config set` (`rssify serve --host/--port` override
+the first two). Credentials stay in `.env`.
+
+`admin` is a reserved identifier for new feeds and sections. If an existing feed
+is named `admin`, or a feed `public` has a section `admin`, the dashboard stays
+disabled so that feed's URLs keep working, and `rssify serve` logs a warning.
+
 ## Self-adaptive extraction (no per-site code)
 
 Every site has a totally different layout, so RSSify **realizes on its own where the

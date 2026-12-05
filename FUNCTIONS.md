@@ -777,7 +777,7 @@ channel feed.
 | Export | Signature | Notes |
 |---|---|---|
 | `PI_BIN` | const | `process.env.PI_BIN ?? '/opt/homebrew/bin/pi'` |
-| `RESERVED` | Set | `health, opml, item, status` (never valid site/section ids) |
+| `RESERVED` | Set | `health, opml, item, status, admin` (never valid site/section ids) |
 | `deriveSectionId` | `(url) → string` | Last path segment slugified, fallback `index` |
 | `AddSnapshot` | interface | `{ url; title; text; links; html; htmlPath }` |
 | `piPrompt` | `(opts) → string` | Prompt handed to `pi` (contract + snapshot + rules) |

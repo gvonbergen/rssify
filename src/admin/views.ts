@@ -27,10 +27,11 @@
  * - tables: .admin-table-wrap (scroll container, tabindex=0, role=region)
  *   + .admin-table; badges: .inherit-badge, .effect-chip, .key-state
  */
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { countItems, getSite, listSites, recentItems, runsForSite, type Db } from '../db.ts';
-import { ROOT } from '../logger.ts';
+import { closeSync, existsSync, fstatSync, openSync, readSync } from 'node:fs';
+import { countItems, listSites, recentItems, runsForSite, type Db } from '../db.ts';
+import { ENGINE_NAMES } from '../engines.ts';
+import { LOG_FILE } from '../logger.ts';
+import { siteItemHref } from '../server.ts';
 import type { AppConfig } from '../config.ts';
 import type { GlobalSettings, LlmEndpointView } from './globalSettings.ts';
 import type { SiteSetting, SiteSettings } from './siteSettings.ts';
@@ -40,12 +41,11 @@ const esc = (s: unknown): string =>
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 
 const fmtTime = (ts: number | null): string =>
   ts ? new Date(ts).toISOString().replace('T', ' ').slice(0, 16) + ' UTC' : '—';
-
-const siteItemHref = (site: string, hash: string): string => `/${encodeURIComponent(site)}/item/${hash}`;
 
 function head(title: string): string {
   return `<!doctype html>
@@ -88,12 +88,9 @@ ${statusSlots()}
 </html>`;
 }
 
-function shell(opts: { title: string; h1: string; current: string; content: string; flash?: string | null }): string {
+function shell(opts: { title: string; h1: string; current: string; content: string }): string {
   const nav = (id: string, label: string, href: string) =>
     `<a href="${href}"${id === opts.current ? ' class="admin-nav-current" aria-current="page"' : ''}>${esc(label)}</a>`;
-  const flash = opts.flash
-    ? `<p class="admin-flash" role="status">${esc(opts.flash)}</p>`
-    : '';
   return `${head(opts.title)}
 <body class="admin-shell">
 <nav class="admin-nav">
@@ -105,7 +102,6 @@ ${nav('settings', 'Settings', '/admin/settings')}
 </span>
 </nav>
 <main class="admin-main">
-${flash}
 <h1>${esc(opts.h1)}</h1>
 ${opts.content}
 ${statusSlots()}
@@ -214,10 +210,12 @@ function textField(
     list?: string;
     inherited?: boolean;
     reset?: boolean;
+    /** Patch key the reset button clears, when it differs from `name`. */
+    resetField?: string;
   },
 ): string {
   const badge = opts.inherited ? inheritBadge('default') : '';
-  const reset = opts.reset ? resetButton(opts.name) : '';
+  const reset = opts.reset ? resetButton(opts.resetField ?? opts.name) : '';
   const attrs = [
     opts.min !== undefined ? `min="${opts.min}"` : '',
     opts.max !== undefined ? `max="${opts.max}"` : '',
@@ -309,7 +307,7 @@ export function settingsPage(view: GlobalSettings): string {
       'Scraping',
       'applies after server restart',
       [
-        selectField({ id: 'g-engine', name: 'engine', label: 'Fallback engine (legacy single-engine)', value: view.engine, options: ['plain', 'camofox', 'firecrawl'] }),
+        selectField({ id: 'g-engine', name: 'engine', label: 'Fallback engine (legacy single-engine)', value: view.engine, options: [...ENGINE_NAMES] }),
         reorderList('enginePriority', 'Fetch cascade order (first tries first)', view.enginePriority, 'Unconfigured engines are skipped automatically.'),
         textField({ id: 'g-conc', name: 'scrapeConcurrency', label: 'Scrape concurrency', type: 'number', value: String(view.scrapeConcurrency), min: 1 }),
         // FLAT names: GlobalSettingsPatch accepts scrapeDelayLowerSec / scrapeDelayUpperSec
@@ -372,14 +370,14 @@ export function settingsPage(view: GlobalSettings): string {
       'LLM endpoints',
       'applies after server restart',
       [
-        view.llmEndpoints.length > 0
+        view.llmOrder.order.length > 0
           ? reorderList(
               'llmPriority',
-              'Summarization endpoint order (tried in this order)',
-              view.llmPriority.filter((n) => view.llmEndpoints.some((e) => e.name === n)),
-              'Existing endpoints only — new endpoints are added in config.yaml.',
+              'Summarization endpoint order',
+              view.llmOrder.order,
+              `Currently tried: ${view.llmOrder.tried.join(', ')}. Existing endpoints only — new endpoints are added in config.yaml.`,
             )
-          : '<p class="muted">No LLM endpoints configured (backends.llm is empty — summarization disabled).</p>',
+          : '<p class="muted">No usable LLM endpoints configured in backends.llm — summarization disabled.</p>',
         textField({ id: 'g-llang', name: 'llmLanguage', label: 'Summary language', value: view.llmLanguage, placeholder: 'auto' }),
         textField({ id: 'g-lt', name: 'llmRequestTimeoutMs', label: 'Request timeout (ms)', type: 'number', value: String(view.llmRequestTimeoutMs), min: 1 }),
         llmEndpointTable(view.llmEndpoints),
@@ -418,7 +416,6 @@ export function sitePage(
   site: string,
   view: SiteSettings,
   tab: Tab,
-  flash?: string | null,
 ): string {
   const tabs = (t: Tab, label: string) =>
     `<a class="admin-tab${tab === t ? ' admin-tab-current' : ''}"${tab === t ? ' aria-current="page"' : ''} href="/admin/sites/${encodeURIComponent(site)}?tab=${t}">${esc(label)}</a>`;
@@ -432,7 +429,6 @@ export function sitePage(
     title: `${view.title || site} — feed`,
     h1: view.title || site,
     current: 'dashboard',
-    flash,
     content: `<p class="muted">${esc(site)} · <a href="/${encodeURIComponent(site)}" target="_blank" rel="noopener">public feed</a></p>
 <nav class="admin-tabs" aria-label="Feed sections">
 ${tabs('controls', 'Controls')}
@@ -448,8 +444,14 @@ function siteControls(view: SiteSettings): string {
   const eff = view.follow;
   const depth = view.followDepth;
   const until = view.followUntil404;
-  const followState: 'off' | 'on' | 'depth' | 'until404' =
-    until.effective ? 'until404' : eff.effective ? (depth.value !== depth.effective && depth.source === 'site' ? 'depth' : depth.source === 'site' ? 'depth' : 'on') : 'off';
+  const followState: 'off' | 'on' | 'depth' | 'until404' = !eff.effective
+    ? 'off'
+    : until.effective
+      ? 'until404'
+      : depth.source === 'site'
+        ? 'depth'
+        : 'on';
+  const followOverridden = [eff, depth, until].some((s) => s.source === 'site');
 
   const radio = (val: 'off' | 'on' | 'depth' | 'until404', label: string) =>
     `<label class="radio-option"><input type="radio" name="follow" value="${val}"${followState === val ? ' checked' : ''}> ${esc(label)}</label>`;
@@ -480,6 +482,7 @@ function siteControls(view: SiteSettings): string {
       step: 'any',
       inherited: view.scrapeDelay.source === 'default',
       reset: view.scrapeDelay.source === 'site',
+      resetField: 'scrapeDelay',
     }),
     textField({
       id: 's-delayhi',
@@ -491,6 +494,7 @@ function siteControls(view: SiteSettings): string {
       step: 'any',
       inherited: view.scrapeDelay.source === 'default',
       reset: view.scrapeDelay.source === 'site',
+      resetField: 'scrapeDelay',
     }),
     textField({
       id: 's-limit',
@@ -503,7 +507,7 @@ function siteControls(view: SiteSettings): string {
       reset: view.discoverMax.source === 'site',
     }),
     `<div class="admin-field">
-<label>Link following</label>
+<label>Link following ${followOverridden ? resetButton('follow') : inheritBadge('default')}</label>
 <div class="radio-group" role="radiogroup" aria-label="Link following">
 ${radio('off', 'off')}
 ${radio('on', 'on (depth below)')}
@@ -560,24 +564,20 @@ function siteConfig(view: SiteSettings): string {
   // explicit override shows exactly the stored value; the inherited state
   // shows the ACTUAL inherited effective list (the global baseline), never
   // an empty placeholder — that is also the data-initial the client uses to
-  // detect edits. adMarkers/paywallMarkers/enginePriority/llmPriority keep
-  // .value: they have no replacement-style global list (pick() already puts
-  // the inherited baseline in .value there).
+  // detect edits. adMarkers/paywallMarkers/enginePriority keep .value: pick()
+  // already puts the inherited baseline there. llmPriority renders llmOrder.
   const inheritedList = (s: SiteSetting<string[]>): string[] =>
     s.source === 'site' ? s.value : s.effective;
   const fields = [
-    view.llmPriority.value.length > 0 || view.llmPriority.source === 'site'
-      ? reorderList(
-          'llmPriority',
-          'LLM endpoint order (per-feed)',
-          view.llmPriority.value,
-          'Names must match configured endpoints. Empty list = inherit global order.',
-          { reset: true },
-        )
-      : `<div class="admin-field">
-<label>LLM endpoint order</label>
-<p class="muted">Inherited from global settings (${view.llmPriority.effective.length ? esc(view.llmPriority.effective.join(', ')) : 'empty'}).</p>
-${reorderList('llmPriority', 'Set a per-feed order', [], 'Leave empty to inherit.', { inherited: true })}</div>`,
+    reorderList(
+      'llmPriority',
+      'LLM endpoint order (per-feed)',
+      view.llmOrder.order,
+      view.llmOrder.order.length === 0
+        ? 'No usable LLM endpoints configured in backends.llm.'
+        : `${view.llmPriority.source === 'site' ? 'Replaces the global order for this feed.' : 'Inherited from global settings — reorder to set a per-feed order.'} Currently tried: ${view.llmOrder.tried.join(', ')}.`,
+      { inherited: view.llmPriority.source === 'default', reset: view.llmPriority.source === 'site' },
+    ),
     textField({
       id: 's-llang',
       name: 'llmLanguage',
@@ -695,17 +695,39 @@ ${itemRows || '<tr><td colspan="2" class="muted">No articles stored.</td></tr>'}
 <button type="button" class="save-btn" data-admin-refresh>Refresh</button>`;
 }
 
-function logTail(site: string, maxLines: number): string {
-  const file = join(ROOT, 'logs', 'rssify.log');
+const LOG_TAIL_BYTES = 256 * 1024;
+
+function readFileEnd(file: string, maxBytes: number): string {
+  const fd = openSync(file, 'r');
+  try {
+    const size = fstatSync(fd).size;
+    const buf = Buffer.alloc(Math.min(size, maxBytes));
+    const read = readSync(fd, buf, 0, buf.length, size - buf.length);
+    return buf.toString('utf8', 0, read);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function loggedSite(line: string): unknown {
+  try {
+    return (JSON.parse(line) as { site?: unknown } | null)?.site;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The newest log lines attributed to exactly this site, from a bounded read of the log's end. */
+export function logTail(site: string, maxLines: number, file: string = LOG_FILE): string {
   if (!existsSync(file)) return '(no log file yet)';
   let raw: string;
   try {
-    raw = readFileSync(file, 'utf8');
+    raw = readFileEnd(file, LOG_TAIL_BYTES);
   } catch {
     return '(log file unreadable)';
   }
-  const lines = raw.split('\n').filter((l) => l.includes(site) || l.includes(`site="${site}"`));
-  if (lines.length === 0) return `(no lines mention "${site}")`;
+  const lines = raw.split('\n').filter((l) => loggedSite(l) === site);
+  if (lines.length === 0) return `(no recent log lines for "${site}")`;
   return lines.slice(-maxLines).join('\n');
 }
 

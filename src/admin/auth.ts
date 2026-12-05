@@ -8,7 +8,8 @@
  * - Sessions are an in-memory token map (single-process server, 12 h TTL,
  *   sliding on activity). No user accounts — one operator.
  * - The session cookie is HttpOnly + SameSite=Lax + Path=/admin, and
- *   Secure on https origins.
+ *   Secure on https requests or when `server.public_url` is https. It is
+ *   re-sent on every authenticated response so its Max-Age slides too.
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { loadEnvFile, resolveConfigPaths, type ConfigPaths } from '../config.ts';
@@ -22,21 +23,29 @@ export interface AdminAuth {
   hasPassword(): boolean;
   /** Constant-time check against the current ADMIN_PASSWORD. */
   checkPassword(password: string): boolean;
-  /** Issue a new session; returns the token. */
-  issue(): string;
-  /** True while the token is live (and re-slides its expiry). */
-  isLive(token: string | undefined): boolean;
-  /** Drop the session. */
-  destroy(token: string | undefined): void;
-  /** Cookie value for a fresh session (Secure only on https origins). */
-  cookieValue(token: string, secure: boolean): string;
-  /** Cookie value that clears the session. */
-  clearCookieValue(): string;
+  /** Issue a new session and send its cookie. */
+  signIn(c: Context): void;
+  /** True while the request's session is live; re-slides it and its cookie. */
+  authenticate(c: Context): boolean;
+  /** Drop the request's session and clear the cookie. */
+  signOut(c: Context): void;
 }
 
-export function createAdminAuth(paths: ConfigPaths = {}): AdminAuth {
+function sessionToken(c: Context): string | undefined {
+  const header = c.req.header('cookie');
+  if (!header) return undefined;
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() === ADMIN_COOKIE) return part.slice(eq + 1).trim() || undefined;
+  }
+  return undefined;
+}
+
+export function createAdminAuth(paths: ConfigPaths = {}, publicUrl?: string): AdminAuth {
   const envPath = resolveConfigPaths(paths).envPath;
   const sessions = new Map<string, number>();
+  const publicHttps = /^https:/i.test(publicUrl?.trim() ?? '');
 
   const currentPassword = (): string | undefined => {
     const env = loadEnvFile(envPath);
@@ -57,55 +66,43 @@ export function createAdminAuth(paths: ConfigPaths = {}): AdminAuth {
     return timingSafeEqual(a, b);
   };
 
-  const issue = (): string => {
-    const token = randomBytes(32).toString('hex');
+  const sendCookie = (c: Context, token: string, maxAgeMs: number): void => {
+    const secure = publicHttps || c.req.url.startsWith('https:') ? '; Secure' : '';
+    c.header(
+      'Set-Cookie',
+      `${ADMIN_COOKIE}=${token}; Path=/admin; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(maxAgeMs / 1000)}${secure}`,
+    );
+  };
+
+  const startOrSlide = (c: Context, token: string): void => {
     sessions.set(token, Date.now() + SESSION_TTL_MS);
-    return token;
-  };
-
-  const isLive = (token: string | undefined): boolean => {
-    if (!token) return false;
-    const expires = sessions.get(token);
-    if (!expires) return false;
-    if (Date.now() > expires) {
-      sessions.delete(token);
-      return false;
-    }
-    sessions.set(token, Math.min(expires + SESSION_TTL_MS, Date.now() + SESSION_TTL_MS));
-    return true;
-  };
-
-  const destroy = (token: string | undefined): void => {
-    if (token) sessions.delete(token);
+    sendCookie(c, token, SESSION_TTL_MS);
   };
 
   return {
     hasPassword: () => currentPassword() !== undefined,
     checkPassword,
-    issue,
-    isLive,
-    destroy,
-    cookieValue(token: string, secure: boolean): string {
-      const secureFlag = secure ? '; Secure' : '';
-      return `${ADMIN_COOKIE}=${token}; Path=/admin; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(
-        SESSION_TTL_MS / 1000,
-      )}${secureFlag}`;
+    signIn(c) {
+      startOrSlide(c, randomBytes(32).toString('hex'));
     },
-    clearCookieValue(): string {
-      return `${ADMIN_COOKIE}=; Path=/admin; HttpOnly; SameSite=Lax; Max-Age=0`;
+    authenticate(c) {
+      const token = sessionToken(c);
+      if (!token) return false;
+      const expires = sessions.get(token);
+      if (!expires) return false;
+      if (Date.now() > expires) {
+        sessions.delete(token);
+        return false;
+      }
+      startOrSlide(c, token);
+      return true;
+    },
+    signOut(c) {
+      const token = sessionToken(c);
+      if (token) sessions.delete(token);
+      sendCookie(c, '', 0);
     },
   };
-}
-
-function cookieToken(c: Context): string | undefined {
-  const header = c.req.header('cookie');
-  if (!header) return undefined;
-  for (const part of header.split(';')) {
-    const eq = part.indexOf('=');
-    if (eq === -1) continue;
-    if (part.slice(0, eq).trim() === ADMIN_COOKIE) return part.slice(eq + 1).trim() || undefined;
-  }
-  return undefined;
 }
 
 /**
@@ -115,8 +112,7 @@ function cookieToken(c: Context): string | undefined {
  */
 export function requireAdmin(auth: AdminAuth) {
   return async (c: Context, next: () => Promise<void>): Promise<void | Response> => {
-    const token = cookieToken(c);
-    if (auth.isLive(token)) {
+    if (auth.authenticate(c)) {
       await next();
       return; // downstream route's response stands
     }

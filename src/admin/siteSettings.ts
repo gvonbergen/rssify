@@ -25,12 +25,14 @@
 import { resolveBoilerplateMarkers, type AppConfig } from '../config.ts';
 import { resolveSkipUrlPatterns, resolveUrlBlacklist } from '../skip.ts';
 import { validateCron } from '../cron.ts';
-import { ENGINES, type Engine } from './globalSettings.ts';
+import { llmEndpointOrder, stringList, type FieldError, type LlmOrder } from './globalSettings.ts';
+import { ENGINE_NAMES, type EngineName } from '../engines.ts';
 import {
   getSite,
   parseSiteConfig,
   updateSiteConfig,
   updateSiteSchedule,
+  updateSiteTitle,
   type Db,
   type SiteRow,
 } from '../db.ts';
@@ -55,7 +57,7 @@ export interface SiteSettings {
   followDepth: SiteSetting<number>;
   followUntil404: SiteSetting<boolean>;
   ignoreImages: SiteSetting<boolean>;
-  enginePriority: SiteSetting<Engine[]>;
+  enginePriority: SiteSetting<EngineName[]>;
   waitMs: SiteSetting<number>;
   storeRaw: SiteSetting<boolean>;
   adMarkers: SiteSetting<string[]>;
@@ -64,6 +66,7 @@ export interface SiteSettings {
   urlBlacklist: SiteSetting<string[]>;
   skipUrlPatterns: SiteSetting<string[]>;
   llmPriority: SiteSetting<string[]>;
+  llmOrder: LlmOrder;
   llmLanguage: SiteSetting<string>;
 }
 
@@ -72,6 +75,8 @@ export interface SiteSettings {
  * sets the per-site override. Omitted keys are untouched.
  */
 export interface SiteSettingsPatch {
+  /** Feed display name (sites.title column); trimmed, non-empty. */
+  title?: string;
   /** 5-field cron expression (sites.schedule column). */
   schedule?: string;
   scrapeDelay?: { lowerSec: number; upperSec: number } | null;
@@ -79,7 +84,7 @@ export interface SiteSettingsPatch {
   /** One of the `rssify follow` actions; null = clear all follow overrides. */
   follow?: FollowMode | null;
   ignoreImages?: boolean | null;
-  enginePriority?: Engine[] | null;
+  enginePriority?: EngineName[] | null;
   waitMs?: number | null;
   storeRaw?: boolean | null;
   adMarkers?: string[] | null;
@@ -89,27 +94,6 @@ export interface SiteSettingsPatch {
   skipUrlPatterns?: string[] | null;
   llmPriority?: string[] | null;
   llmLanguage?: string | null;
-}
-
-export interface FieldError {
-  field: string;
-  message: string;
-}
-
-function nonEmptyStringList(value: unknown, field: string, errors: FieldError[]): string[] | null {
-  if (!Array.isArray(value) || value.some((s) => typeof s !== 'string' || s.trim() === '')) {
-    errors.push({ field, message: 'must be a list of non-empty strings' });
-    return null;
-  }
-  const jsonish = (value as string[]).find((s) => s.trim().startsWith('[') && s.trim().endsWith(']'));
-  if (jsonish) {
-    errors.push({
-      field,
-      message: `entry "${jsonish.trim().slice(0, 40)}…" looks like a pasted JSON array — provide one marker per list entry`,
-    });
-    return null;
-  }
-  return (value as string[]).map((s) => s.trim());
 }
 
 function isInt(v: unknown): v is number {
@@ -128,6 +112,8 @@ export function validateSitePatch(
 ): FieldError[] {
   const errors: FieldError[] = [];
   const p = patch;
+  if (p.title !== undefined && (typeof p.title !== 'string' || p.title.trim() === ''))
+    errors.push({ field: 'title', message: 'name cannot be empty' });
   if (p.schedule !== undefined) {
     if (typeof p.schedule !== 'string' || p.schedule.trim() === '')
       errors.push({ field: 'schedule', message: 'must be a non-empty cron expression' });
@@ -166,10 +152,10 @@ export function validateSitePatch(
   if (p.enginePriority !== null && p.enginePriority !== undefined) {
     if (
       !Array.isArray(p.enginePriority) ||
-      p.enginePriority.length > ENGINES.length ||
-      !p.enginePriority.every((e) => ENGINES.includes(e))
+      p.enginePriority.length > ENGINE_NAMES.length ||
+      !p.enginePriority.every((e) => ENGINE_NAMES.includes(e))
     )
-      errors.push({ field: 'enginePriority', message: `entries must be drawn from: ${ENGINES.join(', ')}` });
+      errors.push({ field: 'enginePriority', message: `entries must be drawn from: ${ENGINE_NAMES.join(', ')}` });
     else if (new Set(p.enginePriority).size !== p.enginePriority.length)
       errors.push({ field: 'enginePriority', message: 'contains duplicate engines' });
   }
@@ -179,19 +165,19 @@ export function validateSitePatch(
     errors.push({ field: 'storeRaw', message: 'must be true, false, or null (inherit)' });
   // List fields validate only when the key is provided (set or reset) —
   // an omitted key is untouched, not invalid.
-  if (p.adMarkers !== null && p.adMarkers !== undefined) nonEmptyStringList(p.adMarkers, 'adMarkers', errors);
+  if (p.adMarkers !== null && p.adMarkers !== undefined) stringList(p.adMarkers, 'adMarkers', errors);
   if (p.paywallMarkers !== null && p.paywallMarkers !== undefined)
-    nonEmptyStringList(p.paywallMarkers, 'paywallMarkers', errors);
+    stringList(p.paywallMarkers, 'paywallMarkers', errors);
   if (p.boilerplateMarkers !== null && p.boilerplateMarkers !== undefined)
-    nonEmptyStringList(p.boilerplateMarkers, 'boilerplateMarkers', errors);
+    stringList(p.boilerplateMarkers, 'boilerplateMarkers', errors);
   const bl =
     p.urlBlacklist !== null && p.urlBlacklist !== undefined
-      ? nonEmptyStringList(p.urlBlacklist, 'urlBlacklist', errors)
+      ? stringList(p.urlBlacklist, 'urlBlacklist', errors)
       : undefined;
   if (bl && bl.some((s) => /\s/.test(s)))
     errors.push({ field: 'urlBlacklist', message: 'entries are host patterns — no whitespace allowed' });
   if (p.skipUrlPatterns !== null && p.skipUrlPatterns !== undefined)
-    nonEmptyStringList(p.skipUrlPatterns, 'skipUrlPatterns', errors);
+    stringList(p.skipUrlPatterns, 'skipUrlPatterns', errors);
   if (p.llmPriority !== null && p.llmPriority !== undefined) {
     const names = (config.backends.llm ?? []).map((e) => e.name);
     if (!Array.isArray(p.llmPriority) || p.llmPriority.some((n) => typeof n !== 'string' || n.trim() === '')) {
@@ -264,7 +250,7 @@ export function siteSettingsFromRow(row: SiteSettingsRow, config: AppConfig): Si
   const perWait = typeof ext.waitMs === 'number' ? ext.waitMs : undefined;
   const perRaw = typeof ext.storeRaw === 'boolean' ? ext.storeRaw : undefined;
   const perEngines = Array.isArray(ext.enginePriority)
-    ? (ext.enginePriority as unknown[]).filter((e): e is Engine => ENGINES.includes(e as Engine))
+    ? (ext.enginePriority as unknown[]).filter((e): e is EngineName => ENGINE_NAMES.includes(e as EngineName))
     : undefined;
   const perAd = stringArrayField(ext.ad_markers);
   const perPaywall = stringArrayField(ext.paywall_markers);
@@ -291,8 +277,8 @@ export function siteSettingsFromRow(row: SiteSettingsRow, config: AppConfig): Si
     enginePriority: pick(perEngines, [...config.defaults.engine_priority]),
     waitMs: pick(perWait, config.defaults.wait_ms),
     storeRaw: pick(perRaw, config.defaults.store_raw),
-    adMarkers: pick(perAd ?? [], []),
-    paywallMarkers: pick(perPaywall ?? [], []),
+    adMarkers: pick(perAd, []),
+    paywallMarkers: pick(perPaywall, []),
     boilerplateMarkers: {
       value: perBoiler ?? [],
       source: perBoiler !== undefined ? 'site' : 'default',
@@ -311,6 +297,7 @@ export function siteSettingsFromRow(row: SiteSettingsRow, config: AppConfig): Si
       effective: resolveSkipUrlPatterns(config, cfg),
     },
     llmPriority: pick(perLlmPriority, [...config.defaults.llm.priority]),
+    llmOrder: llmEndpointOrder(config, cfg),
     llmLanguage: pick(perLlmLang, config.defaults.llm.language),
   };
 }
@@ -338,34 +325,31 @@ export function applySiteSettings(
     throw new Error(`Invalid settings: ${errors.map((e) => `${e.field}: ${e.message}`).join('; ')}`);
   }
   const changed: string[] = [];
-  let cfg = parseSiteConfig(row);
+  const cfg = parseSiteConfig(row);
+  const before = JSON.stringify(cfg);
   const extOf = () => {
     const ext = cfg['extract'];
     if (!ext || typeof ext !== 'object') cfg['extract'] = {};
     return cfg['extract'] as Record<string, unknown>;
   };
 
+  if (patch.title !== undefined) {
+    updateSiteTitle(db, site, patch.title.trim());
+    changed.push('title');
+  }
   if (patch.schedule !== undefined) {
     updateSiteSchedule(db, site, patch.schedule.trim());
     changed.push('schedule');
   }
   if (patch.scrapeDelay !== undefined) {
-    if (patch.scrapeDelay === null) {
-      if ('scrape_delay' in cfg) {
-        delete cfg.scrape_delay;
-        updateSiteConfig(db, site, JSON.stringify(cfg));
-      }
-    } else {
-      cfg.scrape_delay = { lower_sec: patch.scrapeDelay.lowerSec, upper_sec: patch.scrapeDelay.upperSec };
-      updateSiteConfig(db, site, JSON.stringify(cfg));
-    }
+    if (patch.scrapeDelay === null) delete cfg.scrape_delay;
+    else cfg.scrape_delay = { lower_sec: patch.scrapeDelay.lowerSec, upper_sec: patch.scrapeDelay.upperSec };
     changed.push('scrapeDelay');
   }
   if (patch.discoverMax !== undefined) {
     const ext = extOf();
     if (patch.discoverMax === null) delete ext.max;
     else ext.max = patch.discoverMax;
-    updateSiteConfig(db, site, JSON.stringify(cfg));
     changed.push('discoverMax');
   }
   // Exact `rssify follow` semantics: each action clears the conflicting
@@ -391,41 +375,35 @@ export function applySiteSettings(
       ext.followDepth = patch.follow;
       delete ext.followUntil404;
     }
-    updateSiteConfig(db, site, JSON.stringify(cfg));
     changed.push('follow');
   }
   if (patch.ignoreImages !== undefined) {
     if (patch.ignoreImages === null) delete cfg.ignore_images;
     else cfg.ignore_images = patch.ignoreImages;
-    updateSiteConfig(db, site, JSON.stringify(cfg));
     changed.push('ignoreImages');
   }
   if (patch.enginePriority !== undefined) {
     const ext = extOf();
     if (patch.enginePriority === null) delete ext.enginePriority;
     else ext.enginePriority = patch.enginePriority;
-    updateSiteConfig(db, site, JSON.stringify(cfg));
     changed.push('enginePriority');
   }
   if (patch.waitMs !== undefined) {
     const ext = extOf();
     if (patch.waitMs === null) delete ext.waitMs;
     else ext.waitMs = patch.waitMs;
-    updateSiteConfig(db, site, JSON.stringify(cfg));
     changed.push('waitMs');
   }
   if (patch.storeRaw !== undefined) {
     const ext = extOf();
     if (patch.storeRaw === null) delete ext.storeRaw;
     else ext.storeRaw = patch.storeRaw;
-    updateSiteConfig(db, site, JSON.stringify(cfg));
     changed.push('storeRaw');
   }
   if (patch.adMarkers !== undefined) {
     const ext = extOf();
     if (patch.adMarkers === null) delete ext.ad_markers;
     else ext.ad_markers = patch.adMarkers;
-    updateSiteConfig(db, site, JSON.stringify(cfg));
     changed.push('adMarkers');
   }
   if (patch.paywallMarkers !== undefined) {
@@ -436,23 +414,26 @@ export function applySiteSettings(
   }
   if (patch.boilerplateMarkers !== undefined) {
     const ext = extOf();
-    if (patch.boilerplateMarkers === null) delete ext.boilerplateMarkers;
-    else ext.boilerplateMarkers = patch.boilerplateMarkers;
-    updateSiteConfig(db, site, JSON.stringify(cfg));
+    if (patch.boilerplateMarkers === null) {
+      delete ext.boilerplateMarkers;
+      delete ext.boilerplate_markers;
+    } else ext.boilerplateMarkers = patch.boilerplateMarkers;
     changed.push('boilerplateMarkers');
   }
   if (patch.urlBlacklist !== undefined) {
     const ext = extOf();
-    if (patch.urlBlacklist === null) delete ext.urlBlacklist;
-    else ext.urlBlacklist = patch.urlBlacklist;
-    updateSiteConfig(db, site, JSON.stringify(cfg));
+    if (patch.urlBlacklist === null) {
+      delete ext.urlBlacklist;
+      delete ext.url_blacklist;
+    } else ext.urlBlacklist = patch.urlBlacklist;
     changed.push('urlBlacklist');
   }
   if (patch.skipUrlPatterns !== undefined) {
     const ext = extOf();
-    if (patch.skipUrlPatterns === null) delete ext.skipUrlPatterns;
-    else ext.skipUrlPatterns = patch.skipUrlPatterns;
-    updateSiteConfig(db, site, JSON.stringify(cfg));
+    if (patch.skipUrlPatterns === null) {
+      delete ext.skipUrlPatterns;
+      delete ext.skip_url_patterns;
+    } else ext.skipUrlPatterns = patch.skipUrlPatterns;
     changed.push('skipUrlPatterns');
   }
   if (patch.llmPriority !== undefined) {
@@ -461,7 +442,6 @@ export function applySiteSettings(
     else llm.priority = patch.llmPriority;
     if (Object.keys(llm).length > 0) cfg['llm'] = llm;
     else delete cfg['llm'];
-    updateSiteConfig(db, site, JSON.stringify(cfg));
     changed.push('llmPriority');
   }
   if (patch.llmLanguage !== undefined) {
@@ -470,8 +450,8 @@ export function applySiteSettings(
     else llm.language = patch.llmLanguage;
     if (Object.keys(llm).length > 0) cfg['llm'] = llm;
     else delete cfg['llm'];
-    updateSiteConfig(db, site, JSON.stringify(cfg));
     changed.push('llmLanguage');
   }
+  if (JSON.stringify(cfg) !== before) updateSiteConfig(db, site, JSON.stringify(cfg));
   return { changed };
 }
