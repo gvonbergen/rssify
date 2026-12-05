@@ -5,25 +5,31 @@
  *
  * - form[data-admin-form]  → serialize named controls into a {patch} JSON
  *   POST to the form's action; on success reload, on 400 fill the
- *   .field-error[data-error-for] spans and the .admin-alert slot.
+ *   .field-error[data-error-for] spans and the .admin-alert slot (which also
+ *   lists errors that have no span).
  *   Serialization rules:
- *     · checkboxes → booleans (always sent)
+ *     · disabled (inherited) controls are omitted
+ *     · checkboxes → booleans
  *     · number inputs → numbers; an EMPTY number input is omitted from the
  *       patch (blank = "no per-site override" on the site pages)
  *     · dotted names nest: "scrapeDelay.lowerSec" → {scrapeDelay:{lowerSec}}
- *     · .chip-list / .reorder-list hidden inputs hold JSON arrays; the
+ *     · .chip-list hidden inputs hold the JSON array that is sent; the
  *       reorder list's value is always taken from the visible li order
  *     · radio groups: the checked value; the site page's name="follow"
  *       group maps value "depth" to the numeric [data-follow-depth] value
- *       (FollowMode) — the depth input itself is never sent
+ *       (FollowMode) — the depth input itself is never sent, and a blank or
+ *       invalid depth blocks the save
  * - button[data-reset-field]  → POST {patch:{field:null}} to the form action
  * - button[data-admin-logout] → POST /admin/logout, then go to the login page
  * - button[data-admin-refresh]→ reload
- * - chip lists: add (Enter / button), remove, keep the hidden JSON input in sync
+ * - chip lists: rendered from the hidden JSON input; add (Enter / button) and
+ *   remove rewrite it
  *
- * Login: the form with a name="password" field posts {password}; a 401
- * answer is the server-rendered page (with the alert baked in) and is
- * swapped into the document; a JSON answer fills the slots.
+ * Login: the form with a name="password" field posts {password}; a JSON
+ * answer fills the slots.
+ *
+ * A 401 text/html answer (login or save) is the server-rendered login page
+ * and is swapped into the document.
  */
 (function () {
   'use strict';
@@ -62,42 +68,36 @@
     setKey(target[head], dottedName.slice(i + 1), value);
   }
 
-  function chipValue(li) {
-    if (li.dataset && li.dataset.value !== undefined) return li.dataset.value;
-    // Server-rendered chips: the leading text node (before the × button).
-    if (li.firstChild && li.firstChild.nodeType === 3) return li.firstChild.textContent.trim();
-    return li.textContent.replace(/\u00d7\s*$/, '').trim();
+  function readList(input) {
+    try {
+      const value = JSON.parse(input.value);
+      return Array.isArray(value) ? value : [];
+    } catch (e) {
+      return [];
+    }
   }
 
   function collectPatch(form) {
     const patch = {};
 
-    // 1) chip lists: hidden JSON input is the transport; rebuild from the
-    //    visible chips so the two can never drift apart.
+    // 1) chip lists: the hidden JSON input is the transport.
     for (const list of qsa('.chip-list[data-field]', form)) {
       const input = qs('input[type="hidden"][name]', list);
-      if (!input) continue;
-      const ul = qs('.chip-list-items', list);
-      const items = ul
-        ? qsa('li.chip', ul).map((li) => {
-            const v = chipValue(li);
-            if (li.dataset) li.dataset.value = v;
-            return v;
-          })
-        : [];
-      setKey(patch, input.name, items);
+      if (!input || input.disabled) continue;
+      setKey(patch, input.name, readList(input));
     }
 
     // 2) reorder lists: the visible order is the source of truth.
     for (const list of qsa('.reorder-list[data-field]', form)) {
       const input = qs('input[type="hidden"][name]', list);
-      if (!input) continue;
+      if (!input || input.disabled) continue;
       setKey(patch, input.name, qsa('li[data-name]', list).map((li) => li.dataset.name));
     }
 
     // 3) plain named controls.
     for (const el of qsa('input[name], select[name], textarea[name]', form)) {
       if (el.type === 'hidden') continue; // only the list inputs carry names
+      if (el.disabled) continue;
       if (el.type === 'submit' || el.type === 'button') continue;
       if (el.type === 'radio') continue; // handled per group below
       if (el.hasAttribute('data-follow-depth')) continue; // feeds the composite only
@@ -120,12 +120,16 @@
     for (const el of qsa('input[type="radio"][name]', form)) radioNames.add(el.name);
     for (const name of radioNames) {
       const checked = qs('input[type="radio"][name="' + escAttr(name) + '"]:checked', form);
-      if (!checked) continue;
+      if (!checked || checked.disabled) continue;
       let value = checked.value;
       if (name === 'follow' && value === 'depth') {
         const depth = qs('[data-follow-depth]', form);
-        const n = depth ? Number(depth.value) : NaN;
-        if (!Number.isInteger(n) || n < 0 || n > 8) continue; // invalid → omit; server validates
+        const raw = depth ? depth.value.trim() : '';
+        const n = Number(raw);
+        if (raw === '' || !Number.isInteger(n) || n < 0 || n > 8) {
+          showErrors('', { follow: 'Follow depth must be a whole number from 0 to 8.' });
+          return null;
+        }
         value = n;
       }
       patch[name] = value;
@@ -135,17 +139,22 @@
 
   /* ---------- field errors / status ---------- */
 
-  function showFieldErrors(fields) {
+  function showErrors(message, fields) {
     let first = null;
+    const unmatched = [];
     for (const name of Object.keys(fields || {})) {
       const el = qs('.field-error[data-error-for="' + escAttr(name) + '"]');
-      if (!el) continue;
+      if (!el) {
+        unmatched.push(name + ': ' + String(fields[name]));
+        continue;
+      }
       el.textContent = String(fields[name]);
       el.hidden = false;
       const wrap = el.closest('.admin-field');
       if (wrap) wrap.classList.add('field-invalid');
       if (!first) first = wrap || el;
     }
+    showAlert([message, unmatched.join('; ')].filter(Boolean).join(': '));
     if (first && first.scrollIntoView) first.scrollIntoView({ block: 'center' });
   }
   function clearFieldErrors(root) {
@@ -178,6 +187,14 @@
     return ((res.headers.get('content-type') || '').indexOf('application/json') !== -1);
   }
 
+  async function swapLoginPage(res) {
+    if (res.status !== 401 || (res.headers.get('content-type') || '').indexOf('text/html') === -1) return false;
+    const html = await res.text().catch(() => '');
+    if (!html) return false;
+    renderPage(html);
+    return true;
+  }
+
   async function savePatch(form, body) {
     setStatus('Saving…');
     try {
@@ -187,19 +204,15 @@
         location.reload();
         return;
       }
+      setStatus('');
+      const failed = 'Save failed (HTTP ' + res.status + ').';
       if (isJson(res)) {
-        setStatus('');
         const data = await res.json().catch(() => ({}));
-        showAlert(typeof data.error === 'string' ? data.error : 'Save failed.');
-        showFieldErrors(data.fields);
+        showErrors(typeof data.error === 'string' ? data.error : failed, data.fields);
         return;
       }
-      // Non-JSON answer (e.g. an expired session bounced to the login page):
-      // show the server-rendered page rather than a cryptic message.
-      setStatus('');
-      const html = await res.text().catch(() => '');
-      if (html) renderPage(html);
-      else showAlert('Save failed (HTTP ' + res.status + ').');
+      if (await swapLoginPage(res)) return;
+      showAlert(failed);
     } catch (e) {
       setStatus('');
       showAlert('Network error: ' + (e && e.message ? e.message : String(e)));
@@ -231,18 +244,18 @@
         }
         if (isJson(res)) {
           const data = await res.json().catch(() => ({}));
-          showAlert(typeof data.error === 'string' ? data.error : 'Incorrect password.');
-          if (data.fields && data.fields.password) showFieldErrors({ password: data.fields.password });
+          showErrors(typeof data.error === 'string' ? data.error : 'Incorrect password.', data.fields);
           return;
         }
-        const html = await res.text().catch(() => '');
-        if (html) renderPage(html);
+        if (await swapLoginPage(res)) return;
+        showAlert('Sign in failed (HTTP ' + res.status + ').');
         return;
       }
 
       clearFieldErrors(form);
       showAlert('');
-      await savePatch(form, { patch: collectPatch(form) });
+      const patch = collectPatch(form);
+      if (patch) await savePatch(form, { patch });
     });
   }
 
@@ -265,29 +278,15 @@
     const ul = qs('.chip-list-items', list);
     const text = qs('.chip-input', list);
     const addBtn = qs('[data-chip-add]', list);
-    if (!ul) continue;
+    if (!input || input.disabled || !ul) continue;
 
+    const items = readList(input);
     const sync = () => {
-      if (!input) return;
-      input.value = JSON.stringify(
-        qsa('li.chip', ul).map((li) => {
-          const v = chipValue(li);
-          if (li.dataset) li.dataset.value = v;
-          return v;
-        }),
-      );
+      input.value = JSON.stringify(items);
     };
-
-    const add = (raw) => {
-      const v = String(raw == null ? '' : raw).trim();
-      if (!v) return;
-      if (qsa('li.chip', ul).some((li) => chipValue(li) === v)) {
-        if (text) text.value = '';
-        return;
-      }
+    const chip = (v) => {
       const li = doc.createElement('li');
       li.className = 'chip';
-      li.dataset.value = v;
       const label = doc.createElement('span');
       label.className = 'chip-label';
       label.textContent = v;
@@ -299,8 +298,17 @@
       btn.textContent = '\u00d7';
       li.appendChild(label);
       li.appendChild(btn);
-      ul.appendChild(li);
-      sync();
+      return li;
+    };
+    ul.replaceChildren(...items.map(chip));
+
+    const add = (v) => {
+      if (!v.trim()) return;
+      if (!items.includes(v)) {
+        items.push(v);
+        ul.appendChild(chip(v));
+        sync();
+      }
       if (text) text.value = '';
     };
 
@@ -320,10 +328,11 @@
       const btn = t.closest('.chip-remove');
       if (!btn) return;
       const li = btn.closest('li');
-      if (li) li.remove();
+      if (!li) return;
+      items.splice(Array.prototype.indexOf.call(ul.children, li), 1);
+      li.remove();
       sync();
     });
-    sync();
   }
 
   /* ---------- reorder lists ---------- */
