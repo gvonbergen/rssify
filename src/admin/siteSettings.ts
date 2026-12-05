@@ -26,7 +26,7 @@ import { resolveBoilerplateMarkers, type AppConfig } from '../config.ts';
 import { resolveSkipUrlPatterns, resolveUrlBlacklist } from '../skip.ts';
 import { validateCron } from '../cron.ts';
 import { llmEndpointOrder, stringList, type FieldError, type LlmOrder } from './globalSettings.ts';
-import { ENGINE_NAMES, type EngineName } from '../engines.ts';
+import { ENGINE_NAMES, resolveEnginePriority, type EngineName } from '../engines.ts';
 import {
   getSite,
   parseSiteConfig,
@@ -259,6 +259,11 @@ export function siteSettingsFromRow(row: SiteSettingsRow, config: AppConfig): Si
   const perSkip = stringArrayField(ext.skipUrlPatterns) ?? stringArrayField(ext.skip_url_patterns);
   const perLlmPriority = stringArrayField(llm.priority);
   const perLlmLang = typeof llm.language === 'string' && llm.language.trim() !== '' ? llm.language : undefined;
+  const enginesEffective = resolveEnginePriority(config, cfg);
+  const llmOrder = llmEndpointOrder(config, cfg);
+  // Runtime gates raw storage on the GLOBAL switch before any per-site key,
+  // so a per-feed true never enables it while the global switch is off.
+  const rawEffective = config.defaults.store_raw ? (perRaw ?? true) : false;
 
   return {
     site: row.site,
@@ -274,9 +279,17 @@ export function siteSettingsFromRow(row: SiteSettingsRow, config: AppConfig): Si
     followDepth: pick(perDepth, config.defaults.follow_depth),
     followUntil404: pick(perUntil404, config.defaults.follow_until_404),
     ignoreImages: pick(perImages, config.defaults.ignore_images),
-    enginePriority: pick(perEngines, [...config.defaults.engine_priority]),
+    enginePriority: {
+      value: perEngines ?? enginesEffective,
+      source: perEngines !== undefined ? 'site' : 'default',
+      effective: enginesEffective,
+    },
     waitMs: pick(perWait, config.defaults.wait_ms),
-    storeRaw: pick(perRaw, config.defaults.store_raw),
+    storeRaw: {
+      value: perRaw ?? config.defaults.store_raw,
+      source: perRaw !== undefined ? 'site' : 'default',
+      effective: rawEffective,
+    },
     adMarkers: pick(perAd, []),
     paywallMarkers: pick(perPaywall, []),
     boilerplateMarkers: {
@@ -296,8 +309,12 @@ export function siteSettingsFromRow(row: SiteSettingsRow, config: AppConfig): Si
       source: perSkip !== undefined ? 'site' : 'default',
       effective: resolveSkipUrlPatterns(config, cfg),
     },
-    llmPriority: pick(perLlmPriority, [...config.defaults.llm.priority]),
-    llmOrder: llmEndpointOrder(config, cfg),
+    llmPriority: {
+      value: perLlmPriority ?? [...config.defaults.llm.priority],
+      source: perLlmPriority !== undefined ? 'site' : 'default',
+      effective: llmOrder.tried,
+    },
+    llmOrder,
     llmLanguage: pick(perLlmLang, config.defaults.llm.language),
   };
 }
@@ -438,8 +455,15 @@ export function applySiteSettings(
   }
   if (patch.llmPriority !== undefined) {
     const llm = (cfg['llm'] ?? {}) as Record<string, unknown>;
-    if (patch.llmPriority === null) delete llm.priority;
-    else llm.priority = patch.llmPriority;
+    // Reorder-only: keep the tried set, writing the submitted order of the
+    // endpoints runtime already uses so untried endpoints stay untried.
+    const tried = llmEndpointOrder(config, cfg).tried;
+    if (patch.llmPriority === null) {
+      delete llm.priority;
+    } else {
+      const ordered = patch.llmPriority.filter((n) => tried.includes(n));
+      llm.priority = [...ordered, ...tried.filter((n) => !ordered.includes(n))];
+    }
     if (Object.keys(llm).length > 0) cfg['llm'] = llm;
     else delete cfg['llm'];
     changed.push('llmPriority');

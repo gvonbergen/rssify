@@ -95,12 +95,9 @@ test('inherited list editor: enabled, inherit badge, no reset; data-initial = in
     assert.doesNotMatch(html, /class="chip-add"[^>]*disabled/);
 
     // data-initial is the immutable server-rendered value. Inherited state
-    // renders the ACTUAL inherited effective list (009), not .value (which
-    // is [] for replacement lists) — and it is non-empty here because the
-    // global boilerplate_markers default is non-empty.
-    const view = readSiteSettings(fx.db, 'heise', loadConfig(fx.paths));
-    assert.deepEqual(initialOf(html, 'boilerplateMarkers'), view.boilerplateMarkers.effective);
-    assert.ok((view.boilerplateMarkers.effective as string[]).length > 0);
+    // renders the ACTUAL inherited effective list (009) — the independent
+    // oracle is the shipped global default, not the resolver under test.
+    assert.deepEqual(initialOf(html, 'boilerplateMarkers'), DEFAULT_CONFIG.defaults.boilerplate_markers);
   } finally {
     fx.db.close();
     await removeTempDir(fx.dir);

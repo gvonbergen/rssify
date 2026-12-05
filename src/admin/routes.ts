@@ -53,6 +53,7 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 }
 
 async function readJson(c: Context): Promise<Record<string, unknown> | null> {
+  if (!/^application\/json\b/i.test(c.req.header('content-type') ?? '')) return null;
   try {
     const body: unknown = await c.req.json();
     return isRecord(body) ? body : null;

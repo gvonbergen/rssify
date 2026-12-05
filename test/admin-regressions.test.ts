@@ -1,5 +1,6 @@
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { load } from 'cheerio';
@@ -8,6 +9,7 @@ import { add } from '../src/add.ts';
 import { createApp } from '../src/server.ts';
 import { applyGlobalSettings, readGlobalSettings, type GlobalSettings } from '../src/admin/globalSettings.ts';
 import { applySiteSettings, readSiteSettings } from '../src/admin/siteSettings.ts';
+import { reprofileSite } from '../src/extract/profile.ts';
 import { logTail } from '../src/admin/views.ts';
 import { DEFAULT_CONFIG, loadConfig, type AppConfig } from '../src/config.ts';
 import { getSite, insertSection, insertSite, openDb, parseSiteConfig, updateSiteConfig } from '../src/db.ts';
@@ -235,6 +237,7 @@ test('save routes answer 400 for bodies that are not a JSON {patch} object', () 
     for (const path of ['/admin/settings', '/admin/sites/heise']) {
       for (const [body, type] of [
         ['waitMs=5', 'application/x-www-form-urlencoded'],
+        ['{"patch":{"websiteItemLimit":25}}', 'text/plain'],
         ['{"patch":', 'application/json'],
         ['[1]', 'application/json'],
         ['{"patch":5}', 'application/json'],
@@ -243,6 +246,97 @@ test('save routes answer 400 for bodies that are not a JSON {patch} object', () 
       }
     }
   }));
+
+test('per-feed effective values follow runtime precedence, not the raw override', () =>
+  withFixture(
+    async ({ db, config }) => {
+      insertSite(db, siteRow('heise'));
+      updateSiteConfig(db, 'heise', JSON.stringify({
+        extract: { storeRaw: true, enginePriority: [] },
+      }));
+      const view = readSiteSettings(db, 'heise', config);
+      // The global store_raw switch gates raw storage before the per-site key.
+      assert.equal(view.storeRaw.source, 'site');
+      assert.equal(view.storeRaw.effective, false);
+      // A per-feed [] is absent at runtime, and a global [] falls back to
+      // the single `defaults.engine` setting.
+      assert.deepEqual(view.enginePriority.effective, ['camofox']);
+    },
+    (c) => {
+      c.defaults.store_raw = false;
+      c.defaults.engine_priority = [];
+      c.defaults.engine = 'camofox';
+    },
+  ));
+
+test('LLM reorder never enables untried endpoints', () =>
+  withFixture(
+    async ({ paths }) => {
+      const result = applyGlobalSettings({ llmPriority: ['openrouter', 'local'] }, paths);
+      assert.deepEqual(result.changed, []);
+      assert.deepEqual(readGlobalSettings(paths).llmPriority, ['local']);
+    },
+    (c) => {
+      c.backends.llm = ENDPOINTS;
+      c.defaults.llm.priority = ['local'];
+    },
+  ));
+
+test('per-feed LLM reorder keeps the inherited tried set', () =>
+  withFixture(
+    async ({ db, config }) => {
+      insertSite(db, siteRow('heise'));
+      applySiteSettings(db, 'heise', { llmPriority: ['openrouter', 'local'] }, config);
+      const stored = parseSiteConfig(getSite(db, 'heise')!).llm as { priority: string[] };
+      assert.deepEqual(stored.priority, ['local']);
+    },
+    (c) => {
+      c.backends.llm = ENDPOINTS;
+      c.defaults.llm.priority = ['local'];
+    },
+  ));
+
+test('reprofile preserves admin-saved extract overrides', async () => {
+  const dir = await makeTempDir();
+  const config = structuredClone(DEFAULT_CONFIG);
+  config.defaults.engine = 'plain';
+  config.storage.db_path = join(dir, 'state.sqlite');
+  const db = openDb(config);
+  const server = createServer((_req, res) => {
+    res.setHeader('content-type', 'text/html');
+    res.end('<html><body><a href="/2024/05/01/article-one">One</a></body></html>');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    insertSite(db, siteRow('heise'));
+    insertSection(db, { ...sectionRow('heise'), index_url: `http://127.0.0.1:${port}/index` });
+    updateSiteConfig(db, 'heise', JSON.stringify({
+      template: 'generic',
+      extract: {
+        mode: 'embedded-json',
+        paywall_markers: ['subscribe'],
+        urlBlacklist: ['ads.test'],
+        enginePriority: ['camofox'],
+        waitMs: 250,
+        storeRaw: true,
+      },
+    }));
+    const mode = await reprofileSite(db, config, 'heise', { info() {}, warn() {} });
+    assert.ok(mode && mode !== 'skipped');
+    const extract = parseSiteConfig(getSite(db, 'heise')!).extract as Record<string, unknown>;
+    assert.equal(extract.mode, mode);
+    assert.deepEqual(extract.paywall_markers, ['subscribe']);
+    assert.deepEqual(extract.urlBlacklist, ['ads.test']);
+    assert.deepEqual(extract.enginePriority, ['camofox']);
+    assert.equal(extract.waitMs, 250);
+    assert.equal(extract.storeRaw, true);
+  } finally {
+    db.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await removeTempDir(dir);
+  }
+});
 
 test('a rejected patch does not rename the feed', () =>
   withFixture(async (fx) => {

@@ -129,16 +129,6 @@ export function stringList(value: unknown, field: string, errors: FieldError[]):
     errors.push({ field, message: 'must be a list of non-empty strings' });
     return null;
   }
-  // A single pasted JSON array is a classic copy-paste mistake — it would
-  // silently stop matching; reject it with an actionable message.
-  const jsonish = (value as string[]).find((s) => s.trim().startsWith('[') && s.trim().endsWith(']'));
-  if (jsonish) {
-    errors.push({
-      field,
-      message: `entry "${jsonish.trim().slice(0, 40)}…" looks like a pasted JSON array — provide one value per list entry`,
-    });
-    return null;
-  }
   return (value as string[]).map((s) => s.trim());
 }
 
@@ -373,9 +363,15 @@ export function applyGlobalSettings(
   if (p.firecrawlRequestTimeoutMs !== undefined) w.push(['backends.firecrawl.request_timeout_ms', p.firecrawlRequestTimeoutMs]);
   if (p.plainUserAgent !== undefined) w.push(['backends.plain.user_agent', p.plainUserAgent]);
   if (p.plainRequestTimeoutMs !== undefined) w.push(['backends.plain.request_timeout_ms', p.plainRequestTimeoutMs]);
-  // The reorder editor submits its rendered order even when untouched.
-  if (p.llmPriority !== undefined && !isDeepStrictEqual(p.llmPriority, llmEndpointOrder(cfg).order))
-    w.push(['defaults.llm.priority', p.llmPriority]);
+  // The reorder editor submits its rendered order even when untouched. A
+  // reorder keeps the tried set: only endpoints runtime already uses are
+  // written (in the submitted order), so untried endpoints stay untried.
+  if (p.llmPriority !== undefined && !isDeepStrictEqual(p.llmPriority, llmEndpointOrder(cfg).order)) {
+    const tried = llmEndpointOrder(cfg).tried;
+    const ordered = p.llmPriority.filter((n) => tried.includes(n));
+    const next = [...ordered, ...tried.filter((n) => !ordered.includes(n))];
+    if (!isDeepStrictEqual(next, cfg.defaults.llm.priority)) w.push(['defaults.llm.priority', next]);
+  }
   if (p.llmLanguage !== undefined) w.push(['defaults.llm.language', p.llmLanguage]);
   if (p.llmRequestTimeoutMs !== undefined) w.push(['defaults.llm.request_timeout_ms', p.llmRequestTimeoutMs]);
   const writes = w.filter(([key, value]) => !sameValue(configGet(key, paths), value));

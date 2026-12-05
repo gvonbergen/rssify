@@ -375,7 +375,7 @@ export function settingsPage(view: GlobalSettings): string {
               'llmPriority',
               'Summarization endpoint order',
               view.llmOrder.order,
-              `Currently tried: ${view.llmOrder.tried.join(', ')}. Existing endpoints only — new endpoints are added in config.yaml.`,
+              `Currently tried: ${view.llmOrder.tried.join(', ')}. Available but not tried: ${view.llmOrder.order.filter((n) => !view.llmOrder.tried.includes(n)).join(', ') || '(none)'} — reordering changes only the tried endpoints' order; untried endpoints stay untried. New endpoints are added in config.yaml.`,
             )
           : '<p class="muted">No usable LLM endpoints configured in backends.llm — summarization disabled.</p>',
         textField({ id: 'g-llang', name: 'llmLanguage', label: 'Summary language', value: view.llmLanguage, placeholder: 'auto' }),
@@ -575,7 +575,7 @@ function siteConfig(view: SiteSettings): string {
       view.llmOrder.order,
       view.llmOrder.order.length === 0
         ? 'No usable LLM endpoints configured in backends.llm.'
-        : `${view.llmPriority.source === 'site' ? 'Replaces the global order for this feed.' : 'Inherited from global settings — reorder to set a per-feed order.'} Currently tried: ${view.llmOrder.tried.join(', ')}.`,
+        : `${view.llmPriority.source === 'site' ? 'Replaces the global order for this feed.' : 'Inherited from global settings — reorder to set a per-feed order.'} Currently tried: ${view.llmOrder.tried.join(', ')}. Available but not tried: ${view.llmOrder.order.filter((n) => !view.llmOrder.tried.includes(n)).join(', ') || '(none)'} — reordering keeps untried endpoints untried.`,
       { inherited: view.llmPriority.source === 'default', reset: view.llmPriority.source === 'site' },
     ),
     textField({

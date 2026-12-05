@@ -44,7 +44,10 @@ test('readSiteSettings reports inheritance: empty config inherits every global d
     assert.deepEqual(view.urlBlacklist.effective, config.defaults.url_blacklist);
     assert.equal(view.urlBlacklist.source, 'default');
     assert.deepEqual(view.boilerplateMarkers.effective, config.defaults.boilerplate_markers);
-    assert.deepEqual(view.llmPriority.effective, config.defaults.llm.priority);
+    // Runtime never tries an endpoint that is not configured, even when the
+    // shipped priority list names it.
+    assert.deepEqual(view.llmPriority.effective, []);
+    assert.deepEqual(view.llmPriority.effective, view.llmOrder.tried);
     assert.deepEqual(view.scrapeDelay.effective, {
       lowerSec: config.defaults.scrape_delay.lower_sec,
       upperSec: config.defaults.scrape_delay.upper_sec,

@@ -157,9 +157,9 @@ test('validateGlobalPatch enforces type, range, and endpoint-name rules', async 
     assert.deepEqual(validateGlobalPatch({ enginePriority: ['plain', 'plain'] }, config).map((e) => e.field), [
       'enginePriority',
     ]);
-    const jsonErr = validateGlobalPatch({ urlBlacklist: ['["adslot", "adv"]'] }, config);
-    assert.equal(jsonErr.length, 1);
-    assert.match(jsonErr[0].message, /looks like a pasted JSON array/);
+    // Marker text that merely looks like a bracketed label is valid.
+    assert.deepEqual(validateGlobalPatch({ urlBlacklist: ['[advertisement]'] }, config), []);
+    assert.deepEqual(validateGlobalPatch({ boilerplateMarkers: ['[Anzeige]'] }, config), []);
     assert.deepEqual(validateGlobalPatch({ publicUrl: 'ftp://nope' }, config).map((e) => e.field), ['publicUrl']);
     assert.deepEqual(validateGlobalPatch({ llmPriority: [] }, config), []);
     // llmPriority names must match configured endpoints.

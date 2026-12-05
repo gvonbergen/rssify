@@ -6,7 +6,6 @@ import YAML from 'yaml';
 import { createApp } from '../src/server.ts';
 import { DEFAULT_CONFIG, type AppConfig } from '../src/config.ts';
 import { getSite, insertSite, openDb, parseSiteConfig } from '../src/db.ts';
-import { readGlobalSettings } from '../src/admin/globalSettings.ts';
 import { makeTempDir, removeTempDir, siteRow } from './helpers.ts';
 
 interface Fixture {
@@ -244,17 +243,19 @@ test('global settings form: every field name is a flat patch key (no dotted name
     const html = await res.text();
 
     // The form must address exactly the flat GlobalSettingsPatch keys. The
-    // allowed set is derived from the same view object the page renders
-    // (minus the composite/read-only entries the form flattens away).
-    const view = readGlobalSettings(fx.paths);
-    const allowed = new Set(Object.keys(view));
-    for (const composite of ['camofox', 'firecrawl', 'plain', 'llmEndpoints']) allowed.delete(composite);
-    // The patch flattens the composite backend settings into these names.
-    for (const flat of [
+    // oracle is the explicit patch contract (including the flattened
+    // backend names), not the view object the page renders.
+    const allowed = new Set([
+      'schedule', 'scheduleJitterSeconds', 'websiteItemLimit', 'feedItemLimit',
+      'keepContentForever', 'engine', 'enginePriority', 'scrapeConcurrency',
+      'scrapeDelayLowerSec', 'scrapeDelayUpperSec', 'discoverMax', 'follow',
+      'followDepth', 'followUntil404', 'waitMs', 'ignoreImages', 'storeRaw',
+      'urlBlacklist', 'skipUrlPatterns', 'boilerplateMarkers', 'publicUrl',
       'camofoxBaseUrl', 'camofoxUserId', 'camofoxRequestTimeoutMs',
       'firecrawlMode', 'firecrawlBaseUrl', 'firecrawlRequestTimeoutMs',
-      'plainUserAgent', 'plainRequestTimeoutMs',
-    ]) allowed.add(flat);
+      'plainUserAgent', 'plainRequestTimeoutMs', 'llmPriority', 'llmLanguage',
+      'llmRequestTimeoutMs',
+    ]);
 
     // Only form controls: drop <meta> tags and data-name= attributes.
     const markup = html.replace(/<meta[^>]*>/g, '');
