@@ -337,7 +337,10 @@ export function applySiteSettings(
 ): ApplySiteResult {
   const row = getSite(db, site);
   if (!row) throw new Error(`no such site: ${site}`);
-  const errors = validateSitePatch(patch, config);
+  const normalized: SiteSettingsPatch = { ...patch };
+  if ((normalized.discoverMax as unknown) === '') delete normalized.discoverMax;
+  const current = siteSettingsFromRow(row, config);
+  const errors = validateSitePatch(normalized, config);
   if (errors.length > 0) {
     throw new Error(`Invalid settings: ${errors.map((e) => `${e.field}: ${e.message}`).join('; ')}`);
   }
@@ -350,54 +353,86 @@ export function applySiteSettings(
     return cfg['extract'] as Record<string, unknown>;
   };
 
-  if (patch.title !== undefined) {
-    updateSiteTitle(db, site, patch.title.trim());
+  if (normalized.title !== undefined) {
+    updateSiteTitle(db, site, normalized.title.trim());
     changed.push('title');
   }
-  if (patch.schedule !== undefined) {
-    updateSiteSchedule(db, site, patch.schedule.trim());
+  if (normalized.schedule !== undefined && normalized.schedule.trim() !== current.schedule.effective) {
+    updateSiteSchedule(db, site, normalized.schedule.trim());
     changed.push('schedule');
   }
-  if (patch.scrapeDelay !== undefined) {
-    if (patch.scrapeDelay === null) delete cfg.scrape_delay;
-    else cfg.scrape_delay = { lower_sec: patch.scrapeDelay.lowerSec, upper_sec: patch.scrapeDelay.upperSec };
-    changed.push('scrapeDelay');
+  if (normalized.scrapeDelay !== undefined) {
+    const patchDelay = normalized.scrapeDelay;
+    if (patchDelay === null) {
+      delete cfg.scrape_delay;
+      changed.push('scrapeDelay');
+    } else if (
+      patchDelay.lowerSec !== current.scrapeDelay.value.lowerSec ||
+      patchDelay.upperSec !== current.scrapeDelay.value.upperSec
+    ) {
+      cfg.scrape_delay = { lower_sec: patchDelay.lowerSec, upper_sec: patchDelay.upperSec };
+      changed.push('scrapeDelay');
+    }
   }
-  if (patch.discoverMax !== undefined) {
-    const ext = extOf();
-    if (patch.discoverMax === null) delete ext.max;
-    else ext.max = patch.discoverMax;
-    changed.push('discoverMax');
+  if (normalized.discoverMax !== undefined) {
+    if (normalized.discoverMax === null) {
+      delete extOf().max;
+      changed.push('discoverMax');
+    } else if (normalized.discoverMax !== current.discoverMax.value) {
+      extOf().max = normalized.discoverMax;
+      changed.push('discoverMax');
+    }
   }
   // Exact `rssify follow` semantics: each action clears the conflicting
   // sibling keys so follow/followDepth/followUntil404 can't contradict.
-  if (patch.follow !== undefined) {
-    const ext = extOf();
-    if (patch.follow === null) {
+  if (normalized.follow !== undefined) {
+    const currentFollow: FollowMode = !current.follow.effective
+      ? 'off'
+      : current.followUntil404.effective
+        ? 'until404'
+        : current.followDepth.source === 'site'
+          ? current.followDepth.effective
+          : 'on';
+    if (normalized.follow === null) {
+      const ext = extOf();
       delete ext.follow;
       delete ext.followDepth;
       delete ext.followUntil404;
-    } else if (patch.follow === 'on') {
+      changed.push('follow');
+    } else if (normalized.follow === currentFollow) {
+      /* unchanged */
+    } else if (normalized.follow === 'on') {
+      const ext = extOf();
       ext.follow = true;
       delete ext.followUntil404;
-    } else if (patch.follow === 'off') {
+      changed.push('follow');
+    } else if (normalized.follow === 'off') {
+      const ext = extOf();
       ext.follow = false;
       delete ext.followUntil404;
-    } else if (patch.follow === 'until404') {
+      changed.push('follow');
+    } else if (normalized.follow === 'until404') {
+      const ext = extOf();
       ext.follow = true;
       ext.followUntil404 = true;
       delete ext.followDepth;
+      changed.push('follow');
     } else {
+      const ext = extOf();
       ext.follow = true;
-      ext.followDepth = patch.follow;
+      ext.followDepth = normalized.follow;
       delete ext.followUntil404;
+      changed.push('follow');
     }
-    changed.push('follow');
   }
-  if (patch.ignoreImages !== undefined) {
-    if (patch.ignoreImages === null) delete cfg.ignore_images;
-    else cfg.ignore_images = patch.ignoreImages;
-    changed.push('ignoreImages');
+  if (normalized.ignoreImages !== undefined) {
+    if (normalized.ignoreImages === null) {
+      delete cfg.ignore_images;
+      changed.push('ignoreImages');
+    } else if (normalized.ignoreImages !== current.ignoreImages.value) {
+      cfg.ignore_images = normalized.ignoreImages;
+      changed.push('ignoreImages');
+    }
   }
   if (patch.enginePriority !== undefined) {
     const ext = extOf();
@@ -405,17 +440,23 @@ export function applySiteSettings(
     else ext.enginePriority = patch.enginePriority;
     changed.push('enginePriority');
   }
-  if (patch.waitMs !== undefined) {
-    const ext = extOf();
-    if (patch.waitMs === null) delete ext.waitMs;
-    else ext.waitMs = patch.waitMs;
-    changed.push('waitMs');
+  if (normalized.waitMs !== undefined) {
+    if (normalized.waitMs === null) {
+      delete extOf().waitMs;
+      changed.push('waitMs');
+    } else if (normalized.waitMs !== current.waitMs.value) {
+      extOf().waitMs = normalized.waitMs;
+      changed.push('waitMs');
+    }
   }
-  if (patch.storeRaw !== undefined) {
-    const ext = extOf();
-    if (patch.storeRaw === null) delete ext.storeRaw;
-    else ext.storeRaw = patch.storeRaw;
-    changed.push('storeRaw');
+  if (normalized.storeRaw !== undefined) {
+    if (normalized.storeRaw === null) {
+      delete extOf().storeRaw;
+      changed.push('storeRaw');
+    } else if (normalized.storeRaw !== current.storeRaw.value) {
+      extOf().storeRaw = normalized.storeRaw;
+      changed.push('storeRaw');
+    }
   }
   if (patch.adMarkers !== undefined) {
     const ext = extOf();
@@ -455,26 +496,23 @@ export function applySiteSettings(
   }
   if (patch.llmPriority !== undefined) {
     const llm = (cfg['llm'] ?? {}) as Record<string, unknown>;
-    // Reorder-only: keep the tried set, writing the submitted order of the
-    // endpoints runtime already uses so untried endpoints stay untried.
-    const tried = llmEndpointOrder(config, cfg).tried;
-    if (patch.llmPriority === null) {
-      delete llm.priority;
-    } else {
-      const ordered = patch.llmPriority.filter((n) => tried.includes(n));
-      llm.priority = [...ordered, ...tried.filter((n) => !ordered.includes(n))];
-    }
+    if (patch.llmPriority === null) delete llm.priority;
+    else llm.priority = patch.llmPriority;
     if (Object.keys(llm).length > 0) cfg['llm'] = llm;
     else delete cfg['llm'];
     changed.push('llmPriority');
   }
-  if (patch.llmLanguage !== undefined) {
+  if (normalized.llmLanguage !== undefined) {
     const llm = (cfg['llm'] ?? {}) as Record<string, unknown>;
-    if (patch.llmLanguage === null) delete llm.language;
-    else llm.language = patch.llmLanguage;
+    if (normalized.llmLanguage === null) {
+      delete llm.language;
+      changed.push('llmLanguage');
+    } else if (normalized.llmLanguage !== current.llmLanguage.value) {
+      llm.language = normalized.llmLanguage;
+      changed.push('llmLanguage');
+    }
     if (Object.keys(llm).length > 0) cfg['llm'] = llm;
     else delete cfg['llm'];
-    changed.push('llmLanguage');
   }
   if (JSON.stringify(cfg) !== before) updateSiteConfig(db, site, JSON.stringify(cfg));
   return { changed };

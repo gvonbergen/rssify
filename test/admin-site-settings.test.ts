@@ -207,9 +207,7 @@ test('validateSitePatch mirrors CLI checks and the global endpoint names', () =>
   assert.deepEqual(validateSitePatch({ scrapeDelay: { lowerSec: -1, upperSec: 1 } }, config).map((e) => e.field), [
     'scrapeDelay',
   ]);
-  const jsonErr = validateSitePatch({ boilerplateMarkers: ['["ads", "sponsored"]'] }, config);
-  assert.equal(jsonErr.length, 1);
-  assert.match(jsonErr[0].message, /looks like a pasted JSON array/);
+  assert.deepEqual(validateSitePatch({ boilerplateMarkers: ['[advertisement]'] }, config), []);
   assert.deepEqual(validateSitePatch({ urlBlacklist: ['a b'] }, config).map((e) => e.field), ['urlBlacklist']);
   assert.deepEqual(validateSitePatch({ enginePriority: ['plain', 'curl' as never] }, config).map((e) => e.field), [
     'enginePriority',

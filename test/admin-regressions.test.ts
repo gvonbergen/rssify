@@ -269,12 +269,12 @@ test('per-feed effective values follow runtime precedence, not the raw override'
     },
   ));
 
-test('LLM reorder never enables untried endpoints', () =>
+test('LLM reorder writes the submitted order of configured endpoints', () =>
   withFixture(
     async ({ paths }) => {
       const result = applyGlobalSettings({ llmPriority: ['openrouter', 'local'] }, paths);
-      assert.deepEqual(result.changed, []);
-      assert.deepEqual(readGlobalSettings(paths).llmPriority, ['local']);
+      assert.deepEqual(result.changed, ['defaults.llm.priority']);
+      assert.deepEqual(readGlobalSettings(paths).llmPriority, ['openrouter', 'local']);
     },
     (c) => {
       c.backends.llm = ENDPOINTS;
@@ -282,19 +282,69 @@ test('LLM reorder never enables untried endpoints', () =>
     },
   ));
 
-test('per-feed LLM reorder keeps the inherited tried set', () =>
+test('per-feed LLM reorder writes the submitted configured order', () =>
   withFixture(
     async ({ db, config }) => {
       insertSite(db, siteRow('heise'));
       applySiteSettings(db, 'heise', { llmPriority: ['openrouter', 'local'] }, config);
       const stored = parseSiteConfig(getSite(db, 'heise')!).llm as { priority: string[] };
-      assert.deepEqual(stored.priority, ['local']);
+      assert.deepEqual(stored.priority, ['openrouter', 'local']);
     },
     (c) => {
       c.backends.llm = ENDPOINTS;
       c.defaults.llm.priority = ['local'];
     },
   ));
+
+test('controls save writes only the changed scalar and leaves inheritance intact', () =>
+  withFixture(async (fx) => {
+    insertSite(fx.db, siteRow('heise'));
+    const app = appFor(fx);
+    const { cookie } = await signIn(app);
+    const s = fx.config.defaults;
+    const res = await post(
+      app,
+      cookie,
+      '/admin/sites/heise',
+      JSON.stringify({
+        patch: {
+          schedule: s.schedule,
+          scrapeDelay: { lowerSec: s.scrape_delay.lower_sec, upperSec: s.scrape_delay.upper_sec },
+          discoverMax: s.discover_max,
+          follow: 'on',
+          ignoreImages: s.ignore_images,
+          waitMs: 500,
+          storeRaw: s.store_raw,
+          llmLanguage: s.llm.language,
+        },
+      }),
+    );
+    assert.equal(res.status, 200);
+    const row = getSite(fx.db, 'heise')!;
+    assert.equal(row.schedule, '');
+    const cfg = parseSiteConfig(row);
+    assert.deepEqual(cfg.extract, { waitMs: 500 });
+    assert.ok(!('scrape_delay' in cfg));
+    assert.ok(!('ignore_images' in cfg));
+    assert.ok(!('llm' in cfg));
+
+    const view = readSiteSettings(fx.db, 'heise', fx.config);
+    assert.equal(view.waitMs.source, 'site');
+    for (const setting of [view.scrapeDelay, view.discoverMax, view.follow, view.ignoreImages, view.storeRaw]) {
+      assert.equal(setting.source, 'default');
+    }
+
+    // A blank inherited discovery limit is an omission, not a 400 or a pin.
+    const blank = await post(app, cookie, '/admin/sites/heise', JSON.stringify({ patch: { discoverMax: '' } }));
+    assert.equal(blank.status, 200);
+    assert.ok(!('max' in (parseSiteConfig(getSite(fx.db, 'heise')!).extract as Record<string, unknown>)));
+
+    const $ = await page(app, cookie, '/admin/sites/heise');
+    assert.equal($('input[name="schedule"]').attr('data-initial'), fx.config.defaults.schedule);
+    assert.equal($('input[name="discoverMax"]').attr('data-initial'), '');
+    assert.equal($('input[name="storeRaw"]').attr('data-initial'), 'true');
+    assert.equal($('.radio-group').attr('data-initial'), 'on');
+  }));
 
 test('reprofile preserves admin-saved extract overrides', async () => {
   const dir = await makeTempDir();

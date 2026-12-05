@@ -20,6 +20,8 @@
  *   list in the save patch ONLY when its current value differs from
  *   data-initial (user edited it); an untouched inherited list must be
  *   omitted from the patch so a plain save never creates an override
+ * - scalars/checkboxes/radios: input[data-initial] carries the rendered
+ *   value; the client omits a field whose current value is unchanged
  * - per-field reset: button[data-reset-field] (POSTs {patch:{field:null}});
  *   rendered for every per-feed field that currently holds an explicit
  *   site-level value (lists included: an explicit [] IS an override)
@@ -227,7 +229,7 @@ function textField(
     .join(' ');
   return `<div class="admin-field">
 <label for="${opts.id}">${esc(opts.label)} ${badge}${reset}</label>
-<input id="${opts.id}" name="${opts.name}" type="${opts.type ?? 'text'}" value="${esc(opts.value)}" ${attrs}>
+<input id="${opts.id}" name="${opts.name}" type="${opts.type ?? 'text'}" value="${esc(opts.value)}" data-initial="${esc(opts.value)}" ${attrs}>
 <p class="field-error" data-error-for="${opts.name}" hidden></p>
 </div>`;
 }
@@ -237,7 +239,7 @@ function checkField(opts: { id: string; name: string; label: string; checked: bo
   const reset = opts.reset ? resetButton(opts.name) : '';
   return `<div class="admin-field admin-field-check">
 <label for="${opts.id}">${esc(opts.label)} ${badge}${reset}</label>
-<input id="${opts.id}" name="${opts.name}" type="checkbox"${opts.checked ? ' checked' : ''}>
+<input id="${opts.id}" name="${opts.name}" type="checkbox"${opts.checked ? ' checked' : ''} data-initial="${opts.checked ? 'true' : 'false'}">
 <p class="field-error" data-error-for="${opts.name}" hidden></p>
 </div>`;
 }
@@ -375,7 +377,7 @@ export function settingsPage(view: GlobalSettings): string {
               'llmPriority',
               'Summarization endpoint order',
               view.llmOrder.order,
-              `Currently tried: ${view.llmOrder.tried.join(', ')}. Available but not tried: ${view.llmOrder.order.filter((n) => !view.llmOrder.tried.includes(n)).join(', ') || '(none)'} — reordering changes only the tried endpoints' order; untried endpoints stay untried. New endpoints are added in config.yaml.`,
+              `Currently tried: ${view.llmOrder.tried.join(', ')}. Available but not tried: ${view.llmOrder.order.filter((n) => !view.llmOrder.tried.includes(n)).join(', ') || '(none)'} — the order defines which endpoints are tried, so moving a configured endpoint into or out of the order changes the tried set. New endpoints are added in config.yaml.`,
             )
           : '<p class="muted">No usable LLM endpoints configured in backends.llm — summarization disabled.</p>',
         textField({ id: 'g-llang', name: 'llmLanguage', label: 'Summary language', value: view.llmLanguage, placeholder: 'auto' }),
@@ -508,13 +510,13 @@ function siteControls(view: SiteSettings): string {
     }),
     `<div class="admin-field">
 <label>Link following ${followOverridden ? resetButton('follow') : inheritBadge('default')}</label>
-<div class="radio-group" role="radiogroup" aria-label="Link following">
+<div class="radio-group" role="radiogroup" aria-label="Link following" data-initial="${followState}">
 ${radio('off', 'off')}
 ${radio('on', 'on (depth below)')}
 ${radio('depth', 'to depth')}
 ${radio('until404', 'until 404')}
 </div>
-<input id="s-fdepth" name="followDepth" type="number" min="0" max="8" value="${view.followDepth.value}" data-follow-depth${followState !== 'depth' ? ' disabled' : ''}>
+<input id="s-fdepth" name="followDepth" type="number" min="0" max="8" value="${view.followDepth.value}" data-initial="${view.followDepth.value}" data-follow-depth${followState !== 'depth' ? ' disabled' : ''}>
 <p class="field-error" data-error-for="follow" hidden></p>
 </div>`,
     checkField({
@@ -575,7 +577,7 @@ function siteConfig(view: SiteSettings): string {
       view.llmOrder.order,
       view.llmOrder.order.length === 0
         ? 'No usable LLM endpoints configured in backends.llm.'
-        : `${view.llmPriority.source === 'site' ? 'Replaces the global order for this feed.' : 'Inherited from global settings — reorder to set a per-feed order.'} Currently tried: ${view.llmOrder.tried.join(', ')}. Available but not tried: ${view.llmOrder.order.filter((n) => !view.llmOrder.tried.includes(n)).join(', ') || '(none)'} — reordering keeps untried endpoints untried.`,
+        : `${view.llmPriority.source === 'site' ? 'Replaces the global order for this feed.' : 'Inherited from global settings — reorder to set a per-feed order.'} Currently tried: ${view.llmOrder.tried.join(', ')}. Available but not tried: ${view.llmOrder.order.filter((n) => !view.llmOrder.tried.includes(n)).join(', ') || '(none)'} — the order defines which endpoints are tried, so moving a configured endpoint into or out of the order changes the tried set.`,
       { inherited: view.llmPriority.source === 'default', reset: view.llmPriority.source === 'site' },
     ),
     textField({

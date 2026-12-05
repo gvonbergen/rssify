@@ -363,15 +363,10 @@ export function applyGlobalSettings(
   if (p.firecrawlRequestTimeoutMs !== undefined) w.push(['backends.firecrawl.request_timeout_ms', p.firecrawlRequestTimeoutMs]);
   if (p.plainUserAgent !== undefined) w.push(['backends.plain.user_agent', p.plainUserAgent]);
   if (p.plainRequestTimeoutMs !== undefined) w.push(['backends.plain.request_timeout_ms', p.plainRequestTimeoutMs]);
-  // The reorder editor submits its rendered order even when untouched. A
-  // reorder keeps the tried set: only endpoints runtime already uses are
-  // written (in the submitted order), so untried endpoints stay untried.
-  if (p.llmPriority !== undefined && !isDeepStrictEqual(p.llmPriority, llmEndpointOrder(cfg).order)) {
-    const tried = llmEndpointOrder(cfg).tried;
-    const ordered = p.llmPriority.filter((n) => tried.includes(n));
-    const next = [...ordered, ...tried.filter((n) => !ordered.includes(n))];
-    if (!isDeepStrictEqual(next, cfg.defaults.llm.priority)) w.push(['defaults.llm.priority', next]);
-  }
+  // The reorder editor submits its rendered order even when untouched; a
+  // changed order writes exactly the submitted configured endpoints.
+  if (p.llmPriority !== undefined && !isDeepStrictEqual(p.llmPriority, llmEndpointOrder(cfg).order))
+    w.push(['defaults.llm.priority', p.llmPriority]);
   if (p.llmLanguage !== undefined) w.push(['defaults.llm.language', p.llmLanguage]);
   if (p.llmRequestTimeoutMs !== undefined) w.push(['defaults.llm.request_timeout_ms', p.llmRequestTimeoutMs]);
   const writes = w.filter(([key, value]) => !sameValue(configGet(key, paths), value));
