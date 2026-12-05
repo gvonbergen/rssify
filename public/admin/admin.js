@@ -23,7 +23,8 @@
  *       (FollowMode) — the depth input itself is never sent, and a blank or
  *       invalid depth blocks the save
  * - button[data-reset-field]  → POST {patch:{field:null}} to the form action
- * - button[data-admin-logout] → POST /admin/logout, then go to the login page
+ * - button[data-admin-logout] → POST /admin/logout; go to the login page on an
+ *   ok answer, otherwise stay and report the failure in the alert slot
  * - button[data-admin-refresh]→ reload
  * - chip lists: rendered from the hidden JSON input; add (Enter / button) and
  *   remove rewrite it
@@ -222,6 +223,7 @@
 
   for (const form of qsa('form[data-admin-form]')) {
     const perFeed = new URL(form.action).pathname.startsWith('/admin/sites/');
+    if (perFeed) form.reset();
     const rendered = perFeed ? collectPatch(form) : {};
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -391,16 +393,18 @@
   const logout = qs('button[data-admin-logout]');
   if (logout) {
     logout.addEventListener('click', async () => {
+      showAlert('');
       try {
-        await fetch('/admin/logout', {
+        const res = await fetch('/admin/logout', {
           method: 'POST',
           headers: { Accept: 'application/json' },
           credentials: 'same-origin',
         });
+        if (res.ok) location.assign('/admin/login');
+        else showAlert('Logout failed (HTTP ' + res.status + ').');
       } catch (e) {
-        /* fall through to the redirect either way */
+        showAlert('Network error: ' + (e && e.message ? e.message : String(e)));
       }
-      location.assign('/admin/login');
     });
   }
 

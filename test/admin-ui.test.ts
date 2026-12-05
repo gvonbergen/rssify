@@ -21,6 +21,9 @@
  *    [data-follow-depth] number and a blank or invalid depth blocks the save
  *  - site pages post only the fields the user changed (untouched, inherited
  *    values never become per-feed overrides); global settings post all
+ *  - site pages show the server-rendered values at load, replacing any the
+ *    browser restored
+ *  - logout navigates only on an ok answer; failures fill the alert
  *  - 400 {error, fields} fills .field-error spans + the alert (fields without
  *    a span are listed in the alert); success {ok} reloads
  *  - [data-reset-field] posts {patch:{field:null}}
@@ -53,7 +56,11 @@ function fakeRes(status: number, opts: { json?: unknown; html?: string; url?: st
   };
 }
 
-function loadAdmin(fixture: string, pageUrl: string, opts: { fetch?: (url: string, init?: Call['init']) => Promise<unknown> } = {}) {
+function loadAdmin(
+  fixture: string,
+  pageUrl: string,
+  opts: { fetch?: (url: string, init?: Call['init']) => Promise<unknown>; restore?: (doc: any) => void } = {},
+) {
   const vc = new VirtualConsole();
   const navs: string[] = [];
   vc.on('jsdomError', (e) => {
@@ -68,6 +75,7 @@ function loadAdmin(fixture: string, pageUrl: string, opts: { fetch?: (url: strin
     if (opts.fetch) return opts.fetch(url, init);
     return Promise.resolve(fakeRes(200, { json: { ok: true, changed: [] } }));
   }) as unknown as typeof fetch;
+  opts.restore?.(dom.window.document);
   dom.window.eval(ADMIN_JS);
   return { dom, win: dom.window as unknown as any, calls, navs };
 }
@@ -162,6 +170,23 @@ test('logout posts to /admin/logout and goes to the login page', async () => {
   assert.equal(navs.length, 1);
 });
 
+test('logout stays on the page and reports a rejected or unreachable logout', async () => {
+  const cases: [() => Promise<unknown>, string][] = [
+    [async () => fakeRes(403, { json: { error: 'forbidden' } }), 'Logout failed (HTTP 403).'],
+    [async () => fakeRes(502, { html: 'Bad Gateway' }), 'Logout failed (HTTP 502).'],
+    [async () => Promise.reject(new Error('offline')), 'Network error: offline'],
+  ];
+  for (const [fetch, message] of cases) {
+    const { win, navs } = loadAdmin('dashboard.html', 'http://localhost/admin/', { fetch });
+    click(win, win.document.querySelector('[data-admin-logout]'));
+    await tick();
+    const alert = win.document.querySelector('.admin-alert')!;
+    assert.equal(alert.textContent, message);
+    assert.equal(alert.hidden, false);
+    assert.equal(navs.length, 0, message);
+  }
+});
+
 /* ---------- site controls ---------- */
 
 const SITE_URL = 'http://localhost/admin/sites/heise';
@@ -193,6 +218,27 @@ test('site controls: a save posts only the edited field', async () => {
     const patch = await saveAfter('site-controls.html', (doc) => edit(doc.querySelector(`[name="${name}"]`)));
     assert.deepEqual(patch, expected, name);
   }
+});
+
+test('site controls: browser-restored values give way to the server-rendered ones', async () => {
+  const { win, calls } = loadAdmin('site-controls.html', SITE_URL, {
+    restore: (doc) => {
+      doc.querySelector('[name="title"]').value = 'never saved';
+      doc.querySelector('[name="storeRaw"]').checked = false;
+      doc.querySelector('input[name="follow"][value="depth"]').checked = true;
+      doc.querySelector('input[data-follow-depth]').value = '7';
+    },
+  });
+  const doc = win.document;
+  assert.equal(doc.querySelector('[name="title"]').value, 'heise online');
+  assert.equal(doc.querySelector('[name="storeRaw"]').checked, true);
+  assert.equal(doc.querySelector('input[name="follow"][value="on"]').checked, true);
+  assert.equal(doc.querySelector('input[data-follow-depth]').value, '3');
+  assert.equal(doc.querySelector('input[data-follow-depth]').disabled, true);
+  doc.querySelector('[name="waitMs"]').value = '500';
+  submit(win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.deepEqual(sent(calls), { patch: { waitMs: 500 } });
 });
 
 test('site controls: follow radio maps depth to the [data-follow-depth] number', async () => {
