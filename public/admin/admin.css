@@ -37,6 +37,7 @@
 /* ---------- base ---------- */
 
 .admin-shell {
+  margin: 0;
   background: var(--adm-bg);
   color: var(--adm-ink);
   font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
@@ -236,6 +237,8 @@
 }
 
 .effect-chip {
+  display: inline-block;
+  margin: 0 6px 4px 0;
   font-size: 0.72rem;
   font-weight: 600;
   color: var(--adm-warn);
@@ -511,6 +514,7 @@
 
 .admin-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   border-bottom: 2px solid var(--adm-border);
   margin: 14px 0 22px;
