@@ -15,8 +15,14 @@
  *   .field-error spans on 400
  * - lists: .chip-list[data-field] with a hidden <input name=field> holding
  *   a JSON array; .reorder-list[data-field] with a hidden JSON input and
- *   li rows carrying button[data-reorder=up|down]
- * - per-field reset: button[data-reset-field] (POSTs {patch:{field:null}})
+ *   li rows carrying button[data-reorder=up|down]. BOTH editors carry an
+ *   immutable data-initial (JSON array as rendered) — the client includes a
+ *   list in the save patch ONLY when its current value differs from
+ *   data-initial (user edited it); an untouched inherited list must be
+ *   omitted from the patch so a plain save never creates an override
+ * - per-field reset: button[data-reset-field] (POSTs {patch:{field:null}});
+ *   rendered for every per-feed field that currently holds an explicit
+ *   site-level value (lists included: an explicit [] IS an override)
  * - logout: button[data-admin-logout]
  * - tables: .admin-table-wrap (scroll container, tabindex=0, role=region)
  *   + .admin-table; badges: .inherit-badge, .effect-chip, .key-state
@@ -129,7 +135,13 @@ function effectChip(text: string): string {
   return `<span class="effect-chip">${esc(text)}</span>`;
 }
 
-function chipList(field: string, label: string, items: string[], note?: string): string {
+function chipList(
+  field: string,
+  label: string,
+  items: string[],
+  note?: string,
+  opts: { inherited?: boolean; reset?: boolean } = {},
+): string {
   const chips = items
     .map(
       (c) =>
@@ -137,9 +149,14 @@ function chipList(field: string, label: string, items: string[], note?: string):
     )
     .join('');
   const hint = note ? `<p class="muted">${esc(note)}</p>` : '';
+  // Inherited editors stay ENABLED (editing one is how an override is
+  // created); reset appears only for explicit site-level values. The
+  // editor is never disabled in either state.
+  const badge = opts.inherited ? inheritBadge('default') : '';
+  const reset = opts.reset ? resetButton(field) : '';
   return `<div class="admin-field">
-<label>${esc(label)}</label>
-<div class="chip-list" data-field="${esc(field)}">
+<label>${esc(label)} ${badge}${reset}</label>
+<div class="chip-list" data-field="${esc(field)}" data-initial='${esc(JSON.stringify(items))}'>
 <input type="hidden" name="${esc(field)}" value='${esc(JSON.stringify(items))}'>
 <ul class="chip-list-items">${chips}</ul>
 <span class="chip-add-row">
@@ -151,7 +168,15 @@ ${hint}
 </div>`;
 }
 
-function reorderList(field: string, label: string, items: string[], note?: string): string {
+function reorderList(
+  field: string,
+  label: string,
+  items: string[],
+  note?: string,
+  opts: { inherited?: boolean; reset?: boolean } = {},
+): string {
+  const badge = opts.inherited ? inheritBadge('default') : '';
+  const reset = opts.reset ? resetButton(field) : '';
   const rows = items
     .map(
       (name, i) =>
@@ -166,8 +191,8 @@ function reorderList(field: string, label: string, items: string[], note?: strin
     .join('');
   const hint = note ? `<p class="muted">${esc(note)}</p>` : '';
   return `<div class="admin-field">
-<label>${esc(label)}</label>
-<ul class="reorder-list" data-field="${esc(field)}">
+<label>${esc(label)} ${badge}${reset}</label>
+<ul class="reorder-list" data-field="${esc(field)}" data-initial='${esc(JSON.stringify(items))}'>
 <input type="hidden" name="${esc(field)}" value='${esc(JSON.stringify(items))}'>
 ${rows}
 </ul>
@@ -519,6 +544,7 @@ ${radio('until404', 'until 404')}
       'Fetch cascade (per-feed order)',
       view.enginePriority.value,
       view.enginePriority.source === 'default' ? 'Inherited from global settings.' : 'Replaces the global cascade order for this feed.',
+      { inherited: view.enginePriority.source === 'default', reset: view.enginePriority.source === 'site' },
     ),
   ].join('\n');
 
@@ -537,11 +563,12 @@ function siteConfig(view: SiteSettings): string {
           'LLM endpoint order (per-feed)',
           view.llmPriority.value,
           'Names must match configured endpoints. Empty list = inherit global order.',
+          { reset: true },
         )
       : `<div class="admin-field">
 <label>LLM endpoint order</label>
 <p class="muted">Inherited from global settings (${view.llmPriority.effective.length ? esc(view.llmPriority.effective.join(', ')) : 'empty'}).</p>
-${reorderList('llmPriority', 'Set a per-feed order', [], 'Leave empty to inherit.')}</div>`,
+${reorderList('llmPriority', 'Set a per-feed order', [], 'Leave empty to inherit.', { inherited: true })}</div>`,
     textField({
       id: 's-llang',
       name: 'llmLanguage',
@@ -551,8 +578,14 @@ ${reorderList('llmPriority', 'Set a per-feed order', [], 'Leave empty to inherit
       inherited: view.llmLanguage.source === 'default',
       reset: view.llmLanguage.source === 'site',
     }),
-    chipList('paywallMarkers', 'Paywall markers', view.paywallMarkers.value, 'Articles containing these are skipped as paywalled.'),
-    chipList('adMarkers', 'Ad markers', view.adMarkers.value, 'Blocks containing these are dropped before cleaning.'),
+    chipList('paywallMarkers', 'Paywall markers', view.paywallMarkers.value, 'Articles containing these are skipped as paywalled.', {
+      inherited: view.paywallMarkers.source === 'default',
+      reset: view.paywallMarkers.source === 'site',
+    }),
+    chipList('adMarkers', 'Ad markers', view.adMarkers.value, 'Blocks containing these are dropped before cleaning.', {
+      inherited: view.adMarkers.source === 'default',
+      reset: view.adMarkers.source === 'site',
+    }),
     chipList(
       'boilerplateMarkers',
       'Boilerplate markers (per-feed)',
@@ -560,6 +593,7 @@ ${reorderList('llmPriority', 'Set a per-feed order', [], 'Leave empty to inherit
       view.boilerplateMarkers.source === 'site'
         ? 'This list REPLACES the global list for this feed.'
         : 'Inherited from global settings; set a value here to replace it for this feed.',
+      { inherited: view.boilerplateMarkers.source === 'default', reset: view.boilerplateMarkers.source === 'site' },
     ),
     chipList(
       'urlBlacklist',
@@ -568,6 +602,7 @@ ${reorderList('llmPriority', 'Set a per-feed order', [], 'Leave empty to inherit
       view.urlBlacklist.source === 'site'
         ? 'This list REPLACES the global blacklist for this feed.'
         : 'Inherited from global settings; set a value here to replace it for this feed.',
+      { inherited: view.urlBlacklist.source === 'default', reset: view.urlBlacklist.source === 'site' },
     ),
     chipList(
       'skipUrlPatterns',
@@ -576,6 +611,7 @@ ${reorderList('llmPriority', 'Set a per-feed order', [], 'Leave empty to inherit
       view.skipUrlPatterns.source === 'site'
         ? 'This list REPLACES the global list for this feed.'
         : 'Inherited from global settings; set a value here to replace it for this feed.',
+      { inherited: view.skipUrlPatterns.source === 'default', reset: view.skipUrlPatterns.source === 'site' },
     ),
   ].join('\n');
   return `<form class="admin-form" method="post" action="/admin/sites/${encodeURIComponent(view.site)}" data-admin-form>
