@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in — rssify admin</title>
+<link rel="stylesheet" href="/public/admin/admin.css">
+</head>
+<body class="admin-shell admin-login-page">
+<main class="admin-main admin-login">
+<h1>rssify admin</h1>
+<form class="admin-form" method="post" action="/admin/login" data-admin-form>
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required>
+<p class="field-error" data-error-for="password" hidden></p>
+<button type="submit">Sign in</button>
+</form>
+<p class="admin-status" role="status"></p>
+<p class="admin-alert" role="alert" hidden></p>
+</main>
+<script src="/public/admin/admin.js" defer></script>
+</body>
+</html>
