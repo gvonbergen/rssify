@@ -332,8 +332,8 @@ test('empty global engine priority shows the single-engine fallback', () =>
       const { cookie } = await signIn(app);
       const res = await app.request(`${BASE}/admin/settings`, { headers: { cookie } });
       assert.equal(res.status, 200);
-      const html = await res.text();
-      assert.match(html, /falls back to the single-engine setting 'camofox'/);
+      const $ = load(await res.text());
+      assert.match($('body').text(), /falls back to the single-engine setting 'camofox'/);
     },
     (c) => {
       c.defaults.engine_priority = [];
