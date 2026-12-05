@@ -184,6 +184,35 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   honors `boilerplate_markers` — keep both call sites in sync when changing
   clean options.
 
+## Admin dashboard (`/admin`)
+
+- v1 admin (password-only auth) lives in `src/admin/` (auth, routes, views,
+  globalSettings, siteSettings) and is mounted in `createApp` (src/server.ts)
+  BEFORE the public catch-all; public site/RSS routes stay untouched. The CLI
+  `serve` always mounts it; it is inert until
+  `rssify config set admin.password <pw>` (→ `ADMIN_PASSWORD` in .env; the
+  route never displays or writes secret values).
+- Hono pitfall (verified by minimal repro): a sub-app ROOT route (`/`) does
+  NOT match the mounted base + trailing slash (`/admin/`) — the request falls
+  through to the main catch-all. The dashboard route is therefore registered
+  on the MAIN app in src/server.ts (both `/admin` and `/admin/` spellings,
+  sharing the same `AdminAuth` instance); keep it there, not in the sub-app.
+- Auth: in-memory 12 h sliding sessions (single operator, no persistence); the
+  `rssify_admin` cookie is HttpOnly, SameSite=Lax, Path=/admin, Secure on
+  https only. `requireAdmin` RETURNS (never throws) its 401 JSON / 302 —
+  thrown Responses escape `app.request` unhandled in this Hono version.
+  Logout is POST-only (never a GET action).
+- All admin mutations reuse the CLI writer primitives (`configWriteValue`,
+  `updateSiteTitle`, `config_json` ops) — no forked write logic.
+- Effect labels are truthful: global settings apply after server restart,
+  per-feed settings on next scrape of that feed, schedule re-arms on restart.
+  v1 has NO live config reload.
+- UI assets `public/admin/admin.css` / `admin.js` are owned by a companion
+  lane (served unauthenticated at `/public/admin/*`); page HTML is
+  server-rendered in `src/admin/views.ts` — the hook contract between them is
+  the markup in views.ts (forms with `data-admin-form`, `data-reset-field`,
+  `admin-status`/`admin-alert` slots).
+
 ## Maintaining this file
 
 Keep this file for knowledge useful to almost every future agent session in this project.

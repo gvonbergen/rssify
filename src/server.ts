@@ -1,8 +1,11 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { ROOT } from './logger.ts';
-import type { AppConfig } from './config.ts';
+import { createAdminApp, adminTokenFromCookie } from './admin/routes.ts';
+import { createAdminAuth } from './admin/auth.ts';
+import { dashboardPage } from './admin/views.ts';
+import { loadConfig, type AppConfig, type ConfigPaths } from './config.ts';
 import {
   countItems,
   getItem,
@@ -307,8 +310,42 @@ function normalizeWebsiteOffset(value: string | null): number {
   return Math.min(Math.max(parsed, 0), MAX_WEBSITE_OFFSET);
 }
 
-export function createApp(db: Db, config: AppConfig, opts: { feedLimit?: number } = {}): Hono {
+export function createApp(
+  db: Db,
+  config: AppConfig,
+  opts: { feedLimit?: number; admin?: { paths: ConfigPaths } } = {},
+): Hono {
   const app = new Hono();
+
+  // Admin dashboard (password-protected, src/admin/). Mounted BEFORE the
+  // public catch-all below so /admin/* wins; public routes are untouched
+  // (v1: public site/RSS byte-identical). /public/admin/* serves the
+  // dashboard's CSS/JS assets (public, no secrets).
+  const admin = opts.admin;
+  if (admin) {
+    const adminAuth = createAdminAuth(admin.paths);
+    app.route('/admin', createAdminApp(db, config, { ...admin, auth: adminAuth }));
+    // Dashboard route lives on the main app (both spellings): a sub-app root
+    // route does not match the mounted base + trailing slash in this Hono
+    // version. Same auth gate as the sub-app (one shared session store).
+    const dash = (c: Context) => {
+      const token = adminTokenFromCookie(c.req.header('cookie'));
+      if (adminAuth.isLive(token)) return c.html(dashboardPage(db, loadConfig(admin.paths)));
+      return c.redirect('/admin/login');
+    };
+    app.get('/admin', dash);
+    app.get('/admin/', dash);
+    app.get('/public/admin/*', (c) => {
+      const name = c.req.path.slice('/public/admin/'.length);
+      if (name.length === 0 || name.length > 200 || !/^[a-z0-9][a-z0-9._-]*$/.test(name)) {
+        return c.text('not found', 404);
+      }
+      const file = join(ROOT, 'public', 'admin', name);
+      if (!file.startsWith(join(ROOT, 'public', 'admin')) || !existsSync(file)) return c.text('not found', 404);
+      const type = name.endsWith('.css') ? 'text/css; charset=utf-8' : name.endsWith('.js') ? 'text/javascript; charset=utf-8' : 'application/octet-stream';
+      return c.body(readFileSync(file), 200, { 'Content-Type': type, 'Cache-Control': 'no-cache' });
+    });
+  }
 
   const resolvePath = (rel: string): string => {
     if (isAbsolute(rel)) return rel;

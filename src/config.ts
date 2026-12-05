@@ -215,7 +215,7 @@ export interface ConfigPaths {
  * The env override keeps tests and child CLI runs off the developer's root
  * config.yaml.
  */
-function resolveConfigPaths(paths: ConfigPaths): Required<ConfigPaths> {
+export function resolveConfigPaths(paths: ConfigPaths): Required<ConfigPaths> {
   const envConfig = process.env.RSSIFY_CONFIG_PATH?.trim();
   const envEnv = process.env.RSSIFY_ENV_PATH?.trim();
   return {
@@ -356,10 +356,14 @@ export function configSet(path: string, value: string, paths: ConfigPaths = {}):
   const configPath = resolved.configPath;
   const envPath = resolved.envPath;
   // Secrets → .env
-  if (/\.(api_key|access_key)$/.test(path) || /KEY/.test(path)) {
+  if (/\.(api_key|access_key)$/.test(path) || /KEY/.test(path) || path === 'admin.password') {
     const secretKeys: Record<string, string> = {
       'backends.firecrawl.api_key': 'FIRECRAWL_API_KEY',
       'backends.camofox.access_key': 'CAMOFOX_ACCESS_KEY',
+      // Admin dashboard password (/admin login). Note: the generic /KEY/-
+      //style secret test below does NOT match this path — it is matched
+      //explicitly by name here, and configWriteValue refuses it as a secret.
+      'admin.password': 'ADMIN_PASSWORD',
     };
     const envName = secretKeys[path];
     if (!envName) throw new Error(`No known secret env var for path '${path}'`);
@@ -394,7 +398,12 @@ export function configSet(path: string, value: string, paths: ConfigPaths = {}):
  * refused: secrets belong in .env via configSet.
  */
 export function configWriteValue(path: string, value: unknown, paths: ConfigPaths = {}): void {
-  if (/(^|\.)api_key$/.test(path) || /(^|\.)access_key$/.test(path) || /KEY/.test(path)) {
+  if (
+    /(^|\.)api_key$/.test(path) ||
+    /(^|\.)access_key$/.test(path) ||
+    /KEY/.test(path) ||
+    path === 'admin.password'
+  ) {
     throw new Error(`Refusing to write secret '${path}' — secrets belong in .env (configSet)`);
   }
   const resolved = resolveConfigPaths(paths);
