@@ -385,6 +385,34 @@ export function configSet(path: string, value: string, paths: ConfigPaths = {}):
   return null;
 }
 
+/**
+ * Write a typed value (number, boolean, array, nested object) to a dotted
+ * config.yaml path on disk, writing it verbatim. Unlike `configSet` (which
+ * coerces CLI strings, so arrays arrive as one quoted string), this is the
+ * list-aware writer the admin settings backend uses for list-valued keys
+ * (engine_priority, url_blacklist, boilerplate_markers, …). Secret paths are
+ * refused: secrets belong in .env via configSet.
+ */
+export function configWriteValue(path: string, value: unknown, paths: ConfigPaths = {}): void {
+  if (/(^|\.)api_key$/.test(path) || /(^|\.)access_key$/.test(path) || /KEY/.test(path)) {
+    throw new Error(`Refusing to write secret '${path}' — secrets belong in .env (configSet)`);
+  }
+  const resolved = resolveConfigPaths(paths);
+  const configPath = resolved.configPath;
+  mkdirSync(dirname(configPath), { recursive: true });
+  let disk: Record<string, unknown> = {};
+  if (existsSync(configPath)) disk = YAML.parse(readFileSync(configPath, 'utf8')) ?? {};
+  const parts = path.split('.');
+  let cur = disk;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const k = parts[i];
+    if (typeof cur[k] !== 'object' || cur[k] === null || Array.isArray(cur[k])) cur[k] = {};
+    cur = cur[k] as Record<string, unknown>;
+  }
+  cur[parts[parts.length - 1]] = value;
+  writeFileSync(configPath, YAML.stringify(disk), 'utf8');
+}
+
 function writeEnvFile(env: Record<string, string>, path = ENV_PATH): void {
   mkdirSync(dirname(path), { recursive: true });
   const lines = Object.entries(env).map(([k, v]) => `${k}=${v}`);
