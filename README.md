@@ -148,7 +148,7 @@ controlled separately by `defaults.feed_item_limit`.
 | `rssify reprofile <site>` | Re-probe a site and update its auto-adaptive extraction profile |
 | `rssify reprocess <site>` | Re-clean stored items from saved raw HTML (no re-scrape) — refreshes content/date after extraction fixes |
 | `rssify logs <site> [--tail N]` | Recent scrape runs + log lines |
-| `rssify config show / config set <key> <value>` | Edit config; `*.api_key` values write to `.env` |
+| `rssify config show / config set <key> <value>` | Edit config; secret values (`*.api_key`, `admin.password`) write to `.env` |
 
 To delete one article, copy its 40-character `<hash>` from the `cleaned` link
 on `/` or `/feed/<site>/articles`, then run:
