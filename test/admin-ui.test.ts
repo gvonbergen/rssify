@@ -3,8 +3,10 @@
  *
  * The fixtures (test/fixtures/admin-ui/*.html) mirror the REAL
  * server-rendered markup from the settings lane's src/admin/views.ts
- * (commit 8cc8d57): body.admin-shell, form[data-admin-form][action],
- * .chip-list/.reorder-list with hidden JSON inputs, button[data-reset-field],
+ * (commit 1fcbfff on fm/rssify-admin-settings, the minimum settings-lane
+ * dependency: admin.js requires its data-initial lists): body.admin-shell,
+ * form[data-admin-form][action], .chip-list/.reorder-list with data-initial
+ * and hidden JSON inputs, button[data-reset-field],
  * .field-error[data-error-for], .admin-status/.admin-alert slots,
  * button[data-admin-logout]/[data-admin-refresh], the follow radio group
  * with [data-follow-depth]. admin.js is evaluated in jsdom with a mocked
