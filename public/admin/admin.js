@@ -355,9 +355,13 @@
       form.reset();
     }
     const rendered = collectPatch(form);
-    for (const list of qsa('[data-initial]', form)) {
+    // Only real list editors (chip/reorder containers) own a data-initial baseline;
+    // newer server markup also stamps scalar inputs with data-initial, which must be
+    // ignored here (no hidden transport, no list behavior).
+    for (const list of qsa('.chip-list[data-initial][data-field], .reorder-list[data-initial][data-field]', form)) {
       const input = qs('input[type="hidden"][name]', list);
-      if (!input.disabled) setKey(rendered, input.name, JSON.parse(list.dataset.initial));
+      if (!input || input.disabled) continue;
+      setKey(rendered, input.name, JSON.parse(list.dataset.initial));
     }
     const differs = (patch, key) => JSON.stringify(patch[key]) !== JSON.stringify(rendered[key]);
     const pendingChipInputs = () =>

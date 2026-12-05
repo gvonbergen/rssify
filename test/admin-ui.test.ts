@@ -246,6 +246,26 @@ test('site controls: browser-restored values give way to the server-rendered one
   assert.deepEqual(sent(calls), { patch: { waitMs: 500 } });
 });
 
+test('site controls: scalar data-initial attributes (newer server markup) do not break form setup', async () => {
+  const { win, calls } = loadAdmin('site-controls.html', SITE_URL, {
+    restore: (doc) => {
+      // Newer settings markup also stamps data-initial on scalar inputs.
+      doc.querySelector('[name="title"]').setAttribute('data-initial', '"heise online"');
+      doc.querySelector('[name="discoverMax"]').setAttribute('data-initial', '""');
+    },
+  });
+  const doc = win.document;
+  // The script must have survived setup and bound the form: an edit + submit
+  // posts JSON {patch} (the bug posted nothing — native urlencoded fallback).
+  doc.querySelector('[name="waitMs"]').value = '500';
+  submit(win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].init?.headers?.['Content-Type'], 'application/json');
+  // The scalar data-initial is ignored entirely: no stray baseline, only the edit.
+  assert.deepEqual(sent(calls), { patch: { waitMs: 500 } });
+});
+
 test('site controls: follow radio maps depth to the [data-follow-depth] number', async () => {
   for (const [radio, expected] of [
     ['depth', 3],
@@ -406,6 +426,29 @@ test('site config: editing the summary language posts only that field', async ()
     doc.querySelector('input[name="llmLanguage"]').value = 'de';
   });
   assert.deepEqual(patch, { llmLanguage: 'de' });
+});
+
+test('site config: scalar data-initial in the same form as list editors keeps the lists working', async () => {
+  const { win, calls } = loadAdmin('site-config.html', SITE_URL, {
+    restore: (doc) => {
+      // Newer settings markup stamps data-initial on scalar inputs as well —
+      // in the same form as the real list editors carrying data-initial.
+      doc.querySelector('input[name="llmLanguage"]').setAttribute('data-initial', '"auto"');
+    },
+  });
+  const doc = win.document;
+  const input = doc.querySelector('.chip-list[data-field="adMarkers"] .chip-input') as any;
+  input.value = 'Paid Content';
+  input.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  submit(win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.equal(calls.length, 1);
+  const patch = sent(calls).patch;
+  // changed list is posted from its data-initial baseline…
+  assert.deepEqual(patch.adMarkers, ['Anzeige', 'ADVERTORIAL', 'Paid Content']);
+  // …untouched lists stay omitted, and the scalar data-initial is ignored.
+  assert.equal('urlBlacklist' in patch, false);
+  assert.equal('llmLanguage' in patch, false);
 });
 
 test('site config: an edited list keeps stored markers verbatim, whitespace included', async () => {
