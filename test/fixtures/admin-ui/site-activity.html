@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>heise online — feed — rssify admin</title>
+<link rel="stylesheet" href="/public/admin/admin.css">
+</head>
+<body class="admin-shell">
+<nav class="admin-nav">
+<span class="admin-nav-brand"><a href="/admin/">rssify</a></span>
+<a href="/admin/">Feeds</a>
+<a href="/admin/settings">Settings</a>
+<span class="admin-nav-right">
+<button type="button" data-admin-logout>Log out</button>
+</span>
+</nav>
+<main class="admin-main">
+<h1>heise online</h1>
+<p class="muted">heise · <a href="/heise" target="_blank" rel="noopener">public feed</a></p>
+<nav class="admin-tabs" aria-label="Feed sections">
+<a class="admin-tab" href="/admin/sites/heise?tab=controls">Controls</a>
+<a class="admin-tab" href="/admin/sites/heise?tab=config">Extraction config</a>
+<a class="admin-tab admin-tab-current" aria-current="page" href="/admin/sites/heise?tab=activity">Activity</a>
+</nav>
+<h2>Runs</h2>
+<div class="admin-table-wrap" tabindex="0" role="region" aria-label="Recent scrape runs">
+<table class="admin-table">
+<thead><tr><th scope="col">Started</th><th scope="col">Status</th><th scope="col">Found</th><th scope="col">New</th><th scope="col">Quality</th><th scope="col">Error</th></tr></thead>
+<tbody>
+<tr>
+<td>2026-12-05 07:58 UTC</td>
+<td>ok</td>
+<td>12</td>
+<td>3</td>
+<td>body 3/3, date 3/3</td>
+<td class="run-error"></td>
+</tr>
+<tr>
+<td>2026-12-05 01:58 UTC</td>
+<td>error</td>
+<td>9</td>
+<td>0</td>
+<td>—</td>
+<td class="run-error">fetch failed</td>
+</tr>
+</tbody>
+</table>
+</div>
+<h2>Articles</h2>
+<div class="admin-table-wrap" tabindex="0" role="region" aria-label="Recent articles">
+<table class="admin-table">
+<thead><tr><th scope="col">Date</th><th scope="col">Title</th></tr></thead>
+<tbody>
+<tr>
+<td>2026-12-05 07:30 UTC</td>
+<td><a href="/heise/item/abc123def456">Story one</a>
+<a href="https://www.heise.de/story-one" target="_blank" rel="noopener" class="muted">original</a></td>
+</tr>
+<tr>
+<td>2026-12-04 23:12 UTC</td>
+<td><a href="/heise/item/def456abc123">Story two</a>
+<a href="https://www.heise.de/story-two" target="_blank" rel="noopener" class="muted">original</a></td>
+</tr>
+</tbody>
+</table>
+</div>
+<h2>Log</h2>
+<div class="admin-field">
+<label>Recent log lines (this feed)</label>
+<div class="admin-table-wrap log-tail" tabindex="0" role="region" aria-label="Log tail">
+<pre class="log-pre">2026-12-05T07:58:00Z info scrape site="heise"
+2026-12-05T07:58:42Z info done site="heise" kept=3</pre>
+</div>
+</div>
+<p class="muted">This page is read-only; use Refresh to reload. (Deleting articles or re-scraping is CLI-only in v1.)</p>
+<button type="button" class="save-btn" data-admin-refresh>Refresh</button>
+<p class="admin-status" role="status"></p>
+<p class="admin-alert" role="alert" hidden></p>
+</main>
+<script src="/public/admin/admin.js" defer></script>
+</body>
+</html>

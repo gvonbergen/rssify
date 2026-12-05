@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Settings — rssify admin</title>
+<link rel="stylesheet" href="/public/admin/admin.css">
+</head>
+<body class="admin-shell">
+<nav class="admin-nav">
+<span class="admin-nav-brand"><a href="/admin/">rssify</a></span>
+<a href="/admin/">Feeds</a>
+<a href="/admin/settings" class="admin-nav-current" aria-current="page">Settings</a>
+<span class="admin-nav-right">
+<button type="button" data-admin-logout>Log out</button>
+</span>
+</nav>
+<main class="admin-main">
+<h1>Global settings</h1>
+<form class="admin-form" method="post" action="/admin/settings" data-admin-form>
+<fieldset class="admin-group">
+<legend>Schedule &amp; storage <span class="effect-chip">applies after server restart</span></legend>
+<div class="admin-field">
+<label for="g-schedule">Default schedule (cron)</label>
+<input id="g-schedule" name="schedule" type="text" value="0 */6 * * *" placeholder="0 */6 * * *">
+<p class="field-error" data-error-for="schedule" hidden></p>
+</div>
+<div class="admin-field">
+<label for="g-jitter">Schedule jitter (s)</label>
+<input id="g-jitter" name="scheduleJitterSeconds" type="number" value="1800" min="0">
+<p class="field-error" data-error-for="scheduleJitterSeconds" hidden></p>
+</div>
+<div class="admin-field">
+<label for="g-wlimit">Website item limit</label>
+<input id="g-wlimit" name="websiteItemLimit" type="number" value="10" min="1" max="1000">
+<p class="field-error" data-error-for="websiteItemLimit" hidden></p>
+</div>
+<div class="admin-field">
+<label for="g-flimit">Feed item limit</label>
+<input id="g-flimit" name="feedItemLimit" type="number" value="10" min="1">
+<p class="field-error" data-error-for="feedItemLimit" hidden></p>
+</div>
+<div class="admin-field admin-field-check">
+<label for="g-keep">Keep article content forever</label>
+<input id="g-keep" name="keepContentForever" type="checkbox" checked>
+<p class="field-error" data-error-for="keepContentForever" hidden></p>
+</div>
+</fieldset>
+<fieldset class="admin-group">
+<legend>Scraping <span class="effect-chip">applies after server restart</span></legend>
+<div class="admin-field">
+<label for="g-engine">Fallback engine (legacy single-engine)</label>
+<select id="g-engine" name="engine">
+<option value="plain">plain</option>
+<option value="camofox" selected>camofox</option>
+<option value="firecrawl">firecrawl</option>
+</select>
+<p class="field-error" data-error-for="engine" hidden></p>
+</div>
+<div class="admin-field">
+<label>Fetch cascade order (first tries first)</label>
+<ul class="reorder-list" data-field="enginePriority" data-initial='["plain","camofox","firecrawl"]'>
+<input type="hidden" name="enginePriority" value='["plain","camofox","firecrawl"]'>
+<li class="reorder-item" data-name="plain">
+<span class="reorder-name">plain</span>
+<span class="reorder-btns">
+<button type="button" data-reorder="up" aria-label="Move plain up" disabled>↑</button>
+<button type="button" data-reorder="down" aria-label="Move plain down">↓</button>
+</span>
+</li>
+<li class="reorder-item" data-name="camofox">
+<span class="reorder-name">camofox</span>
+<span class="reorder-btns">
+<button type="button" data-reorder="up" aria-label="Move camofox up">↑</button>
+<button type="button" data-reorder="down" aria-label="Move camofox down">↓</button>
+</span>
+</li>
+<li class="reorder-item" data-name="firecrawl">
+<span class="reorder-name">firecrawl</span>
+<span class="reorder-btns">
+<button type="button" data-reorder="up" aria-label="Move firecrawl up">↑</button>
+<button type="button" data-reorder="down" aria-label="Move firecrawl down" disabled>↓</button>
+</span>
+</li>
+</ul>
+<p class="muted">Unconfigured engines are skipped automatically.</p>
+</div>
+<div class="admin-field">
+<label for="g-conc">Scrape concurrency</label>
+<input id="g-conc" name="scrapeConcurrency" type="number" value="2" min="1">
+<p class="field-error" data-error-for="scrapeConcurrency" hidden></p>
+</div>
+<!-- NOTE: flat names — the requested views.ts fix for the global page (the
+     site page keeps the dotted names, where nesting is the patch shape). -->
+<div class="admin-field">
+<label for="g-delaylo">Scrape delay lower (s)</label>
+<input id="g-delaylo" name="scrapeDelayLowerSec" type="number" value="2" min="0" step="any">
+<p class="field-error" data-error-for="scrapeDelayLowerSec" hidden></p>
+</div>
+<div class="admin-field">
+<label for="g-delayhi">Scrape delay upper (s)</label>
+<input id="g-delayhi" name="scrapeDelayUpperSec" type="number" value="5" min="0" step="any">
+<p class="field-error" data-error-for="scrapeDelayUpperSec" hidden></p>
+</div>
+<div class="admin-field">
+<label for="g-wait">Page wait (ms)</label>
+<input id="g-wait" name="waitMs" type="number" value="0" min="0">
+<p class="field-error" data-error-for="waitMs" hidden></p>
+</div>
+<div class="admin-field">
+<label for="g-dmax">Max links per discovery pass</label>
+<input id="g-dmax" name="discoverMax" type="number" value="100" min="1">
+<p class="field-error" data-error-for="discoverMax" hidden></p>
+</div>
+<div class="admin-field admin-field-check">
+<label for="g-follow">Follow on-page links</label>
+<input id="g-follow" name="follow" type="checkbox" checked>
+<p class="field-error" data-error-for="follow" hidden></p>
+</div>
+<div class="admin-field">
+<label for="g-fdepth">Follow depth</label>
+<input id="g-fdepth" name="followDepth" type="number" value="3" min="0" max="8">
+<p class="field-error" data-error-for="followDepth" hidden></p>
+</div>
+<div class="admin-field admin-field-check">
+<label for="g-f404">Follow until 404</label>
+<input id="g-f404" name="followUntil404" type="checkbox">
+<p class="field-error" data-error-for="followUntil404" hidden></p>
+</div>
+<div class="admin-field admin-field-check">
+<label for="g-img">Ignore images (text-only feeds)</label>
+<input id="g-img" name="ignoreImages" type="checkbox">
+<p class="field-error" data-error-for="ignoreImages" hidden></p>
+</div>
+<div class="admin-field admin-field-check">
+<label for="g-raw">Store raw HTML</label>
+<input id="g-raw" name="storeRaw" type="checkbox" checked>
+<p class="field-error" data-error-for="storeRaw" hidden></p>
+</div>
+</fieldset>
+<fieldset class="admin-group">
+<legend>URL rules &amp; markers <span class="effect-chip">applies after server restart</span></legend>
+<div class="admin-field">
+<label>URL blacklist (skip before fetch)</label>
+<div class="chip-list" data-field="urlBlacklist" data-initial='["youtube.com","youtu.be"]'>
+<input type="hidden" name="urlBlacklist" value='["youtube.com","youtu.be"]'>
+<ul class="chip-list-items">
+<li class="chip">youtube.com<button type="button" class="chip-remove" data-chip-remove aria-label="Remove youtube.com">&times;</button></li>
+<li class="chip">youtu.be<button type="button" class="chip-remove" data-chip-remove aria-label="Remove youtu.be">&times;</button></li>
+</ul>
+<span class="chip-add-row">
+<input type="text" class="chip-input" placeholder="add url blacklist (skip before fetch)" aria-label="Add to URL blacklist (skip before fetch)">
+<button type="button" class="chip-add" data-chip-add aria-label="Add to URL blacklist (skip before fetch)">add</button>
+</span>
+</div>
+<p class="muted">Host patterns incl. subdomains, optional path prefix.</p>
+</div>
+<div class="admin-field">
+<label>Skip URL patterns</label>
+<div class="chip-list" data-field="skipUrlPatterns" data-initial='[]'>
+<input type="hidden" name="skipUrlPatterns" value='[]'>
+<ul class="chip-list-items"></ul>
+<span class="chip-add-row">
+<input type="text" class="chip-input" placeholder="add skip url patterns" aria-label="Add to Skip URL patterns">
+<button type="button" class="chip-add" data-chip-add aria-label="Add to Skip URL patterns">add</button>
+</span>
+</div>
+<p class="muted">Narrow non-article URL shapes.</p>
+</div>
+<div class="admin-field">
+<label>Boilerplate markers (global)</label>
+<div class="chip-list" data-field="boilerplateMarkers" data-initial='["we use cookies"]'>
+<input type="hidden" name="boilerplateMarkers" value='["we use cookies"]'>
+<ul class="chip-list-items">
+<li class="chip">we use cookies<button type="button" class="chip-remove" data-chip-remove aria-label="Remove we use cookies">&times;</button></li>
+</ul>
+<span class="chip-add-row">
+<input type="text" class="chip-input" placeholder="add boilerplate markers (global)" aria-label="Add to Boilerplate markers (global)">
+<button type="button" class="chip-add" data-chip-add aria-label="Add to Boilerplate markers (global)">add</button>
+</span>
+</div>
+<p class="muted">Short blocks matching these are trimmed. Per-feed lists replace this list.</p>
+</div>
+</fieldset>
+<fieldset class="admin-group">
+<legend>Server <span class="effect-chip">applies after server restart</span></legend>
+<div class="admin-field">
+<label for="g-public">Public base URL (feed self-links)</label>
+<input id="g-public" name="publicUrl" type="text" value="https://rss.example.ch" placeholder="https://rss.example.com">
+<p class="field-error" data-error-for="publicUrl" hidden></p>
+</div>
+</fieldset>
+<fieldset class="admin-group">
+<legend>Camoufox browser <span class="effect-chip">applies after server restart</span></legend>
+<div class="admin-field">
+<label for="g-cb">Base URL</label>
+<input id="g-cb" name="camofoxBaseUrl" type="text" value="http://127.0.0.1:9377">
+<p class="field-error" data-error-for="camofoxBaseUrl" hidden></p>
+</div>
+<div class="admin-field">
+<label for="g-cu">User ID</label>
+<input id="g-cu" name="camofoxUserId" type="text" value="rssify">
+<p class="field-error" data-error-for="camofoxUserId" hidden></p>
+</div>
+<div class="admin-field">
+<label for="g-ct">Timeout (ms)</label>
+<input id="g-ct" name="camofoxRequestTimeoutMs" type="number" value="60000" min="1">
+<p class="field-error" data-error-for="camofoxRequestTimeoutMs" hidden></p>
+</div>
+<p class="muted">Access key: <span class="key-state">set (in .env)</span> — managed via <code>rssify config set backends.camofox.access_key</code>, never shown here.</p>
+</fieldset>
+<fieldset class="admin-group">
+<legend>Firecrawl <span class="effect-chip">applies after server restart</span></legend>
+<div class="admin-field">
+<label for="g-fm">Mode</label>
+<select id="g-fm" name="firecrawlMode">
+<option value="cloud" selected>cloud</option>
+<option value="selfhosted">selfhosted</option>
+</select>
+<p class="field-error" data-error-for="firecrawlMode" hidden></p>
+</div>
+<div class="admin-field">
+<label for="g-fb">Base URL</label>
+<input id="g-fb" name="firecrawlBaseUrl" type="text" value="https://api.firecrawl.dev">
+<p class="field-error" data-error-for="firecrawlBaseUrl" hidden></p>
+</div>
+<div class="admin-field">
+<label for="g-ft">Timeout (ms)</label>
+<input id="g-ft" name="firecrawlRequestTimeoutMs" type="number" value="60000" min="1">
+<p class="field-error" data-error-for="firecrawlRequestTimeoutMs" hidden></p>
+</div>
+<p class="muted">API key: <span class="key-state">set (in .env)</span> — managed via <code>rssify config set backends.firecrawl.api_key</code>, never shown here.</p>
+</fieldset>
+<fieldset class="admin-group">
+<legend>Plain HTTP <span class="effect-chip">applies after server restart</span></legend>
+<div class="admin-field">
+<label for="g-pua">User agent</label>
+<input id="g-pua" name="plainUserAgent" type="text" value="rssify/0.1 (+https://rss.example.ch)">
+<p class="field-error" data-error-for="plainUserAgent" hidden></p>
+</div>
+<div class="admin-field">
+<label for="g-pt">Timeout (ms)</label>
+<input id="g-pt" name="plainRequestTimeoutMs" type="number" value="30000" min="1">
+<p class="field-error" data-error-for="plainRequestTimeoutMs" hidden></p>
+</div>
+</fieldset>
+<fieldset class="admin-group">
+<legend>LLM endpoints <span class="effect-chip">applies after server restart</span></legend>
+<div class="admin-field">
+<label>Summarization endpoint order (tried in this order)</label>
+<ul class="reorder-list" data-field="llmPriority" data-initial='["vllm","openrouter"]'>
+<input type="hidden" name="llmPriority" value='["vllm","openrouter"]'>
+<li class="reorder-item" data-name="vllm">
+<span class="reorder-name">vllm</span>
+<span class="reorder-btns">
+<button type="button" data-reorder="up" aria-label="Move vllm up" disabled>↑</button>
+<button type="button" data-reorder="down" aria-label="Move vllm down">↓</button>
+</span>
+</li>
+<li class="reorder-item" data-name="openrouter">
+<span class="reorder-name">openrouter</span>
+<span class="reorder-btns">
+<button type="button" data-reorder="up" aria-label="Move openrouter up">↑</button>
+<button type="button" data-reorder="down" aria-label="Move openrouter down" disabled>↓</button>
+</span>
+</li>
+</ul>
+<p class="muted">Existing endpoints only — new endpoints are added in config.yaml.</p>
+</div>
+<div class="admin-field">
+<label for="g-llang">Summary language</label>
+<input id="g-llang" name="llmLanguage" type="text" value="auto" placeholder="auto">
+<p class="field-error" data-error-for="llmLanguage" hidden></p>
+</div>
+<div class="admin-field">
+<label for="g-lt">Request timeout (ms)</label>
+<input id="g-lt" name="llmRequestTimeoutMs" type="number" value="120000" min="1">
+<p class="field-error" data-error-for="llmRequestTimeoutMs" hidden></p>
+</div>
+<div class="admin-table-wrap" tabindex="0" role="region" aria-label="LLM endpoint definitions (read-only — reorder above, edit in config.yaml)">
+<table class="admin-table">
+<thead><tr><th scope="col">Name</th><th scope="col">Base URL</th><th scope="col">Model</th><th scope="col">Timeout</th><th scope="col">Key</th></tr></thead>
+<tbody>
+<tr><th scope="row">vllm</th><td><code>http://127.0.0.1:8000/v1</code></td><td>your-local-model</td><td>default</td><td><span class="key-state">no key</span></td></tr>
+<tr><th scope="row">openrouter</th><td><code>https://openrouter.ai/api/v1</code></td><td>openai/gpt-4o-mini</td><td>60000</td><td><span class="key-state">key set</span></td></tr>
+</tbody>
+</table>
+</div>
+</fieldset>
+<button type="submit" class="save-btn">Save settings</button>
+</form>
+<p class="admin-status" role="status"></p>
+<p class="admin-alert" role="alert" hidden></p>
+</main>
+<script src="/public/admin/admin.js" defer></script>
+</body>
+</html>

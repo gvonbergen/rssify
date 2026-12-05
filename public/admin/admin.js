@@ -1,0 +1,480 @@
+/* rssify admin — dashboard behavior (vanilla ES, one classic script).
+ *
+ * The pages are server-rendered (src/admin/views.ts); this file owns the
+ * browser-side behavior of the agreed hook contract:
+ *
+ * - form[data-admin-form]  → serialize named controls into a {patch} JSON
+ *   POST to the form's action; on success reload, on 400 fill the
+ *   .field-error[data-error-for] spans and the .admin-alert slot (which also
+ *   lists errors that have no span).
+ *   Serialization rules:
+ *     · per-feed forms (action under /admin/sites/) send only fields that
+ *       differ from the server-rendered value (for lists, their
+ *       data-initial JSON); a dotted group and follow + depth each count as
+ *       one field. Global settings send all
+ *     · disabled controls are omitted
+ *     · checkboxes → booleans
+ *     · number inputs → numbers; an EMPTY number input is omitted from the
+ *       patch (blank = "no per-site override" on the site pages)
+ *     · dotted names nest: "scrapeDelay.lowerSec" → {scrapeDelay:{lowerSec}}
+ *     · .chip-list hidden inputs hold the JSON array that is sent; the
+ *       reorder list's value is always taken from the visible li order
+ *     · radio groups: the checked value; the site page's name="follow"
+ *       group maps value "depth" to the numeric [data-follow-depth] value
+ *       (FollowMode) — the depth input itself is never sent, and a blank or
+ *       invalid depth blocks the save
+ * - button[data-reset-field]  → POST {patch:{field:null}} to the form action;
+ *   blocked while the form has other unsaved edits
+ * - button[data-admin-logout] → POST /admin/logout; go to the login page on an
+ *   ok answer, otherwise stay and report the failure in the alert slot
+ * - button[data-admin-refresh]→ reload
+ * - chip lists: start from the list's data-initial JSON; the hidden JSON input
+ *   is rewritten from that state at load and on add (Enter / button) and
+ *   remove. Uncommitted .chip-input text blocks a save, with a .field-error in
+ *   that field referenced by the input's aria-describedby until resolved
+ *
+ * Login: the form with a name="password" field posts {password}; a JSON
+ * answer fills the slots.
+ *
+ * A 401 text/html answer (login or save) is the server-rendered login page
+ * and is swapped into the document.
+ */
+(function () {
+  'use strict';
+  if (!document.body.classList.contains('admin-shell')) return;
+
+  const doc = document;
+  const qs = (sel, root) => (root || doc).querySelector(sel);
+  const qsa = (sel, root) => Array.from((root || doc).querySelectorAll(sel));
+  const escAttr = (s) => window.CSS && CSS.escape ? CSS.escape(String(s)) : String(s).replace(/"/g, '\\"');
+
+  const status = qs('.admin-status');
+  const alertSlot = qs('.admin-alert');
+
+  function setStatus(msg) {
+    if (status) status.textContent = msg || '';
+  }
+  function showAlert(msg) {
+    if (!alertSlot) return;
+    alertSlot.textContent = msg || '';
+    alertSlot.hidden = !msg;
+    if (msg && alertSlot.scrollIntoView) alertSlot.scrollIntoView({ block: 'center' });
+  }
+
+  /* ---------- patch building ---------- */
+
+  function setKey(target, dottedName, value) {
+    if (dottedName.indexOf('.') === -1) {
+      target[dottedName] = value;
+      return;
+    }
+    const i = dottedName.indexOf('.');
+    const head = dottedName.slice(0, i);
+    if (target[head] === undefined || typeof target[head] !== 'object' || target[head] === null) {
+      target[head] = {};
+    }
+    setKey(target[head], dottedName.slice(i + 1), value);
+  }
+
+  function collectPatch(form) {
+    const patch = {};
+
+    // 1) chip lists: the hidden JSON input is the transport.
+    for (const list of qsa('.chip-list[data-field]', form)) {
+      const input = qs('input[type="hidden"][name]', list);
+      if (!input || input.disabled) continue;
+      setKey(patch, input.name, JSON.parse(input.value));
+    }
+
+    // 2) reorder lists: the visible order is the source of truth.
+    for (const list of qsa('.reorder-list[data-field]', form)) {
+      const input = qs('input[type="hidden"][name]', list);
+      if (!input || input.disabled) continue;
+      setKey(patch, input.name, qsa('li[data-name]', list).map((li) => li.dataset.name));
+    }
+
+    // 3) plain named controls.
+    for (const el of qsa('input[name], select[name], textarea[name]', form)) {
+      if (el.type === 'hidden') continue; // only the list inputs carry names
+      if (el.disabled) continue;
+      if (el.type === 'submit' || el.type === 'button') continue;
+      if (el.type === 'radio') continue; // handled per group below
+      if (el.hasAttribute('data-follow-depth')) continue; // feeds the composite only
+      if (el.type === 'checkbox') {
+        setKey(patch, el.name, el.checked);
+        continue;
+      }
+      if (el.type === 'number') {
+        const raw = el.value.trim();
+        if (raw === '') continue; // blank number = omit (no override)
+        const n = Number(raw);
+        if (Number.isFinite(n)) setKey(patch, el.name, n);
+        continue;
+      }
+      setKey(patch, el.name, el.value);
+    }
+
+    // 4) radio groups (the site page's follow modes).
+    const radioNames = new Set();
+    for (const el of qsa('input[type="radio"][name]', form)) radioNames.add(el.name);
+    for (const name of radioNames) {
+      const checked = qs('input[type="radio"][name="' + escAttr(name) + '"]:checked', form);
+      if (!checked || checked.disabled) continue;
+      let value = checked.value;
+      if (name === 'follow' && value === 'depth') {
+        const depth = qs('[data-follow-depth]', form);
+        const raw = depth ? depth.value.trim() : '';
+        const n = Number(raw);
+        value = raw !== '' && Number.isInteger(n) && n >= 0 && n <= 8 ? n : NaN;
+      }
+      patch[name] = value;
+    }
+    return patch;
+  }
+
+  /* ---------- field errors / status ---------- */
+
+  function showErrors(message, fields) {
+    let first = null;
+    const unmatched = [];
+    for (const name of Object.keys(fields || {})) {
+      const el = qs('.field-error[data-error-for="' + escAttr(name) + '"]');
+      if (!el) {
+        unmatched.push(name + ': ' + String(fields[name]));
+        continue;
+      }
+      el.textContent = String(fields[name]);
+      el.hidden = false;
+      const wrap = el.closest('.admin-field');
+      if (wrap) wrap.classList.add('field-invalid');
+      if (!first) first = wrap || el;
+    }
+    showAlert([message, unmatched.join('; ')].filter(Boolean).join(': '));
+    if (first && first.scrollIntoView) first.scrollIntoView({ block: 'center' });
+  }
+  const pendingNotes = new Map();
+  function showPendingNote(input) {
+    const list = input.closest('.chip-list');
+    const wrap = input.closest('.admin-field');
+    let slot = qs('.field-error', wrap);
+    if (!slot) {
+      slot = doc.createElement('p');
+      slot.className = 'field-error';
+      list.after(slot);
+    }
+    if (!slot.id) slot.id = 'pending-error-' + list.dataset.field;
+    slot.textContent = 'Uncommitted chip text — press Enter or add, or clear it';
+    slot.hidden = false;
+    wrap.classList.add('field-invalid');
+    const before = input.getAttribute('aria-describedby');
+    const ids = (before || '').split(/\s+/).filter(Boolean);
+    if (!ids.includes(slot.id)) input.setAttribute('aria-describedby', ids.concat(slot.id).join(' '));
+    pendingNotes.set(input, () => {
+      slot.textContent = '';
+      slot.hidden = true;
+      wrap.classList.remove('field-invalid');
+      if (before === null) input.removeAttribute('aria-describedby');
+      else input.setAttribute('aria-describedby', before);
+    });
+    return slot;
+  }
+  function dismissPendingNote(input) {
+    const dismiss = pendingNotes.get(input);
+    if (!dismiss) return;
+    pendingNotes.delete(input);
+    dismiss();
+  }
+  function clearFieldErrors(root) {
+    for (const input of qsa('.chip-input', root)) dismissPendingNote(input);
+    for (const el of qsa('.field-error', root)) {
+      el.textContent = '';
+      el.hidden = true;
+      const wrap = el.closest('.admin-field');
+      if (wrap) wrap.classList.remove('field-invalid');
+    }
+  }
+
+  /* ---------- transport ---------- */
+
+  function renderPage(html) {
+    doc.open('text/html');
+    doc.write(html);
+    doc.close();
+  }
+
+  async function postJson(url, body) {
+    return fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      credentials: 'same-origin',
+    });
+  }
+
+  function isJson(res) {
+    return ((res.headers.get('content-type') || '').indexOf('application/json') !== -1);
+  }
+
+  async function swapLoginPage(res) {
+    if (res.status !== 401 || (res.headers.get('content-type') || '').indexOf('text/html') === -1) return false;
+    const html = await res.text().catch(() => '');
+    if (!html) return false;
+    renderPage(html);
+    return true;
+  }
+
+  async function savePatch(form, body) {
+    setStatus('Saving…');
+    try {
+      const res = await postJson(form.action, body);
+      if (res.ok && isJson(res)) {
+        setStatus('Saved.');
+        location.reload();
+        return;
+      }
+      setStatus('');
+      const failed = 'Save failed (HTTP ' + res.status + ').';
+      if (isJson(res)) {
+        const data = await res.json().catch(() => ({}));
+        showErrors(typeof data.error === 'string' ? data.error : failed, data.fields);
+        return;
+      }
+      if (await swapLoginPage(res)) return;
+      showAlert(failed);
+    } catch (e) {
+      setStatus('');
+      showAlert('Network error: ' + (e && e.message ? e.message : String(e)));
+    }
+  }
+
+  /* ---------- chip lists ---------- */
+
+  for (const list of qsa('.chip-list[data-field]')) {
+    const input = qs('input[type="hidden"][name]', list);
+    const ul = qs('.chip-list-items', list);
+    const text = qs('.chip-input', list);
+    const addBtn = qs('[data-chip-add]', list);
+    if (!input || input.disabled || !ul) continue;
+
+    const items = JSON.parse(list.dataset.initial);
+    const sync = () => {
+      input.value = JSON.stringify(items);
+    };
+    const chip = (v) => {
+      const li = doc.createElement('li');
+      li.className = 'chip';
+      const label = doc.createElement('span');
+      label.className = 'chip-label';
+      label.textContent = v;
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'chip-remove';
+      btn.setAttribute('data-chip-remove', '');
+      btn.setAttribute('aria-label', 'Remove ' + v);
+      btn.textContent = '\u00d7';
+      li.appendChild(label);
+      li.appendChild(btn);
+      return li;
+    };
+    ul.replaceChildren(...items.map(chip));
+    sync();
+
+    const add = (v) => {
+      if (!v.trim()) return;
+      if (!items.includes(v)) {
+        items.push(v);
+        ul.appendChild(chip(v));
+        sync();
+      }
+      if (text) {
+        text.value = '';
+        dismissPendingNote(text);
+      }
+    };
+
+    if (addBtn) addBtn.addEventListener('click', () => add(text ? text.value : ''));
+    if (text) {
+      text.addEventListener('input', () => {
+        if (text.value.trim() === '') dismissPendingNote(text);
+      });
+      text.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.isComposing) {
+          e.preventDefault();
+          add(text.value);
+          text.focus();
+        }
+      });
+    }
+    ul.addEventListener('click', (e) => {
+      const t = e.target;
+      if (!t || !t.closest) return;
+      const btn = t.closest('.chip-remove');
+      if (!btn) return;
+      const li = btn.closest('li');
+      if (!li) return;
+      items.splice(Array.prototype.indexOf.call(ul.children, li), 1);
+      li.remove();
+      sync();
+    });
+  }
+
+  /* ---------- reorder lists ---------- */
+
+  for (const list of qsa('.reorder-list[data-field]')) {
+    const input = qs('input[type="hidden"][name]', list);
+    const sync = () => {
+      if (!input) return;
+      input.value = JSON.stringify(qsa('li[data-name]', list).map((li) => li.dataset.name));
+    };
+    for (const btn of qsa('button[data-reorder]', list)) {
+      btn.addEventListener('click', () => {
+        const li = btn.closest('li[data-name]');
+        if (!li || !li.parentNode) return;
+        const up = btn.dataset.reorder === 'up';
+        const sib = up ? li.previousElementSibling : li.nextElementSibling;
+        if (!sib || !sib.hasAttribute('data-name')) return;
+        li.parentNode.insertBefore(up ? li : sib, up ? sib : li);
+        for (const b of qsa('button[data-reorder]', list)) {
+          const l = b.closest('li[data-name]');
+          const s = b.dataset.reorder === 'up' ? l.previousElementSibling : l.nextElementSibling;
+          b.disabled = !s || !s.hasAttribute('data-name');
+        }
+        sync();
+        setStatus('New order: ' + qsa('li[data-name]', list).map((li) => li.dataset.name).join(', '));
+      });
+    }
+    sync();
+  }
+
+  /* ---------- forms ---------- */
+
+  for (const form of qsa('form[data-admin-form]')) {
+    const perFeed = new URL(form.action).pathname.startsWith('/admin/sites/');
+    if (perFeed) {
+      form.setAttribute('autocomplete', 'off');
+      form.reset();
+    }
+    const rendered = collectPatch(form);
+    for (const list of qsa('[data-initial]', form)) {
+      const input = qs('input[type="hidden"][name]', list);
+      if (!input.disabled) setKey(rendered, input.name, JSON.parse(list.dataset.initial));
+    }
+    const differs = (patch, key) => JSON.stringify(patch[key]) !== JSON.stringify(rendered[key]);
+    const pendingChipInputs = () =>
+      qsa('.chip-list[data-field] .chip-input', form).filter((el) => el.value.trim() !== '');
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+
+      const pw = qs('input[name="password"]', form);
+      if (pw) {
+        // Login
+        clearFieldErrors(form);
+        showAlert('');
+        let res;
+        try {
+          res = await postJson(form.action, { password: pw.value });
+        } catch (err) {
+          showAlert('Network error: ' + (err && err.message ? err.message : String(err)));
+          return;
+        }
+        if (res.ok) {
+          // 302 is followed by fetch; land where the server pointed.
+          location.assign(res.url || form.action || '/admin/');
+          return;
+        }
+        if (isJson(res)) {
+          const data = await res.json().catch(() => ({}));
+          showErrors(typeof data.error === 'string' ? data.error : 'Incorrect password.', data.fields);
+          return;
+        }
+        if (await swapLoginPage(res)) return;
+        showAlert('Sign in failed (HTTP ' + res.status + ').');
+        return;
+      }
+
+      clearFieldErrors(form);
+      showAlert('');
+      const pending = pendingChipInputs();
+      if (pending.length) {
+        const slots = pending.map(showPendingNote);
+        pending[0].focus();
+        if (slots[0].scrollIntoView) slots[0].scrollIntoView({ block: 'center' });
+        return;
+      }
+      const patch = collectPatch(form);
+      if (perFeed) {
+        for (const key of Object.keys(patch)) {
+          if (!differs(patch, key)) delete patch[key];
+        }
+      }
+      if (Number.isNaN(patch.follow)) {
+        showErrors('', { follow: 'Follow depth must be a whole number from 0 to 8.' });
+        return;
+      }
+      await savePatch(form, { patch });
+    });
+
+    for (const btn of qsa('button[data-reset-field]', form)) {
+      btn.addEventListener('click', () => {
+        const field = btn.dataset.resetField;
+        clearFieldErrors(form);
+        showAlert('');
+        const current = collectPatch(form);
+        const unsaved =
+          Object.keys({ ...rendered, ...current }).some((key) => key !== field && differs(current, key)) ||
+          pendingChipInputs().some((el) => el.closest('.chip-list').dataset.field !== field);
+        if (unsaved) {
+          const message = 'Save or clear your other unsaved edits before resetting this field.';
+          const span = qs('.field-error', btn.closest('.admin-field'));
+          showAlert(message);
+          if (span) {
+            span.textContent = message;
+            span.hidden = false;
+            span.tabIndex = -1;
+            span.focus();
+          }
+          return;
+        }
+        savePatch(form, { patch: { [field]: null } });
+      });
+    }
+  }
+
+  /* ---------- follow-depth enable/disable (site controls) ---------- */
+
+  const depth = qs('input[data-follow-depth]');
+  if (depth) {
+    const scope = depth.closest('form') || doc;
+    const refreshEnabled = () => {
+      const checked = qs('input[type="radio"][name="follow"]:checked', scope);
+      depth.disabled = !(checked && checked.value === 'depth');
+    };
+    for (const r of qsa('input[type="radio"][name="follow"]', scope)) {
+      r.addEventListener('change', refreshEnabled);
+    }
+    refreshEnabled();
+  }
+
+  /* ---------- logout / refresh ---------- */
+
+  const logout = qs('button[data-admin-logout]');
+  if (logout) {
+    logout.addEventListener('click', async () => {
+      showAlert('');
+      try {
+        const res = await fetch('/admin/logout', {
+          method: 'POST',
+          headers: { Accept: 'application/json' },
+          credentials: 'same-origin',
+        });
+        if (res.ok) location.assign('/admin/login');
+        else showAlert('Logout failed (HTTP ' + res.status + ').');
+      } catch (e) {
+        showAlert('Network error: ' + (e && e.message ? e.message : String(e)));
+      }
+    });
+  }
+
+  const refresh = qs('button[data-admin-refresh]');
+  if (refresh) refresh.addEventListener('click', () => location.reload());
+})();

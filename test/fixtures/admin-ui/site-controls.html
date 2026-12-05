@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>heise online — feed — rssify admin</title>
+<link rel="stylesheet" href="/public/admin/admin.css">
+</head>
+<body class="admin-shell">
+<nav class="admin-nav">
+<span class="admin-nav-brand"><a href="/admin/">rssify</a></span>
+<a href="/admin/">Feeds</a>
+<a href="/admin/settings">Settings</a>
+<span class="admin-nav-right">
+<button type="button" data-admin-logout>Log out</button>
+</span>
+</nav>
+<main class="admin-main">
+<h1>heise online</h1>
+<p class="muted">heise · <a href="/heise" target="_blank" rel="noopener">public feed</a></p>
+<nav class="admin-tabs" aria-label="Feed sections">
+<a class="admin-tab admin-tab-current" aria-current="page" href="/admin/sites/heise?tab=controls">Controls</a>
+<a class="admin-tab" href="/admin/sites/heise?tab=config">Extraction config</a>
+<a class="admin-tab" href="/admin/sites/heise?tab=activity">Activity</a>
+</nav>
+<form class="admin-form" method="post" action="/admin/sites/heise" data-admin-form>
+<div class="admin-field">
+<label for="s-title">Feed name (display title)</label>
+<input id="s-title" name="title" type="text" value="heise online">
+<p class="field-error" data-error-for="title" hidden></p>
+</div>
+<div class="admin-field">
+<label for="s-schedule">Schedule (cron) <span class="inherit-badge">inherited</span></label>
+<input id="s-schedule" name="schedule" type="text" value="0 */6 * * *" list="cron-presets">
+<p class="field-error" data-error-for="schedule" hidden></p>
+</div>
+<datalist id="cron-presets"><option value="* * * * *"><option value="*/5 * * * *"><option value="*/15 * * * *"><option value="*/30 * * * *"><option value="0 * * * *"><option value="0 */6 * * *"><option value="0 6 * * *"></datalist>
+<div class="admin-field">
+<label for="s-delaylo">Scrape delay lower (s) <button type="button" class="reset-btn" data-reset-field="scrapeDelay" aria-label="Reset scrapeDelay to global default">reset</button></label>
+<input id="s-delaylo" name="scrapeDelay.lowerSec" type="number" value="2" min="0" step="any">
+<p class="field-error" data-error-for="scrapeDelay.lowerSec" hidden></p>
+</div>
+<div class="admin-field">
+<label for="s-delayhi">Scrape delay upper (s) <button type="button" class="reset-btn" data-reset-field="scrapeDelay" aria-label="Reset scrapeDelay to global default">reset</button></label>
+<input id="s-delayhi" name="scrapeDelay.upperSec" type="number" value="5" min="0" step="any">
+<p class="field-error" data-error-for="scrapeDelay.upperSec" hidden></p>
+</div>
+<div class="admin-field">
+<label for="s-limit">Discovery limit (max new links; blank = global) <span class="inherit-badge">inherited</span></label>
+<input id="s-limit" name="discoverMax" type="number" value="" min="1">
+<p class="field-error" data-error-for="discoverMax" hidden></p>
+</div>
+<div class="admin-field">
+<label>Link following</label>
+<div class="radio-group" role="radiogroup" aria-label="Link following">
+<label class="radio-option"><input type="radio" name="follow" value="off"> off</label>
+<label class="radio-option"><input type="radio" name="follow" value="on" checked> on (depth below)</label>
+<label class="radio-option"><input type="radio" name="follow" value="depth"> to depth</label>
+<label class="radio-option"><input type="radio" name="follow" value="until404"> until 404</label>
+</div>
+<input id="s-fdepth" name="followDepth" type="number" min="0" max="8" value="3" data-follow-depth disabled>
+<p class="field-error" data-error-for="follow" hidden></p>
+</div>
+<div class="admin-field admin-field-check">
+<label for="s-images">Ignore images (text-only feed) <span class="inherit-badge">inherited</span></label>
+<input id="s-images" name="ignoreImages" type="checkbox">
+<p class="field-error" data-error-for="ignoreImages" hidden></p>
+</div>
+<div class="admin-field">
+<label for="s-wait">Page wait (ms) <span class="inherit-badge">inherited</span></label>
+<input id="s-wait" name="waitMs" type="number" value="0" min="0">
+<p class="field-error" data-error-for="waitMs" hidden></p>
+</div>
+<div class="admin-field admin-field-check">
+<label for="s-raw">Store raw HTML <span class="inherit-badge">inherited</span></label>
+<input id="s-raw" name="storeRaw" type="checkbox" checked>
+<p class="field-error" data-error-for="storeRaw" hidden></p>
+</div>
+<div class="admin-field">
+<label>Fetch cascade (per-feed order)</label>
+<ul class="reorder-list" data-field="enginePriority" data-initial='["plain","camofox"]'>
+<input type="hidden" name="enginePriority" value='["plain","camofox"]'>
+<li class="reorder-item" data-name="plain">
+<span class="reorder-name">plain</span>
+<span class="reorder-btns">
+<button type="button" data-reorder="up" aria-label="Move plain up" disabled>↑</button>
+<button type="button" data-reorder="down" aria-label="Move plain down">↓</button>
+</span>
+</li>
+<li class="reorder-item" data-name="camofox">
+<span class="reorder-name">camofox</span>
+<span class="reorder-btns">
+<button type="button" data-reorder="up" aria-label="Move camofox up">↑</button>
+<button type="button" data-reorder="down" aria-label="Move camofox down" disabled>↓</button>
+</span>
+</li>
+</ul>
+<p class="muted">Replaces the global cascade order for this feed.</p>
+</div>
+<p><span class="effect-chip">applies at next scrape of this feed</span><span class="effect-chip">schedule: after server restart</span></p>
+<button type="submit" class="save-btn">Save feed settings</button>
+</form>
+<p class="admin-status" role="status"></p>
+<p class="admin-alert" role="alert" hidden></p>
+</main>
+<script src="/public/admin/admin.js" defer></script>
+</body>
+</html>

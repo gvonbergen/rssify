@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>heise online — feed — rssify admin</title>
+<link rel="stylesheet" href="/public/admin/admin.css">
+</head>
+<body class="admin-shell">
+<nav class="admin-nav">
+<span class="admin-nav-brand"><a href="/admin/">rssify</a></span>
+<a href="/admin/">Feeds</a>
+<a href="/admin/settings">Settings</a>
+<span class="admin-nav-right">
+<button type="button" data-admin-logout>Log out</button>
+</span>
+</nav>
+<main class="admin-main">
+<h1>heise online</h1>
+<p class="muted">heise · <a href="/heise" target="_blank" rel="noopener">public feed</a></p>
+<nav class="admin-tabs" aria-label="Feed sections">
+<a class="admin-tab" href="/admin/sites/heise?tab=controls">Controls</a>
+<a class="admin-tab admin-tab-current" aria-current="page" href="/admin/sites/heise?tab=config">Extraction config</a>
+<a class="admin-tab" href="/admin/sites/heise?tab=activity">Activity</a>
+</nav>
+<form class="admin-form" method="post" action="/admin/sites/heise" data-admin-form>
+<div class="admin-field">
+<label>LLM endpoint order (per-feed)</label>
+<ul class="reorder-list" data-field="llmPriority" data-initial='["vllm","openrouter"]'>
+<input type="hidden" name="llmPriority" value='["vllm","openrouter"]'>
+<li class="reorder-item" data-name="vllm">
+<span class="reorder-name">vllm</span>
+<span class="reorder-btns">
+<button type="button" data-reorder="up" aria-label="Move vllm up" disabled>↑</button>
+<button type="button" data-reorder="down" aria-label="Move vllm down">↓</button>
+</span>
+</li>
+<li class="reorder-item" data-name="openrouter">
+<span class="reorder-name">openrouter</span>
+<span class="reorder-btns">
+<button type="button" data-reorder="up" aria-label="Move openrouter up">↑</button>
+<button type="button" data-reorder="down" aria-label="Move openrouter down" disabled>↓</button>
+</span>
+</li>
+</ul>
+<p class="muted">Names must match configured endpoints. Empty list = inherit global order.</p>
+</div>
+<div class="admin-field">
+<label for="s-llang">Summary language <span class="inherit-badge">inherited</span> <button type="button" class="reset-btn" data-reset-field="llmLanguage" aria-label="Reset llmLanguage to global default">reset</button></label>
+<input id="s-llang" name="llmLanguage" type="text" value="auto" placeholder="auto">
+<p class="field-error" data-error-for="llmLanguage" hidden></p>
+</div>
+<div class="admin-field">
+<label>Paywall markers</label>
+<div class="chip-list" data-field="paywallMarkers" data-initial='[" ad "]'>
+<input type="hidden" name="paywallMarkers" value='[" ad "]'>
+<ul class="chip-list-items">
+<li class="chip"> ad <button type="button" class="chip-remove" data-chip-remove aria-label="Remove  ad ">&times;</button></li>
+</ul>
+<span class="chip-add-row">
+<input type="text" class="chip-input" placeholder="add paywall markers" aria-label="Add to Paywall markers">
+<button type="button" class="chip-add" data-chip-add aria-label="Add to Paywall markers">add</button>
+</span>
+</div>
+<p class="muted">Articles containing these are skipped as paywalled.</p>
+</div>
+<div class="admin-field">
+<label>Ad markers</label>
+<div class="chip-list" data-field="adMarkers" data-initial='["Anzeige","ADVERTORIAL"]'>
+<input type="hidden" name="adMarkers" value='["Anzeige","ADVERTORIAL"]'>
+<ul class="chip-list-items">
+<li class="chip">Anzeige<button type="button" class="chip-remove" data-chip-remove aria-label="Remove Anzeige">&times;</button></li>
+<li class="chip">ADVERTORIAL<button type="button" class="chip-remove" data-chip-remove aria-label="Remove ADVERTORIAL">&times;</button></li>
+</ul>
+<span class="chip-add-row">
+<input type="text" class="chip-input" placeholder="add ad markers" aria-label="Add to Ad markers">
+<button type="button" class="chip-add" data-chip-add aria-label="Add to Ad markers">add</button>
+</span>
+</div>
+<p class="muted">Blocks containing these are dropped before cleaning.</p>
+</div>
+<div class="admin-field">
+<label>Boilerplate markers (per-feed)</label>
+<div class="chip-list" data-field="boilerplateMarkers" data-initial='["we use cookies"]'>
+<input type="hidden" name="boilerplateMarkers" value='["we use cookies"]'>
+<ul class="chip-list-items">
+<li class="chip">we use cookies<button type="button" class="chip-remove" data-chip-remove aria-label="Remove we use cookies">&times;</button></li>
+</ul>
+<span class="chip-add-row">
+<input type="text" class="chip-input" placeholder="add boilerplate markers (per-feed)" aria-label="Add to Boilerplate markers (per-feed)">
+<button type="button" class="chip-add" data-chip-add aria-label="Add to Boilerplate markers (per-feed)">add</button>
+</span>
+</div>
+<p class="muted">This list REPLACES the global list for this feed.</p>
+</div>
+<div class="admin-field">
+<label>URL blacklist (per-feed)</label>
+<div class="chip-list" data-field="urlBlacklist" data-initial='["youtube.com","youtu.be"]'>
+<input type="hidden" name="urlBlacklist" value='["youtube.com","youtu.be"]'>
+<ul class="chip-list-items">
+<li class="chip">youtube.com<button type="button" class="chip-remove" data-chip-remove aria-label="Remove youtube.com">&times;</button></li>
+<li class="chip">youtu.be<button type="button" class="chip-remove" data-chip-remove aria-label="Remove youtu.be">&times;</button></li>
+</ul>
+<span class="chip-add-row">
+<input type="text" class="chip-input" placeholder="add url blacklist (per-feed)" aria-label="Add to URL blacklist (per-feed)">
+<button type="button" class="chip-add" data-chip-add aria-label="Add to URL blacklist (per-feed)">add</button>
+</span>
+</div>
+<p class="muted">Inherited from global settings; set a value here to replace it for this feed.</p>
+</div>
+<div class="admin-field">
+<label>Skip URL patterns (per-feed)</label>
+<div class="chip-list" data-field="skipUrlPatterns" data-initial='[]'>
+<input type="hidden" name="skipUrlPatterns" value='[]'>
+<ul class="chip-list-items"></ul>
+<span class="chip-add-row">
+<input type="text" class="chip-input" placeholder="add skip url patterns (per-feed)" aria-label="Add to Skip URL patterns (per-feed)">
+<button type="button" class="chip-add" data-chip-add aria-label="Add to Skip URL patterns (per-feed)">add</button>
+</span>
+</div>
+<p class="muted">Inherited from global settings; set a value here to replace it for this feed.</p>
+</div>
+<p><span class="effect-chip">applies at next scrape of this feed</span></p>
+<button type="submit" class="save-btn">Save extraction config</button>
+</form>
+<p class="admin-status" role="status"></p>
+<p class="admin-alert" role="alert" hidden></p>
+</main>
+<script src="/public/admin/admin.js" defer></script>
+</body>
+</html>
