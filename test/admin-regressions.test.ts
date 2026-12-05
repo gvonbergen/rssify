@@ -262,6 +262,7 @@ test('per-feed effective values follow runtime precedence, not the raw override'
       // the single `defaults.engine` setting.
       assert.deepEqual(view.enginePriority.effective, ['camofox']);
       assert.deepEqual(view.enginePriority.value, ['camofox']);
+      assert.equal(view.enginePriority.source, 'default');
     },
     (c) => {
       c.defaults.store_raw = false;

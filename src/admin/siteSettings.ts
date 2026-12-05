@@ -285,7 +285,7 @@ export function siteSettingsFromRow(row: SiteSettingsRow, config: AppConfig): Si
     ignoreImages: pick(perImages, config.defaults.ignore_images),
     enginePriority: {
       value: perEngines && perEngines.length > 0 ? perEngines : enginesEffective,
-      source: perEngines !== undefined ? 'site' : 'default',
+      source: perEngines && perEngines.length > 0 ? 'site' : 'default',
       effective: enginesEffective,
     },
     waitMs: pick(perWait, config.defaults.wait_ms),
