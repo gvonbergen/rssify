@@ -19,9 +19,11 @@
  *   immutable data-initial (JSON array as rendered) — the client includes a
  *   list in the save patch ONLY when its current value differs from
  *   data-initial (user edited it); an untouched inherited list must be
- *   omitted from the patch so a plain save never creates an override
- * - scalars/checkboxes/radios: input[data-initial] carries the rendered
- *   value; the client omits a field whose current value is unchanged
+ *   omitted from the patch so a plain save never creates an override.
+ *   data-initial is EXCLUSIVE to these list editors: the pinned admin.js
+ *   iterates every [data-initial] in a form and expects a list container
+ *   with a hidden input, so scalar/checkbox/radio controls must NOT carry
+ *   it (their unchanged-omission is enforced server-side, never client-side)
  * - per-field reset: button[data-reset-field] (POSTs {patch:{field:null}});
  *   rendered for every per-feed field that currently holds an explicit
  *   site-level value (lists included: an explicit [] IS an override)
@@ -229,7 +231,7 @@ function textField(
     .join(' ');
   return `<div class="admin-field">
 <label for="${opts.id}">${esc(opts.label)} ${badge}${reset}</label>
-<input id="${opts.id}" name="${opts.name}" type="${opts.type ?? 'text'}" value="${esc(opts.value)}" data-initial="${esc(opts.value)}" ${attrs}>
+<input id="${opts.id}" name="${opts.name}" type="${opts.type ?? 'text'}" value="${esc(opts.value)}" ${attrs}>
 <p class="field-error" data-error-for="${opts.name}" hidden></p>
 </div>`;
 }
@@ -239,7 +241,7 @@ function checkField(opts: { id: string; name: string; label: string; checked: bo
   const reset = opts.reset ? resetButton(opts.name) : '';
   return `<div class="admin-field admin-field-check">
 <label for="${opts.id}">${esc(opts.label)} ${badge}${reset}</label>
-<input id="${opts.id}" name="${opts.name}" type="checkbox"${opts.checked ? ' checked' : ''} data-initial="${opts.checked ? 'true' : 'false'}">
+<input id="${opts.id}" name="${opts.name}" type="checkbox"${opts.checked ? ' checked' : ''}>
 <p class="field-error" data-error-for="${opts.name}" hidden></p>
 </div>`;
 }
@@ -517,13 +519,13 @@ function siteControls(view: SiteSettings): string {
     }),
     `<div class="admin-field">
 <label>Link following ${followOverridden ? resetButton('follow') : inheritBadge('default')}</label>
-<div class="radio-group" role="radiogroup" aria-label="Link following" data-initial="${followState}">
+<div class="radio-group" role="radiogroup" aria-label="Link following">
 ${radio('off', 'off')}
 ${radio('on', 'on (depth below)')}
 ${radio('depth', 'to depth')}
 ${radio('until404', 'until 404')}
 </div>
-<input id="s-fdepth" name="followDepth" type="number" min="0" max="8" value="${view.followDepth.value}" data-initial="${view.followDepth.value}" data-follow-depth${followState !== 'depth' ? ' disabled' : ''}>
+<input id="s-fdepth" name="followDepth" type="number" min="0" max="8" value="${view.followDepth.value}" data-follow-depth${followState !== 'depth' ? ' disabled' : ''}>
 <p class="field-error" data-error-for="follow" hidden></p>
 </div>`,
     checkField({

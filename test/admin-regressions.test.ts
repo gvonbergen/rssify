@@ -385,11 +385,15 @@ test('controls save writes only the changed scalar and leaves inheritance intact
     assert.equal(blank.status, 200);
     assert.ok(!('max' in (parseSiteConfig(getSite(fx.db, 'heise')!).extract as Record<string, unknown>)));
 
+    // data-initial is exclusive to list editors (pinned admin.js contract —
+    // its form init throws on a non-list [data-initial]); scalar/checkbox/
+    // radio controls must NOT carry it. Unchanged-scalar omission is the
+    // server-side rule asserted above, not a client attribute.
     const $ = await page(app, cookie, '/admin/sites/heise');
-    assert.equal($('input[name="schedule"]').attr('data-initial'), fx.config.defaults.schedule);
-    assert.equal($('input[name="discoverMax"]').attr('data-initial'), '');
-    assert.equal($('input[name="storeRaw"]').attr('data-initial'), 'true');
-    assert.equal($('.radio-group').attr('data-initial'), 'on');
+    assert.equal($('input[name="schedule"]').attr('data-initial'), undefined);
+    assert.equal($('input[name="discoverMax"]').attr('data-initial'), undefined);
+    assert.equal($('input[name="storeRaw"]').attr('data-initial'), undefined);
+    assert.equal($('.radio-group').attr('data-initial'), undefined);
   }));
 
 
