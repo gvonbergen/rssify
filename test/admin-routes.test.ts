@@ -6,6 +6,7 @@ import YAML from 'yaml';
 import { createApp } from '../src/server.ts';
 import { DEFAULT_CONFIG, type AppConfig } from '../src/config.ts';
 import { getSite, insertSite, openDb, parseSiteConfig } from '../src/db.ts';
+import { readGlobalSettings } from '../src/admin/globalSettings.ts';
 import { makeTempDir, removeTempDir, siteRow } from './helpers.ts';
 
 interface Fixture {
@@ -228,6 +229,44 @@ test('POST /admin/settings: invalid patch → 400 with per-field errors, nothing
     assert.ok(body.fields['schedule']);
     assert.ok(body.fields['websiteItemLimit']);
     assert.equal(await readFile(fx.paths.configPath, 'utf8'), before);
+  } finally {
+    fx.db.close();
+    await removeTempDir(fx.dir);
+  }
+});
+
+test('global settings form: every field name is a flat patch key (no dotted names)', async () => {
+  const fx = await adminFixture();
+  const cookie = await login(fx.app);
+  try {
+    const res = await fx.app.request(`${BASE}/admin/settings`, { headers: { cookie } });
+    assert.equal(res.status, 200);
+    const html = await res.text();
+
+    // The form must address exactly the flat GlobalSettingsPatch keys. The
+    // allowed set is derived from the same view object the page renders
+    // (minus the composite/read-only entries the form flattens away).
+    const view = readGlobalSettings(fx.paths);
+    const allowed = new Set(Object.keys(view));
+    for (const composite of ['camofox', 'firecrawl', 'plain', 'llmEndpoints']) allowed.delete(composite);
+    // The patch flattens the composite backend settings into these names.
+    for (const flat of [
+      'camofoxBaseUrl', 'camofoxUserId', 'camofoxRequestTimeoutMs',
+      'firecrawlMode', 'firecrawlBaseUrl', 'firecrawlRequestTimeoutMs',
+      'plainUserAgent', 'plainRequestTimeoutMs',
+    ]) allowed.add(flat);
+
+    // Only form controls: drop <meta> tags and data-name= attributes.
+    const markup = html.replace(/<meta[^>]*>/g, '');
+    const names = [...markup.matchAll(/(?<!data-)name="([^"]+)"/g)].map((m) => m[1]);
+    assert.ok(names.length > 10, 'expected a full settings form');
+    const bad = names.filter((n) => n.includes('.') || !allowed.has(n));
+    assert.deepEqual(bad, [], `form names not addressable by GlobalSettingsPatch: ${bad.join(', ')}`);
+
+    // The original bug: dotted scrapeDelay names were silently dropped on save.
+    assert.ok(names.includes('scrapeDelayLowerSec'));
+    assert.ok(names.includes('scrapeDelayUpperSec'));
+    assert.doesNotMatch(html, /name="scrapeDelay\./);
   } finally {
     fx.db.close();
     await removeTempDir(fx.dir);

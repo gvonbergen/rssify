@@ -287,8 +287,11 @@ export function settingsPage(view: GlobalSettings): string {
         selectField({ id: 'g-engine', name: 'engine', label: 'Fallback engine (legacy single-engine)', value: view.engine, options: ['plain', 'camofox', 'firecrawl'] }),
         reorderList('enginePriority', 'Fetch cascade order (first tries first)', view.enginePriority, 'Unconfigured engines are skipped automatically.'),
         textField({ id: 'g-conc', name: 'scrapeConcurrency', label: 'Scrape concurrency', type: 'number', value: String(view.scrapeConcurrency), min: 1 }),
-        textField({ id: 'g-delaylo', name: 'scrapeDelay.lowerSec', label: 'Scrape delay lower (s)', type: 'number', value: String(view.scrapeDelayLowerSec), min: 0, step: 'any' }),
-        textField({ id: 'g-delayhi', name: 'scrapeDelay.upperSec', label: 'Scrape delay upper (s)', type: 'number', value: String(view.scrapeDelayUpperSec), min: 0, step: 'any' }),
+        // FLAT names: GlobalSettingsPatch accepts scrapeDelayLowerSec / scrapeDelayUpperSec
+        // (unlike the per-feed patch, where scrapeDelay is a nested object). Dotted names
+        // here would be silently dropped on save.
+        textField({ id: 'g-delaylo', name: 'scrapeDelayLowerSec', label: 'Scrape delay lower (s)', type: 'number', value: String(view.scrapeDelayLowerSec), min: 0, step: 'any' }),
+        textField({ id: 'g-delayhi', name: 'scrapeDelayUpperSec', label: 'Scrape delay upper (s)', type: 'number', value: String(view.scrapeDelayUpperSec), min: 0, step: 'any' }),
         textField({ id: 'g-wait', name: 'waitMs', label: 'Page wait (ms)', type: 'number', value: String(view.waitMs), min: 0 }),
         textField({ id: 'g-dmax', name: 'discoverMax', label: 'Max links per discovery pass', type: 'number', value: String(view.discoverMax), min: 1 }),
         checkField({ id: 'g-follow', name: 'follow', label: 'Follow on-page links', checked: view.follow }),
