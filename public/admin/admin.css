@@ -64,7 +64,7 @@
   margin: 28px 0 10px;
 }
 
-.admin-shell a {
+:where(.admin-shell) a {
   color: var(--adm-accent-ink);
 }
 
@@ -576,12 +576,9 @@
   border-bottom: 0;
 }
 
-.admin-table td,
-.admin-table th {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 18rem;
+.admin-table td > .muted,
+.admin-table td > .inherit-badge {
+  margin-left: 0.5em;
 }
 
 .admin-table th[scope='row'] {
@@ -613,7 +610,7 @@
 
 /* ---------- buttons ---------- */
 
-.admin-shell button {
+:where(.admin-shell) button {
   font: inherit;
 }
 

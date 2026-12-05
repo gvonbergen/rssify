@@ -8,6 +8,9 @@
  *   .field-error[data-error-for] spans and the .admin-alert slot (which also
  *   lists errors that have no span).
  *   Serialization rules:
+ *     · per-feed forms (action under /admin/sites/) send only fields that
+ *       differ from the server-rendered value; a dotted group and
+ *       follow + depth each count as one field. Global settings send all
  *     · disabled (inherited) controls are omitted
  *     · checkboxes → booleans
  *     · number inputs → numbers; an EMPTY number input is omitted from the
@@ -126,11 +129,7 @@
         const depth = qs('[data-follow-depth]', form);
         const raw = depth ? depth.value.trim() : '';
         const n = Number(raw);
-        if (raw === '' || !Number.isInteger(n) || n < 0 || n > 8) {
-          showErrors('', { follow: 'Follow depth must be a whole number from 0 to 8.' });
-          return null;
-        }
-        value = n;
+        value = raw !== '' && Number.isInteger(n) && n >= 0 && n <= 8 ? n : NaN;
       }
       patch[name] = value;
     }
@@ -222,6 +221,8 @@
   /* ---------- forms ---------- */
 
   for (const form of qsa('form[data-admin-form]')) {
+    const perFeed = new URL(form.action).pathname.startsWith('/admin/sites/');
+    const rendered = perFeed ? collectPatch(form) : {};
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
 
@@ -255,7 +256,14 @@
       clearFieldErrors(form);
       showAlert('');
       const patch = collectPatch(form);
-      if (patch) await savePatch(form, { patch });
+      for (const key of Object.keys(patch)) {
+        if (JSON.stringify(patch[key]) === JSON.stringify(rendered[key])) delete patch[key];
+      }
+      if (Number.isNaN(patch.follow)) {
+        showErrors('', { follow: 'Follow depth must be a whole number from 0 to 8.' });
+        return;
+      }
+      await savePatch(form, { patch });
     });
   }
 

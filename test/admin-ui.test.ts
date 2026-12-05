@@ -17,9 +17,10 @@
  *  - forms post {patch} JSON: checkboxes → bool, numbers → number
  *    (blank omitted), dotted names nest (site scrapeDelay → {lowerSec,
  *    upperSec}), chip lists send their hidden JSON verbatim, reorder lists
- *    send the li order, disabled (inherited) controls are omitted,
- *    the follow radio maps "depth" → the [data-follow-depth] number and a
- *    blank or invalid depth blocks the save
+ *    send the li order, the follow radio maps "depth" → the
+ *    [data-follow-depth] number and a blank or invalid depth blocks the save
+ *  - site pages post only the fields the user changed (untouched, inherited
+ *    values never become per-feed overrides); global settings post all
  *  - 400 {error, fields} fills .field-error spans + the alert (fields without
  *    a span are listed in the alert); success {ok} reloads
  *  - [data-reset-field] posts {patch:{field:null}}
@@ -164,27 +165,34 @@ test('logout posts to /admin/logout and goes to the login page', async () => {
 /* ---------- site controls ---------- */
 
 const SITE_URL = 'http://localhost/admin/sites/heise';
-const SITE_CONTROLS_BASELINE = {
-  title: 'heise online',
-  schedule: '0 */6 * * *',
-  scrapeDelay: { lowerSec: 2, upperSec: 5 },
-  follow: 'on',
-  ignoreImages: false,
-  waitMs: 0,
-  storeRaw: true,
-  enginePriority: ['plain', 'camofox'],
-};
-
-test('site controls build the SiteSettingsPatch (dotted names nest, blank omitted)', async () => {
-  const { win, calls } = loadAdmin('site-controls.html', SITE_URL);
+async function saveAfter(fixture: string, edit: (doc: any, win: any) => void) {
+  const { win, calls } = loadAdmin(fixture, SITE_URL);
+  edit(win.document, win);
   submit(win, win.document.querySelector('form[data-admin-form]'));
   await tick();
+  assert.equal(calls.length, 1);
   assert.equal(calls[0].url, SITE_URL);
-  const body = sent(calls);
-  assert.deepEqual(body, { patch: SITE_CONTROLS_BASELINE });
-  // followDepth and the blank discoverMax must not leak into the patch
-  assert.equal('followDepth' in body.patch, false);
-  assert.equal('discoverMax' in body.patch, false);
+  return sent(calls).patch;
+}
+
+test('site controls: an untouched save overrides nothing', async () => {
+  assert.deepEqual(await saveAfter('site-controls.html', () => {}), {});
+});
+
+test('site controls: a save posts only the edited field', async () => {
+  const cases: [string, (el: any) => void, unknown][] = [
+    ['title', (el) => (el.value = 'Heise'), { title: 'Heise' }],
+    ['schedule', (el) => (el.value = '0 6 * * *'), { schedule: '0 6 * * *' }],
+    ['discoverMax', (el) => (el.value = '20'), { discoverMax: 20 }],
+    ['waitMs', (el) => (el.value = '500'), { waitMs: 500 }],
+    ['ignoreImages', (el) => (el.checked = true), { ignoreImages: true }],
+    ['storeRaw', (el) => (el.checked = false), { storeRaw: false }],
+    ['scrapeDelay.lowerSec', (el) => (el.value = '3'), { scrapeDelay: { lowerSec: 3, upperSec: 5 } }],
+  ];
+  for (const [name, edit, expected] of cases) {
+    const patch = await saveAfter('site-controls.html', (doc) => edit(doc.querySelector(`[name="${name}"]`)));
+    assert.deepEqual(patch, expected, name);
+  }
 });
 
 test('site controls: follow radio maps depth to the [data-follow-depth] number', async () => {
@@ -193,12 +201,10 @@ test('site controls: follow radio maps depth to the [data-follow-depth] number',
     ['until404', 'until404'],
     ['off', 'off'],
   ] as const) {
-    const { win, calls } = loadAdmin('site-controls.html', SITE_URL);
-    const doc = win.document;
-    (doc.querySelector(`input[name="follow"][value="${radio}"]`) as any).checked = true;
-    submit(win, doc.querySelector('form[data-admin-form]'));
-    await tick();
-    assert.equal(sent(calls).patch.follow, expected, radio);
+    const patch = await saveAfter('site-controls.html', (doc) => {
+      doc.querySelector(`input[name="follow"][value="${radio}"]`).checked = true;
+    });
+    assert.deepEqual(patch, { follow: expected }, radio);
   }
 });
 
@@ -239,7 +245,16 @@ test('site controls: reordering the cascade updates the hidden list and announce
   assert.equal(doc.querySelector('.admin-status')!.textContent, 'New order: camofox, plain');
   submit(win, doc.querySelector('form[data-admin-form]'));
   await tick();
-  assert.deepEqual(sent(calls).patch.enginePriority, ['camofox', 'plain']);
+  assert.deepEqual(sent(calls).patch, { enginePriority: ['camofox', 'plain'] });
+});
+
+test('site controls: a cascade moved back to its rendered order is not posted', async () => {
+  const patch = await saveAfter('site-controls.html', (doc, win) => {
+    const up = (name: string) => click(win, doc.querySelector(`li[data-name="${name}"] [data-reorder="up"]`));
+    up('camofox');
+    up('plain');
+  });
+  assert.deepEqual(patch, {});
 });
 
 test('site controls: reset button posts {patch:{field:null}}', async () => {
@@ -248,6 +263,14 @@ test('site controls: reset button posts {patch:{field:null}}', async () => {
   await tick();
   assert.equal(calls.length, 1);
   assert.deepEqual(sent(calls), { patch: { scrapeDelay: null } });
+});
+
+test('site config: reset on an untouched inherited field posts null', async () => {
+  const { win, calls } = loadAdmin('site-config.html', SITE_URL);
+  click(win, win.document.querySelector('button[data-reset-field="llmLanguage"]'));
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(sent(calls), { patch: { llmLanguage: null } });
 });
 
 test('site controls: 400 field errors fill the field-error spans and the alert', async () => {
@@ -323,19 +346,33 @@ test('site controls: an expired session on save swaps in the 401 login page', as
 
 /* ---------- site config (chips + reorder) ---------- */
 
-const SITE_CONFIG_BASELINE = {
-  llmPriority: ['vllm', 'openrouter'],
-  llmLanguage: 'auto',
-  paywallMarkers: [' ad '],
-  adMarkers: ['Anzeige', 'ADVERTORIAL'],
-  boilerplateMarkers: ['we use cookies'],
-};
+test('site config: an untouched save overrides nothing', async () => {
+  assert.deepEqual(await saveAfter('site-config.html', () => {}), {});
+});
 
-test('site config sends the hidden JSON lists verbatim and omits disabled (inherited) ones', async () => {
-  const { win, calls } = loadAdmin('site-config.html', SITE_URL);
-  submit(win, win.document.querySelector('form[data-admin-form]'));
-  await tick();
-  assert.deepEqual(sent(calls), { patch: SITE_CONFIG_BASELINE });
+test('site config: editing the summary language posts only that field', async () => {
+  const patch = await saveAfter('site-config.html', (doc) => {
+    doc.querySelector('input[name="llmLanguage"]').value = 'de';
+  });
+  assert.deepEqual(patch, { llmLanguage: 'de' });
+});
+
+test('site config: an edited list keeps stored markers verbatim, whitespace included', async () => {
+  const patch = await saveAfter('site-config.html', (doc, win) => {
+    const box = doc.querySelector('.chip-list[data-field="paywallMarkers"]');
+    box.querySelector('.chip-input').value = 'Abo';
+    click(win, box.querySelector('[data-chip-add]'));
+  });
+  assert.deepEqual(patch, { paywallMarkers: [' ad ', 'Abo'] });
+});
+
+test('site config: removing every chip posts an intentional empty list', async () => {
+  const patch = await saveAfter('site-config.html', (doc, win) => {
+    const box = doc.querySelector('.chip-list[data-field="adMarkers"]');
+    click(win, box.querySelector('.chip-remove'));
+    click(win, box.querySelector('.chip-remove'));
+  });
+  assert.deepEqual(patch, { adMarkers: [] });
 });
 
 test('site config: chip add (Enter) and remove keep the hidden JSON in sync; dedupe', async () => {
@@ -365,7 +402,7 @@ test('site config: chip add (Enter) and remove keep the hidden JSON in sync; ded
 
   submit(win, doc.querySelector('form[data-admin-form]'));
   await tick();
-  assert.deepEqual(sent(calls).patch.adMarkers, ['ADVERTORIAL', ' Paid Content ']);
+  assert.deepEqual(sent(calls).patch, { adMarkers: ['ADVERTORIAL', ' Paid Content '] });
 });
 
 test('site config: reordering the LLM list updates the transport', async () => {
@@ -376,7 +413,7 @@ test('site config: reordering the LLM list updates the transport', async () => {
   assert.deepEqual(JSON.parse(list.querySelector('input[type="hidden"]').value), ['openrouter', 'vllm']);
   submit(win, doc.querySelector('form[data-admin-form]'));
   await tick();
-  assert.deepEqual(sent(calls).patch.llmPriority, ['openrouter', 'vllm']);
+  assert.deepEqual(sent(calls).patch, { llmPriority: ['openrouter', 'vllm'] });
 });
 
 /* ---------- global settings ---------- */
