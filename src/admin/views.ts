@@ -310,7 +310,14 @@ export function settingsPage(view: GlobalSettings): string {
       'applies after server restart',
       [
         selectField({ id: 'g-engine', name: 'engine', label: 'Fallback engine (legacy single-engine)', value: view.engine, options: [...ENGINE_NAMES] }),
-        reorderList('enginePriority', 'Fetch cascade order (first tries first)', view.enginePriority, 'Unconfigured engines are skipped automatically.'),
+        reorderList(
+          'enginePriority',
+          'Fetch cascade order (first tries first)',
+          view.enginePriority,
+          view.enginePriority.length === 0
+            ? `Empty — runtime falls back to the single-engine setting '${view.engine}'.`
+            : 'Unconfigured engines are skipped automatically.',
+        ),
         textField({ id: 'g-conc', name: 'scrapeConcurrency', label: 'Scrape concurrency', type: 'number', value: String(view.scrapeConcurrency), min: 1 }),
         // FLAT names: GlobalSettingsPatch accepts scrapeDelayLowerSec / scrapeDelayUpperSec
         // (unlike the per-feed patch, where scrapeDelay is a nested object). Dotted names

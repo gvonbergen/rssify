@@ -37,7 +37,7 @@ import {
   type SiteRow,
 } from '../db.ts';
 
-export type FollowMode = 'on' | 'off' | 'until404' | number;
+export type FollowMode = 'on' | 'off' | 'until404' | 'depth' | number;
 
 /** One setting's admin view: stored value, origin, and effective value. */
 export interface SiteSetting<T> {
@@ -83,6 +83,8 @@ export interface SiteSettingsPatch {
   discoverMax?: number | null;
   /** One of the `rssify follow` actions; null = clear all follow overrides. */
   follow?: FollowMode | null;
+  /** Depth for the "to depth" action; applies to the CLI `rssify follow <depth>` semantics. */
+  followDepth?: number | null;
   ignoreImages?: boolean | null;
   enginePriority?: EngineName[] | null;
   waitMs?: number | null;
@@ -141,12 +143,14 @@ export function validateSitePatch(
       errors.push({ field: 'discoverMax', message: 'cap must be a positive integer (or null to reset)' });
   }
   if (p.follow !== null && p.follow !== undefined) {
-    if (p.follow === 'on' || p.follow === 'off' || p.follow === 'until404') {
+    if (p.follow === 'on' || p.follow === 'off' || p.follow === 'until404' || p.follow === 'depth') {
       /* ok */
     } else if (!isInt(p.follow) || p.follow < 0 || p.follow > 8) {
-      errors.push({ field: 'follow', message: "must be 'on', 'off', 'until404', a depth 0–8, or null (inherit)" });
+      errors.push({ field: 'follow', message: "must be 'on', 'off', 'until404', 'depth', a depth 0–8, or null (inherit)" });
     }
   }
+  if (p.followDepth !== null && p.followDepth !== undefined && (!isInt(p.followDepth) || p.followDepth < 0 || p.followDepth > 8))
+    errors.push({ field: 'followDepth', message: 'must be an integer between 0 and 8, or null to inherit' });
   if (p.ignoreImages !== null && p.ignoreImages !== undefined && typeof p.ignoreImages !== 'boolean')
     errors.push({ field: 'ignoreImages', message: 'must be true, false, or null (inherit)' });
   if (p.enginePriority !== null && p.enginePriority !== undefined) {
@@ -280,7 +284,7 @@ export function siteSettingsFromRow(row: SiteSettingsRow, config: AppConfig): Si
     followUntil404: pick(perUntil404, config.defaults.follow_until_404),
     ignoreImages: pick(perImages, config.defaults.ignore_images),
     enginePriority: {
-      value: perEngines ?? enginesEffective,
+      value: perEngines && perEngines.length > 0 ? perEngines : enginesEffective,
       source: perEngines !== undefined ? 'site' : 'default',
       effective: enginesEffective,
     },
@@ -346,7 +350,6 @@ export function applySiteSettings(
   }
   const changed: string[] = [];
   const cfg = parseSiteConfig(row);
-  const before = JSON.stringify(cfg);
   const extOf = () => {
     const ext = cfg['extract'];
     if (!ext || typeof ext !== 'object') cfg['extract'] = {};
@@ -385,7 +388,7 @@ export function applySiteSettings(
   }
   // Exact `rssify follow` semantics: each action clears the conflicting
   // sibling keys so follow/followDepth/followUntil404 can't contradict.
-  if (normalized.follow !== undefined) {
+  if (normalized.follow !== undefined || normalized.followDepth !== undefined) {
     const currentFollow: FollowMode = !current.follow.effective
       ? 'off'
       : current.followUntil404.effective
@@ -393,14 +396,25 @@ export function applySiteSettings(
         : current.followDepth.source === 'site'
           ? current.followDepth.effective
           : 'on';
+    const depth = normalized.followDepth ?? current.followDepth.effective;
+    const isDepth = normalized.follow === 'depth' || (normalized.follow === undefined && normalized.followDepth !== undefined);
     if (normalized.follow === null) {
       const ext = extOf();
       delete ext.follow;
       delete ext.followDepth;
       delete ext.followUntil404;
       changed.push('follow');
-    } else if (normalized.follow === currentFollow) {
+    } else if (normalized.followDepth === null && normalized.follow === undefined) {
+      delete extOf().followDepth;
+      changed.push('followDepth');
+    } else if (isDepth ? currentFollow === depth : normalized.follow === currentFollow) {
       /* unchanged */
+    } else if (isDepth) {
+      const ext = extOf();
+      ext.follow = true;
+      ext.followDepth = depth;
+      delete ext.followUntil404;
+      changed.push('follow');
     } else if (normalized.follow === 'on') {
       const ext = extOf();
       ext.follow = true;
@@ -420,7 +434,7 @@ export function applySiteSettings(
     } else {
       const ext = extOf();
       ext.follow = true;
-      ext.followDepth = normalized.follow;
+      ext.followDepth = normalized.follow as number;
       delete ext.followUntil404;
       changed.push('follow');
     }
@@ -514,6 +528,6 @@ export function applySiteSettings(
     if (Object.keys(llm).length > 0) cfg['llm'] = llm;
     else delete cfg['llm'];
   }
-  if (JSON.stringify(cfg) !== before) updateSiteConfig(db, site, JSON.stringify(cfg));
+  if (changed.length > 0) updateSiteConfig(db, site, JSON.stringify(cfg));
   return { changed };
 }

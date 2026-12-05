@@ -12,7 +12,7 @@ import { applySiteSettings, readSiteSettings } from '../src/admin/siteSettings.t
 import { reprofileSite } from '../src/extract/profile.ts';
 import { logTail } from '../src/admin/views.ts';
 import { DEFAULT_CONFIG, loadConfig, type AppConfig } from '../src/config.ts';
-import { getSite, insertSection, insertSite, openDb, parseSiteConfig, updateSiteConfig } from '../src/db.ts';
+import { getSite, insertSection, insertSite, openDb, parseSiteConfig, updateSiteConfig, updateSiteSchedule } from '../src/db.ts';
 import { logger } from '../src/logger.ts';
 import { makeTempDir, removeTempDir, sectionRow, siteRow } from './helpers.ts';
 
@@ -261,6 +261,7 @@ test('per-feed effective values follow runtime precedence, not the raw override'
       // A per-feed [] is absent at runtime, and a global [] falls back to
       // the single `defaults.engine` setting.
       assert.deepEqual(view.enginePriority.effective, ['camofox']);
+      assert.deepEqual(view.enginePriority.value, ['camofox']);
     },
     (c) => {
       c.defaults.store_raw = false;
@@ -296,9 +297,26 @@ test('per-feed LLM reorder writes the submitted configured order', () =>
     },
   ));
 
+test('empty global engine priority shows the single-engine fallback', () =>
+  withFixture(
+    async (fx) => {
+      const app = appFor(fx);
+      const { cookie } = await signIn(app);
+      const res = await app.request(`${BASE}/admin/settings`, { headers: { cookie } });
+      assert.equal(res.status, 200);
+      const html = await res.text();
+      assert.match(html, /falls back to the single-engine setting 'camofox'/);
+    },
+    (c) => {
+      c.defaults.engine_priority = [];
+      c.defaults.engine = 'camofox';
+    },
+  ));
+
 test('controls save writes only the changed scalar and leaves inheritance intact', () =>
   withFixture(async (fx) => {
     insertSite(fx.db, siteRow('heise'));
+    updateSiteSchedule(fx.db, 'heise', '');
     const app = appFor(fx);
     const { cookie } = await signIn(app);
     const s = fx.config.defaults;
@@ -344,6 +362,33 @@ test('controls save writes only the changed scalar and leaves inheritance intact
     assert.equal($('input[name="discoverMax"]').attr('data-initial'), '');
     assert.equal($('input[name="storeRaw"]').attr('data-initial'), 'true');
     assert.equal($('.radio-group').attr('data-initial'), 'on');
+  }));
+
+
+test('the rendered follow-depth control saves through the server', () =>
+  withFixture(async (fx) => {
+    insertSite(fx.db, siteRow('heise'));
+    updateSiteSchedule(fx.db, 'heise', '');
+    const app = appFor(fx);
+    const { cookie } = await signIn(app);
+    const ext = () => parseSiteConfig(getSite(fx.db, 'heise')!).extract as Record<string, unknown>;
+
+    const selected = await post(
+      app,
+      cookie,
+      '/admin/sites/heise',
+      JSON.stringify({ patch: { follow: 'depth', followDepth: 4 } }),
+    );
+    assert.equal(selected.status, 200);
+    assert.equal(ext().follow, true);
+    assert.equal(ext().followDepth, 4);
+    assert.ok(!('followUntil404' in ext()));
+
+    const changed = await post(app, cookie, '/admin/sites/heise', JSON.stringify({ patch: { followDepth: 5 } }));
+    assert.equal(changed.status, 200);
+    const body = (await changed.json()) as { ok: boolean; changed: string[] };
+    assert.ok(body.changed.includes('follow'));
+    assert.equal(ext().followDepth, 5);
   }));
 
 test('reprofile preserves admin-saved extract overrides', async () => {
