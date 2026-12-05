@@ -547,8 +547,11 @@ ${radio('until404', 'until 404')}
     checkField({
       id: 's-raw',
       name: 'storeRaw',
-      label: 'Store raw HTML',
-      checked: view.storeRaw.effective,
+      label:
+        view.storeRaw.value !== view.storeRaw.effective
+          ? 'Store raw HTML — disabled globally right now'
+          : 'Store raw HTML',
+      checked: view.storeRaw.value,
       inherited: view.storeRaw.source === 'default',
       reset: view.storeRaw.source === 'site',
     }),

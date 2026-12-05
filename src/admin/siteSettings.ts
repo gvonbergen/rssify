@@ -475,13 +475,13 @@ export function applySiteSettings(
   if (patch.adMarkers !== undefined) {
     const ext = extOf();
     if (patch.adMarkers === null) delete ext.ad_markers;
-    else ext.ad_markers = patch.adMarkers;
+    else ext.ad_markers = patch.adMarkers.map((s) => s.trim());
     changed.push('adMarkers');
   }
   if (patch.paywallMarkers !== undefined) {
     const ext = extOf();
     if (patch.paywallMarkers === null) delete ext.paywall_markers;
-    else ext.paywall_markers = patch.paywallMarkers;
+    else ext.paywall_markers = patch.paywallMarkers.map((s) => s.trim());
     changed.push('paywallMarkers');
   }
   if (patch.boilerplateMarkers !== undefined) {
@@ -489,7 +489,7 @@ export function applySiteSettings(
     if (patch.boilerplateMarkers === null) {
       delete ext.boilerplateMarkers;
       delete ext.boilerplate_markers;
-    } else ext.boilerplateMarkers = patch.boilerplateMarkers;
+    } else ext.boilerplateMarkers = patch.boilerplateMarkers.map((s) => s.trim());
     changed.push('boilerplateMarkers');
   }
   if (patch.urlBlacklist !== undefined) {
@@ -497,7 +497,7 @@ export function applySiteSettings(
     if (patch.urlBlacklist === null) {
       delete ext.urlBlacklist;
       delete ext.url_blacklist;
-    } else ext.urlBlacklist = patch.urlBlacklist;
+    } else ext.urlBlacklist = patch.urlBlacklist.map((s) => s.trim());
     changed.push('urlBlacklist');
   }
   if (patch.skipUrlPatterns !== undefined) {
@@ -505,7 +505,7 @@ export function applySiteSettings(
     if (patch.skipUrlPatterns === null) {
       delete ext.skipUrlPatterns;
       delete ext.skip_url_patterns;
-    } else ext.skipUrlPatterns = patch.skipUrlPatterns;
+    } else ext.skipUrlPatterns = patch.skipUrlPatterns.map((s) => s.trim());
     changed.push('skipUrlPatterns');
   }
   if (patch.llmPriority !== undefined) {

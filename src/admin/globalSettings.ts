@@ -351,9 +351,10 @@ export function applyGlobalSettings(
   if (p.waitMs !== undefined) w.push(['defaults.wait_ms', p.waitMs]);
   if (p.ignoreImages !== undefined) w.push(['defaults.ignore_images', p.ignoreImages]);
   if (p.storeRaw !== undefined) w.push(['defaults.store_raw', p.storeRaw]);
-  if (p.urlBlacklist !== undefined) w.push(['defaults.url_blacklist', p.urlBlacklist]);
-  if (p.skipUrlPatterns !== undefined) w.push(['defaults.skip_url_patterns', p.skipUrlPatterns]);
-  if (p.boilerplateMarkers !== undefined) w.push(['defaults.boilerplate_markers', p.boilerplateMarkers]);
+  if (p.urlBlacklist !== undefined) w.push(['defaults.url_blacklist', p.urlBlacklist.map((s) => s.trim())]);
+  if (p.skipUrlPatterns !== undefined) w.push(['defaults.skip_url_patterns', p.skipUrlPatterns.map((s) => s.trim())]);
+  if (p.boilerplateMarkers !== undefined)
+    w.push(['defaults.boilerplate_markers', p.boilerplateMarkers.map((s) => s.trim())]);
   if (p.publicUrl !== undefined) w.push(['server.public_url', p.publicUrl.trim()]);
   if (p.camofoxBaseUrl !== undefined) w.push(['backends.camofox.base_url', p.camofoxBaseUrl]);
   if (p.camofoxUserId !== undefined) w.push(['backends.camofox.user_id', p.camofoxUserId]);

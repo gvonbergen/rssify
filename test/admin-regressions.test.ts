@@ -88,6 +88,33 @@ test('paywall-only set and reset persist', () =>
     assert.deepEqual(parseSiteConfig(getSite(db, 'heise')!).extract, {});
   }));
 
+test('list entries are persisted trimmed on both writers', () =>
+  withFixture(async ({ db, config, paths }) => {
+    insertSite(db, siteRow('heise'));
+    applySiteSettings(db, 'heise', { paywallMarkers: [' subscribe '], urlBlacklist: [' ads.test '] }, config);
+    const ext = parseSiteConfig(getSite(db, 'heise')!).extract as Record<string, unknown>;
+    assert.deepEqual(ext.paywall_markers, ['subscribe']);
+    assert.deepEqual(ext.urlBlacklist, ['ads.test']);
+    applyGlobalSettings({ boilerplateMarkers: [' [Anzeige] '] }, paths);
+    assert.deepEqual(readGlobalSettings(paths).boilerplateMarkers, ['[Anzeige]']);
+  }));
+
+test('stored per-feed storeRaw stays visible when the global gate is off', () =>
+  withFixture(
+    async (fx) => {
+      insertSite(fx.db, siteRow('heise'));
+      updateSiteConfig(fx.db, 'heise', JSON.stringify({ extract: { storeRaw: true } }));
+      const app = appFor(fx);
+      const { cookie } = await signIn(app);
+      const $ = await page(app, cookie, '/admin/sites/heise');
+      assert.ok($('input[name="storeRaw"]').is('[checked]'));
+      assert.match($('label[for="s-raw"]').text(), /disabled globally right now/);
+    },
+    (c) => {
+      c.defaults.store_raw = false;
+    },
+  ));
+
 test('every rendered per-feed reset button returns its override to inheritance', () =>
   withFixture(async (fx) => {
     insertSite(fx.db, siteRow('heise'));
