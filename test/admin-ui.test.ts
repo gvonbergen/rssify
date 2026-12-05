@@ -25,7 +25,8 @@
  *    values never become per-feed overrides); global settings post all
  *  - site pages show the server-rendered values at load, replacing any the
  *    browser restored; lists are compared against their data-initial JSON
- *  - uncommitted chip text blocks a save
+ *  - uncommitted chip text blocks a save, explained inside that chip's field
+ *    and referenced by the input's aria-describedby until resolved
  *  - logout navigates only on an ok answer; failures fill the alert
  *  - 400 {error, fields} fills .field-error spans + the alert (fields without
  *    a span are listed in the alert); success {ok} reloads
@@ -486,29 +487,90 @@ test('site config: a browser-restored hidden list gives way to the rendered chip
   assert.deepEqual(sent(calls), { patch: { adMarkers: ['Anzeige'] } });
 });
 
-test('uncommitted chip text blocks the save until it is cleared', async () => {
+const PENDING_MESSAGE = 'Uncommitted chip text — press Enter or add, or clear it';
+const describedBy = (el: any): string[] => (el.getAttribute('aria-describedby') ?? '').split(' ').filter(Boolean);
+
+test('uncommitted chip text blocks the save with a message tied to that input', async () => {
   for (const [fixture, url, field] of [
     ['site-config.html', SITE_URL, 'paywallMarkers'],
     ['settings.html', 'http://localhost/admin/settings', 'skipUrlPatterns'],
   ] as const) {
     const { win, calls } = loadAdmin(fixture, url);
     const doc = win.document;
+    const form = doc.querySelector('form[data-admin-form]');
     const input = doc.querySelector(`.chip-list[data-field="${field}"] .chip-input`);
-    input.value = 'Abo';
-    submit(win, doc.querySelector('form[data-admin-form]'));
-    await tick();
-    assert.equal(calls.length, 0, field);
-    const alert = doc.querySelector('.admin-alert');
-    assert.equal(alert.hidden, false, field);
-    assert.equal(alert.textContent, `${field}: Uncommitted chip text — press Enter or add, or clear it`);
-    assert.equal(doc.activeElement, input, field);
+    const wrap = input.closest('.admin-field');
+    const type = (value: string) => {
+      input.value = value;
+      input.dispatchEvent(new win.Event('input', { bubbles: true }));
+    };
+    const blocked = async () => {
+      submit(win, form);
+      await tick();
+      assert.equal(calls.length, 0, field);
+      const notes = wrap.querySelectorAll('.field-error');
+      assert.equal(notes.length, 1, field);
+      assert.equal(notes[0].hidden, false, field);
+      assert.equal(notes[0].textContent, PENDING_MESSAGE, field);
+      assert.deepEqual(describedBy(input).map((id) => doc.getElementById(id)), [notes[0]], field);
+      assert.equal(doc.activeElement, input, field);
+      assert.equal(doc.querySelector('.admin-alert').hidden, true, field);
+    };
+    const resolved = (how: string) => {
+      assert.equal(wrap.querySelector('.field-error').hidden, true, how);
+      assert.equal(input.hasAttribute('aria-describedby'), false, how);
+    };
+
+    type('Abo');
+    await blocked();
+    await blocked();
     assert.equal(input.value, 'Abo', field);
+    type('');
+    resolved('cleared');
+
+    type('Abo');
+    await blocked();
+    click(win, wrap.querySelector('[data-chip-add]'));
+    resolved('added');
+
+    type('Probe');
+    await blocked();
+    input.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    resolved('entered');
+
+    type('Test');
+    await blocked();
     input.value = '  ';
-    submit(win, doc.querySelector('form[data-admin-form]'));
+    submit(win, form);
     await tick();
     assert.equal(calls.length, 1, field);
-    assert.equal(alert.hidden, true, field);
+    resolved('next submit');
   }
+});
+
+test('the pending-text message reuses a rendered slot and keeps existing descriptions', async () => {
+  const { win } = loadAdmin('settings.html', 'http://localhost/admin/settings', {
+    restore: (doc) => {
+      const input = doc.querySelector('.chip-list[data-field="skipUrlPatterns"] .chip-input');
+      input.setAttribute('aria-describedby', 'rendered-hint');
+      input
+        .closest('.admin-field')
+        .insertAdjacentHTML('beforeend', '<p class="field-error" data-error-for="skipUrlPatterns" hidden></p>');
+    },
+  });
+  const doc = win.document;
+  const input = doc.querySelector('.chip-list[data-field="skipUrlPatterns"] .chip-input');
+  const slot = doc.querySelector('.field-error[data-error-for="skipUrlPatterns"]');
+  input.value = 'Abo';
+  submit(win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.equal(input.closest('.admin-field').querySelectorAll('.field-error').length, 1);
+  assert.equal(slot.textContent, PENDING_MESSAGE);
+  assert.deepEqual(describedBy(input), ['rendered-hint', slot.id]);
+  input.value = '';
+  input.dispatchEvent(new win.Event('input', { bubbles: true }));
+  assert.equal(slot.hidden, true);
+  assert.deepEqual(describedBy(input), ['rendered-hint']);
 });
 
 test('site config: an untouched nonempty inherited list is omitted', async () => {

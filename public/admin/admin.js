@@ -30,7 +30,8 @@
  * - button[data-admin-refresh]→ reload
  * - chip lists: start from the list's data-initial JSON; the hidden JSON input
  *   is rewritten from that state at load and on add (Enter / button) and
- *   remove. Uncommitted .chip-input text blocks a save
+ *   remove. Uncommitted .chip-input text blocks a save, with a .field-error in
+ *   that field referenced by the input's aria-describedby until resolved
  *
  * Login: the form with a name="password" field posts {password}; a JSON
  * answer fills the slots.
@@ -151,7 +152,40 @@
     showAlert([message, unmatched.join('; ')].filter(Boolean).join(': '));
     if (first && first.scrollIntoView) first.scrollIntoView({ block: 'center' });
   }
+  const pendingNotes = new Map();
+  function showPendingNote(input) {
+    const list = input.closest('.chip-list');
+    const wrap = input.closest('.admin-field');
+    let slot = qs('.field-error', wrap);
+    if (!slot) {
+      slot = doc.createElement('p');
+      slot.className = 'field-error';
+      list.after(slot);
+    }
+    if (!slot.id) slot.id = 'pending-error-' + list.dataset.field;
+    slot.textContent = 'Uncommitted chip text — press Enter or add, or clear it';
+    slot.hidden = false;
+    wrap.classList.add('field-invalid');
+    const before = input.getAttribute('aria-describedby');
+    const ids = (before || '').split(/\s+/).filter(Boolean);
+    if (!ids.includes(slot.id)) input.setAttribute('aria-describedby', ids.concat(slot.id).join(' '));
+    pendingNotes.set(input, () => {
+      slot.textContent = '';
+      slot.hidden = true;
+      wrap.classList.remove('field-invalid');
+      if (before === null) input.removeAttribute('aria-describedby');
+      else input.setAttribute('aria-describedby', before);
+    });
+    return slot;
+  }
+  function dismissPendingNote(input) {
+    const dismiss = pendingNotes.get(input);
+    if (!dismiss) return;
+    pendingNotes.delete(input);
+    dismiss();
+  }
   function clearFieldErrors(root) {
+    for (const input of qsa('.chip-input', root)) dismissPendingNote(input);
     for (const el of qsa('.field-error', root)) {
       el.textContent = '';
       el.hidden = true;
@@ -252,11 +286,17 @@
         ul.appendChild(chip(v));
         sync();
       }
-      if (text) text.value = '';
+      if (text) {
+        text.value = '';
+        dismissPendingNote(text);
+      }
     };
 
     if (addBtn) addBtn.addEventListener('click', () => add(text ? text.value : ''));
     if (text) {
+      text.addEventListener('input', () => {
+        if (text.value.trim() === '') dismissPendingNote(text);
+      });
       text.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' && !e.isComposing) {
           e.preventDefault();
@@ -356,12 +396,9 @@
       showAlert('');
       const pending = pendingChipInputs();
       if (pending.length) {
-        const fields = {};
-        for (const el of pending) {
-          fields[el.closest('.chip-list').dataset.field] = 'Uncommitted chip text — press Enter or add, or clear it';
-        }
-        showErrors('', fields);
+        const slots = pending.map(showPendingNote);
         pending[0].focus();
+        if (slots[0].scrollIntoView) slots[0].scrollIntoView({ block: 'center' });
         return;
       }
       const patch = collectPatch(form);
