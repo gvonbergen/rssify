@@ -413,13 +413,14 @@ test('feeds overview summarizes the last run (N out of M) without per-URL detail
     const cookie = await login(fx.app);
     const { updateSiteLastScrape, insertRun, finishRun } = await import('../src/db.ts');
     const now = Date.now();
-    updateSiteLastScrape(fx.db, 'heise', now, 'partial', null);
+    updateSiteLastScrape(fx.db, 'heise', now, 'partial', 'parse https://example.com/a: boom');
     const runId = insertRun(fx.db, 'heise', now - 1000);
     finishRun(fx.db, runId, now, 'partial', {
       discovered: 5,
       newItems: 4,
       attempts: 5,
       succeeded: 4,
+      error: 'fetch https://example.com/b: timeout',
     });
 
     const res = await fx.app.request(`${BASE}/admin/`, { headers: { cookie } });
@@ -427,7 +428,8 @@ test('feeds overview summarizes the last run (N out of M) without per-URL detail
     assert.match(html, /partial/);
     assert.match(html, /4 out of 5 successfully retrieved or parsed/);
     // Individual article URLs / per-candidate parse errors stay off the overview.
-    assert.doesNotMatch(html, /successfully retrieved or parsed.*https?:\/\//s);
+    for (const detail of ['https://example.com/a', 'https://example.com/b', 'boom', 'timeout'])
+      assert.ok(!html.includes(detail), `overview must not show '${detail}'`);
   } finally {
     fx.db.close();
     await removeTempDir(fx.dir);

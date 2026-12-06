@@ -333,7 +333,7 @@ export function settingsPage(view: GlobalSettings): string {
       'applies after server restart',
       [
         textField({ id: 'g-schedule', name: 'schedule', label: 'Default schedule (cron)', value: view.schedule, placeholder: '0 */6 * * *', help: 'Default cron schedule for new sites (every six hours, on the hour by default). Changing it does not rewrite existing site schedules.' }),
-        textField({ id: 'g-jitter', name: 'scheduleJitterSeconds', label: 'Random delay', type: 'number', value: String(view.scheduleJitterSeconds), min: 0, help: 'Random delay from zero to just under 30 minutes after each scheduled cron time, independently per site. Set to 0 to disable it.' }),
+        textField({ id: 'g-jitter', name: 'scheduleJitterSeconds', label: 'Random delay', type: 'number', value: String(view.scheduleJitterSeconds), min: 0, help: 'Random delay of up to this many seconds (default 1800) after each scheduled cron time, independently per site. Set to 0 to disable it.' }),
         `<div class="infobox" role="note">
 <p><strong>Item limits &amp; content retention</strong></p>
 <p><strong>Website item limit</strong> — articles shown per feed on the HTML homepage and the default page size for a feed's article history. The website caps page size at 1,000.</p>
@@ -472,7 +472,7 @@ function llmEndpointEditor(endpoints: LlmEndpointView[]): string {
 <legend>Endpoint: <strong>${esc(e.name)}</strong> <span class="muted">(name is fixed — rename/add/remove in config.yaml)</span></legend>
 ${textField({ id: `g-le${i}b`, name: key('baseUrl'), label: 'Base URL', value: e.baseUrl, help: 'OpenAI-compatible API base URL, e.g. http://127.0.0.1:8000/v1.' })}
 ${textField({ id: `g-le${i}m`, name: key('model'), label: 'Model', value: e.model, help: 'Model identifier sent to the endpoint.' })}
-${textField({ id: `g-le${i}t`, name: key('requestTimeoutMs'), label: 'Timeout (ms)', type: 'number', value: e.requestTimeoutMs !== null ? String(e.requestTimeoutMs) : '', placeholder: 'blank = default', min: 1, help: 'Optional per-endpoint timeout; falls back to the global LLM timeout when blank.' })}
+${textField({ id: `g-le${i}t`, name: key('requestTimeoutMs'), label: 'Timeout (ms)', type: 'number', value: e.requestTimeoutMs !== null ? String(e.requestTimeoutMs) : '', min: 1, help: 'Optional per-endpoint timeout. A blank field keeps the current value; setting or removing a per-endpoint timeout from scratch is a config.yaml edit (request_timeout_ms on the endpoint, or defaults.llm.request_timeout_ms).' })}
 <div class="admin-field">
 <label for="g-le${i}k">API key <span class="key-state">${e.hasKey ? 'set' : 'not set'}</span></label>
 <input id="g-le${i}k" name="${key('apiKey')}" type="password" value="" autocomplete="new-password" placeholder="blank = keep current">
