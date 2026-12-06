@@ -523,9 +523,10 @@ export function applyGlobalSettings(
       const sub = entries[i];
       if (!sub) return e;
       const next: Record<string, unknown> = { ...e };
-      if (sub.baseUrl !== undefined) next.base_url = sub.baseUrl;
-      if (sub.model !== undefined) next.model = sub.model;
-      if (sub.requestTimeoutMs !== undefined) next.request_timeout_ms = sub.requestTimeoutMs;
+      if (sub.baseUrl !== undefined && sub.baseUrl !== expanded[i].base_url) next.base_url = sub.baseUrl;
+      if (sub.model !== undefined && sub.model !== expanded[i].model) next.model = sub.model;
+      if (sub.requestTimeoutMs !== undefined && sub.requestTimeoutMs !== expanded[i].request_timeout_ms)
+        next.request_timeout_ms = sub.requestTimeoutMs;
       if (sub.apiKey !== undefined && sub.apiKey.trim() !== '') {
         const envVar = llmKeyEnvVar(expanded[i].name);
         next.api_key = `\${${envVar}}`;

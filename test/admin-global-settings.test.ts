@@ -247,6 +247,43 @@ test('empty publicUrl clears the override; empty lists are valid', async () => {
   }
 });
 
+test('llm endpoint merge: untouched endpoint keeps ${VAR} references in base_url/model/timeout', async () => {
+  const { dir, paths } = await isolatedConfig();
+  try {
+    const { loadConfig } = await import('../src/config.ts');
+    const cfg = structuredClone(loadConfig(paths));
+    cfg.backends.llm = [
+      { name: 'vllm', base_url: 'http://127.0.0.1:8000/v1', model: 'm0' },
+      { name: 'remote', base_url: '${LLM_BASE}', model: '${LLM_MODEL}', request_timeout_ms: 5000 },
+    ] as never;
+    await writeFile(paths.configPath, YAML.stringify(cfg), 'utf8');
+    const envText = 'CAMOFOX_ACCESS_KEY=camo-secret\nLLM_BASE=https://llm.example/v1\nLLM_MODEL=big-model\n';
+    await writeFile(paths.envPath, envText, 'utf8');
+    const view = readGlobalSettings(paths).llmEndpoints;
+    assert.equal(view[1].baseUrl, 'https://llm.example/v1');
+    // The global form sends EVERY field (expanded values for the untouched endpoint).
+    const res = applyGlobalSettings(
+      {
+        llmEndpoints: view.map((e, i) => ({
+          baseUrl: e.baseUrl,
+          model: i === 0 ? 'm0-edited' : e.model,
+          requestTimeoutMs: e.requestTimeoutMs ?? undefined,
+        })),
+      } as GlobalSettingsPatch,
+      paths,
+    );
+    assert.deepEqual(res.changed, ['backends.llm']);
+    const raw = (YAML.parse(await readFile(paths.configPath, 'utf8')) as { backends: { llm: Array<Record<string, unknown>> } }).backends.llm;
+    assert.equal(raw[0].model, 'm0-edited');
+    assert.equal(raw[1].base_url, '${LLM_BASE}');
+    assert.equal(raw[1].model, '${LLM_MODEL}');
+    assert.equal(raw[1].request_timeout_ms, 5000);
+    assert.equal(await readFile(paths.envPath, 'utf8'), envText);
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
 test('llm endpoint api keys: colliding .env variable names are rejected, distinct names get distinct variables', async () => {
   const { dir, paths } = await isolatedConfig();
   try {
