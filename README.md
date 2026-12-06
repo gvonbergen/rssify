@@ -148,7 +148,7 @@ controlled separately by `defaults.feed_item_limit`.
 | `rssify reprofile <site>` | Re-probe a site and update its auto-adaptive extraction profile |
 | `rssify reprocess <site>` | Re-clean stored items from saved raw HTML (no re-scrape) — refreshes content/date after extraction fixes |
 | `rssify logs <site> [--tail N]` | Recent scrape runs + log lines |
-| `rssify config show / config set <key> <value>` | Edit config; `*.api_key` values write to `.env` |
+| `rssify config show / config set <key> <value>` | Edit config; secret values (`*.api_key`, `admin.password`) write to `.env` |
 
 To delete one article, copy its 40-character `<hash>` from the `cleaned` link
 on `/` or `/feed/<site>/articles`, then run:
@@ -161,6 +161,40 @@ This dedicated command removes only that article's database row and its
 cleaned, raw, and metadata files. It does not alter the site, sections,
 schedule, or configuration. `rssify remove` retains its existing whole-site or
 section meaning.
+
+## Admin dashboard (`/admin`)
+
+`rssify serve` mounts a password-protected settings dashboard. Set the password
+with `rssify config set admin.password <password>` (stored in `.env`). Sessions
+are in memory and expire after 12 h without activity. The session cookie is
+marked `Secure` on https requests and whenever `server.public_url` is https
+(`X-Forwarded-Proto` is not trusted). v1 ships without login-attempt
+throttling, so an internet-exposed dashboard is expected to sit behind a trusted
+network or a reverse proxy that provides rate limiting.
+
+The feeds overview shows each feed's last known status plus a one-line run
+summary (for example `partial: 4 out of 5 successfully retrieved or parsed`);
+individual article URLs and parse errors stay on that feed's Activity tab.
+
+It edits non-secret global settings (applied after a server restart) and
+per-feed settings (applied at the next scrape; schedules re-arm on restart).
+`server.host`, `server.port`, `server.domain`, `storage.data_dir` and
+`storage.db_path` have no admin controls or endpoints in v1: change them in
+`config.yaml` or with `rssify config set` (`rssify serve --host/--port` override
+the first two). Credentials stay in `.env`; the dashboard can *replace* the
+camofox access key and the Firecrawl API key (masked inputs — stored in
+`.env` with a `${CAMOFOX_ACCESS_KEY}` / `${FIRECRAWL_API_KEY}` reference kept
+in `config.yaml`, never echoed back or logged; leaving them blank keeps the
+current value) and can edit each configured LLM endpoint's definition (base URL,
+model, per-endpoint timeout, API key — a typed key is stored in `.env` — in the
+variable the endpoint's `api_key` already references, else
+`LLM_<NAME>_API_KEY` — and `config.yaml` keeps that `${VAR}` reference). Adding, removing, or renaming LLM
+endpoints — and their names — stays a `config.yaml` edit, since the names
+are referenced by the per-feed and global endpoint order.
+
+`admin` is a reserved identifier for new feeds and sections. If an existing feed
+is named `admin`, or a feed `public` has a section `admin`, the dashboard stays
+disabled so that feed's URLs keep working, and `rssify serve` logs a warning.
 
 ## Self-adaptive extraction (no per-site code)
 

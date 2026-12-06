@@ -46,7 +46,7 @@ export const PI_BIN = process.env.PI_BIN ?? '/opt/homebrew/bin/pi';
 export const YOUTUBE_CHANNEL_MODULE = 'sites/youtube-channel.ts';
 
 /** Reserved route names that can never be site or section identifiers. */
-export const RESERVED = new Set(['health', 'opml', 'item', 'status']);
+export const RESERVED = new Set(['health', 'opml', 'item', 'status', 'admin']);
 
 export function deriveSectionId(url: string): string {
   const u = new URL(url);
@@ -182,7 +182,7 @@ TASKS
    extraction schema, date parsing, pagination/"load more"/JS-rendering quirks, any
    paywall handling. These go into the sidecar config.
 3. Propose a SHORT, URL-safe site identifier (lowercase [a-z0-9-], <= 40 chars, NOT one of:
-   health, opml, item, status) derived from the site's name or domain (e.g. "forbes",
+   ${[...RESERVED].join(', ')}) derived from the site's name or domain (e.g. "forbes",
    "nytimes"). Write two files:
      - ${opts.moduleDir}/<identifier>.ts        (the scraper module)
      - ${opts.moduleDir}/<identifier>.config.json (the sidecar config)
@@ -523,6 +523,9 @@ export async function add(db: Db, config: AppConfig, url: string, name?: string)
   // the name argument anyway).
   if ((!name || !name.trim()) && !existingSite) {
     throw new Error('a display name is required for a new site — pass it with --name (e.g. `rssify add <url> --name "My Feed"`)');
+  }
+  if (!existingSite && deriveSectionId(url) === 'admin') {
+    throw new Error("derived section 'admin' is invalid or reserved");
   }
   const backends = buildBackends(config);
   const engine = config.defaults.engine;
