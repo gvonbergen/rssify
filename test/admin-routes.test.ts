@@ -252,16 +252,23 @@ test('global settings form: every field name is a flat patch key (no dotted name
       'followDepth', 'followUntil404', 'waitMs', 'ignoreImages', 'storeRaw',
       'urlBlacklist', 'skipUrlPatterns', 'boilerplateMarkers', 'publicUrl',
       'camofoxBaseUrl', 'camofoxUserId', 'camofoxRequestTimeoutMs',
-      'firecrawlMode', 'firecrawlBaseUrl', 'firecrawlRequestTimeoutMs',
+      'camofoxAccessKey', 'firecrawlMode', 'firecrawlBaseUrl',
+      'firecrawlRequestTimeoutMs', 'firecrawlApiKey',
       'plainUserAgent', 'plainRequestTimeoutMs', 'llmPriority', 'llmLanguage',
       'llmRequestTimeoutMs',
     ]);
+    // LLM endpoint DEFINITIONS are the one sanctioned nested shape:
+    // llmEndpoints.<index>.<field> (the server normalizes the numeric-keyed
+    // object the pinned admin.js produces back to an array).
+    const llmEndpoint = /^llmEndpoints\.\d+\.(baseUrl|model|apiKey|requestTimeoutMs)$/;
 
     // Only form controls: drop <meta> tags and data-name= attributes.
     const markup = html.replace(/<meta[^>]*>/g, '');
     const names = [...markup.matchAll(/(?<!data-)name="([^"]+)"/g)].map((m) => m[1]);
     assert.ok(names.length > 10, 'expected a full settings form');
-    const bad = names.filter((n) => n.includes('.') || !allowed.has(n));
+    const bad = names.filter((n) =>
+      n.includes('.') ? !llmEndpoint.test(n) : !allowed.has(n),
+    );
     assert.deepEqual(bad, [], `form names not addressable by GlobalSettingsPatch: ${bad.join(', ')}`);
 
     // The original bug: dotted scrapeDelay names were silently dropped on save.
@@ -394,6 +401,51 @@ test('admin asset route: clean 404s, traversal rejected', async () => {
 
     const traversal = await fx.app.request(`${BASE}/public/admin/..%2fpackage.json`);
     assert.equal(traversal.status, 404);
+  } finally {
+    fx.db.close();
+    await removeTempDir(fx.dir);
+  }
+});
+
+test('feeds overview summarizes the last run (N out of M) without per-URL detail', async () => {
+  const fx = await adminFixture();
+  try {
+    const cookie = await login(fx.app);
+    const { updateSiteLastScrape, insertRun, finishRun } = await import('../src/db.ts');
+    const now = Date.now();
+    updateSiteLastScrape(fx.db, 'heise', now, 'partial', null);
+    const runId = insertRun(fx.db, 'heise', now - 1000);
+    finishRun(fx.db, runId, now, 'partial', {
+      discovered: 5,
+      newItems: 4,
+      attempts: 5,
+      succeeded: 4,
+    });
+
+    const res = await fx.app.request(`${BASE}/admin/`, { headers: { cookie } });
+    const html = await res.text();
+    assert.match(html, /partial/);
+    assert.match(html, /4 out of 5 successfully retrieved or parsed/);
+    // Individual article URLs / per-candidate parse errors stay off the overview.
+    assert.doesNotMatch(html, /successfully retrieved or parsed.*https?:\/\//s);
+  } finally {
+    fx.db.close();
+    await removeTempDir(fx.dir);
+  }
+});
+
+test('site view: tab order is Activity, Controls, Extraction config', async () => {
+  const fx = await adminFixture();
+  try {
+    const cookie = await login(fx.app);
+    const res = await fx.app.request(`${BASE}/admin/sites/heise`, { headers: { cookie } });
+    const html = await res.text();
+    const activity = html.indexOf('tab=activity');
+    const controls = html.indexOf('tab=controls');
+    const config = html.indexOf('tab=config');
+    assert.ok(activity !== -1 && controls !== -1 && config !== -1, 'all three tabs present');
+    assert.ok(activity < controls, 'Activity precedes Controls');
+    assert.ok(controls < config, 'Controls precedes Extraction config');
   } finally {
     fx.db.close();
     await removeTempDir(fx.dir);

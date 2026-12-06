@@ -2,9 +2,12 @@
  * Admin dashboard — global (config.yaml) settings primitives.
  *
  * v1 surface: every NON-SECRET setting the design's "Settings & backends"
- * page edits. Credentials (camofox access_key, firecrawl api_key, LLM
- * endpoint keys) are never read back, displayed, or writable from the admin
- * — they live in .env and are only surfaced as set/not-set booleans.
+ * page edits. Secret values are never READ BACK or displayed from the admin:
+ * the camofox access_key / firecrawl api_key / LLM endpoint api_key fields
+ * render masked (set/not-set indicator, value never echoed) and are written
+ * through the existing secret path — configSet puts the two backend keys in
+ * .env (never config.yaml); an empty submission keeps the current value,
+ * a non-empty one replaces it.
  *
  * All writes are single-key, list-aware (`configWriteValue`), and a submitted
  * value equal to the effective one is skipped, so a save touches exactly the
@@ -13,7 +16,7 @@
  * write happens, so a bad patch can never leave a half-saved config.
  */
 import { isDeepStrictEqual } from 'node:util';
-import { configGet, configWriteValue, loadConfig, type AppConfig, type ConfigPaths } from '../config.ts';
+import { configGet, configSet, configWriteValue, loadConfig, loadEnvFile, resolveConfigPaths, type AppConfig, type ConfigPaths } from '../config.ts';
 import { validateCron } from '../cron.ts';
 import { ENGINE_NAMES, type EngineName } from '../engines.ts';
 import { MAX_WEBSITE_ITEM_LIMIT } from '../server.ts';
@@ -30,6 +33,7 @@ export interface LlmEndpointView {
 
 export interface GlobalSettings {
   schedule: string;
+  /** Displayed value: the configured jitter, or the built-in default (1800) when unset. */
   scheduleJitterSeconds: number;
   websiteItemLimit: number;
   feedItemLimit: number;
@@ -115,7 +119,28 @@ export type GlobalSettingsPatch = {
   llmPriority?: string[];
   llmLanguage?: string;
   llmRequestTimeoutMs?: number;
+  /** Camofox access key — written to .env via configSet. Empty string keeps the current value. */
+  camofoxAccessKey?: string;
+  /** Firecrawl API key — written to .env via configSet. Empty string keeps the current value. */
+  firecrawlApiKey?: string;
+  /**
+   * LLM endpoint definitions (same count and order as backends.llm). The
+   * pinned admin.js serialises `llmEndpoints.<i>.<field>` dotted names into
+   * a numeric-keyed object — normalizeLlmEndpoints converts that to an array.
+   * Endpoint NAMES are identity (referenced by the priority lists) and are
+   * not part of the patch; adding/removing/renaming stays a config.yaml edit.
+   */
+  llmEndpoints?: LlmEndpointPatch[] | { [index: string]: LlmEndpointPatch };
 };
+
+export interface LlmEndpointPatch {
+  baseUrl?: string;
+  model?: string;
+  /** Empty string (or omitted) keeps the current api_key. */
+  apiKey?: string;
+  /** Omitted keeps the current timeout. */
+  requestTimeoutMs?: number;
+}
 
 function isPositiveInt(v: unknown): v is number {
   return typeof v === 'number' && Number.isInteger(v) && v > 0;
@@ -247,12 +272,79 @@ export function validateGlobalPatch(patch: GlobalSettingsPatch, config: AppConfi
     errors.push({ field: 'llmLanguage', message: 'must be a non-empty language code (e.g. "auto", "de", "en")' });
   if (p.llmRequestTimeoutMs !== undefined && !isPositiveInt(p.llmRequestTimeoutMs))
     errors.push({ field: 'llmRequestTimeoutMs', message: 'must be a positive integer (ms)' });
+  if (p.camofoxAccessKey !== undefined) {
+    if (typeof p.camofoxAccessKey !== 'string' || p.camofoxAccessKey.length > 512)
+      errors.push({ field: 'camofoxAccessKey', message: 'must be a string (≤ 512 chars)' });
+  }
+  if (p.firecrawlApiKey !== undefined) {
+    if (typeof p.firecrawlApiKey !== 'string' || p.firecrawlApiKey.length > 512)
+      errors.push({ field: 'firecrawlApiKey', message: 'must be a string (≤ 512 chars)' });
+  }
+  if (p.llmEndpoints !== undefined) {
+    const current = (config.backends.llm ?? []).filter((e): e is LlmEndpointConfig => !!e && typeof e.name === 'string');
+    const entries = normalizeLlmEndpoints(p.llmEndpoints, errors);
+    if (entries) {
+      if (entries.length > current.length)
+        errors.push({ field: 'llmEndpoints', message: 'removing endpoints is a config.yaml edit — the dashboard edits the existing ones' });
+      else {
+        entries.forEach((e, i) => {
+          if (!current[i]) return;
+          if (e.baseUrl !== undefined && !httpUrl(e.baseUrl))
+            errors.push({ field: `llmEndpoints.${i}.baseUrl`, message: `must be a valid http(s) URL (endpoint '${current[i].name}')` });
+          if (e.model !== undefined && (e.model.trim() === '' || e.model.length > 200))
+            errors.push({ field: `llmEndpoints.${i}.model`, message: `must be a non-empty model name ≤ 200 chars (endpoint '${current[i].name}')` });
+          if (e.apiKey !== undefined && (typeof e.apiKey !== 'string' || e.apiKey.length > 512))
+            errors.push({ field: `llmEndpoints.${i}.apiKey`, message: `must be a string ≤ 512 chars (endpoint '${current[i].name}')` });
+          if (e.requestTimeoutMs !== undefined && !isPositiveInt(e.requestTimeoutMs))
+            errors.push({ field: `llmEndpoints.${i}.requestTimeoutMs`, message: `must be a positive integer (ms) (endpoint '${current[i].name}')` });
+        });
+      }
+    }
+  }
   return errors;
+}
+
+/**
+ * Accept the llmEndpoints patch value as an array. The pinned admin.js
+ * builds a numeric-keyed OBJECT for `llmEndpoints.<i>.<field>` dotted names;
+ * convert it to an array ordered by the numeric keys (rejecting malformed
+ * shapes) so the server never depends on object key ordering.
+ */
+function normalizeLlmEndpoints(
+  value: GlobalSettingsPatch['llmEndpoints'],
+  errors: FieldError[],
+): LlmEndpointPatch[] | null {
+  if (value === null || Array.isArray(value)) {
+    if (value !== null && !value.every((e) => e && typeof e === 'object')) {
+      errors.push({ field: 'llmEndpoints', message: 'entries must be objects' });
+      return null;
+    }
+    return value as LlmEndpointPatch[];
+  }
+  const rec = value as unknown as { [index: string]: LlmEndpointPatch | undefined };
+  const keys = Object.keys(rec);
+  if (keys.some((k) => !/^[0-9]+$/.test(k))) {
+    errors.push({ field: 'llmEndpoints', message: 'must be a list of endpoint definitions' });
+    return null;
+  }
+  const arr = keys
+    .sort((a, b) => Number(a) - Number(b))
+    .map((k) => rec[k]);
+  if (arr.some((e) => !e || typeof e !== 'object')) {
+    errors.push({ field: 'llmEndpoints', message: 'entries must be objects' });
+    return null;
+  }
+  return arr as LlmEndpointPatch[];
 }
 
 /** Read the effective (merged, env-expanded) config as the admin's flat view. */
 export function readGlobalSettings(paths: ConfigPaths = {}): GlobalSettings {
   const cfg = loadConfig(paths);
+  // set/not-set flags are TRUE when a key is resolvable: the resolved
+  // config value is non-empty OR the dedicated .env variable exists. A
+  // fresh install has empty literal keys in config.yaml, so the env check
+  // is what makes a configSet(.env) write visible as "set" here.
+  const env = loadEnvFile(resolveConfigPaths(paths).envPath);
   const llmEndpoints: LlmEndpointView[] = (cfg.backends.llm ?? [])
     .filter((e): e is LlmEndpointConfig => !!e && typeof e.name === 'string')
     .map((e) => ({
@@ -264,7 +356,9 @@ export function readGlobalSettings(paths: ConfigPaths = {}): GlobalSettings {
     }));
   return {
     schedule: cfg.defaults.schedule,
-    scheduleJitterSeconds: cfg.defaults.schedule_jitter_seconds,
+    // The GUI shows the built-in default when the setting is unset (a null
+    // in config.yaml), not 0/blank: 1800 is what the scheduler would apply.
+    scheduleJitterSeconds: cfg.defaults.schedule_jitter_seconds ?? 1800,
     websiteItemLimit: cfg.defaults.website_item_limit,
     feedItemLimit: cfg.defaults.feed_item_limit,
     keepContentForever: cfg.storage.keep_content_forever,
@@ -288,13 +382,17 @@ export function readGlobalSettings(paths: ConfigPaths = {}): GlobalSettings {
       baseUrl: cfg.backends.camofox.base_url,
       userId: cfg.backends.camofox.user_id,
       requestTimeoutMs: cfg.backends.camofox.request_timeout_ms,
-      accessKeySet: cfg.backends.camofox.access_key.trim() !== '',
+      accessKeySet:
+        cfg.backends.camofox.access_key.trim() !== '' ||
+        (env.CAMOFOX_ACCESS_KEY ?? '').trim() !== '',
     },
     firecrawl: {
       mode: cfg.backends.firecrawl.mode,
       baseUrl: cfg.backends.firecrawl.base_url,
       requestTimeoutMs: cfg.backends.firecrawl.request_timeout_ms,
-      apiKeySet: cfg.backends.firecrawl.api_key.trim() !== '',
+      apiKeySet:
+        cfg.backends.firecrawl.api_key.trim() !== '' ||
+        (env.FIRECRAWL_API_KEY ?? '').trim() !== '',
     },
     plain: {
       userAgent: cfg.backends.plain.user_agent,
@@ -309,7 +407,10 @@ export function readGlobalSettings(paths: ConfigPaths = {}): GlobalSettings {
 }
 
 export interface ApplyGlobalResult {
-  /** Dotted config.yaml paths written by this save (in write order). */
+  /**
+   * Setting paths written by this save (in write order). Non-secret keys go
+   * to config.yaml; the camofox/firecrawl keys go to .env via configSet.
+   */
   changed: string[];
 }
 
@@ -318,10 +419,10 @@ function sameValue(current: unknown, next: unknown): boolean {
 }
 
 /**
- * Validate a patch (all-or-nothing) and write each changed key to config.yaml.
+ * Validate a patch (all-or-nothing) and write each changed key.
  * Throws with the full error list on invalid input — nothing is written.
- * Secret paths cannot appear in a patch at all (the type has no room for
- * them) and are refused by configWriteValue as defense in depth.
+ * config.yaml writes refuse secret paths (configWriteValue) as defense in
+ * depth; the two editable secret keys go exclusively through configSet (.env).
  */
 export function applyGlobalSettings(
   patch: GlobalSettingsPatch,
@@ -370,7 +471,36 @@ export function applyGlobalSettings(
     w.push(['defaults.llm.priority', p.llmPriority]);
   if (p.llmLanguage !== undefined) w.push(['defaults.llm.language', p.llmLanguage]);
   if (p.llmRequestTimeoutMs !== undefined) w.push(['defaults.llm.request_timeout_ms', p.llmRequestTimeoutMs]);
+  // LLM endpoint definitions: merge each submitted field over the existing
+  // entry (same count/order — names are identity). Nothing is written when
+  // every submitted field equals the current value.
+  if (p.llmEndpoints !== undefined) {
+    const entries = normalizeLlmEndpoints(p.llmEndpoints, [])!;
+    const current = (cfg.backends.llm ?? []).filter((e): e is LlmEndpointConfig => !!e && typeof e.name === 'string');
+    const merged = current.map((e, i) => {
+      const sub = entries[i];
+      if (!sub) return e;
+      const next: LlmEndpointConfig = { ...e };
+      if (sub.baseUrl !== undefined) next.base_url = sub.baseUrl;
+      if (sub.model !== undefined) next.model = sub.model;
+      if (sub.requestTimeoutMs !== undefined) next.request_timeout_ms = sub.requestTimeoutMs;
+      if (sub.apiKey !== undefined && sub.apiKey.trim() !== '') next.api_key = sub.apiKey.trim();
+      return next;
+    });
+    if (!isDeepStrictEqual(merged, current)) w.push(['backends.llm', merged]);
+  }
   const writes = w.filter(([key, value]) => !sameValue(configGet(key, paths), value));
   for (const [key, value] of writes) configWriteValue(key, value, paths);
-  return { changed: writes.map(([key]) => key) };
+  // Secret keys take the .env path (configSet); an empty submission keeps
+  // the current value, a non-empty one replaces it. Values are never logged.
+  const changed = writes.map(([key]) => key);
+  if (p.camofoxAccessKey !== undefined && p.camofoxAccessKey.trim() !== '') {
+    configSet('backends.camofox.access_key', p.camofoxAccessKey, paths);
+    changed.push('backends.camofox.access_key');
+  }
+  if (p.firecrawlApiKey !== undefined && p.firecrawlApiKey.trim() !== '') {
+    configSet('backends.firecrawl.api_key', p.firecrawlApiKey, paths);
+    changed.push('backends.firecrawl.api_key');
+  }
+  return { changed };
 }

@@ -146,6 +146,46 @@ test('data-initial is exclusive to chip/reorder list editors on admin pages', as
   }
 });
 
+test('inherited sections are marked is-inherited; explicit overrides are not', async () => {
+  const fx = await fixture();
+  try {
+    const cookie = await login(fx.app);
+
+    // Fully inherited site: its scalar fields are greyed.
+    const inherited = await fx.app.request(`${BASE}/admin/sites/heise2?tab=controls`, { headers: { cookie } });
+    assert.equal(inherited.status, 200);
+    const $i = cheerio.load(await inherited.text());
+    assert.ok(
+      $i('.admin-field.is-inherited').length > 0,
+      'inherited site: at least one field must carry is-inherited',
+    );
+    assert.ok(
+      $i('.admin-field:has(input[name="waitMs"])').hasClass('is-inherited'),
+      'inherited page-wait field must be greyed',
+    );
+
+    // Explicit-override site: the overridden list editor is NOT greyed,
+    // while an inherited list editor on the same page IS.
+    const explicit = await fx.app.request(`${BASE}/admin/sites/heise?tab=config`, { headers: { cookie } });
+    assert.equal(explicit.status, 200);
+    const $e = cheerio.load(await explicit.text());
+    assert.equal(
+      $e('.chip-list[data-field="urlBlacklist"]').closest('.admin-field').hasClass('is-inherited'),
+      false,
+      'an explicit override must not be greyed',
+    );
+    // boilerplateMarkers is NOT overridden for 'heise' → its editor is greyed.
+    assert.equal(
+      $e('.chip-list[data-field="boilerplateMarkers"]').closest('.admin-field').hasClass('is-inherited'),
+      true,
+      'an inherited list editor must be greyed',
+    );
+  } finally {
+    fx.db.close();
+    await removeTempDir(fx.dir);
+  }
+});
+
 test('clicking a field heading never activates a reset button', async () => {
   const fx = await fixture();
   try {

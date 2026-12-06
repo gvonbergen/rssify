@@ -177,7 +177,13 @@ per-feed settings (applied at the next scrape; schedules re-arm on restart).
 `server.host`, `server.port`, `server.domain`, `storage.data_dir` and
 `storage.db_path` have no admin controls or endpoints in v1: change them in
 `config.yaml` or with `rssify config set` (`rssify serve --host/--port` override
-the first two). Credentials stay in `.env`.
+the first two). Credentials stay in `.env`; the dashboard can *replace* the
+camofox access key and the Firecrawl API key (masked inputs — stored in
+`.env`, never echoed back or logged; leaving them blank keeps the current
+value) and can edit each configured LLM endpoint's definition (base URL,
+model, per-endpoint timeout, API key). Adding, removing, or renaming LLM
+endpoints — and their names — stays a `config.yaml` edit, since the names
+are referenced by the per-feed and global endpoint order.
 
 `admin` is a reserved identifier for new feeds and sections. If an existing feed
 is named `admin`, or a feed `public` has a section `admin`, the dashboard stays

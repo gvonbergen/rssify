@@ -53,6 +53,8 @@ export interface RunRow {
   error: string | null;
   log_excerpt: string | null;
   quality_json: string | null;
+  attempts: number | null;
+  succeeded: number | null;
 }
 
 const SCHEMA = `
@@ -110,7 +112,9 @@ CREATE TABLE IF NOT EXISTS scrape_runs (
   new_items INTEGER,
   error TEXT,
   log_excerpt TEXT,
-  quality_json TEXT
+  quality_json TEXT,
+  attempts INTEGER,
+  succeeded INTEGER
 );
 CREATE TABLE IF NOT EXISTS scratch_kv (
   site TEXT NOT NULL,
@@ -133,6 +137,10 @@ export function openDb(config: AppConfig): Db {
   const cols = db.prepare('PRAGMA table_info(scrape_runs)').all() as { name: string }[];
   if (!cols.some((c) => c.name === 'quality_json')) {
     db.exec('ALTER TABLE scrape_runs ADD COLUMN quality_json TEXT');
+  }
+  if (!cols.some((c) => c.name === 'attempts')) {
+    db.exec('ALTER TABLE scrape_runs ADD COLUMN attempts INTEGER');
+    db.exec('ALTER TABLE scrape_runs ADD COLUMN succeeded INTEGER');
   }
   const itemCols = db.prepare('PRAGMA table_info(items)').all() as { name: string }[];
   if (!itemCols.some((c) => c.name === 'raw_path')) {
@@ -329,10 +337,12 @@ export function finishRun(
     error?: string;
     excerpt?: string;
     quality?: ScrapeQuality | null;
+    attempts?: number;
+    succeeded?: number;
   },
 ): void {
   db.prepare(
-    `UPDATE scrape_runs SET finished_at=?, status=?, discovered=?, new_items=?, error=?, log_excerpt=?, quality_json=?
+    `UPDATE scrape_runs SET finished_at=?, status=?, discovered=?, new_items=?, error=?, log_excerpt=?, quality_json=?, attempts=?, succeeded=?
      WHERE id=?`,
   ).run(
     finishedAt,
@@ -342,6 +352,8 @@ export function finishRun(
     opts.error ?? null,
     opts.excerpt ?? null,
     opts.quality ? JSON.stringify(opts.quality) : null,
+    opts.attempts ?? null,
+    opts.succeeded ?? null,
     id,
   );
 }

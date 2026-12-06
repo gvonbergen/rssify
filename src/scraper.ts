@@ -263,6 +263,11 @@ export async function runSiteScrape(
   let newItems = 0;
   let status: ScrapeResult['status'] = 'ok';
   const errors: string[] = [];
+  // Run summary for the dashboard: how many candidate articles were
+  // attempted and how many were retrieved/parsed successfully (per section,
+  // summed).
+  let attempts = 0;
+  let succeeded = 0;
   const quality: ScrapeQuality = { parsed: 0, bodyGood: 0, dateGood: 0 };
 
   try {
@@ -529,6 +534,8 @@ export async function runSiteScrape(
       newItems += secNewItems;
 
       const failed = results.filter((r) => !r.ok).length;
+      attempts += results.length;
+      succeeded += results.length - failed;
       if (failed > 0 && failed < results.length) status = 'partial';
       // Only when there WERE parse attempts: all of them failed (results is
       // empty when every candidate was skipped as already-known).
@@ -578,6 +585,8 @@ export async function runSiteScrape(
       error: errors[0] ?? null,
       excerpt: errors.slice(0, 5).join('\n').slice(0, 2000),
       quality,
+      attempts,
+      succeeded,
     });
     updateSiteLastScrape(db, site, finishedAt, status, errors[0] ?? null);
     inflight.delete(site);

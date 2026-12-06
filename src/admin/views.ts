@@ -166,7 +166,7 @@ function chipList(
   // editor is never disabled in either state.
   const badge = opts.inherited ? inheritBadge('default') : '';
   const reset = opts.reset ? resetButton(field) : '';
-  return `<div class="admin-field">
+  return `<div class="admin-field${opts.inherited ? ' is-inherited' : ''}">
 ${fieldHeading(label, badge, reset)}
 <div class="chip-list" data-field="${esc(field)}" data-initial='${esc(JSON.stringify(items))}'>
 <input type="hidden" name="${esc(field)}" value='${esc(JSON.stringify(items))}'>
@@ -202,7 +202,7 @@ function reorderList(
     )
     .join('');
   const hint = note ? `<p class="muted">${esc(note)}</p>` : '';
-  return `<div class="admin-field">
+  return `<div class="admin-field${opts.inherited ? ' is-inherited' : ''}">
 ${fieldHeading(label, badge, reset)}
 <ul class="reorder-list" data-field="${esc(field)}" data-initial='${esc(JSON.stringify(items))}'>
 <input type="hidden" name="${esc(field)}" value='${esc(JSON.stringify(items))}'>
@@ -228,10 +228,14 @@ function textField(
     reset?: boolean;
     /** Patch key the reset button clears, when it differs from `name`. */
     resetField?: string;
+    /** Plain-language “what it controls” help line rendered under the input. */
+    help?: string;
   },
 ): string {
   const badge = opts.inherited ? inheritBadge('default') : '';
   const reset = opts.reset ? resetButton(opts.resetField ?? opts.name) : '';
+  const help = opts.help ? `<p class="field-help" id="${opts.id}-help">${esc(opts.help)}</p>` : '';
+  const describedBy = opts.help ? ` aria-describedby="${opts.id}-help"` : '';
   const attrs = [
     opts.min !== undefined ? `min="${opts.min}"` : '',
     opts.max !== undefined ? `max="${opts.max}"` : '',
@@ -241,30 +245,37 @@ function textField(
   ]
     .filter(Boolean)
     .join(' ');
-  return `<div class="admin-field">
+  return `<div class="admin-field${opts.inherited ? ' is-inherited' : ''}">
 <label for="${opts.id}">${esc(opts.label)} ${badge}${reset}</label>
-<input id="${opts.id}" name="${opts.name}" type="${opts.type ?? 'text'}" value="${esc(opts.value)}" ${attrs}>
+<input id="${opts.id}" name="${opts.name}" type="${opts.type ?? 'text'}" value="${esc(opts.value)}"${describedBy} ${attrs}>
+${help}
 <p class="field-error" data-error-for="${opts.name}" hidden></p>
 </div>`;
 }
 
-function checkField(opts: { id: string; name: string; label: string; checked: boolean; inherited?: boolean; reset?: boolean }): string {
+function checkField(opts: { id: string; name: string; label: string; checked: boolean; inherited?: boolean; reset?: boolean; help?: string }): string {
   const badge = opts.inherited ? inheritBadge('default') : '';
   const reset = opts.reset ? resetButton(opts.name) : '';
-  return `<div class="admin-field admin-field-check">
+  const help = opts.help ? `<p class="field-help" id="${opts.id}-help">${esc(opts.help)}</p>` : '';
+  const describedBy = opts.help ? ` aria-describedby="${opts.id}-help"` : '';
+  return `<div class="admin-field admin-field-check${opts.inherited ? ' is-inherited' : ''}">
 <label for="${opts.id}">${esc(opts.label)} ${badge}${reset}</label>
-<input id="${opts.id}" name="${opts.name}" type="checkbox"${opts.checked ? ' checked' : ''}>
+<input id="${opts.id}" name="${opts.name}" type="checkbox"${opts.checked ? ' checked' : ''}${describedBy}>
+${help}
 <p class="field-error" data-error-for="${opts.name}" hidden></p>
 </div>`;
 }
 
-function selectField(opts: { id: string; name: string; label: string; value: string; options: string[] }): string {
+function selectField(opts: { id: string; name: string; label: string; value: string; options: string[]; help?: string; inherited?: boolean }): string {
   const options = opts.options
     .map((o) => `<option value="${esc(o)}"${o === opts.value ? ' selected' : ''}>${esc(o)}</option>`)
     .join('');
-  return `<div class="admin-field">
+  const help = opts.help ? `<p class="field-help" id="${opts.id}-help">${esc(opts.help)}</p>` : '';
+  const describedBy = opts.help ? ` aria-describedby="${opts.id}-help"` : '';
+  return `<div class="admin-field${opts.inherited ? ' is-inherited' : ''}">
 <label for="${opts.id}">${esc(opts.label)}</label>
-<select id="${opts.id}" name="${opts.name}">${options}</select>
+<select id="${opts.id}" name="${opts.name}"${describedBy}>${options}</select>
+${help}
 <p class="field-error" data-error-for="${opts.name}" hidden></p>
 </div>`;
 }
@@ -284,11 +295,20 @@ export function dashboardPage(db: Db, config: AppConfig): string {
       const inherited = !s.schedule;
       const count = countItems(db, s.site);
       const status = s.last_scrape_status ?? 'never';
+      // One line per site: status + a run summary (e.g. "partial: 4 out of
+      // 5 successfully retrieved or parsed"). Individual article URLs and
+      // parse errors stay out of the overview — they belong to the site's
+      // Activity tab.
+      const lastRun = runsForSite(db, s.site, 1)[0];
+      const summary =
+        lastRun && (lastRun.attempts ?? 0) > 0
+          ? `${(lastRun.succeeded ?? 0)} out of ${lastRun.attempts} successfully retrieved or parsed`
+          : '';
       return `<tr>
 <th scope="row"><a href="/admin/sites/${encodeURIComponent(s.site)}">${esc(s.title || s.site)}</a>
 <span class="muted">${esc(s.site)}</span></th>
 <td>${esc(effSchedule)}${inheritBadge(inherited ? 'default' : 'site')}</td>
-<td>${esc(status)}<span class="muted">${esc(fmtTime(s.last_scrape_at))}</span>${s.last_error ? `<span class="run-error">${esc(s.last_error)}</span>` : ''}</td>
+<td>${esc(status)}${summary ? `<span class="muted">: ${esc(summary)}</span>` : ''}<span class="muted"> · ${esc(fmtTime(s.last_scrape_at))}</span></td>
 <td>${count}</td>
 <td class="row-actions"><a href="/${encodeURIComponent(s.site)}" target="_blank" rel="noopener">feed</a>
 <a href="/feed/${encodeURIComponent(s.site)}/articles" target="_blank" rel="noopener">articles</a>
@@ -312,8 +332,14 @@ export function settingsPage(view: GlobalSettings): string {
       'Schedule & storage',
       'applies after server restart',
       [
-        textField({ id: 'g-schedule', name: 'schedule', label: 'Default schedule (cron)', value: view.schedule, placeholder: '0 */6 * * *' }),
-        textField({ id: 'g-jitter', name: 'scheduleJitterSeconds', label: 'Schedule jitter (s)', type: 'number', value: String(view.scheduleJitterSeconds), min: 0 }),
+        textField({ id: 'g-schedule', name: 'schedule', label: 'Default schedule (cron)', value: view.schedule, placeholder: '0 */6 * * *', help: 'Default cron schedule for new sites (every six hours, on the hour by default). Changing it does not rewrite existing site schedules.' }),
+        textField({ id: 'g-jitter', name: 'scheduleJitterSeconds', label: 'Random delay', type: 'number', value: String(view.scheduleJitterSeconds), min: 0, help: 'Random delay from zero to just under 30 minutes after each scheduled cron time, independently per site. Set to 0 to disable it.' }),
+        `<div class="infobox" role="note">
+<p><strong>Item limits &amp; content retention</strong></p>
+<p><strong>Website item limit</strong> — articles shown per feed on the HTML homepage and the default page size for a feed's article history. The website caps page size at 1,000.</p>
+<p><strong>Feed item limit</strong> — articles included per RSS feed. Neither this nor the website limit caps how many articles are stored.</p>
+<p><strong>Keep article content forever</strong> — declared but unused: setting it to false does not enable automatic cleanup.</p>
+</div>`,
         textField({ id: 'g-wlimit', name: 'websiteItemLimit', label: 'Website item limit', type: 'number', value: String(view.websiteItemLimit), min: 1, max: 1000 }),
         textField({ id: 'g-flimit', name: 'feedItemLimit', label: 'Feed item limit', type: 'number', value: String(view.feedItemLimit), min: 1 }),
         checkField({ id: 'g-keep', name: 'keepContentForever', label: 'Keep article content forever', checked: view.keepContentForever }),
@@ -323,7 +349,7 @@ export function settingsPage(view: GlobalSettings): string {
       'Scraping',
       'applies after server restart',
       [
-        selectField({ id: 'g-engine', name: 'engine', label: 'Fallback engine (legacy single-engine)', value: view.engine, options: [...ENGINE_NAMES] }),
+        selectField({ id: 'g-engine', name: 'engine', label: 'Fallback engine (legacy single-engine)', value: view.engine, options: [...ENGINE_NAMES], help: 'Default discovery engine, and the article engine when the cascade is disabled.' }),
         reorderList(
           'enginePriority',
           'Fetch cascade order (first tries first)',
@@ -332,61 +358,71 @@ export function settingsPage(view: GlobalSettings): string {
             ? `Empty — runtime falls back to the single-engine setting '${view.engine}'.`
             : 'Unconfigured engines are skipped automatically.',
         ),
-        textField({ id: 'g-conc', name: 'scrapeConcurrency', label: 'Scrape concurrency', type: 'number', value: String(view.scrapeConcurrency), min: 1 }),
+        textField({ id: 'g-conc', name: 'scrapeConcurrency', label: 'Scrape concurrency', type: 'number', value: String(view.scrapeConcurrency), min: 1, help: 'Number of article-fetch tasks processed in parallel within a scrape.' }),
         // FLAT names: GlobalSettingsPatch accepts scrapeDelayLowerSec / scrapeDelayUpperSec
         // (unlike the per-feed patch, where scrapeDelay is a nested object). Dotted names
         // here would be silently dropped on save.
-        textField({ id: 'g-delaylo', name: 'scrapeDelayLowerSec', label: 'Scrape delay lower (s)', type: 'number', value: String(view.scrapeDelayLowerSec), min: 0, step: 'any' }),
-        textField({ id: 'g-delayhi', name: 'scrapeDelayUpperSec', label: 'Scrape delay upper (s)', type: 'number', value: String(view.scrapeDelayUpperSec), min: 0, step: 'any' }),
-        textField({ id: 'g-wait', name: 'waitMs', label: 'Page wait (ms)', type: 'number', value: String(view.waitMs), min: 0 }),
-        textField({ id: 'g-dmax', name: 'discoverMax', label: 'Max links per discovery pass', type: 'number', value: String(view.discoverMax), min: 1 }),
-        checkField({ id: 'g-follow', name: 'follow', label: 'Follow on-page links', checked: view.follow }),
-        textField({ id: 'g-fdepth', name: 'followDepth', label: 'Follow depth', type: 'number', value: String(view.followDepth), min: 0, max: 8 }),
-        checkField({ id: 'g-f404', name: 'followUntil404', label: 'Follow until 404', checked: view.followUntil404 }),
-        checkField({ id: 'g-img', name: 'ignoreImages', label: 'Ignore images (text-only feeds)', checked: view.ignoreImages }),
-        checkField({ id: 'g-raw', name: 'storeRaw', label: 'Store raw HTML', checked: view.storeRaw }),
+        textField({ id: 'g-delaylo', name: 'scrapeDelayLowerSec', label: 'Scrape delay lower (s)', type: 'number', value: String(view.scrapeDelayLowerSec), min: 0, step: 'any', help: 'Lower bound of the random delay between requests to a site.' }),
+        textField({ id: 'g-delayhi', name: 'scrapeDelayUpperSec', label: 'Scrape delay upper (s)', type: 'number', value: String(view.scrapeDelayUpperSec), min: 0, step: 'any', help: 'Upper bound of that delay. Set both bounds to 0 to disable it.' }),
+        textField({ id: 'g-wait', name: 'waitMs', label: 'Page wait (ms)', type: 'number', value: String(view.waitMs), min: 0, help: 'Extra render wait before capturing HTML, for pages that load article content after the initial page load.' }),
+        textField({ id: 'g-dmax', name: 'discoverMax', label: 'Max links per discovery pass', type: 'number', value: String(view.discoverMax), min: 1, help: 'Maximum candidate articles collected in one discovery run; not a storage or display limit.' }),
+        checkField({ id: 'g-follow', name: 'follow', label: 'Follow on-page links', checked: view.follow, help: 'Follow listing-page pagination during discovery.' }),
+        textField({ id: 'g-fdepth', name: 'followDepth', label: 'Follow depth', type: 'number', value: String(view.followDepth), min: 0, max: 8, help: 'Number of additional listing pages to follow beyond the first page when using a fixed depth.' }),
+        checkField({ id: 'g-f404', name: 'followUntil404', label: 'Follow until 404', checked: view.followUntil404, help: 'Follow listing pagination until a page returns HTTP 404 instead of using a fixed depth.' }),
+        checkField({ id: 'g-img', name: 'ignoreImages', label: 'Ignore images (text-only feeds)', checked: view.ignoreImages, help: 'Set to true to strip images from served article content.' }),
+        checkField({ id: 'g-raw', name: 'storeRaw', label: 'Store raw HTML', checked: view.storeRaw, help: 'Save raw fetched HTML alongside cleaned content where available, so articles can be reprocessed locally.' }),
       ].join('\n'),
     ),
     group(
       'URL rules & markers',
       'applies after server restart',
       [
-        chipList('urlBlacklist', 'URL blacklist (skip before fetch)', view.urlBlacklist, 'Host patterns incl. subdomains, optional path prefix.'),
-        chipList('skipUrlPatterns', 'Skip URL patterns', view.skipUrlPatterns, 'Narrow non-article URL shapes.'),
-        chipList('boilerplateMarkers', 'Boilerplate markers (global)', view.boilerplateMarkers, 'Short blocks matching these are trimmed. Per-feed lists replace this list.'),
+        chipList('urlBlacklist', 'URL blacklist (skip before fetch)', view.urlBlacklist, 'Skip article URLs matching a hostname (incl. subdomains), optionally narrowed by a path prefix. Set to [] to clear the global list.'),
+        chipList('skipUrlPatterns', 'Skip URL patterns', view.skipUrlPatterns, 'Skip non-article URLs using * wildcards against the hostname and path, e.g. example.com/quote/*.'),
+        chipList('boilerplateMarkers', 'Boilerplate markers (global)', view.boilerplateMarkers, 'Remove matching short blocks during cleaning (cookie notices, app promos, copyright footers). A list replaces the built-in; [] disables phrase-based trimming.'),
       ].join('\n'),
     ),
     group(
       'Server',
       'applies after server restart',
-      [textField({ id: 'g-public', name: 'publicUrl', label: 'Public base URL (feed self-links)', value: view.publicUrl, placeholder: 'https://rss.example.com' })].join('\n'),
+      [textField({ id: 'g-public', name: 'publicUrl', label: 'Public base URL (feed self-links)', value: view.publicUrl, placeholder: 'https://rss.example.com', help: 'Public base URL for feed self-links, e.g. behind a reverse proxy. If unset, RSSify uses the incoming request host.' })].join('\n'),
     ),
     group(
       'Camoufox browser',
       'applies after server restart',
       [
-        textField({ id: 'g-cb', name: 'camofoxBaseUrl', label: 'Base URL', value: view.camofox.baseUrl }),
-        textField({ id: 'g-cu', name: 'camofoxUserId', label: 'User ID', value: view.camofox.userId }),
+        textField({ id: 'g-cb', name: 'camofoxBaseUrl', label: 'Base URL', value: view.camofox.baseUrl, help: 'Camofox server URL — use an address reachable from RSSify.' }),
+        textField({ id: 'g-cu', name: 'camofoxUserId', label: 'User ID', value: view.camofox.userId, help: 'User identifier RSSify sends to Camofox.' }),
         textField({ id: 'g-ct', name: 'camofoxRequestTimeoutMs', label: 'Timeout (ms)', type: 'number', value: String(view.camofox.requestTimeoutMs), min: 1 }),
-        `<p class="muted">Access key: <span class="key-state">${view.camofox.accessKeySet ? 'set (in .env)' : 'not set'}</span> — managed via <code>rssify config set backends.camofox.access_key</code>, never shown here.</p>`,
+        `<div class="admin-field">
+<label for="g-ck">Access key <span class="key-state">${view.camofox.accessKeySet ? 'set (in .env)' : 'not set'}</span></label>
+<input id="g-ck" name="camofoxAccessKey" type="password" value="" autocomplete="new-password" placeholder="blank = keep current">
+<p class="field-help" id="g-ck-help">Optional authentication key. Stored in .env, never displayed. Leave blank to keep the current key; enter a value to replace it.</p>
+<p class="field-error" data-error-for="camofoxAccessKey" hidden></p>
+</div>`,
       ].join('\n'),
     ),
     group(
       'Firecrawl',
       'applies after server restart',
       [
-        selectField({ id: 'g-fm', name: 'firecrawlMode', label: 'Mode', value: view.firecrawl.mode, options: ['cloud', 'selfhosted'] }),
-        textField({ id: 'g-fb', name: 'firecrawlBaseUrl', label: 'Base URL', value: view.firecrawl.baseUrl }),
+        selectField({ id: 'g-fm', name: 'firecrawlMode', label: 'Mode', value: view.firecrawl.mode, options: ['cloud', 'selfhosted'], help: 'Declared values are cloud and selfhosted, but the adapter uses the base URL — changing mode alone does not redirect requests.' }),
+        textField({ id: 'g-fb', name: 'firecrawlBaseUrl', label: 'Base URL', value: view.firecrawl.baseUrl, help: 'Firecrawl API address. Set this to your own endpoint for a self-hosted instance.' }),
         textField({ id: 'g-ft', name: 'firecrawlRequestTimeoutMs', label: 'Timeout (ms)', type: 'number', value: String(view.firecrawl.requestTimeoutMs), min: 1 }),
-        `<p class="muted">API key: <span class="key-state">${view.firecrawl.apiKeySet ? 'set (in .env)' : 'not set'}</span> — managed via <code>rssify config set backends.firecrawl.api_key</code>, never shown here.</p>`,
+        `<div class="admin-field">
+<label for="g-fk">API key <span class="key-state">${view.firecrawl.apiKeySet ? 'set (in .env)' : 'not set'}</span></label>
+<input id="g-fk" name="firecrawlApiKey" type="password" value="" autocomplete="new-password" placeholder="blank = keep current">
+<p class="field-help" id="g-fk-help">Firecrawl API key. Stored in .env, never displayed. Leave blank to keep the current key; enter a value to replace it.</p>
+<p class="field-error" data-error-for="firecrawlApiKey" hidden></p>
+</div>`,
       ].join('\n'),
     ),
     group(
       'Plain HTTP',
       'applies after server restart',
       [
-        textField({ id: 'g-pua', name: 'plainUserAgent', label: 'User agent', value: view.plain.userAgent }),
-        textField({ id: 'g-pt', name: 'plainRequestTimeoutMs', label: 'Timeout (ms)', type: 'number', value: String(view.plain.requestTimeoutMs), min: 1 }),
+        textField({ id: 'g-pua', name: 'plainUserAgent', label: 'User agent', value: view.plain.userAgent, help: 'Optional custom User-Agent. An empty string uses RSSify’s built-in value.' }),
+        textField({ id: 'g-pt', name: 'plainRequestTimeoutMs', label: 'Timeout (ms)', type: 'number', value: String(view.plain.requestTimeoutMs), min: 1, help: 'Timeout for plain HTTP requests.' }),
       ].join('\n'),
     ),
     group(
@@ -401,9 +437,9 @@ export function settingsPage(view: GlobalSettings): string {
               `Currently tried: ${view.llmOrder.tried.join(', ')}. Available but not tried: ${view.llmOrder.order.filter((n) => !view.llmOrder.tried.includes(n)).join(', ') || '(none)'} — the order defines which endpoints are tried, so moving a configured endpoint into or out of the order changes the tried set. New endpoints are added in config.yaml.`,
             )
           : '<p class="muted">No usable LLM endpoints configured in backends.llm — summarization disabled.</p>',
-        textField({ id: 'g-llang', name: 'llmLanguage', label: 'Summary language', value: view.llmLanguage, placeholder: 'auto' }),
-        textField({ id: 'g-lt', name: 'llmRequestTimeoutMs', label: 'Request timeout (ms)', type: 'number', value: String(view.llmRequestTimeoutMs), min: 1 }),
-        llmEndpointTable(view.llmEndpoints),
+        textField({ id: 'g-llang', name: 'llmLanguage', label: 'Summary language', value: view.llmLanguage, placeholder: 'auto', help: 'Follow the video’s spoken/default audio language, or use an explicit language code such as en or de.' }),
+        textField({ id: 'g-lt', name: 'llmRequestTimeoutMs', label: 'Request timeout (ms)', type: 'number', value: String(view.llmRequestTimeoutMs), min: 1, help: 'Default LLM request timeout. An endpoint-specific timeout takes precedence.' }),
+        llmEndpointEditor(view.llmEndpoints),
       ].join('\n'),
     ),
   ].join('\n');
@@ -416,19 +452,37 @@ ${groups}
   return shell({ title: 'Settings', h1: 'Global settings', current: 'settings', content });
 }
 
-function llmEndpointTable(endpoints: LlmEndpointView[]): string {
-  if (endpoints.length === 0) return '';
-  const rows = endpoints
-    .map(
-      (e) =>
-        `<tr><th scope="row">${esc(e.name)}</th><td><code>${esc(e.baseUrl)}</code></td><td>${esc(e.model)}</td><td>${e.requestTimeoutMs ?? 'default'}</td><td><span class="key-state">${e.hasKey ? 'key set' : 'no key'}</span></td></tr>`,
-    )
+/**
+ * Editable endpoint definitions (v1: the existing endpoints — their base URL,
+ * model, per-endpoint timeout and API key). Names are identity (referenced by
+ * the priority lists) and stay a config.yaml edit, as do add/remove.
+ * Field names serialize as `llmEndpoints.<i>.<field>`; the pinned admin.js
+ * nests dotted names, producing the numeric-keyed object the server
+ * normalizes back to an array (globalSettings.normalizeLlmEndpoints).
+ * API keys render masked like the backend keys: value never echoed, blank
+ * keeps the current one, non-empty replaces it.
+ */
+function llmEndpointEditor(endpoints: LlmEndpointView[]): string {
+  if (endpoints.length === 0)
+    return '<p class="muted">No LLM endpoints configured in backends.llm — add them there (name, base URL, model), then edit their definitions here.</p>';
+  const blocks = endpoints
+    .map((e, i) => {
+      const key = (f: string) => `llmEndpoints.${i}.${f}`;
+      return `<fieldset class="admin-group llm-endpoint">
+<legend>Endpoint: <strong>${esc(e.name)}</strong> <span class="muted">(name is fixed — rename/add/remove in config.yaml)</span></legend>
+${textField({ id: `g-le${i}b`, name: key('baseUrl'), label: 'Base URL', value: e.baseUrl, help: 'OpenAI-compatible API base URL, e.g. http://127.0.0.1:8000/v1.' })}
+${textField({ id: `g-le${i}m`, name: key('model'), label: 'Model', value: e.model, help: 'Model identifier sent to the endpoint.' })}
+${textField({ id: `g-le${i}t`, name: key('requestTimeoutMs'), label: 'Timeout (ms)', type: 'number', value: e.requestTimeoutMs !== null ? String(e.requestTimeoutMs) : '', placeholder: 'blank = default', min: 1, help: 'Optional per-endpoint timeout; falls back to the global LLM timeout when blank.' })}
+<div class="admin-field">
+<label for="g-le${i}k">API key <span class="key-state">${e.hasKey ? 'set' : 'not set'}</span></label>
+<input id="g-le${i}k" name="${key('apiKey')}" type="password" value="" autocomplete="new-password" placeholder="blank = keep current">
+<p class="field-help" id="g-le${i}k-help">Optional bearer key. May be a ${'{VARIABLE_NAME}'} reference (value in .env) or a literal; the stored value is never displayed. Blank keeps the current one.</p>
+<p class="field-error" data-error-for="${key('apiKey')}" hidden></p>
+</div>
+</fieldset>`;
+    })
     .join('\n');
-  return tableWrap(
-    'LLM endpoint definitions (read-only — reorder above, edit in config.yaml)',
-    `<thead><tr><th scope="col">Name</th><th scope="col">Base URL</th><th scope="col">Model</th><th scope="col">Timeout</th><th scope="col">Key</th></tr></thead>
-<tbody>${rows}</tbody>`,
-  );
+  return blocks;
 }
 
 export type Tab = 'controls' | 'config' | 'activity';
@@ -454,9 +508,9 @@ export function sitePage(
     current: 'dashboard',
     content: `<p class="muted">${esc(site)} · <a href="/${encodeURIComponent(site)}" target="_blank" rel="noopener">public feed</a></p>
 <nav class="admin-tabs" aria-label="Feed sections">
+${tabs('activity', 'Activity')}
 ${tabs('controls', 'Controls')}
 ${tabs('config', 'Extraction config')}
-${tabs('activity', 'Activity')}
 </nav>
 ${content}`,
   });
@@ -485,6 +539,7 @@ function siteControls(view: SiteSettings): string {
       name: 'title',
       label: 'Feed name (display title)',
       value: view.title,
+      help: 'Display name for the feed. The site key itself stays unchanged.',
     }),
     textField({
       id: 's-schedule',
@@ -493,6 +548,7 @@ function siteControls(view: SiteSettings): string {
       value: view.schedule.value || view.schedule.effective,
       list: 'cron-presets',
       inherited: view.schedule.effective !== view.schedule.value,
+      help: 'When this site is scraped. The value is used as-is and is not validated at save time; the server logs an error on a run if the schedule is malformed.',
     }),
     '<datalist id="cron-presets"><option value="* * * * *"><option value="*/5 * * * *"><option value="*/15 * * * *"><option value="*/30 * * * *"><option value="0 * * * *"><option value="0 */6 * * *"><option value="0 6 * * *"></datalist>',
     textField({
@@ -506,6 +562,7 @@ function siteControls(view: SiteSettings): string {
       inherited: view.scrapeDelay.source === 'default',
       reset: view.scrapeDelay.source === 'site',
       resetField: 'scrapeDelay',
+      help: 'Lower bound of the random delay between requests to this site.',
     }),
     textField({
       id: 's-delayhi',
@@ -518,6 +575,7 @@ function siteControls(view: SiteSettings): string {
       inherited: view.scrapeDelay.source === 'default',
       reset: view.scrapeDelay.source === 'site',
       resetField: 'scrapeDelay',
+      help: 'Upper bound of that delay. Set both bounds to 0 to disable it.',
     }),
     textField({
       id: 's-limit',
@@ -528,8 +586,9 @@ function siteControls(view: SiteSettings): string {
       min: 1,
       inherited: view.discoverMax.source === 'default',
       reset: view.discoverMax.source === 'site',
+      help: 'Maximum candidate articles collected in one discovery run; not a storage or display limit.',
     }),
-    `<div class="admin-field">
+    `<div class="admin-field${followOverridden ? '' : ' is-inherited'}">
 ${fieldHeading('Link following', followOverridden ? '' : inheritBadge('default'), followOverridden ? resetButton('follow') : '')}
 <div class="radio-group" role="radiogroup" aria-label="Link following">
 ${radio('off', 'off')}
@@ -547,6 +606,7 @@ ${radio('until404', 'until 404')}
       checked: view.ignoreImages.effective,
       inherited: view.ignoreImages.source === 'default',
       reset: view.ignoreImages.source === 'site',
+      help: 'Set to true to strip images from the feed’s served article content.',
     }),
     textField({
       id: 's-wait',
@@ -557,6 +617,7 @@ ${radio('until404', 'until 404')}
       min: 0,
       inherited: view.waitMs.source === 'default',
       reset: view.waitMs.source === 'site',
+      help: 'Extra render wait before capturing HTML, for pages that load article content after the initial page load.',
     }),
     checkField({
       id: 's-raw',
@@ -568,6 +629,7 @@ ${radio('until404', 'until 404')}
       checked: view.storeRaw.value,
       inherited: view.storeRaw.source === 'default',
       reset: view.storeRaw.source === 'site',
+      help: 'Save raw fetched HTML alongside cleaned content where available, so articles can be reprocessed locally. A site override cannot enable it while the global switch is off.',
     }),
     reorderList(
       'enginePriority',
@@ -612,6 +674,7 @@ function siteConfig(view: SiteSettings): string {
       placeholder: 'auto',
       inherited: view.llmLanguage.source === 'default',
       reset: view.llmLanguage.source === 'site',
+      help: 'Follow the video’s spoken/default audio language, or use an explicit language code such as en or de.',
     }),
     chipList('paywallMarkers', 'Paywall markers', view.paywallMarkers.value, 'Articles containing these are skipped as paywalled.', {
       inherited: view.paywallMarkers.source === 'default',
