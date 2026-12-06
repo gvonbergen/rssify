@@ -247,6 +247,51 @@ test('empty publicUrl clears the override; empty lists are valid', async () => {
   }
 });
 
+test('backend secret keys: a saved key also writes the ${VAR} reference into config.yaml so runtime resolves it', async () => {
+  const { dir, paths } = await isolatedConfig();
+  try {
+    const { loadConfig } = await import('../src/config.ts');
+    const cfg = structuredClone(loadConfig(paths));
+    (cfg.backends.camofox as unknown as Record<string, unknown>)['access_key'] = '';
+    cfg.backends.firecrawl.api_key = '';
+    await writeFile(paths.configPath, YAML.stringify(cfg), 'utf8');
+    await writeFile(paths.envPath, '', 'utf8');
+    const rawBackends = async () =>
+      (YAML.parse(await readFile(paths.configPath, 'utf8')) as { backends: { camofox: Record<string, unknown>; firecrawl: Record<string, unknown> } }).backends;
+    assert.equal(readGlobalSettings(paths).camofox.accessKeySet, false);
+    assert.equal(readGlobalSettings(paths).firecrawl.apiKeySet, false);
+
+    applyGlobalSettings({ camofoxAccessKey: '', firecrawlApiKey: '' }, paths);
+    assert.equal((await rawBackends()).camofox.access_key, '');
+    assert.equal(await readFile(paths.envPath, 'utf8'), '');
+
+    applyGlobalSettings({ camofoxAccessKey: 'camo-typed', firecrawlApiKey: 'fc-typed' }, paths);
+    const raw = await rawBackends();
+    assert.equal(raw.camofox.access_key, '${CAMOFOX_ACCESS_KEY}');
+    assert.equal(raw.firecrawl.api_key, '${FIRECRAWL_API_KEY}');
+    const env = await readFile(paths.envPath, 'utf8');
+    assert.match(env, /^CAMOFOX_ACCESS_KEY=camo-typed$/m);
+    assert.match(env, /^FIRECRAWL_API_KEY=fc-typed$/m);
+    const resolved = loadConfig(paths);
+    assert.equal((resolved.backends.camofox as unknown as Record<string, unknown>)['access_key'], 'camo-typed');
+    assert.equal(resolved.backends.firecrawl.api_key, 'fc-typed');
+    const view = readGlobalSettings(paths);
+    assert.equal(view.camofox.accessKeySet, true);
+    assert.equal(view.firecrawl.apiKeySet, true);
+    assert.doesNotMatch(await readFile(paths.configPath, 'utf8'), /camo-typed|fc-typed/);
+
+    // Replacing again keeps the reference; a blank save changes neither file.
+    const before = [await readFile(paths.configPath, 'utf8'), await readFile(paths.envPath, 'utf8')];
+    applyGlobalSettings({ camofoxAccessKey: '', firecrawlApiKey: '' }, paths);
+    assert.deepEqual([await readFile(paths.configPath, 'utf8'), await readFile(paths.envPath, 'utf8')], before);
+    applyGlobalSettings({ camofoxAccessKey: 'camo-2' }, paths);
+    assert.equal((await rawBackends()).camofox.access_key, '${CAMOFOX_ACCESS_KEY}');
+    assert.match(await readFile(paths.envPath, 'utf8'), /^CAMOFOX_ACCESS_KEY=camo-2$/m);
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
 test('llm endpoint merge: untouched endpoint keeps ${VAR} references in base_url/model/timeout', async () => {
   const { dir, paths } = await isolatedConfig();
   try {

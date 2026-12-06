@@ -397,7 +397,7 @@ export function settingsPage(view: GlobalSettings): string {
         `<div class="admin-field">
 <label for="g-ck">Access key <span class="key-state">${view.camofox.accessKeySet ? 'set (in .env)' : 'not set'}</span></label>
 <input id="g-ck" name="camofoxAccessKey" type="password" value="" autocomplete="new-password" placeholder="blank = keep current">
-<p class="field-help" id="g-ck-help">Optional authentication key. Stored in .env, never displayed. Leave blank to keep the current key; enter a value to replace it.</p>
+<p class="field-help" id="g-ck-help">Optional authentication key. Stored in .env (config.yaml keeps the ${'{CAMOFOX_ACCESS_KEY}'} reference), never displayed. Leave blank to keep the current key; enter a value to replace it.</p>
 <p class="field-error" data-error-for="camofoxAccessKey" hidden></p>
 </div>`,
       ].join('\n'),
@@ -412,7 +412,7 @@ export function settingsPage(view: GlobalSettings): string {
         `<div class="admin-field">
 <label for="g-fk">API key <span class="key-state">${view.firecrawl.apiKeySet ? 'set (in .env)' : 'not set'}</span></label>
 <input id="g-fk" name="firecrawlApiKey" type="password" value="" autocomplete="new-password" placeholder="blank = keep current">
-<p class="field-help" id="g-fk-help">Firecrawl API key. Stored in .env, never displayed. Leave blank to keep the current key; enter a value to replace it.</p>
+<p class="field-help" id="g-fk-help">Firecrawl API key. Stored in .env (config.yaml keeps the ${'{FIRECRAWL_API_KEY}'} reference), never displayed. Leave blank to keep the current key; enter a value to replace it.</p>
 <p class="field-error" data-error-for="firecrawlApiKey" hidden></p>
 </div>`,
       ].join('\n'),

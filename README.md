@@ -179,8 +179,9 @@ per-feed settings (applied at the next scrape; schedules re-arm on restart).
 `config.yaml` or with `rssify config set` (`rssify serve --host/--port` override
 the first two). Credentials stay in `.env`; the dashboard can *replace* the
 camofox access key and the Firecrawl API key (masked inputs — stored in
-`.env`, never echoed back or logged; leaving them blank keeps the current
-value) and can edit each configured LLM endpoint's definition (base URL,
+`.env` with a `${CAMOFOX_ACCESS_KEY}` / `${FIRECRAWL_API_KEY}` reference kept
+in `config.yaml`, never echoed back or logged; leaving them blank keeps the
+current value) and can edit each configured LLM endpoint's definition (base URL,
 model, per-endpoint timeout, API key — a typed key is stored in `.env` as
 `LLM_<NAME>_API_KEY` and `config.yaml` keeps the `${LLM_<NAME>_API_KEY}`
 reference). Adding, removing, or renaming LLM

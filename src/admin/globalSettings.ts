@@ -15,7 +15,7 @@
  * YAML. Validation is all-or-nothing: every field is validated before any
  * write happens, so a bad patch can never leave a half-saved config.
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import YAML from 'yaml';
 import { configGet, configSet, configWriteValue, loadConfig, loadEnvFile, resolveConfigPaths, setEnvVar, type AppConfig, type ConfigPaths } from '../config.ts';
@@ -444,6 +444,18 @@ function rawLlmEndpoints(paths: ConfigPaths): Array<Record<string, unknown>> {
   return list.filter((e): e is Record<string, unknown> => !!e && typeof e === 'object' && typeof (e as { name?: unknown }).name === 'string');
 }
 
+function ensureEnvReference(backend: string, field: string, envVar: string, paths: ConfigPaths): void {
+  const { configPath } = resolveConfigPaths(paths);
+  const disk = (existsSync(configPath) ? YAML.parse(readFileSync(configPath, 'utf8')) : null) as Record<string, unknown> | null;
+  const root = disk && typeof disk === 'object' ? disk : {};
+  const backends = (root.backends && typeof root.backends === 'object' ? root.backends : (root.backends = {})) as Record<string, unknown>;
+  const section = (backends[backend] && typeof backends[backend] === 'object' ? backends[backend] : (backends[backend] = {})) as Record<string, unknown>;
+  const reference = `\${${envVar}}`;
+  if (section[field] === reference) return;
+  section[field] = reference;
+  writeFileSync(configPath, YAML.stringify(root), 'utf8');
+}
+
 export interface ApplyGlobalResult {
   /**
    * Setting paths written by this save (in write order). Non-secret keys go
@@ -545,14 +557,18 @@ export function applyGlobalSettings(
     setEnvVar(envVar, value, paths);
     envChanged.push(key);
   }
+  const referenceWrites: Array<['camofox' | 'firecrawl', string, string]> = [];
   if (p.camofoxAccessKey !== undefined && p.camofoxAccessKey.trim() !== '') {
-    configSet('backends.camofox.access_key', p.camofoxAccessKey, paths);
+    const envVar = configSet('backends.camofox.access_key', p.camofoxAccessKey, paths)!;
+    referenceWrites.push(['camofox', 'access_key', envVar]);
     envChanged.push('backends.camofox.access_key');
   }
   if (p.firecrawlApiKey !== undefined && p.firecrawlApiKey.trim() !== '') {
-    configSet('backends.firecrawl.api_key', p.firecrawlApiKey, paths);
+    const envVar = configSet('backends.firecrawl.api_key', p.firecrawlApiKey, paths)!;
+    referenceWrites.push(['firecrawl', 'api_key', envVar]);
     envChanged.push('backends.firecrawl.api_key');
   }
+  for (const [backend, field, envVar] of referenceWrites) ensureEnvReference(backend, field, envVar, paths);
   for (const [key, value] of writes) configWriteValue(key, value, paths);
   changed.push(...envChanged);
   return { changed };
