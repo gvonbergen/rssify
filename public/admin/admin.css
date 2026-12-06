@@ -1,0 +1,846 @@
+/* rssify admin — dashboard styling for the server-rendered pages
+ * (src/admin/views.ts). Class names follow that markup; visual tokens follow
+ * the approved design artboards (light blue-grey #E9ECF2 ground with fixed
+ * soft color washes, translucent white panels, 15px IBM Plex Sans stack,
+ * orange accent, 232px blurred sidebar, 56rem content column, 10px radii).
+ * No webfonts: IBM Plex families degrade to the system stacks below.
+ *
+ * Mobile: the nav collapses to a top bar; tables scroll horizontally inside
+ * .admin-table-wrap.
+ */
+
+/* ---------- tokens ---------- */
+
+:root {
+  --adm-bg: #E9ECF2;
+  /* Translucent white panels (.78 cards, .45 recessed fields/headers) over the
+     washes; see the prefers-contrast/forced-colors fallbacks below. */
+  --adm-surface: rgba(255, 255, 255, 0.78);
+  --adm-surface-2: rgba(255, 255, 255, 0.45);
+  --adm-border: rgba(22, 24, 29, 0.12);
+  --adm-border-strong: rgba(22, 24, 29, 0.24);
+  --adm-ink: #16181D;
+  --adm-ink-2: #4B4F59;
+  /* Muted text is darker than the artboard's #5F646E: bare text sits directly
+     on the washed ground and must stay >= 4.5:1 at the wash peaks. */
+  --adm-ink-3: #4F545E;
+  --adm-accent: #B03A0A;
+  --adm-accent-ink: #7C2906;
+  --adm-accent-deep: #5E1F04;
+  --adm-accent-soft: #FBEDE3;
+  --adm-ok: #1E7A3C;
+  --adm-ok-soft: #E4F2EA;
+  --adm-warn: #B7791F;
+  --adm-warn-ink: #8A5410;
+  --adm-warn-soft: #FFF4E0;
+  --adm-err: #C0392B;
+  --adm-err-soft: #FBEDEB;
+  /* err for text on the bare washed ground (err itself is 3.4-4.6:1 there). */
+  --adm-err-ink: #9E2D20;
+  --adm-nav-bg: rgba(255, 255, 255, 0.62);
+  --adm-nav-ink: #16181D;
+  --adm-shadow: 0 1px 2px rgba(22, 24, 29, 0.06), 0 4px 16px rgba(22, 24, 29, 0.07);
+  --adm-radius: 10px;
+  /* Focus ring uses the accent ink (dark burnt orange), not blue. */
+  --adm-focus: 2.5px solid var(--adm-accent-ink);
+}
+
+/* ---------- base ---------- */
+
+.admin-shell {
+  margin: 0;
+  /* Artboard ground with four large soft radial washes; fixed so they do not
+     scroll (mobile browsers without fixed attachment degrade to scrolling). */
+  background:
+    radial-gradient(56rem 40rem at 0% 0%, rgba(240, 138, 75, 0.32), transparent 62%),
+    radial-gradient(56rem 42rem at 100% 0%, rgba(99, 132, 240, 0.3), transparent 62%),
+    radial-gradient(52rem 44rem at 0% 100%, rgba(38, 178, 160, 0.24), transparent 60%),
+    radial-gradient(52rem 44rem at 100% 100%, rgba(196, 120, 230, 0.22), transparent 60%),
+    var(--adm-bg);
+  background-attachment: fixed;
+  color: var(--adm-ink);
+  font-family: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
+  font-size: 15px;
+  line-height: 1.55;
+  min-height: 100vh;
+}
+
+.admin-shell *,
+.admin-shell *::before,
+.admin-shell *::after {
+  box-sizing: border-box;
+}
+
+.admin-shell h1 {
+  font-size: 1.45rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  margin: 0 0 4px;
+}
+
+.admin-shell h2 {
+  font-size: 1.05rem;
+  font-weight: 700;
+  margin: 28px 0 10px;
+}
+
+:where(.admin-shell) a {
+  color: var(--adm-accent-ink);
+}
+
+:where(.admin-shell) a:hover {
+  color: var(--adm-accent-deep);
+}
+
+/* Inside translucent panels the lighter accent clears 4.5:1; hover goes to the
+   darker accent ink. */
+.admin-group a,
+.admin-table-wrap a {
+  color: var(--adm-accent);
+}
+
+.admin-group a:hover,
+.admin-table-wrap a:hover {
+  color: var(--adm-accent-ink);
+}
+
+.admin-shell code {
+  font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.86em;
+  background: var(--adm-surface-2);
+  border: 1px solid var(--adm-border);
+  border-radius: 4px;
+  padding: 0.05em 0.35em;
+}
+
+.muted {
+  color: var(--adm-ink-3);
+  font-size: 0.92em;
+}
+
+/* Feed-view sections that inherit from the global config: the settings lane
+   marks them .is-inherited. They render in the muted ink (its contrast on
+   ground/panels is covered by the tokens above); label, value and hint text
+   inside inherit it. Individually overridden settings stay full ink. */
+.is-inherited {
+  color: var(--adm-ink-3);
+}
+
+:focus-visible {
+  outline: var(--adm-focus);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* ---------- app shell (nav + main) ---------- */
+
+.admin-shell:not(.admin-login-page) {
+  display: grid;
+  grid-template-columns: 14.5rem minmax(0, 1fr); /* 232px artboard sidebar */
+  grid-template-areas: 'nav main';
+}
+
+.admin-nav {
+  grid-area: nav;
+  background: var(--adm-nav-bg);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  border-right: 1px solid var(--adm-border);
+  color: var(--adm-nav-ink);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 18px 14px;
+  position: sticky;
+  top: 0;
+  align-self: start;
+  min-height: 100vh;
+}
+
+.admin-nav-brand {
+  font-weight: 700;
+  font-size: 1.05rem;
+}
+
+.admin-nav-brand a {
+  color: inherit;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+}
+
+/* Dark rounded logo tile with orange RSS arcs, drawn in CSS (corner dot + two
+   quarter rings; dark strips hide the ring halves left of / below the dot) —
+   no markup hook. */
+.admin-nav-brand a::before {
+  content: '';
+  width: 1.5rem;
+  height: 1.5rem;
+  flex: none;
+  border-radius: 6px;
+  background-color: #16181D;
+  background-image:
+    radial-gradient(circle at 24% 76%, #F08A4B 0 0.14rem, transparent 0.15rem),
+    linear-gradient(#16181D, #16181D),
+    linear-gradient(#16181D, #16181D),
+    radial-gradient(circle at 24% 76%, transparent 0 0.44rem, #F08A4B 0.45rem 0.58rem, transparent 0.59rem),
+    radial-gradient(circle at 24% 76%, transparent 0 0.8rem, #F08A4B 0.81rem 0.94rem, transparent 0.95rem);
+  background-position: 0 0, 0 0, 0 100%, 0 0, 0 0;
+  background-size: 100% 100%, 24% 100%, 100% 24%, 100% 100%, 100% 100%;
+  background-repeat: no-repeat;
+}
+
+.admin-nav > a {
+  color: var(--adm-nav-ink);
+  text-decoration: none;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-weight: 500;
+}
+
+.admin-nav > a:hover {
+  background: rgba(22, 24, 29, 0.06);
+}
+
+.admin-nav-current,
+.admin-nav > a.admin-nav-current:hover {
+  background: var(--adm-accent);
+  color: #fff !important;
+}
+
+.admin-nav-right {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.admin-main {
+  grid-area: main;
+  min-width: 0;
+  padding: 28px 36px 90px;
+  max-width: 56rem;
+}
+
+/* ---------- status / alert / flash slots ---------- */
+
+.admin-status {
+  color: var(--adm-ink-3);
+  font-size: 0.92em;
+  min-height: 1.4em;
+}
+
+.admin-flash {
+  background: var(--adm-ok-soft);
+  color: var(--adm-ok);
+  border: 1px solid currentColor;
+  border-radius: var(--adm-radius);
+  padding: 9px 14px;
+  margin: 0 0 18px;
+  font-weight: 600;
+}
+
+.admin-alert {
+  background: var(--adm-err-soft);
+  color: var(--adm-err);
+  border: 1px solid currentColor;
+  border-radius: var(--adm-radius);
+  padding: 10px 14px;
+  margin: 0 0 18px;
+  font-weight: 600;
+}
+
+.admin-alert[hidden] {
+  display: none;
+}
+
+/* ---------- login page ---------- */
+
+.admin-login-page {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.admin-login {
+  width: min(100%, 26rem);
+  margin: 0 auto;
+  padding: 36px 20px;
+  max-width: none;
+}
+
+.admin-login .admin-form {
+  background: var(--adm-surface);
+  border: 1px solid var(--adm-border);
+  border-radius: var(--adm-radius);
+  box-shadow: var(--adm-shadow);
+  padding: 26px 24px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* ---------- forms ---------- */
+
+.admin-form {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.admin-group {
+  border: 1px solid var(--adm-border);
+  border-radius: var(--adm-radius);
+  background: var(--adm-surface);
+  box-shadow: var(--adm-shadow);
+  padding: 18px 20px 20px;
+  margin: 0;
+  min-width: 0;
+}
+
+.admin-group > legend {
+  font-weight: 700;
+  padding: 0 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.effect-chip {
+  display: inline-block;
+  margin: 0 6px 4px 0;
+  font-size: 0.72rem;
+  font-weight: 600;
+  /* warn-ink (not --adm-warn) keeps the badge text >= 4.5:1 on warn-soft. */
+  color: var(--adm-warn-ink);
+  background: var(--adm-warn-soft);
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  padding: 1px 9px;
+  white-space: nowrap;
+}
+
+.admin-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0 0 16px;
+  min-width: 0;
+}
+
+.admin-field > label {
+  font-weight: 600;
+  font-size: 0.95em;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  align-items: center;
+}
+
+.admin-field > input:not([type='checkbox']):not([type='radio']),
+.admin-field > select {
+  font: inherit;
+  color: inherit;
+  background: var(--adm-surface-2);
+  border: 1px solid var(--adm-border-strong);
+  border-radius: 8px;
+  padding: 7px 10px;
+  width: 100%;
+  max-width: 30rem;
+}
+
+.admin-field > input[type='checkbox'] {
+  width: 1.1rem;
+  height: 1.1rem;
+  accent-color: var(--adm-accent);
+}
+
+.admin-field > input:disabled {
+  opacity: 0.55;
+}
+
+.admin-field-check {
+  flex-direction: row;
+  align-items: center;
+  gap: 9px;
+}
+
+.admin-field-check > label {
+  margin: 0;
+}
+
+.inherit-badge {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--adm-ink-3);
+  border: 1px solid var(--adm-border-strong);
+  border-radius: 999px;
+  padding: 0 8px;
+  white-space: nowrap;
+}
+
+.key-state {
+  font-size: 0.85em;
+  font-weight: 600;
+}
+
+.field-error {
+  color: var(--adm-err-ink);
+  font-size: 0.88em;
+  margin: 0;
+}
+
+.field-error[hidden] {
+  display: none;
+}
+
+.field-invalid > input:not([type='checkbox']):not([type='radio']),
+.field-invalid > select,
+.field-invalid > .chip-list,
+.field-invalid > .reorder-list {
+  border-color: var(--adm-err);
+  outline: 2px solid var(--adm-err-soft);
+}
+
+.field-invalid > .radio-group {
+  outline: 2px solid var(--adm-err);
+  outline-offset: 4px;
+  border-radius: 8px;
+}
+
+/* radio groups (site link-following) */
+
+.radio-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+}
+
+.radio-option {
+  display: inline-flex;
+  gap: 7px;
+  align-items: center;
+  font-weight: 400;
+}
+
+.radio-option input {
+  accent-color: var(--adm-accent);
+}
+
+/* ---------- chips ---------- */
+
+.chip-list {
+  border: 1px solid var(--adm-border-strong);
+  border-radius: 8px;
+  background: var(--adm-surface-2);
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 36rem;
+}
+
+.chip-list-items {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: var(--adm-accent-soft);
+  color: var(--adm-accent-ink);
+  border: 1px solid var(--adm-border);
+  border-radius: 999px;
+  padding: 2px 6px 2px 11px;
+  font-size: 0.9em;
+  max-width: 100%;
+}
+
+.chip .chip-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 22rem;
+}
+
+.chip-remove {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 1rem;
+  line-height: 1;
+  padding: 1px 5px;
+  border-radius: 999px;
+}
+
+.chip-remove:hover {
+  background: rgba(0, 0, 0, 0.08);
+}
+
+.chip-add-row {
+  display: flex;
+  gap: 7px;
+}
+
+.chip-input {
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px dashed var(--adm-border-strong);
+  padding: 3px 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.chip-input:focus {
+  border-bottom-color: var(--adm-accent);
+}
+
+.chip-add {
+  font: inherit;
+  font-size: 0.88em;
+  font-weight: 600;
+  color: var(--adm-accent-ink);
+  background: transparent;
+  border: 1px solid var(--adm-border-strong);
+  border-radius: 6px;
+  padding: 3px 12px;
+  cursor: pointer;
+}
+
+.chip-add:hover {
+  background: var(--adm-accent-soft);
+}
+
+/* ---------- reorder lists ---------- */
+
+.reorder-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px;
+  border: 1px solid var(--adm-border-strong);
+  border-radius: 8px;
+  background: var(--adm-surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 36rem;
+}
+
+.reorder-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--adm-surface);
+  border: 1px solid var(--adm-border);
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+
+.reorder-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.reorder-btns {
+  display: flex;
+  gap: 4px;
+}
+
+.reorder-btns button {
+  font: inherit;
+  font-size: 0.85rem;
+  line-height: 1;
+  border: 1px solid var(--adm-border-strong);
+  background: var(--adm-surface);
+  color: inherit;
+  border-radius: 6px;
+  padding: 3px 9px;
+  cursor: pointer;
+}
+
+.reorder-btns button:hover:not(:disabled) {
+  background: var(--adm-accent-soft);
+}
+
+.reorder-btns button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* ---------- tabs ---------- */
+
+.admin-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  border-bottom: 2px solid var(--adm-border);
+  margin: 14px 0 22px;
+}
+
+.admin-tab {
+  text-decoration: none;
+  color: var(--adm-ink-2);
+  font-weight: 600;
+  padding: 8px 14px;
+  border-radius: 8px 8px 0 0;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -2px;
+}
+
+.admin-tab:hover {
+  color: var(--adm-ink);
+  background: var(--adm-surface);
+}
+
+.admin-tab-current {
+  color: var(--adm-accent-ink);
+  border-bottom-color: var(--adm-accent);
+}
+
+/* ---------- tables ---------- */
+
+.admin-table-wrap {
+  overflow: auto;
+  border: 1px solid var(--adm-border);
+  border-radius: var(--adm-radius);
+  background: var(--adm-surface);
+  box-shadow: var(--adm-shadow);
+  margin: 0 0 22px;
+  max-height: 34rem;
+}
+
+.admin-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.95em;
+}
+
+.admin-table th,
+.admin-table td {
+  text-align: left;
+  padding: 8px 13px;
+  border-bottom: 1px solid var(--adm-border);
+  vertical-align: top;
+}
+
+.admin-table thead th {
+  position: sticky;
+  top: 0;
+  /* Near-opaque: rows scroll under the sticky header. */
+  background: rgba(255, 255, 255, 0.92);
+  font-size: 0.82em;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--adm-ink-2);
+  z-index: 1;
+}
+
+.admin-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.admin-table td > .muted,
+.admin-table td > .inherit-badge {
+  margin-left: 0.5em;
+}
+
+.admin-table th[scope='row'] {
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0;
+  color: inherit;
+}
+
+.run-error {
+  color: var(--adm-err);
+  font-size: 0.88em;
+}
+
+.log-tail {
+  max-height: 22rem;
+}
+
+.log-pre {
+  margin: 0;
+  font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.82em;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--adm-ink-2);
+  padding: 10px 14px;
+}
+
+/* ---------- buttons ---------- */
+
+:where(.admin-shell) button {
+  font: inherit;
+}
+
+.save-btn {
+  align-self: flex-start;
+  font-weight: 700;
+  color: #fff;
+  background: var(--adm-accent);
+  border: 1px solid var(--adm-accent);
+  border-radius: 8px;
+  padding: 9px 22px;
+  cursor: pointer;
+}
+
+.save-btn:hover {
+  background: var(--adm-accent-ink);
+  border-color: var(--adm-accent-ink);
+}
+
+.reset-btn {
+  font-size: 0.78em;
+  font-weight: 600;
+  color: var(--adm-ink-3);
+  background: transparent;
+  border: 1px solid var(--adm-border-strong);
+  border-radius: 999px;
+  padding: 0 9px;
+  cursor: pointer;
+}
+
+.reset-btn:hover {
+  color: var(--adm-err-ink);
+  border-color: var(--adm-err-ink);
+}
+
+.admin-nav-right button,
+.admin-nav button {
+  font-size: 0.9rem;
+  color: var(--adm-nav-ink);
+  background: transparent;
+  border: 1px solid var(--adm-border-strong);
+  border-radius: 8px;
+  padding: 6px 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.admin-nav-right button:hover {
+  background: rgba(22, 24, 29, 0.06);
+}
+
+/* ---------- responsive ---------- */
+
+@media (max-width: 860px) {
+  .admin-shell:not(.admin-login-page) {
+    grid-template-columns: 1fr;
+    grid-template-areas:
+      'nav'
+      'main';
+  }
+
+  .admin-nav {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    position: static;
+    min-height: 0;
+    padding: 10px 14px;
+    border-right: 0;
+    border-bottom: 1px solid var(--adm-border);
+  }
+
+  .admin-nav > a {
+    padding: 5px 9px;
+  }
+
+  .admin-nav-right {
+    margin-top: 0;
+    margin-left: auto;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .admin-main {
+    padding: 20px 16px 70px;
+  }
+
+  .admin-field > input:not([type='checkbox']):not([type='radio']),
+  .admin-field > select {
+    max-width: none;
+  }
+
+  .chip-list,
+  .reorder-list {
+    max-width: none;
+  }
+}
+
+/* ---------- high-contrast / forced-colors fallbacks ---------- */
+
+/* Solid surfaces (no translucency, no washes) so every pairing stays >= 4.5:1
+   without relying on what sits behind a translucent panel. */
+@media (prefers-contrast: more) {
+  .admin-shell {
+    background: var(--adm-bg);
+  }
+  :root {
+    --adm-surface: #FFFFFF;
+    --adm-surface-2: #F4F5F8;
+    --adm-nav-bg: #FFFFFF;
+    --adm-border: rgba(22, 24, 29, 0.35);
+    --adm-border-strong: rgba(22, 24, 29, 0.55);
+  }
+  .admin-nav {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .admin-table thead th {
+    background: #F4F5F8;
+  }
+}
+
+@media (forced-colors: active) {
+  .admin-shell {
+    background: Canvas;
+  }
+  .admin-nav,
+  .admin-group,
+  .admin-table-wrap,
+  .admin-login .admin-form,
+  .chip-list,
+  .reorder-list,
+  .reorder-item {
+    background: Canvas;
+    border: 1px solid CanvasText;
+  }
+  .admin-nav-brand a::before {
+    forced-color-adjust: none; /* keep the decorative tile */
+  }
+  /* Non-color cues for the current page (accent fills are replaced). */
+  .admin-nav-current,
+  .admin-nav > a.admin-nav-current:hover {
+    background: Highlight;
+    color: HighlightText !important;
+    text-decoration: underline;
+  }
+  .admin-tab {
+    border-bottom-color: Canvas;
+  }
+  .admin-tab-current {
+    border-bottom-color: Highlight;
+    text-decoration: underline;
+  }
+}

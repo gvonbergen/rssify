@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Feeds — rssify admin</title>
+<link rel="stylesheet" href="/public/admin/admin.css">
+</head>
+<body class="admin-shell">
+<nav class="admin-nav">
+<span class="admin-nav-brand"><a href="/admin/" aria-current="page">rssify</a></span>
+<a href="/admin/" class="admin-nav-current" aria-current="page">Feeds</a>
+<a href="/admin/settings">Settings</a>
+<span class="admin-nav-right">
+<button type="button" data-admin-logout>Log out</button>
+</span>
+</nav>
+<main class="admin-main">
+<h1>Feeds</h1>
+<div class="admin-table-wrap" tabindex="0" role="region" aria-label="Feeds">
+<table class="admin-table">
+<thead><tr><th scope="col">Feed</th><th scope="col">Schedule</th><th scope="col">Last scrape</th><th scope="col">Items</th><th scope="col">Links</th></tr></thead>
+<tbody>
+<tr>
+<th scope="row"><a href="/admin/sites/heise">heise online</a>
+<span class="muted">heise</span></th>
+<td>0 */6 * * *<span class="inherit-badge">inherited</span></td>
+<td>ok<span class="muted">2026-12-05 07:58 UTC</span></td>
+<td>312</td>
+<td class="row-actions"><a href="/heise" target="_blank" rel="noopener">feed</a>
+<a href="/feed/heise/articles" target="_blank" rel="noopener">articles</a>
+<a href="/admin/sites/heise">manage</a></td>
+</tr>
+<tr>
+<th scope="row"><a href="/admin/sites/cnbc">CNBC</a>
+<span class="muted">cnbc</span></th>
+<td>0 */2 * * *<span class="inherit-badge">inherited</span></td>
+<td>ok<span class="muted">2026-12-05 07:58 UTC</span></td>
+<td>88</td>
+<td class="row-actions"><a href="/cnbc" target="_blank" rel="noopener">feed</a>
+<a href="/feed/cnbc/articles" target="_blank" rel="noopener">articles</a>
+<a href="/admin/sites/cnbc">manage</a></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p class="admin-status" role="status"></p>
+<p class="admin-alert" role="alert" hidden></p>
+</main>
+<script src="/public/admin/admin.js" defer></script>
+</body>
+</html>

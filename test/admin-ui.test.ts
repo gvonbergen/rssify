@@ -1,0 +1,754 @@
+/**
+ * Behavioral tests for the admin dashboard assets (public/admin/admin.js).
+ *
+ * The fixtures (test/fixtures/admin-ui/*.html) mirror the REAL
+ * server-rendered markup from the settings lane's src/admin/views.ts
+ * (commit 1fcbfff on fm/rssify-admin-settings, the minimum settings-lane
+ * dependency: admin.js requires its data-initial lists): body.admin-shell,
+ * form[data-admin-form][action], .chip-list/.reorder-list with data-initial
+ * and hidden JSON inputs, button[data-reset-field],
+ * .field-error[data-error-for], .admin-status/.admin-alert slots,
+ * button[data-admin-logout]/[data-admin-refresh], the follow radio group
+ * with [data-follow-depth]. admin.js is evaluated in jsdom with a mocked
+ * fetch; no real endpoint is touched.
+ *
+ * Pinned contracts:
+ *  - login posts raw {password}; 401-HTML is swapped into the document,
+ *    401-JSON fills the alert; success navigates to the redirect target
+ *  - only a 401-HTML answer replaces the document; other failures keep it
+ *  - forms post {patch} JSON: checkboxes → bool, numbers → number
+ *    (blank omitted), dotted names nest (site scrapeDelay → {lowerSec,
+ *    upperSec}), chip lists send their hidden JSON verbatim, reorder lists
+ *    send the li order, the follow radio maps "depth" → the
+ *    [data-follow-depth] number and a blank or invalid depth blocks the save
+ *  - site pages post only the fields the user changed (untouched, inherited
+ *    values never become per-feed overrides); global settings post all
+ *  - site pages show the server-rendered values at load, replacing any the
+ *    browser restored; lists are compared against their data-initial JSON
+ *  - uncommitted chip text blocks a save, explained inside that chip's field
+ *    and referenced by the input's aria-describedby until resolved
+ *  - logout navigates only on an ok answer; failures fill the alert
+ *  - 400 {error, fields} fills .field-error spans + the alert (fields without
+ *    a span are listed in the alert); success {ok} reloads
+ *  - [data-reset-field] posts {patch:{field:null}}, unless the form has other
+ *    unsaved edits: then nothing is sent and the edits stay
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { JSDOM, VirtualConsole } from 'jsdom';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const FIX = (name: string) => readFileSync(join(here, 'fixtures', 'admin-ui', name), 'utf8');
+const ADMIN_JS = readFileSync(join(here, '..', 'public', 'admin', 'admin.js'), 'utf8');
+
+interface Call {
+  url: string;
+  init?: { method?: string; body?: string; headers?: Record<string, string> };
+}
+
+function fakeRes(status: number, opts: { json?: unknown; html?: string; url?: string } = {}) {
+  const isJson = opts.json !== undefined;
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    url: opts.url ?? 'http://localhost/admin/',
+    headers: { get: (h: string) => (h.toLowerCase() === 'content-type' ? (isJson ? 'application/json' : 'text/html') : null) },
+    json: async () => opts.json,
+    text: async () => opts.html ?? '',
+  };
+}
+
+function loadAdmin(
+  fixture: string,
+  pageUrl: string,
+  opts: { fetch?: (url: string, init?: Call['init']) => Promise<unknown>; restore?: (doc: any) => void } = {},
+) {
+  const vc = new VirtualConsole();
+  const navs: string[] = [];
+  vc.on('jsdomError', (e) => {
+    // jsdom cannot navigate; these "not implemented" errors are the signal
+    // that admin.js asked the browser to move/reload.
+    if (String(e?.message ?? '').toLowerCase().includes('not implemented')) navs.push(String(e?.message));
+  });
+  const dom = new JSDOM(FIX(fixture), { url: pageUrl, runScripts: 'dangerously', virtualConsole: vc });
+  const calls: Call[] = [];
+  dom.window.fetch = ((url: string, init?: Call['init']) => {
+    calls.push({ url, init });
+    if (opts.fetch) return opts.fetch(url, init);
+    return Promise.resolve(fakeRes(200, { json: { ok: true, changed: [] } }));
+  }) as unknown as typeof fetch;
+  opts.restore?.(dom.window.document);
+  dom.window.eval(ADMIN_JS);
+  return { dom, win: dom.window as unknown as any, calls, navs };
+}
+
+const tick = (n = 3) =>
+  new Promise<void>((resolve) => {
+    let i = 0;
+    const step = () => (i++ < n ? setTimeout(step, 0) : resolve());
+    step();
+  });
+
+function submit(win: any, form: any) {
+  form.dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }));
+}
+function click(win: any, el: any) {
+  el.dispatchEvent(new win.MouseEvent('click', { bubbles: true, cancelable: true }));
+}
+function sent(calls: Call[]): any {
+  const c = calls[calls.length - 1];
+  return JSON.parse(c.init!.body!);
+}
+
+/* ---------- login ---------- */
+
+test('login posts raw {password} and swaps in the server-rendered 401 page', async () => {
+  const four01 = `<!doctype html><html><head><title>Sign in — rssify admin</title></head>
+<body class="admin-shell admin-login-page"><main class="admin-main admin-login"><h1>rssify admin</h1>
+<p class="admin-alert" role="alert">Incorrect password.</p></main></body></html>`;
+  const { win, calls } = loadAdmin('login.html', 'http://localhost/admin/login', {
+    fetch: async () => fakeRes(401, { html: four01 }),
+  });
+  const form = win.document.querySelector('form[data-admin-form]');
+  (form.querySelector('input[name="password"]') as any).value = 's3cret';
+  submit(win, form);
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'http://localhost/admin/login');
+  assert.equal(calls[0].init?.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[0].init!.body!), { password: 's3cret' });
+  // document was swapped to the 401 page; its alert is visible
+  const alert = win.document.querySelector('.admin-alert')!;
+  assert.equal(alert.textContent, 'Incorrect password.');
+  assert.equal(alert.hidden, false);
+});
+
+test('login 401 JSON fills the alert slot', async () => {
+  const { win } = loadAdmin('login.html', 'http://localhost/admin/login', {
+    fetch: async () => fakeRes(401, { json: { error: 'Incorrect password.' } }),
+  });
+  const form = win.document.querySelector('form[data-admin-form]');
+  (form.querySelector('input[name="password"]') as any).value = 'nope';
+  submit(win, form);
+  await tick();
+  const alert = win.document.querySelector('.admin-alert')!;
+  assert.equal(alert.textContent, 'Incorrect password.');
+  assert.equal(alert.hidden, false);
+});
+
+test('login success navigates to the redirect target', async () => {
+  const { win, navs } = loadAdmin('login.html', 'http://localhost/admin/login', {
+    fetch: async () => fakeRes(200, { html: '<html></html>', url: 'http://localhost/admin/' }),
+  });
+  const form = win.document.querySelector('form[data-admin-form]');
+  (form.querySelector('input[name="password"]') as any).value = 's3cret';
+  submit(win, form);
+  await tick();
+  assert.equal(navs.length, 1);
+});
+
+test('login non-401 error page keeps the form and reports the status', async () => {
+  const { win } = loadAdmin('login.html', 'http://localhost/admin/login', {
+    fetch: async () => fakeRes(502, { html: '<html><body>Bad Gateway</body></html>' }),
+  });
+  const form = win.document.querySelector('form[data-admin-form]');
+  (form.querySelector('input[name="password"]') as any).value = 's3cret';
+  submit(win, form);
+  await tick();
+  assert.equal(form.isConnected, true);
+  assert.equal(win.document.querySelector('.admin-alert')!.textContent, 'Sign in failed (HTTP 502).');
+});
+
+/* ---------- dashboard / shared shell ---------- */
+
+test('logout posts to /admin/logout and goes to the login page', async () => {
+  const { win, calls, navs } = loadAdmin('dashboard.html', 'http://localhost/admin/');
+  click(win, win.document.querySelector('[data-admin-logout]'));
+  await tick();
+  assert.equal(calls.length, 1);
+  // relative URL — the browser resolves it against the document origin
+  assert.equal(calls[0].url, '/admin/logout');
+  assert.equal(calls[0].init?.method, 'POST');
+  assert.equal(navs.length, 1);
+});
+
+test('logout stays on the page and reports a rejected or unreachable logout', async () => {
+  const cases: [() => Promise<unknown>, string][] = [
+    [async () => fakeRes(403, { json: { error: 'forbidden' } }), 'Logout failed (HTTP 403).'],
+    [async () => fakeRes(502, { html: 'Bad Gateway' }), 'Logout failed (HTTP 502).'],
+    [async () => Promise.reject(new Error('offline')), 'Network error: offline'],
+  ];
+  for (const [fetch, message] of cases) {
+    const { win, navs } = loadAdmin('dashboard.html', 'http://localhost/admin/', { fetch });
+    click(win, win.document.querySelector('[data-admin-logout]'));
+    await tick();
+    const alert = win.document.querySelector('.admin-alert')!;
+    assert.equal(alert.textContent, message);
+    assert.equal(alert.hidden, false);
+    assert.equal(navs.length, 0, message);
+  }
+});
+
+/* ---------- site controls ---------- */
+
+const SITE_URL = 'http://localhost/admin/sites/heise';
+async function saveAfter(fixture: string, edit: (doc: any, win: any) => void) {
+  const { win, calls } = loadAdmin(fixture, SITE_URL);
+  edit(win.document, win);
+  submit(win, win.document.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, SITE_URL);
+  return sent(calls).patch;
+}
+
+test('site controls: an untouched save overrides nothing', async () => {
+  assert.deepEqual(await saveAfter('site-controls.html', () => {}), {});
+});
+
+test('site controls: a save posts only the edited field', async () => {
+  const cases: [string, (el: any) => void, unknown][] = [
+    ['title', (el) => (el.value = 'Heise'), { title: 'Heise' }],
+    ['schedule', (el) => (el.value = '0 6 * * *'), { schedule: '0 6 * * *' }],
+    ['discoverMax', (el) => (el.value = '20'), { discoverMax: 20 }],
+    ['waitMs', (el) => (el.value = '500'), { waitMs: 500 }],
+    ['ignoreImages', (el) => (el.checked = true), { ignoreImages: true }],
+    ['storeRaw', (el) => (el.checked = false), { storeRaw: false }],
+    ['scrapeDelay.lowerSec', (el) => (el.value = '3'), { scrapeDelay: { lowerSec: 3, upperSec: 5 } }],
+  ];
+  for (const [name, edit, expected] of cases) {
+    const patch = await saveAfter('site-controls.html', (doc) => edit(doc.querySelector(`[name="${name}"]`)));
+    assert.deepEqual(patch, expected, name);
+  }
+});
+
+test('site controls: browser-restored values give way to the server-rendered ones', async () => {
+  const { win, calls } = loadAdmin('site-controls.html', SITE_URL, {
+    restore: (doc) => {
+      doc.querySelector('[name="title"]').value = 'never saved';
+      doc.querySelector('[name="storeRaw"]').checked = false;
+      doc.querySelector('input[name="follow"][value="depth"]').checked = true;
+      doc.querySelector('input[data-follow-depth]').value = '7';
+    },
+  });
+  const doc = win.document;
+  assert.equal(doc.querySelector('[name="title"]').value, 'heise online');
+  assert.equal(doc.querySelector('[name="storeRaw"]').checked, true);
+  assert.equal(doc.querySelector('input[name="follow"][value="on"]').checked, true);
+  assert.equal(doc.querySelector('input[data-follow-depth]').value, '3');
+  assert.equal(doc.querySelector('input[data-follow-depth]').disabled, true);
+  doc.querySelector('[name="waitMs"]').value = '500';
+  submit(win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.deepEqual(sent(calls), { patch: { waitMs: 500 } });
+});
+
+test('site controls: scalar data-initial attributes (newer server markup) do not break form setup', async () => {
+  const { win, calls } = loadAdmin('site-controls.html', SITE_URL, {
+    restore: (doc) => {
+      // Newer settings markup also stamps data-initial on scalar inputs.
+      doc.querySelector('[name="title"]').setAttribute('data-initial', '"heise online"');
+      doc.querySelector('[name="discoverMax"]').setAttribute('data-initial', '""');
+    },
+  });
+  const doc = win.document;
+  // The script must have survived setup and bound the form: an edit + submit
+  // posts JSON {patch} (the bug posted nothing — native urlencoded fallback).
+  doc.querySelector('[name="waitMs"]').value = '500';
+  submit(win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].init?.headers?.['Content-Type'], 'application/json');
+  // The scalar data-initial is ignored entirely: no stray baseline, only the edit.
+  assert.deepEqual(sent(calls), { patch: { waitMs: 500 } });
+});
+
+test('site controls: follow radio maps depth to the [data-follow-depth] number', async () => {
+  for (const [radio, expected] of [
+    ['depth', 3],
+    ['until404', 'until404'],
+    ['off', 'off'],
+  ] as const) {
+    const patch = await saveAfter('site-controls.html', (doc) => {
+      doc.querySelector(`input[name="follow"][value="${radio}"]`).checked = true;
+    });
+    assert.deepEqual(patch, { follow: expected }, radio);
+  }
+});
+
+test('site controls: a blank or invalid follow depth blocks the save', async () => {
+  for (const value of ['', '2.5', '9', '-1']) {
+    const { win, calls } = loadAdmin('site-controls.html', SITE_URL);
+    const doc = win.document;
+    (doc.querySelector('input[name="follow"][value="depth"]') as any).checked = true;
+    (doc.querySelector('input[data-follow-depth]') as any).value = value;
+    submit(win, doc.querySelector('form[data-admin-form]'));
+    await tick();
+    assert.equal(calls.length, 0, value);
+    const span = doc.querySelector('.field-error[data-error-for="follow"]')!;
+    assert.equal(span.hidden, false, value);
+    assert.notEqual(span.textContent, '', value);
+  }
+});
+
+test('site controls: checking the depth radio enables the depth input and back disables it', async () => {
+  const { win } = loadAdmin('site-controls.html', SITE_URL);
+  const doc = win.document;
+  const depth = doc.querySelector('input[data-follow-depth]') as any;
+  assert.equal(depth.disabled, true);
+  (doc.querySelector('input[name="follow"][value="depth"]') as any).checked = true;
+  doc.querySelector('input[name="follow"]')!.dispatchEvent(new win.Event('change', { bubbles: true }));
+  assert.equal(depth.disabled, false);
+  (doc.querySelector('input[name="follow"][value="on"]') as any).checked = true;
+  doc.querySelector('input[name="follow"]')!.dispatchEvent(new win.Event('change', { bubbles: true }));
+  assert.equal(depth.disabled, true);
+});
+
+test('site controls: reordering the cascade updates the hidden list and announces once', async () => {
+  const { win, calls } = loadAdmin('site-controls.html', SITE_URL);
+  const doc = win.document;
+  const list = doc.querySelector('.reorder-list[data-field="enginePriority"]') as any;
+  click(win, list.querySelector('li[data-name="camofox"] [data-reorder="up"]'));
+  assert.deepEqual(JSON.parse(list.querySelector('input[type="hidden"]').value), ['camofox', 'plain']);
+  assert.equal(doc.querySelector('.admin-status')!.textContent, 'New order: camofox, plain');
+  submit(win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.deepEqual(sent(calls).patch, { enginePriority: ['camofox', 'plain'] });
+});
+
+test('site controls: a cascade moved back to its rendered order is not posted', async () => {
+  const patch = await saveAfter('site-controls.html', (doc, win) => {
+    const up = (name: string) => click(win, doc.querySelector(`li[data-name="${name}"] [data-reorder="up"]`));
+    up('camofox');
+    up('plain');
+  });
+  assert.deepEqual(patch, {});
+});
+
+test('site controls: reset button posts {patch:{field:null}}', async () => {
+  const { win, calls } = loadAdmin('site-controls.html', SITE_URL);
+  click(win, win.document.querySelector('button[data-reset-field="scrapeDelay"]'));
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(sent(calls), { patch: { scrapeDelay: null } });
+});
+
+test('site config: reset on an untouched inherited field posts null', async () => {
+  const { win, calls } = loadAdmin('site-config.html', SITE_URL);
+  click(win, win.document.querySelector('button[data-reset-field="llmLanguage"]'));
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(sent(calls), { patch: { llmLanguage: null } });
+});
+
+test('site controls: 400 field errors fill the field-error spans and the alert', async () => {
+  const { win } = loadAdmin('site-controls.html', SITE_URL, {
+    fetch: async () =>
+      fakeRes(400, {
+        json: { error: 'Invalid settings', fields: { schedule: 'invalid cron expression: 0 */6 * *' } },
+      }),
+  });
+  const doc = win.document;
+  submit(win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  const span = doc.querySelector('.field-error[data-error-for="schedule"]')!;
+  assert.equal(span.hidden, false);
+  assert.equal(span.textContent, 'invalid cron expression: 0 */6 * *');
+  assert.ok(span.closest('.admin-field')!.classList.contains('field-invalid'));
+  assert.equal(doc.querySelector('.admin-alert')!.textContent, 'Invalid settings');
+  assert.equal(doc.querySelector('.admin-alert')!.hidden, false);
+});
+
+test('site controls: successful save announces and reloads', async () => {
+  const { win, navs } = loadAdmin('site-controls.html', SITE_URL, {
+    fetch: async () => fakeRes(200, { json: { ok: true, changed: ['sites.heise.schedule'] } }),
+  });
+  submit(win, win.document.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.equal(win.document.querySelector('.admin-status')!.textContent, 'Saved.');
+  assert.equal(navs.length, 1);
+});
+
+test('site controls: field errors without a span are listed in the alert', async () => {
+  const { win } = loadAdmin('site-controls.html', SITE_URL, {
+    fetch: async () =>
+      fakeRes(400, {
+        json: { error: 'Invalid settings', fields: { enginePriority: 'unknown engine', scrapeDelay: 'lower > upper' } },
+      }),
+  });
+  const doc = win.document;
+  submit(win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.equal(
+    doc.querySelector('.admin-alert')!.textContent,
+    'Invalid settings: enginePriority: unknown engine; scrapeDelay: lower > upper',
+  );
+});
+
+test('site controls: a non-JSON save failure keeps the unsaved form', async () => {
+  for (const status of [200, 403, 500]) {
+    const { win, navs } = loadAdmin('site-controls.html', SITE_URL, {
+      fetch: async () => fakeRes(status, { html: 'Internal Server Error' }),
+    });
+    const doc = win.document;
+    const title = doc.querySelector('input[name="title"]') as any;
+    title.value = 'unsaved edit';
+    submit(win, doc.querySelector('form[data-admin-form]'));
+    await tick();
+    assert.equal(title.isConnected, true);
+    assert.equal(title.value, 'unsaved edit');
+    assert.equal(doc.querySelector('.admin-alert')!.textContent, `Save failed (HTTP ${status}).`);
+    assert.equal(navs.length, 0);
+  }
+});
+
+test('site controls: an expired session on save swaps in the 401 login page', async () => {
+  const { win } = loadAdmin('site-controls.html', SITE_URL, {
+    fetch: async () => fakeRes(401, { html: '<!doctype html><html><body><h1>Sign in</h1></body></html>' }),
+  });
+  submit(win, win.document.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.equal(win.document.querySelector('h1')!.textContent, 'Sign in');
+  assert.equal(win.document.querySelector('form'), null);
+});
+
+/* ---------- site config (chips + reorder) ---------- */
+
+test('site config: an untouched save overrides nothing', async () => {
+  assert.deepEqual(await saveAfter('site-config.html', () => {}), {});
+});
+
+test('site config: editing the summary language posts only that field', async () => {
+  const patch = await saveAfter('site-config.html', (doc) => {
+    doc.querySelector('input[name="llmLanguage"]').value = 'de';
+  });
+  assert.deepEqual(patch, { llmLanguage: 'de' });
+});
+
+test('site config: scalar data-initial in the same form as list editors keeps the lists working', async () => {
+  const { win, calls } = loadAdmin('site-config.html', SITE_URL, {
+    restore: (doc) => {
+      // Newer settings markup stamps data-initial on scalar inputs as well —
+      // in the same form as the real list editors carrying data-initial.
+      doc.querySelector('input[name="llmLanguage"]').setAttribute('data-initial', '"auto"');
+    },
+  });
+  const doc = win.document;
+  const input = doc.querySelector('.chip-list[data-field="adMarkers"] .chip-input') as any;
+  input.value = 'Paid Content';
+  input.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  submit(win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.equal(calls.length, 1);
+  const patch = sent(calls).patch;
+  // changed list is posted from its data-initial baseline…
+  assert.deepEqual(patch.adMarkers, ['Anzeige', 'ADVERTORIAL', 'Paid Content']);
+  // …untouched lists stay omitted, and the scalar data-initial is ignored.
+  assert.equal('urlBlacklist' in patch, false);
+  assert.equal('llmLanguage' in patch, false);
+});
+
+test('site config: an edited list keeps stored markers verbatim, whitespace included', async () => {
+  const patch = await saveAfter('site-config.html', (doc, win) => {
+    const box = doc.querySelector('.chip-list[data-field="paywallMarkers"]');
+    box.querySelector('.chip-input').value = 'Abo';
+    click(win, box.querySelector('[data-chip-add]'));
+  });
+  assert.deepEqual(patch, { paywallMarkers: [' ad ', 'Abo'] });
+});
+
+test('site config: removing every chip posts an intentional empty list', async () => {
+  const patch = await saveAfter('site-config.html', (doc, win) => {
+    const box = doc.querySelector('.chip-list[data-field="adMarkers"]');
+    click(win, box.querySelector('.chip-remove'));
+    click(win, box.querySelector('.chip-remove'));
+  });
+  assert.deepEqual(patch, { adMarkers: [] });
+});
+
+test('site config: chip add (Enter) and remove keep the hidden JSON in sync; dedupe', async () => {
+  const { win, calls } = loadAdmin('site-config.html', SITE_URL);
+  const doc = win.document;
+  const box = doc.querySelector('.chip-list[data-field="adMarkers"]') as any;
+  const input = box.querySelector('.chip-input') as any;
+
+  input.value = ' Paid Content ';
+  input.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  assert.equal(input.value, '');
+  assert.deepEqual(JSON.parse(box.querySelector('input[type="hidden"]').value), ['Anzeige', 'ADVERTORIAL', ' Paid Content ']);
+
+  // duplicate add is a no-op
+  input.value = 'Anzeige';
+  input.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  assert.deepEqual(JSON.parse(box.querySelector('input[type="hidden"]').value), ['Anzeige', 'ADVERTORIAL', ' Paid Content ']);
+
+  // a blank entry is not a marker
+  input.value = '   ';
+  input.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  assert.deepEqual(JSON.parse(box.querySelector('input[type="hidden"]').value), ['Anzeige', 'ADVERTORIAL', ' Paid Content ']);
+
+  // remove the first chip
+  click(win, box.querySelector('li.chip .chip-remove'));
+  assert.deepEqual(JSON.parse(box.querySelector('input[type="hidden"]').value), ['ADVERTORIAL', ' Paid Content ']);
+
+  submit(win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.deepEqual(sent(calls).patch, { adMarkers: ['ADVERTORIAL', ' Paid Content '] });
+});
+
+test('site config: reordering the LLM list updates the transport', async () => {
+  const { win, calls } = loadAdmin('site-config.html', SITE_URL);
+  const doc = win.document;
+  const list = doc.querySelector('.reorder-list[data-field="llmPriority"]') as any;
+  click(win, list.querySelector('li[data-name="openrouter"] [data-reorder="up"]'));
+  assert.deepEqual(JSON.parse(list.querySelector('input[type="hidden"]').value), ['openrouter', 'vllm']);
+  submit(win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.deepEqual(sent(calls).patch, { llmPriority: ['openrouter', 'vllm'] });
+});
+
+test('site config: a browser-restored hidden list gives way to the rendered chips', async () => {
+  const { win, calls } = loadAdmin('site-config.html', SITE_URL, {
+    restore: (doc) => {
+      doc.querySelector('input[name="adMarkers"]').value = '["ADVERTORIAL"]';
+      doc.querySelector('input[name="urlBlacklist"]').value = '["never.saved"]';
+    },
+  });
+  const doc = win.document;
+  const box = doc.querySelector('.chip-list[data-field="adMarkers"]');
+  const labels = Array.from(box.querySelectorAll('.chip-label'), (el: any) => el.textContent);
+  assert.deepEqual(labels, ['Anzeige', 'ADVERTORIAL']);
+  submit(win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.deepEqual(sent(calls), { patch: {} });
+  click(win, box.querySelectorAll('.chip-remove')[1]);
+  submit(win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.deepEqual(sent(calls), { patch: { adMarkers: ['Anzeige'] } });
+});
+
+const PENDING_MESSAGE = 'Uncommitted chip text — press Enter or add, or clear it';
+const describedBy = (el: any): string[] => (el.getAttribute('aria-describedby') ?? '').split(' ').filter(Boolean);
+
+test('uncommitted chip text blocks the save with a message tied to that input', async () => {
+  for (const [fixture, url, field] of [
+    ['site-config.html', SITE_URL, 'paywallMarkers'],
+    ['settings.html', 'http://localhost/admin/settings', 'skipUrlPatterns'],
+  ] as const) {
+    const { win, calls } = loadAdmin(fixture, url);
+    const doc = win.document;
+    const form = doc.querySelector('form[data-admin-form]');
+    const input = doc.querySelector(`.chip-list[data-field="${field}"] .chip-input`);
+    const wrap = input.closest('.admin-field');
+    const type = (value: string) => {
+      input.value = value;
+      input.dispatchEvent(new win.Event('input', { bubbles: true }));
+    };
+    const blocked = async () => {
+      submit(win, form);
+      await tick();
+      assert.equal(calls.length, 0, field);
+      const notes = wrap.querySelectorAll('.field-error');
+      assert.equal(notes.length, 1, field);
+      assert.equal(notes[0].hidden, false, field);
+      assert.equal(notes[0].textContent, PENDING_MESSAGE, field);
+      assert.deepEqual(describedBy(input).map((id) => doc.getElementById(id)), [notes[0]], field);
+      assert.equal(doc.activeElement, input, field);
+      assert.equal(doc.querySelector('.admin-alert').hidden, true, field);
+    };
+    const resolved = (how: string) => {
+      assert.equal(wrap.querySelector('.field-error').hidden, true, how);
+      assert.equal(input.hasAttribute('aria-describedby'), false, how);
+    };
+
+    type('Abo');
+    await blocked();
+    await blocked();
+    assert.equal(input.value, 'Abo', field);
+    type('');
+    resolved('cleared');
+
+    type('Abo');
+    await blocked();
+    click(win, wrap.querySelector('[data-chip-add]'));
+    resolved('added');
+
+    type('Probe');
+    await blocked();
+    input.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    resolved('entered');
+
+    type('Test');
+    await blocked();
+    input.value = '  ';
+    submit(win, form);
+    await tick();
+    assert.equal(calls.length, 1, field);
+    resolved('next submit');
+  }
+});
+
+test('the pending-text message reuses a rendered slot and keeps existing descriptions', async () => {
+  const { win } = loadAdmin('settings.html', 'http://localhost/admin/settings', {
+    restore: (doc) => {
+      const input = doc.querySelector('.chip-list[data-field="skipUrlPatterns"] .chip-input');
+      input.setAttribute('aria-describedby', 'rendered-hint');
+      input
+        .closest('.admin-field')
+        .insertAdjacentHTML('beforeend', '<p class="field-error" data-error-for="skipUrlPatterns" hidden></p>');
+    },
+  });
+  const doc = win.document;
+  const input = doc.querySelector('.chip-list[data-field="skipUrlPatterns"] .chip-input');
+  const slot = doc.querySelector('.field-error[data-error-for="skipUrlPatterns"]');
+  input.value = 'Abo';
+  submit(win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.equal(input.closest('.admin-field').querySelectorAll('.field-error').length, 1);
+  assert.equal(slot.textContent, PENDING_MESSAGE);
+  assert.deepEqual(describedBy(input), ['rendered-hint', slot.id]);
+  input.value = '';
+  input.dispatchEvent(new win.Event('input', { bubbles: true }));
+  assert.equal(slot.hidden, true);
+  assert.deepEqual(describedBy(input), ['rendered-hint']);
+});
+
+test('site config: an untouched nonempty inherited list is omitted', async () => {
+  const patch = await saveAfter('site-config.html', (doc, win) => {
+    click(win, doc.querySelector('.chip-list[data-field="adMarkers"] .chip-remove'));
+  });
+  assert.deepEqual(patch, { adMarkers: ['ADVERTORIAL'] });
+});
+
+test('site config: clearing a nonempty inherited list posts an intentional []', async () => {
+  const patch = await saveAfter('site-config.html', (doc, win) => {
+    const box = doc.querySelector('.chip-list[data-field="urlBlacklist"]');
+    assert.equal(box.querySelectorAll('.chip').length, 2);
+    click(win, box.querySelector('.chip-remove'));
+    click(win, box.querySelector('.chip-remove'));
+  });
+  assert.deepEqual(patch, { urlBlacklist: [] });
+});
+
+/* ---------- reset with unsaved edits ---------- */
+
+test('reset is blocked, and the edits kept, while the form has other unsaved edits', async () => {
+  const chips = (doc: any, field: string) => doc.querySelector(`.chip-list[data-field="${field}"]`);
+  const cases: [string, string, string, (doc: any, win: any) => void, (doc: any) => unknown, unknown][] = [
+    ['text', 'site-controls.html', 'scrapeDelay',
+      (doc) => (doc.querySelector('[name="title"]').value = 'unsaved'),
+      (doc) => doc.querySelector('[name="title"]').value, 'unsaved'],
+    ['blanked number', 'site-controls.html', 'scrapeDelay',
+      (doc) => (doc.querySelector('[name="waitMs"]').value = ''),
+      (doc) => doc.querySelector('[name="waitMs"]').value, ''],
+    ['reorder', 'site-controls.html', 'scrapeDelay',
+      (doc, win) => click(win, doc.querySelector('li[data-name="camofox"] [data-reorder="up"]')),
+      (doc) => doc.querySelector('.reorder-list li[data-name]').dataset.name, 'camofox'],
+    ['removed chip', 'site-config.html', 'llmLanguage',
+      (doc, win) => click(win, chips(doc, 'adMarkers').querySelector('.chip-remove')),
+      (doc) => chips(doc, 'adMarkers').querySelectorAll('.chip').length, 1],
+    ['pending chip text', 'site-config.html', 'llmLanguage',
+      (doc) => (chips(doc, 'paywallMarkers').querySelector('.chip-input').value = 'Abo'),
+      (doc) => chips(doc, 'paywallMarkers').querySelector('.chip-input').value, 'Abo'],
+  ];
+  for (const [label, fixture, field, edit, read, kept] of cases) {
+    const { win, calls, navs } = loadAdmin(fixture, SITE_URL);
+    const doc = win.document;
+    edit(doc, win);
+    const button = doc.querySelector(`button[data-reset-field="${field}"]`);
+    click(win, button);
+    await tick();
+    assert.equal(calls.length, 0, label);
+    assert.equal(navs.length, 0, label);
+    assert.deepEqual(read(doc), kept, label);
+    const span = button.closest('.admin-field').querySelector('.field-error');
+    assert.equal(span.hidden, false, label);
+    assert.equal(span.textContent, 'Save or clear your other unsaved edits before resetting this field.', label);
+    assert.equal(doc.activeElement, span, label);
+    const alert = doc.querySelector('.admin-alert');
+    assert.equal(alert.hidden, false, label);
+    assert.equal(alert.textContent, span.textContent, label);
+  }
+});
+
+test('reset proceeds when the only unsaved edit is in the field being reset', async () => {
+  const { win, calls } = loadAdmin('site-controls.html', SITE_URL);
+  win.document.querySelector('[name="scrapeDelay.lowerSec"]').value = '4';
+  click(win, win.document.querySelector('button[data-reset-field="scrapeDelay"]'));
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(sent(calls), { patch: { scrapeDelay: null } });
+});
+
+/* ---------- global settings ---------- */
+
+const GLOBAL_BASELINE = {
+  schedule: '0 */6 * * *',
+  scheduleJitterSeconds: 1800,
+  websiteItemLimit: 10,
+  feedItemLimit: 10,
+  keepContentForever: true,
+  engine: 'camofox',
+  enginePriority: ['plain', 'camofox', 'firecrawl'],
+  scrapeConcurrency: 2,
+  scrapeDelayLowerSec: 2,
+  scrapeDelayUpperSec: 5,
+  waitMs: 0,
+  discoverMax: 100,
+  follow: true,
+  followDepth: 3,
+  followUntil404: false,
+  ignoreImages: false,
+  storeRaw: true,
+  urlBlacklist: ['youtube.com', 'youtu.be'],
+  skipUrlPatterns: [],
+  boilerplateMarkers: ['we use cookies'],
+  publicUrl: 'https://rss.example.ch',
+  camofoxBaseUrl: 'http://127.0.0.1:9377',
+  camofoxUserId: 'rssify',
+  camofoxRequestTimeoutMs: 60000,
+  firecrawlMode: 'cloud',
+  firecrawlBaseUrl: 'https://api.firecrawl.dev',
+  firecrawlRequestTimeoutMs: 60000,
+  plainUserAgent: 'rssify/0.1 (+https://rss.example.ch)',
+  plainRequestTimeoutMs: 30000,
+  llmPriority: ['vllm', 'openrouter'],
+  llmLanguage: 'auto',
+  llmRequestTimeoutMs: 120000,
+};
+
+test('global settings build the flat GlobalSettingsPatch', async () => {
+  const { win, calls } = loadAdmin('settings.html', 'http://localhost/admin/settings');
+  submit(win, win.document.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.equal(calls[0].url, 'http://localhost/admin/settings');
+  assert.deepEqual(sent(calls), { patch: GLOBAL_BASELINE });
+});
+
+test('global settings: 400 field errors are surfaced', async () => {
+  const { win } = loadAdmin('settings.html', 'http://localhost/admin/settings', {
+    fetch: async () =>
+      fakeRes(400, {
+        json: { error: 'Invalid settings', fields: { schedule: 'invalid cron expression: */6 * * * *' } },
+      }),
+  });
+  const doc = win.document;
+  submit(win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  const span = doc.querySelector('.field-error[data-error-for="schedule"]')!;
+  assert.equal(span.hidden, false);
+  assert.equal(doc.querySelector('.admin-alert')!.hidden, false);
+});
+
+/* ---------- activity tab ---------- */
+
+test('activity: refresh reloads the page', async () => {
+  const { win, navs, calls } = loadAdmin('site-activity.html', SITE_URL + '?tab=activity');
+  click(win, win.document.querySelector('[data-admin-refresh]'));
+  await tick();
+  assert.equal(calls.length, 0);
+  assert.equal(navs.length, 1);
+});
