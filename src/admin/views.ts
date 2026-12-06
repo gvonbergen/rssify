@@ -548,7 +548,7 @@ function siteControls(view: SiteSettings): string {
       value: view.schedule.value || view.schedule.effective,
       list: 'cron-presets',
       inherited: view.schedule.effective !== view.schedule.value,
-      help: 'When this site is scraped. The value is used as-is and is not validated at save time; the server logs an error on a run if the schedule is malformed.',
+      help: 'When this site is scraped. The cron expression is validated on save (an empty or malformed schedule is rejected and nothing is written); a new schedule takes effect after a server restart.',
     }),
     '<datalist id="cron-presets"><option value="* * * * *"><option value="*/5 * * * *"><option value="*/15 * * * *"><option value="*/30 * * * *"><option value="0 * * * *"><option value="0 */6 * * *"><option value="0 6 * * *"></datalist>',
     textField({

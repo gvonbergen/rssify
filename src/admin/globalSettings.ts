@@ -536,21 +536,23 @@ export function applyGlobalSettings(
     if (!isDeepStrictEqual(merged, current)) w.push(['backends.llm', merged]);
   }
   const writes = w.filter(([key, value]) => !sameValue(configGet(key, paths), value));
-  for (const [key, value] of writes) configWriteValue(key, value, paths);
-  // Secret keys take the .env path (configSet); an empty submission keeps
-  // the current value, a non-empty one replaces it. Values are never logged.
-  const changed = writes.map(([key]) => key);
+  // Secrets go to .env FIRST: a config.yaml `${VAR}` reference must never
+  // point at a variable whose write failed. Values are never logged.
+  const changed: string[] = writes.map(([key]) => key);
+  const envChanged: string[] = [];
   for (const [key, envVar, value] of envWrites) {
     setEnvVar(envVar, value, paths);
-    changed.push(key);
+    envChanged.push(key);
   }
   if (p.camofoxAccessKey !== undefined && p.camofoxAccessKey.trim() !== '') {
     configSet('backends.camofox.access_key', p.camofoxAccessKey, paths);
-    changed.push('backends.camofox.access_key');
+    envChanged.push('backends.camofox.access_key');
   }
   if (p.firecrawlApiKey !== undefined && p.firecrawlApiKey.trim() !== '') {
     configSet('backends.firecrawl.api_key', p.firecrawlApiKey, paths);
-    changed.push('backends.firecrawl.api_key');
+    envChanged.push('backends.firecrawl.api_key');
   }
+  for (const [key, value] of writes) configWriteValue(key, value, paths);
+  changed.push(...envChanged);
   return { changed };
 }
