@@ -387,8 +387,9 @@ test('controls save writes only the changed scalar and leaves inheritance intact
 
     // data-initial is exclusive to list editors (pinned admin.js contract —
     // its form init throws on a non-list [data-initial]); scalar/checkbox/
-    // radio controls must NOT carry it. Unchanged-scalar omission is the
-    // server-side rule asserted above, not a client attribute.
+    // radio controls must NOT carry it. Per-feed forms filter client-side
+    // against rendered values, global forms send everything, and the server
+    // skips values equal to the current setting (the rule asserted above).
     const $ = await page(app, cookie, '/admin/sites/heise');
     assert.equal($('input[name="schedule"]').attr('data-initial'), undefined);
     assert.equal($('input[name="discoverMax"]').attr('data-initial'), undefined);

@@ -4,6 +4,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import YAML from 'yaml';
 import * as cheerio from 'cheerio';
+import { JSDOM } from 'jsdom';
 import { createApp } from '../src/server.ts';
 import { DEFAULT_CONFIG, type AppConfig } from '../src/config.ts';
 import { getSite, insertSite, openDb, parseSiteConfig, updateSiteConfig, type Db } from '../src/db.ts';
@@ -19,8 +20,13 @@ import { makeTempDir, removeTempDir, siteRow } from './helpers.ts';
  *
  * Contract pinned here: data-initial appears ONLY on .chip-list and
  * .reorder-list editors; scalar/checkbox/radio/followDepth controls never
- * carry it. (Unchanged-scalar omission is enforced server-side in
- * applySiteSettings / applyGlobalSettings, not via client attributes.)
+ * carry it. (Per-feed forms filter client-side against data-initial and the
+ * rendered values, global settings send every field, and the server skips
+ * values equal to the current setting, so unchanged scalars never become
+ * overrides — see applySiteSettings / applyGlobalSettings.)
+ *
+ * Second contract: clicking a field heading must never activate a reset
+ * button (it would POST {field:null} and silently delete the override).
  */
 
 interface Fixture {
@@ -50,6 +56,9 @@ async function fixture(): Promise<Fixture> {
       ...(heiseCfg.extract as Record<string, unknown> | undefined),
       urlBlacklist: ['example.com'],
       skipUrlPatterns: ['/ads/'],
+      paywall_markers: ['subscribe'],
+      enginePriority: ['plain'],
+      follow: true,
     },
   };
   updateSiteConfig(db, 'heise', JSON.stringify(merged));
@@ -83,6 +92,14 @@ function assertInitialsOnlyOnListEditors(html: string, label: string): void {
     [],
     `${label}: data-initial found on non-list editor(s): ${offenders.join(' | ')}`,
   );
+  // the pinned asset's real requirement: every [data-initial] holds the hidden JSON input
+  all.each((_, el) => {
+    assert.equal(
+      $(el).find('input[type="hidden"][name]').length,
+      1,
+      `${label}: [data-initial] editor ${$(el).attr('data-field') ?? ''} must contain input[type=hidden][name]`,
+    );
+  });
 }
 
 test('data-initial is exclusive to chip/reorder list editors on admin pages', async () => {
@@ -91,7 +108,7 @@ test('data-initial is exclusive to chip/reorder list editors on admin pages', as
     const cookie = await login(fx.app);
 
     // site pages render one tab at a time: lists live in ?tab=config,
-    // the follow radiogroup + followDepth input live in ?tab=follow
+    // the follow radiogroup + followDepth input live in ?tab=controls
     const site = await fx.app.request(`${BASE}/admin/sites/heise?tab=config`, {
       headers: { cookie },
     });
@@ -106,12 +123,11 @@ test('data-initial is exclusive to chip/reorder list editors on admin pages', as
       'explicit urlBlacklist chip editor must carry its data-initial',
     );
 
-    const siteFollow = await fx.app.request(`${BASE}/admin/sites/heise?tab=follow`, {
+    const siteControls = await fx.app.request(`${BASE}/admin/sites/heise?tab=controls`, {
       headers: { cookie },
     });
-    assert.equal(siteFollow.status, 200);
-    const siteFollowHtml = await siteFollow.text();
-    assertInitialsOnlyOnListEditors(siteFollowHtml, 'site follow (radiogroup)');
+    assert.equal(siteControls.status, 200);
+    assertInitialsOnlyOnListEditors(await siteControls.text(), 'site controls (radiogroup, scalars)');
 
     const inherited = await fx.app.request(`${BASE}/admin/sites/heise2?tab=config`, {
       headers: { cookie },
@@ -123,20 +139,34 @@ test('data-initial is exclusive to chip/reorder list editors on admin pages', as
       headers: { cookie },
     });
     assert.equal(global.status, 200);
-    const globalHtml = await global.text();
-    assertInitialsOnlyOnListEditors(globalHtml, 'global settings');
+    assertInitialsOnlyOnListEditors(await global.text(), 'global settings');
+  } finally {
+    fx.db.close();
+    await removeTempDir(fx.dir);
+  }
+});
 
-    // explicit scalar/checkbox/radio/followDepth exclusions
-    for (const [label, html] of [
-      ['site config', siteHtml],
-      ['site follow', siteFollowHtml],
-      ['global', globalHtml],
-    ] as const) {
-      const $ = cheerio.load(html);
-      assert.equal($(`input[data-initial]`).length, 0, `${label}: no scalar input may carry data-initial`);
-      assert.equal($(`input[type="checkbox"][data-initial]`).length, 0, `${label}: no checkbox may carry data-initial`);
-      assert.equal($(`div[role="radiogroup"][data-initial]`).length, 0, `${label}: no radiogroup may carry data-initial`);
-      assert.equal($(`input[name="followDepth"][data-initial]`).length, 0, `${label}: followDepth must not carry data-initial`);
+test('clicking a field heading never activates a reset button', async () => {
+  const fx = await fixture();
+  try {
+    const cookie = await login(fx.app);
+    for (const tab of ['config', 'controls']) {
+      const res = await fx.app.request(`${BASE}/admin/sites/heise?tab=${tab}`, { headers: { cookie } });
+      assert.equal(res.status, 200);
+      const dom = new JSDOM(await res.text());
+      const doc = dom.window.document;
+      const resets = [...doc.querySelectorAll<HTMLButtonElement>('button[data-reset-field]')];
+      assert.ok(resets.length >= 2, `${tab}: seeded overrides must render reset buttons`);
+      let resetClicks = 0;
+      for (const b of resets) b.addEventListener('click', () => resetClicks++);
+
+      const labels = [...doc.querySelectorAll<HTMLLabelElement>('.admin-field > label')];
+      assert.ok(labels.length > 0);
+      for (const l of labels) l.click();
+      assert.equal(resetClicks, 0, `${tab}: clicking a heading label forwarded a click to a reset button`);
+
+      resets[0].click();
+      assert.equal(resetClicks, 1, `${tab}: a direct click on the reset button must still reach it`);
     }
   } finally {
     fx.db.close();

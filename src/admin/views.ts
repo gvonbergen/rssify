@@ -23,8 +23,16 @@
  *   data-initial is EXCLUSIVE to these list editors: the pinned admin.js
  *   iterates every [data-initial] in a form and expects a list container
  *   with a hidden input, so scalar/checkbox/radio controls must NOT carry
- *   it (their unchanged-omission is enforced server-side, never client-side)
- * - per-field reset: button[data-reset-field] (POSTs {patch:{field:null}});
+ *   it. Per-feed forms filter CLIENT-side (a list is sent only when it
+ *   differs from data-initial; scalar/checkbox fields are compared against
+ *   their rendered values); GLOBAL settings send every field; the SERVER
+ *   skips values equal to the current setting, so unchanged scalars never
+ *   become overrides.
+ * - per-field reset: button[data-reset-field] (POSTs {patch:{field:null}}),
+ *   in label-without-`for` fields (lists, link-following radiogroup) it is a
+ *   SIBLING of the <label>, never inside it (such a label activates its
+ *   first labelable descendant, so a nested reset button would fire when
+ *   the heading text is clicked);
  *   rendered for every per-feed field that currently holds an explicit
  *   site-level value (lists included: an explicit [] IS an override)
  * - logout: button[data-admin-logout]
@@ -131,6 +139,10 @@ function resetButton(field: string): string {
   return `<button type="button" class="reset-btn" data-reset-field="${esc(field)}" aria-label="Reset ${esc(field)} to global default">reset</button>`;
 }
 
+function fieldHeading(label: string, badge: string, reset: string): string {
+  return `<label>${esc(label)} ${badge}</label>${reset}`;
+}
+
 function effectChip(text: string): string {
   return `<span class="effect-chip">${esc(text)}</span>`;
 }
@@ -155,7 +167,7 @@ function chipList(
   const badge = opts.inherited ? inheritBadge('default') : '';
   const reset = opts.reset ? resetButton(field) : '';
   return `<div class="admin-field">
-<label>${esc(label)} ${badge}${reset}</label>
+${fieldHeading(label, badge, reset)}
 <div class="chip-list" data-field="${esc(field)}" data-initial='${esc(JSON.stringify(items))}'>
 <input type="hidden" name="${esc(field)}" value='${esc(JSON.stringify(items))}'>
 <ul class="chip-list-items">${chips}</ul>
@@ -191,7 +203,7 @@ function reorderList(
     .join('');
   const hint = note ? `<p class="muted">${esc(note)}</p>` : '';
   return `<div class="admin-field">
-<label>${esc(label)} ${badge}${reset}</label>
+${fieldHeading(label, badge, reset)}
 <ul class="reorder-list" data-field="${esc(field)}" data-initial='${esc(JSON.stringify(items))}'>
 <input type="hidden" name="${esc(field)}" value='${esc(JSON.stringify(items))}'>
 ${rows}
@@ -510,7 +522,7 @@ function siteControls(view: SiteSettings): string {
     textField({
       id: 's-limit',
       name: 'discoverMax',
-      label: 'Discovery limit (max new links; blank = global)',
+      label: 'Discovery limit (max new links; use Reset to return to the global default)',
       type: 'number',
       value: view.discoverMax.source === 'site' ? String(view.discoverMax.value) : '',
       min: 1,
@@ -518,7 +530,7 @@ function siteControls(view: SiteSettings): string {
       reset: view.discoverMax.source === 'site',
     }),
     `<div class="admin-field">
-<label>Link following ${followOverridden ? resetButton('follow') : inheritBadge('default')}</label>
+${fieldHeading('Link following', followOverridden ? '' : inheritBadge('default'), followOverridden ? resetButton('follow') : '')}
 <div class="radio-group" role="radiogroup" aria-label="Link following">
 ${radio('off', 'off')}
 ${radio('on', 'on (depth below)')}
