@@ -21,11 +21,12 @@
   --adm-border-strong: rgba(22, 24, 29, 0.24);
   --adm-ink: #16181D;
   --adm-ink-2: #4B4F59;
-  /* Muted text is darker than the earlier #7A7F8A: over the ground + washes
-     it must stay >= 4.5:1. */
-  --adm-ink-3: #5F646E;
+  /* Muted text is darker than the artboard's #5F646E: bare text sits directly
+     on the washed ground and must stay >= 4.5:1 at the wash peaks. */
+  --adm-ink-3: #4F545E;
   --adm-accent: #B03A0A;
   --adm-accent-ink: #7C2906;
+  --adm-accent-deep: #5E1F04;
   --adm-accent-soft: #FBEDE3;
   --adm-ok: #1E7A3C;
   --adm-ok-soft: #E4F2EA;
@@ -34,6 +35,8 @@
   --adm-warn-soft: #FFF4E0;
   --adm-err: #C0392B;
   --adm-err-soft: #FBEDEB;
+  /* err for text on the bare washed ground (err itself is 3.4-4.6:1 there). */
+  --adm-err-ink: #9E2D20;
   --adm-nav-bg: rgba(255, 255, 255, 0.62);
   --adm-nav-ink: #16181D;
   --adm-shadow: 0 1px 2px rgba(22, 24, 29, 0.06), 0 4px 16px rgba(22, 24, 29, 0.07);
@@ -82,6 +85,22 @@
 }
 
 :where(.admin-shell) a {
+  color: var(--adm-accent-ink);
+}
+
+:where(.admin-shell) a:hover {
+  color: var(--adm-accent-deep);
+}
+
+/* Inside translucent panels the lighter accent clears 4.5:1; hover goes to the
+   darker accent ink. */
+.admin-group a,
+.admin-table-wrap a {
+  color: var(--adm-accent);
+}
+
+.admin-group a:hover,
+.admin-table-wrap a:hover {
   color: var(--adm-accent-ink);
 }
 
@@ -143,8 +162,9 @@
   gap: 9px;
 }
 
-/* Dark rounded logo tile with orange RSS arcs, drawn in CSS (corner dot +
-   two quarter rings clipped along the diagonal) — no markup hook. */
+/* Dark rounded logo tile with orange RSS arcs, drawn in CSS (corner dot + two
+   quarter rings; dark strips hide the ring halves left of / below the dot) —
+   no markup hook. */
 .admin-nav-brand a::before {
   content: '';
   width: 1.5rem;
@@ -153,11 +173,14 @@
   border-radius: 6px;
   background-color: #16181D;
   background-image:
-    radial-gradient(circle at 20% 80%, #F08A4B 0 16%, transparent 17%),
-    radial-gradient(circle at 20% 80%, #F08A4B 32% 37%, transparent 38%),
-    radial-gradient(circle at 20% 80%, #F08A4B 48% 53%, transparent 54%);
-  -webkit-mask-image: linear-gradient(to top right, #000 50%, transparent 50.5%);
-  mask-image: linear-gradient(to top right, #000 50%, transparent 50.5%);
+    radial-gradient(circle at 24% 76%, #F08A4B 0 0.14rem, transparent 0.15rem),
+    linear-gradient(#16181D, #16181D),
+    linear-gradient(#16181D, #16181D),
+    radial-gradient(circle at 24% 76%, transparent 0 0.44rem, #F08A4B 0.45rem 0.58rem, transparent 0.59rem),
+    radial-gradient(circle at 24% 76%, transparent 0 0.8rem, #F08A4B 0.81rem 0.94rem, transparent 0.95rem);
+  background-position: 0 0, 0 0, 0 100%, 0 0, 0 0;
+  background-size: 100% 100%, 24% 100%, 100% 24%, 100% 100%, 100% 100%;
+  background-repeat: no-repeat;
 }
 
 .admin-nav > a {
@@ -172,7 +195,8 @@
   background: rgba(22, 24, 29, 0.06);
 }
 
-.admin-nav-current {
+.admin-nav-current,
+.admin-nav > a.admin-nav-current:hover {
   background: var(--adm-accent);
   color: #fff !important;
 }
@@ -261,6 +285,7 @@
   border: 1px solid var(--adm-border);
   border-radius: var(--adm-radius);
   background: var(--adm-surface);
+  box-shadow: var(--adm-shadow);
   padding: 18px 20px 20px;
   margin: 0;
   min-width: 0;
@@ -354,7 +379,7 @@
 }
 
 .field-error {
-  color: var(--adm-err);
+  color: var(--adm-err-ink);
   font-size: 0.88em;
   margin: 0;
 }
@@ -470,7 +495,6 @@
 }
 
 .chip-input:focus {
-  outline: none;
   border-bottom-color: var(--adm-accent);
 }
 
@@ -481,7 +505,7 @@
   color: var(--adm-accent-ink);
   background: transparent;
   border: 1px solid var(--adm-border-strong);
-  border-radius: 7px;
+  border-radius: 6px;
   padding: 3px 12px;
   cursor: pointer;
 }
@@ -511,7 +535,7 @@
   gap: 10px;
   background: var(--adm-surface);
   border: 1px solid var(--adm-border);
-  border-radius: 7px;
+  border-radius: 6px;
   padding: 6px 10px;
 }
 
@@ -587,6 +611,7 @@
   border: 1px solid var(--adm-border);
   border-radius: var(--adm-radius);
   background: var(--adm-surface);
+  box-shadow: var(--adm-shadow);
   margin: 0 0 22px;
   max-height: 34rem;
 }
@@ -671,7 +696,8 @@
 }
 
 .save-btn:hover {
-  filter: brightness(1.08);
+  background: var(--adm-accent-ink);
+  border-color: var(--adm-accent-ink);
 }
 
 .reset-btn {
@@ -686,8 +712,8 @@
 }
 
 .reset-btn:hover {
-  color: var(--adm-err);
-  border-color: var(--adm-err);
+  color: var(--adm-err-ink);
+  border-color: var(--adm-err-ink);
 }
 
 .admin-nav-right button,
@@ -794,5 +820,19 @@
   }
   .admin-nav-brand a::before {
     forced-color-adjust: none; /* keep the decorative tile */
+  }
+  /* Non-color cues for the current page (accent fills are replaced). */
+  .admin-nav-current,
+  .admin-nav > a.admin-nav-current:hover {
+    background: Highlight;
+    color: HighlightText !important;
+    text-decoration: underline;
+  }
+  .admin-tab {
+    border-bottom-color: Canvas;
+  }
+  .admin-tab-current {
+    border-bottom-color: Highlight;
+    text-decoration: underline;
   }
 }
