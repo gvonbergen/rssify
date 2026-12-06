@@ -951,7 +951,7 @@ Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
 | `notFoundPage` | `(msg) → string` | Unknown-feed admin page |
 
 Internal: `shell`, `head`, `statusSlots`, `tableWrap`, `group`, `textField`,
-`checkField`, `selectField`, `reorderList`, `chipList`, `inheritBadge`,
+`checkField`, `selectField`, `reorderList`, `chipList`, `fieldHeading`, `inheritBadge`,
 `resetButton`, `effectChip`, `siteControls`, `siteConfig`, `siteActivity`,
 `llmEndpointTable`, `readFileEnd`, `loggedSite`, `LOG_TAIL_BYTES`, `esc`,
 `fmtTime`.
