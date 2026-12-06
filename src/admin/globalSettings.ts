@@ -161,6 +161,10 @@ export function stringList(value: unknown, field: string, errors: FieldError[]):
 
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
+function llmKeyEnvVar(name: string): string {
+  return `LLM_${name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`;
+}
+
 function secretError(value: unknown): string | null {
   if (typeof value !== 'string' || value.length > 512) return 'must be a string (≤ 512 chars)';
   if (CONTROL_CHARS.test(value)) return 'must not contain newlines or other control characters';
@@ -302,6 +306,15 @@ export function validateGlobalPatch(patch: GlobalSettingsPatch, config: AppConfi
         if (e.apiKey !== undefined) {
           const msg = secretError(e.apiKey);
           if (msg) errors.push({ field: `llmEndpoints.${i}.apiKey`, message: `${msg} (endpoint '${current[i].name}')` });
+          else if (typeof e.apiKey === 'string' && e.apiKey.trim() !== '') {
+            const envVar = llmKeyEnvVar(current[i].name);
+            const other = current.find((o, j) => j !== i && llmKeyEnvVar(o.name) === envVar);
+            if (other)
+              errors.push({
+                field: `llmEndpoints.${i}.apiKey`,
+                message: `endpoint name collides with '${other.name}' in the reserved .env variable ${envVar} — rename one endpoint in config.yaml before setting its key`,
+              });
+          }
         }
         if (e.requestTimeoutMs !== undefined && !isPositiveInt(e.requestTimeoutMs))
           errors.push({ field: `llmEndpoints.${i}.requestTimeoutMs`, message: `must be a positive integer (ms) (endpoint '${current[i].name}')` });
@@ -514,7 +527,7 @@ export function applyGlobalSettings(
       if (sub.model !== undefined) next.model = sub.model;
       if (sub.requestTimeoutMs !== undefined) next.request_timeout_ms = sub.requestTimeoutMs;
       if (sub.apiKey !== undefined && sub.apiKey.trim() !== '') {
-        const envVar = `LLM_${expanded[i].name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`;
+        const envVar = llmKeyEnvVar(expanded[i].name);
         next.api_key = `\${${envVar}}`;
         envWrites.push([`backends.llm.${i}.api_key`, envVar, sub.apiKey.trim()]);
       }

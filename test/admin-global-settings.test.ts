@@ -247,6 +247,36 @@ test('empty publicUrl clears the override; empty lists are valid', async () => {
   }
 });
 
+test('llm endpoint api keys: colliding .env variable names are rejected, distinct names get distinct variables', async () => {
+  const { dir, paths } = await isolatedConfig();
+  try {
+    const { loadConfig } = await import('../src/config.ts');
+    const seed = async (names: string[]) => {
+      const cfg = structuredClone(loadConfig(paths));
+      cfg.backends.llm = names.map((name) => ({ name, base_url: 'http://127.0.0.1:8000/v1', model: 'm' })) as never;
+      await writeFile(paths.configPath, YAML.stringify(cfg), 'utf8');
+      await writeFile(paths.envPath, 'LLM_MY_LLM_API_KEY=existing\n', 'utf8');
+    };
+    await seed(['my-llm', 'my_llm']);
+    assert.throws(
+      () => applyGlobalSettings({ llmEndpoints: { '0': { apiKey: 'new-key' } } } as GlobalSettingsPatch, paths),
+      /collides with 'my_llm'/,
+    );
+    assert.equal(await readFile(paths.envPath, 'utf8'), 'LLM_MY_LLM_API_KEY=existing\n');
+    // Other fields of a colliding endpoint remain editable (no key submitted).
+    applyGlobalSettings({ llmEndpoints: { '0': { model: 'm2' } } } as GlobalSettingsPatch, paths);
+
+    await seed(['vllm', 'openrouter']);
+    const res = applyGlobalSettings({ llmEndpoints: { '0': { apiKey: 'k-vllm' }, '1': { apiKey: 'k-or' } } } as GlobalSettingsPatch, paths);
+    assert.deepEqual(res.changed, ['backends.llm', 'backends.llm.0.api_key', 'backends.llm.1.api_key']);
+    const env = await readFile(paths.envPath, 'utf8');
+    assert.match(env, /^LLM_VLLM_API_KEY=k-vllm$/m);
+    assert.match(env, /^LLM_OPENROUTER_API_KEY=k-or$/m);
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
 test('scheduleJitterSeconds shows the built-in 1800s default when the setting is unset', async () => {
   const { dir, paths } = await isolatedConfig();
   try {
