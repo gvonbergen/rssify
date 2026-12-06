@@ -292,6 +292,39 @@ test('backend secret keys: a saved key also writes the ${VAR} reference into con
   }
 });
 
+test('llm endpoint api key target: existing ${VAR} reference is reused, absent one derives LLM_<NAME>_API_KEY, unsafe reference rejected', async () => {
+  const { dir, paths } = await isolatedConfig();
+  try {
+    const { loadConfig } = await import('../src/config.ts');
+    const seed = async (entries: Array<Record<string, unknown>>) => {
+      const cfg = structuredClone(loadConfig(paths));
+      cfg.backends.llm = entries.map((e) => ({ base_url: 'http://127.0.0.1:8000/v1', model: 'm', ...e })) as never;
+      await writeFile(paths.configPath, YAML.stringify(cfg), 'utf8');
+      await writeFile(paths.envPath, 'OPENROUTER_API_KEY=old-key\n', 'utf8');
+    };
+    const rawLlm = async () => (YAML.parse(await readFile(paths.configPath, 'utf8')) as { backends: { llm: Array<Record<string, unknown>> } }).backends.llm;
+
+    await seed([{ name: 'openrouter', api_key: '${OPENROUTER_API_KEY}' }, { name: 'vllm' }]);
+    applyGlobalSettings({ llmEndpoints: { '0': { apiKey: 'new-or' }, '1': { apiKey: 'new-vllm' } } } as GlobalSettingsPatch, paths);
+    const raw = await rawLlm();
+    assert.equal(raw[0].api_key, '${OPENROUTER_API_KEY}');
+    assert.equal(raw[1].api_key, '${LLM_VLLM_API_KEY}');
+    const env = await readFile(paths.envPath, 'utf8');
+    assert.match(env, /^OPENROUTER_API_KEY=new-or$/m);
+    assert.match(env, /^LLM_VLLM_API_KEY=new-vllm$/m);
+    assert.doesNotMatch(env, /LLM_OPENROUTER_API_KEY|old-key/);
+
+    await seed([{ name: 'openrouter', api_key: '${bad name}' }]);
+    assert.throws(
+      () => applyGlobalSettings({ llmEndpoints: { '0': { apiKey: 'x' } } } as GlobalSettingsPatch, paths),
+      /not a plain UPPER_CASE \.env variable name/,
+    );
+    assert.equal(await readFile(paths.envPath, 'utf8'), 'OPENROUTER_API_KEY=old-key\n');
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
 test('llm endpoint merge: untouched endpoint keeps ${VAR} references in base_url/model/timeout', async () => {
   const { dir, paths } = await isolatedConfig();
   try {
@@ -439,9 +472,11 @@ test('llm endpoint definitions: editable, raw merge, key to .env, sparse index, 
     );
     assert.deepEqual(keyed.changed, ['backends.llm', 'backends.llm.1.api_key']);
     raw = await rawLlm();
-    assert.equal(raw[1].api_key, '${LLM_OPENROUTER_API_KEY}');
+    assert.equal(raw[1].api_key, '${SOME_VAR}');
     assert.equal(raw[1].request_timeout_ms, 90000);
-    assert.match(await readFile(paths.envPath, 'utf8'), /^LLM_OPENROUTER_API_KEY=new-or-key$/m);
+    const envAfter = await readFile(paths.envPath, 'utf8');
+    assert.match(envAfter, /^SOME_VAR=new-or-key$/m);
+    assert.doesNotMatch(envAfter, /LLM_OPENROUTER_API_KEY/);
     assert.doesNotMatch(await readFile(paths.configPath, 'utf8'), /new-or-key/);
     assert.doesNotMatch(JSON.stringify(readGlobalSettings(paths)), /new-or-key/);
     assert.equal(readGlobalSettings(paths).llmEndpoints[1].hasKey, true);

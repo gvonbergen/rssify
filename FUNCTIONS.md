@@ -916,15 +916,15 @@ Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
 
 | Export | Signature | Notes |
 |---|---|---|
-| `GlobalSettings` | interface | Flat non-secret global view + read-only LLM endpoint table/order |
-| `GlobalSettingsPatch` | type | Flat patch keys accepted by `POST /admin/settings` |
-| `ApplyGlobalResult` | interface | `{ changed }` — dotted config.yaml paths written by the save |
-| `LlmOrder`, `LlmEndpointView`, `FieldError` | interfaces/types | Usable/tried LLM endpoints, read-only endpoint info, validation errors |
+| `GlobalSettings` | interface | Flat global view: non-secret settings, set/unset secret flags (never values), LLM endpoint definitions (`llmEndpoints`, editable) and the LLM order |
+| `GlobalSettingsPatch` | type | Flat patch keys accepted by `POST /admin/settings`, incl. writable `llmEndpoints` (`<i>.<field>` numeric-keyed object or array; endpoint names stay a config.yaml edit) and the blank-keeps secret keys `camofoxAccessKey` / `firecrawlApiKey` |
+| `ApplyGlobalResult` | interface | `{ changed }` — setting paths written by the save: dotted config.yaml paths plus `.env`-written secret paths (`backends.camofox.access_key`, `backends.firecrawl.api_key`, `backends.llm.<i>.api_key`) |
+| `LlmOrder`, `LlmEndpointView`, `FieldError` | interfaces/types | Usable/tried LLM endpoints, per-endpoint view (definition + key set flag), validation errors |
 | `llmEndpointOrder` | `(config, siteConfig?) → LlmOrder` | Tried endpoints in runtime order, then remaining configured endpoints |
 | `stringList` | `(value, field, errors) → string[] \| null` | List-shape validation (non-empty strings) |
-| `validateGlobalPatch` | `(patch, config) → FieldError[]` | All-or-nothing validation against the current effective config |
+| `validateGlobalPatch` | `(patch, config, rawLlm?) → FieldError[]` | All-or-nothing validation against the current effective config (`rawLlm` = unexpanded on-disk `backends.llm`, used for key-variable targeting) |
 | `readGlobalSettings` | `(paths?) → GlobalSettings` | Effective (merged, env-expanded) view for the settings page |
-| `applyGlobalSettings` | `(patch, paths?) → { changed }` | Validate, skip unchanged effective values (preserving `${VAR}` refs), per-key YAML writes |
+| `applyGlobalSettings` | `(patch, paths?) → ApplyGlobalResult` | Validate everything first (all-or-nothing), then write `.env` secrets before config.yaml. `backends.llm` is merged over the RAW on-disk entries (unchanged fields keep their `${VAR}` references). A typed endpoint key lands in the variable the entry's `api_key` already references (`${X}`, `[A-Z0-9_]+` only), else in derived `LLM_<NAME>_API_KEY` with that reference written; camofox/firecrawl keys land in their dedicated variable and a `${VAR}` reference is ensured in config.yaml |
 
 ### `src/admin/siteSettings.ts`
 
@@ -945,7 +945,7 @@ Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
 |---|---|---|
 | `loginPage` | `(error?, hint?) → string` | Password-only login page |
 | `dashboardPage` | `(db, config) → string` | Feeds table |
-| `settingsPage` | `(view: GlobalSettings) → string` | Global settings + LLM reorder + read-only endpoint table |
+| `settingsPage` | `(view: GlobalSettings) → string` | Global settings + LLM reorder + per-endpoint editor |
 | `Tab` | type | `'controls'`, `'config'` or `'activity'` |
 | `sitePage` | `(db, config, site, view, tab) → string` | Per-feed controls/config/activity tabs |
 | `logTail` | `(site, maxLines, file=LOG_FILE) → string` | Newest log lines attributed to exactly that site, from a bounded read of the log end |
@@ -954,5 +954,5 @@ Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
 Internal: `shell`, `head`, `statusSlots`, `tableWrap`, `group`, `textField`,
 `checkField`, `selectField`, `reorderList`, `chipList`, `fieldHeading`, `inheritBadge`,
 `resetButton`, `effectChip`, `siteControls`, `siteConfig`, `siteActivity`,
-`llmEndpointTable`, `readFileEnd`, `loggedSite`, `LOG_TAIL_BYTES`, `esc`,
+`llmEndpointEditor`, `readFileEnd`, `loggedSite`, `LOG_TAIL_BYTES`, `esc`,
 `fmtTime`.

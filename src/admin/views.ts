@@ -476,7 +476,7 @@ ${textField({ id: `g-le${i}t`, name: key('requestTimeoutMs'), label: 'Timeout (m
 <div class="admin-field">
 <label for="g-le${i}k">API key <span class="key-state">${e.hasKey ? 'set' : 'not set'}</span></label>
 <input id="g-le${i}k" name="${key('apiKey')}" type="password" value="" autocomplete="new-password" placeholder="blank = keep current">
-<p class="field-help" id="g-le${i}k-help">Optional bearer key. A typed key is stored in .env as LLM_&lt;NAME&gt;_API_KEY and config.yaml keeps the ${'{VARIABLE_NAME}'} reference; the value is never displayed. Blank keeps the current one.</p>
+<p class="field-help" id="g-le${i}k-help">Optional bearer key. A typed key is stored in .env — in the variable this endpoint's api_key already references, else LLM_&lt;NAME&gt;_API_KEY — and config.yaml keeps the ${'{VARIABLE_NAME}'} reference; the value is never displayed. Blank keeps the current one.</p>
 <p class="field-error" data-error-for="${key('apiKey')}" hidden></p>
 </div>
 </fieldset>`;

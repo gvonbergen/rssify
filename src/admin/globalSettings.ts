@@ -161,8 +161,13 @@ export function stringList(value: unknown, field: string, errors: FieldError[]):
 
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
-function llmKeyEnvVar(name: string): string {
-  return `LLM_${name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`;
+type RawLlmEntry = Record<string, unknown>;
+
+function llmKeyTarget(raw: RawLlmEntry | undefined, name: string): { envVar: string; referenced: boolean } | { error: string } {
+  const ref = typeof raw?.api_key === 'string' ? /^\$\{([^}]*)\}$/.exec(raw.api_key.trim()) : null;
+  if (!ref) return { envVar: `LLM_${name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`, referenced: false };
+  if (!/^[A-Z0-9_]+$/.test(ref[1])) return { error: `api_key references '${ref[1]}', which is not a plain UPPER_CASE .env variable name — fix it in config.yaml before setting its key` };
+  return { envVar: ref[1], referenced: true };
 }
 
 function secretError(value: unknown): string | null {
@@ -186,7 +191,7 @@ function httpUrl(value: string): string | null {
  * depend on it: llmPriority names must match configured endpoints).
  * Returns the list of errors — empty when the patch is fully valid.
  */
-export function validateGlobalPatch(patch: GlobalSettingsPatch, config: AppConfig): FieldError[] {
+export function validateGlobalPatch(patch: GlobalSettingsPatch, config: AppConfig, rawLlm: RawLlmEntry[] = []): FieldError[] {
   const errors: FieldError[] = [];
   const p = patch;
   if (p.schedule !== undefined) {
@@ -307,13 +312,20 @@ export function validateGlobalPatch(patch: GlobalSettingsPatch, config: AppConfi
           const msg = secretError(e.apiKey);
           if (msg) errors.push({ field: `llmEndpoints.${i}.apiKey`, message: `${msg} (endpoint '${current[i].name}')` });
           else if (typeof e.apiKey === 'string' && e.apiKey.trim() !== '') {
-            const envVar = llmKeyEnvVar(current[i].name);
-            const other = current.find((o, j) => j !== i && llmKeyEnvVar(o.name) === envVar);
-            if (other)
-              errors.push({
-                field: `llmEndpoints.${i}.apiKey`,
-                message: `endpoint name collides with '${other.name}' in the reserved .env variable ${envVar} — rename one endpoint in config.yaml before setting its key`,
+            const target = llmKeyTarget(rawLlm[i], current[i].name);
+            if ('error' in target) errors.push({ field: `llmEndpoints.${i}.apiKey`, message: `${target.error} (endpoint '${current[i].name}')` });
+            else if (!target.referenced) {
+              const other = current.find((o, j) => {
+                if (j === i) return false;
+                const t = llmKeyTarget(rawLlm[j], o.name);
+                return 'envVar' in t && t.envVar === target.envVar;
               });
+              if (other)
+                errors.push({
+                  field: `llmEndpoints.${i}.apiKey`,
+                  message: `endpoint name collides with '${other.name}' in the reserved .env variable ${target.envVar} — rename one endpoint in config.yaml before setting its key`,
+                });
+            }
           }
         }
         if (e.requestTimeoutMs !== undefined && !isPositiveInt(e.requestTimeoutMs))
@@ -479,7 +491,7 @@ export function applyGlobalSettings(
   paths: ConfigPaths = {},
 ): ApplyGlobalResult {
   const cfg = loadConfig(paths);
-  const errors = validateGlobalPatch(patch, cfg);
+  const errors = validateGlobalPatch(patch, cfg, rawLlmEndpoints(paths));
   if (errors.length > 0) {
     throw new Error(`Invalid settings: ${errors.map((e) => `${e.field}: ${e.message}`).join('; ')}`);
   }
@@ -524,8 +536,9 @@ export function applyGlobalSettings(
   // LLM endpoint definitions: merge each submitted field over the RAW
   // on-disk entry (never the env-expanded one, so `${VAR}` references and
   // untouched fields stay byte-identical). Names are identity. A typed API
-  // key goes to .env as LLM_<NAME>_API_KEY and config.yaml keeps the
-  // `${LLM_<NAME>_API_KEY}` reference — never the typed value.
+  // key goes to .env — into the variable the entry's api_key already
+  // references, else LLM_<NAME>_API_KEY — and config.yaml keeps the reference,
+  // never the typed value.
   const envWrites: Array<[string, string, string]> = [];
   if (p.llmEndpoints !== undefined) {
     const expanded = (cfg.backends.llm ?? []).filter((e): e is LlmEndpointConfig => !!e && typeof e.name === 'string');
@@ -540,9 +553,9 @@ export function applyGlobalSettings(
       if (sub.requestTimeoutMs !== undefined && sub.requestTimeoutMs !== expanded[i].request_timeout_ms)
         next.request_timeout_ms = sub.requestTimeoutMs;
       if (sub.apiKey !== undefined && sub.apiKey.trim() !== '') {
-        const envVar = llmKeyEnvVar(expanded[i].name);
-        next.api_key = `\${${envVar}}`;
-        envWrites.push([`backends.llm.${i}.api_key`, envVar, sub.apiKey.trim()]);
+        const target = llmKeyTarget(e, expanded[i].name) as { envVar: string; referenced: boolean };
+        if (!target.referenced) next.api_key = `\${${target.envVar}}`;
+        envWrites.push([`backends.llm.${i}.api_key`, target.envVar, sub.apiKey.trim()]);
       }
       return next;
     });
