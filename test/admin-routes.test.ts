@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import { createApp } from '../src/server.ts';
 import { DEFAULT_CONFIG, type AppConfig } from '../src/config.ts';
@@ -393,14 +394,32 @@ test('POST /admin/logout clears the session (and is POST, not GET)', async () =>
   }
 });
 
-test('admin asset route: clean 404s, traversal rejected', async () => {
+test('admin asset route: ships the real asset, missing 404s, traversal rejected', async () => {
   const fx = await adminFixture();
   try {
-    const missing = await fx.app.request(`${BASE}/public/admin/admin.css`);
-    assert.equal(missing.status, 404); // worker asset not present in this fixture
+    // The route serves the repo's own public/admin/ assets (src/server.ts
+    // reads ROOT/public/admin), and admin.css is shipped there — so the
+    // stylesheet is present and must answer 200 with its real content.
+    const here = dirname(fileURLToPath(import.meta.url));
+    const css = await readFile(join(here, '..', 'public', 'admin', 'admin.css'), 'utf8');
+    const marker = css.match(/^\.[a-z][\w-]*[^\n{]*\{/m)?.[0];
+    assert.ok(marker, 'expected a class selector in the shipped stylesheet');
 
+    const asset = await fx.app.request(`${BASE}/public/admin/admin.css`);
+    assert.equal(asset.status, 200);
+    assert.match(asset.headers.get('content-type') ?? '', /text\/css/);
+    const body = await asset.text();
+    assert.ok(body.includes(marker), `served body must be the shipped stylesheet (marker ${marker} missing)`);
+
+    // A genuinely missing asset still answers a clean 404.
+    const missing = await fx.app.request(`${BASE}/public/admin/admin-nonexistent.css`);
+    assert.equal(missing.status, 404);
+
+    // Traversal stays rejected at both depths.
     const traversal = await fx.app.request(`${BASE}/public/admin/..%2fpackage.json`);
     assert.equal(traversal.status, 404);
+    const deepTraversal = await fx.app.request(`${BASE}/public/admin/..%2f..%2fpackage.json`);
+    assert.equal(deepTraversal.status, 404);
   } finally {
     fx.db.close();
     await removeTempDir(fx.dir);
