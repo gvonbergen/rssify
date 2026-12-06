@@ -172,6 +172,10 @@ marked `Secure` on https requests and whenever `server.public_url` is https
 throttling, so an internet-exposed dashboard is expected to sit behind a trusted
 network or a reverse proxy that provides rate limiting.
 
+The feeds overview shows each feed's last known status plus a one-line run
+summary (for example `partial: 4 out of 5 successfully retrieved or parsed`);
+individual article URLs and parse errors stay on that feed's Activity tab.
+
 It edits non-secret global settings (applied after a server restart) and
 per-feed settings (applied at the next scrape; schedules re-arm on restart).
 `server.host`, `server.port`, `server.domain`, `storage.data_dir` and

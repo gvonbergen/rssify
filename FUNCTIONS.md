@@ -398,7 +398,10 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
    < 0.7 — a photo card, not a text article) are stored normally but excluded
    from the rates. If body/date rate < 0.6 on a generic site,
    auto-`reprofileSite` (cooldown `REPROFILE_COOLDOWN_MS` = 6 h).
-5. Summary: status `ok` / `partial` / `error`, run row + site last-scrape update.
+5. Summary: status `ok` / `partial` / `error`, run row + site last-scrape
+   update. `attempts` = parsed candidates across all sections, `succeeded` =
+   those whose parse did not throw; both are stored on the run row for the
+   dashboard's one-line run summary (per-URL errors stay on the Activity tab).
 
 ### Exported functions
 
@@ -473,7 +476,7 @@ Tables (all created idempotently by `openDb`):
 | `sections` | `site FK→sites, section, index_url, title, description, created_at` | PK `(site, section)`; cascade delete |
 | `items` | `site FK→sites, hash, url, title, published_at, first_seen, content_path, content_hash, raw_path` | PK `(site, hash)`; index on `(site, first_seen DESC)` |
 | `item_sections` | `site, section, hash` | PK `(site, section, hash)`; FKs → items + sections, cascade |
-| `scrape_runs` | `id PK AUTOINCREMENT, site, started_at, finished_at, status, discovered, new_items, error, log_excerpt, quality_json` | quality_json added by migration |
+| `scrape_runs` | `id PK AUTOINCREMENT, site, started_at, finished_at, status, discovered, new_items, error, log_excerpt, quality_json, attempts, succeeded` | quality_json, attempts and succeeded added by migrations |
 | `scratch_kv` | `site, key, value` | PK `(site, key)`; per-site module persistence |
 
 ### Exported functions
@@ -501,7 +504,7 @@ Tables (all created idempotently by `openDb`):
 | `insertItem` / `addItemSection` | | Item + membership (INSERT OR IGNORE) |
 | `recentItems` | `(db, site, section \| null, limit, offset=0) → ItemRow[]` | Sorted: undated sink, then `COALESCE(published_at, first_seen) DESC`; supports offset pagination |
 | `insertRun` | `(db, site, startedAt) → id` | |
-| `finishRun` | `(db, id, finishedAt, status, opts)` | opts: discovered/newItems/error/excerpt/quality |
+| `finishRun` | `(db, id, finishedAt, status, opts)` | opts: discovered/newItems/error/excerpt/quality/attempts/succeeded |
 | `runsForSite` | `(db, site, limit=50) → RunRow[]` | |
 | `kvGet` / `kvSet` / `kvDel` | | scratch_kv upsert/read/delete |
 
@@ -563,7 +566,8 @@ then `${VAR}` env expansion. Secrets (`*api_key*`) live in `.env`
 used only by the `youtube-channel` source type (see [§18b](#18b-srcllmts--llm-endpoints--chat)).
 The OpenRouter key lives in `.env` (`OPENROUTER_API_KEY`), never in `config.yaml`.
 
-`storage`: `data_dir: ./data`, `db_path: ./data/state.sqlite`, `keep_content_forever: true`.
+`storage`: `data_dir: ./data`, `db_path: ./data/state.sqlite`,
+`keep_content_forever: true` (declared but unused — no automatic cleanup runs yet).
 
 ---
 
@@ -944,10 +948,10 @@ Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
 | Export | Signature | Notes |
 |---|---|---|
 | `loginPage` | `(error?, hint?) → string` | Password-only login page |
-| `dashboardPage` | `(db, config) → string` | Feeds table |
+| `dashboardPage` | `(db, config) → string` | Feeds table with a one-line last-run summary (`succeeded out of attempts`), no per-article URLs |
 | `settingsPage` | `(view: GlobalSettings) → string` | Global settings + LLM reorder + per-endpoint editor |
-| `Tab` | type | `'controls'`, `'config'` or `'activity'` |
-| `sitePage` | `(db, config, site, view, tab) → string` | Per-feed controls/config/activity tabs |
+| `Tab` | type | `'controls'`, `'config'` or `'activity'` (`?tab=` value, defaults to `controls`) |
+| `sitePage` | `(db, config, site, view, tab) → string` | Per-feed tabs, displayed in the order Activity, Controls, Extraction config |
 | `logTail` | `(site, maxLines, file=LOG_FILE) → string` | Newest log lines attributed to exactly that site, from a bounded read of the log end |
 | `notFoundPage` | `(msg) → string` | Unknown-feed admin page |
 
