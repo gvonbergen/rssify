@@ -367,9 +367,7 @@ export function configSet(path: string, value: string, paths: ConfigPaths = {}):
     };
     const envName = secretKeys[path];
     if (!envName) throw new Error(`No known secret env var for path '${path}'`);
-    const env = loadEnvFile(envPath);
-    env[envName] = value;
-    writeEnvFile(env, envPath);
+    setEnvVar(envName, value, paths);
     return envName;
   }
   // Non-secret → config.yaml
@@ -420,6 +418,14 @@ export function configWriteValue(path: string, value: unknown, paths: ConfigPath
   }
   cur[parts[parts.length - 1]] = value;
   writeFileSync(configPath, YAML.stringify(disk), 'utf8');
+}
+
+/** Set one variable in .env (created if missing), leaving the others as they are. */
+export function setEnvVar(name: string, value: string, paths: ConfigPaths = {}): void {
+  const envPath = resolveConfigPaths(paths).envPath;
+  const env = loadEnvFile(envPath);
+  env[name] = value;
+  writeEnvFile(env, envPath);
 }
 
 function writeEnvFile(env: Record<string, string>, path = ENV_PATH): void {

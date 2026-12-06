@@ -250,21 +250,13 @@ test('empty publicUrl clears the override; empty lists are valid', async () => {
 test('scheduleJitterSeconds shows the built-in 1800s default when the setting is unset', async () => {
   const { dir, paths } = await isolatedConfig();
   try {
-    // Explicit value is shown as-is.
-    const set = readGlobalSettings(paths);
-    assert.equal(set.scheduleJitterSeconds, 1800);
-    // Unset (null in config.yaml) shows the default the scheduler applies,
-    // not a blank/0.
-    applyGlobalSettings({ scheduleJitterSeconds: 0 }, paths);
-    applyGlobalSettings({ schedule: '0 */6 * * *' }, paths);
-    // Simulate an unset value by writing null through the config writer.
-    const { configWriteValue } = await import('../src/config.ts');
-    configWriteValue('defaults.schedule_jitter_seconds', null, paths);
-    const unset = readGlobalSettings(paths);
-    assert.equal(unset.scheduleJitterSeconds, 1800);
-    // A configured non-default value still shows the configured value.
+    // The user-visible contract: a configured value shows as configured; an
+    // unset (null on disk) value shows the scheduler's built-in 1800 default.
     applyGlobalSettings({ scheduleJitterSeconds: 300 }, paths);
     assert.equal(readGlobalSettings(paths).scheduleJitterSeconds, 300);
+    const { configWriteValue } = await import('../src/config.ts');
+    configWriteValue('defaults.schedule_jitter_seconds', null, paths);
+    assert.equal(readGlobalSettings(paths).scheduleJitterSeconds, 1800);
   } finally {
     await removeTempDir(dir);
   }
@@ -299,49 +291,78 @@ test('backend secret keys: non-empty replaces via .env, blank keeps, values neve
   }
 });
 
-test('llm endpoint definitions: editable, object patch normalized, no-op omitted, all-or-nothing', async () => {
+test('llm endpoint definitions: editable, raw merge, key to .env, sparse index, no-op, all-or-nothing', async () => {
   const { dir, paths } = await isolatedConfig();
   try {
-    // Seed two configured endpoints.
     const { loadConfig } = await import('../src/config.ts');
     const seeded = structuredClone(loadConfig(paths));
     seeded.backends.llm = [
       { name: 'vllm', base_url: 'http://127.0.0.1:8000/v1', model: 'qwen2.5-14b-instruct' },
-      { name: 'openrouter', base_url: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-4.5', api_key: '${OPENROUTER_API_KEY}', request_timeout_ms: 120000 },
+      { name: 'openrouter', base_url: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-4.5', api_key: '${SOME_VAR}', request_timeout_ms: 120000 },
     ] as never;
     await writeFile(paths.configPath, YAML.stringify(seeded), 'utf8');
-    const before = loadConfig(paths);
-    // The pinned admin.js sends a numeric-keyed OBJECT (dotted names).
-    const res = applyGlobalSettings(
+    await writeFile(paths.envPath, 'CAMOFOX_ACCESS_KEY=camo-secret\nSOME_VAR=sk-from-env\n', 'utf8');
+    const rawLlm = async () => (YAML.parse(await readFile(paths.configPath, 'utf8')) as { backends: { llm: Array<Record<string, unknown>> } }).backends.llm;
+
+    // Raw merge: editing ONLY endpoint 0 (sparse object — index 1 unsent)
+    // keeps endpoint 1's ${SOME_VAR} reference verbatim (no plaintext leak).
+    const first = applyGlobalSettings({ llmEndpoints: { '0': { baseUrl: 'http://10.0.0.9:8000/v1' } } } as GlobalSettingsPatch, paths);
+    assert.deepEqual(first.changed, ['backends.llm']);
+    let raw = await rawLlm();
+    assert.equal(raw[0].base_url, 'http://10.0.0.9:8000/v1');
+    assert.equal(raw[0].model, 'qwen2.5-14b-instruct');
+    assert.equal(raw[1].api_key, '${SOME_VAR}');
+    assert.doesNotMatch(await readFile(paths.configPath, 'utf8'), /sk-from-env/);
+
+    // Sparse index targets that endpoint, not the first one.
+    applyGlobalSettings({ llmEndpoints: { '1': { model: 'openai/gpt-5.2' } } } as GlobalSettingsPatch, paths);
+    raw = await rawLlm();
+    assert.equal(raw[1].model, 'openai/gpt-5.2');
+    assert.equal(raw[0].model, 'qwen2.5-14b-instruct');
+
+    // A typed key goes to .env; config.yaml keeps only the reference.
+    const keyed = applyGlobalSettings(
+      { llmEndpoints: { '1': { apiKey: 'new-or-key', requestTimeoutMs: 90000 } } } as GlobalSettingsPatch,
+      paths,
+    );
+    assert.deepEqual(keyed.changed, ['backends.llm', 'backends.llm.1.api_key']);
+    raw = await rawLlm();
+    assert.equal(raw[1].api_key, '${LLM_OPENROUTER_API_KEY}');
+    assert.equal(raw[1].request_timeout_ms, 90000);
+    assert.match(await readFile(paths.envPath, 'utf8'), /^LLM_OPENROUTER_API_KEY=new-or-key$/m);
+    assert.doesNotMatch(await readFile(paths.configPath, 'utf8'), /new-or-key/);
+    assert.doesNotMatch(JSON.stringify(readGlobalSettings(paths)), /new-or-key/);
+    assert.equal(readGlobalSettings(paths).llmEndpoints[1].hasKey, true);
+
+    // No-op: resubmitting the current camelCase values (no apiKey) writes nothing.
+    const cur = loadConfig(paths).backends.llm!;
+    const noop = applyGlobalSettings(
       {
-        llmEndpoints: {
-          '0': { baseUrl: 'http://10.0.0.9:8000/v1' },
-          '1': { model: 'openai/gpt-5.2', apiKey: 'new-or-key', requestTimeoutMs: 90000 },
-        },
+        llmEndpoints: cur.map((e) => ({ baseUrl: e.base_url, model: e.model, requestTimeoutMs: e.request_timeout_ms })),
       } as GlobalSettingsPatch,
       paths,
     );
-    assert.deepEqual(res.changed, ['backends.llm']);
-    const after = loadConfig(paths);
-    assert.equal(after.backends.llm![0].base_url, 'http://10.0.0.9:8000/v1');
-    assert.equal(after.backends.llm![0].model, 'qwen2.5-14b-instruct'); // untouched field kept
-    assert.equal(after.backends.llm![1].model, 'openai/gpt-5.2');
-    assert.equal(after.backends.llm![1].api_key, 'new-or-key');
-    assert.equal(after.backends.llm![1].request_timeout_ms, 90000);
-    // No-op: resubmitting the current values writes nothing.
-    const noop = applyGlobalSettings({ llmEndpoints: [after.backends.llm![0], after.backends.llm![1]] as never }, paths);
     assert.deepEqual(noop.changed, []);
+
     // All-or-nothing: one invalid entry (empty model) blocks the whole save.
-    assert.throws(() => applyGlobalSettings({ llmEndpoints: [after.backends.llm![0], { model: '' }] } as never, paths), /model/);
-    const afterFailed = loadConfig(paths);
-    assert.equal(afterFailed.backends.llm![0].base_url, 'http://10.0.0.9:8000/v1'); // unchanged
-    assert.equal(afterFailed.backends.llm![1].model, 'openai/gpt-5.2'); // unchanged
-    // Removing an endpoint is a config.yaml edit (count exceeds current).
     assert.throws(
-      () => applyGlobalSettings({ llmEndpoints: [{}, {}, {}] } as never, paths),
-      /removing endpoints is a config\.yaml edit/,
+      () => applyGlobalSettings({ llmEndpoints: { '0': { baseUrl: 'http://1.2.3.4/v1' }, '1': { model: '' } } } as GlobalSettingsPatch, paths),
+      /model/,
     );
-    void before;
+    assert.equal((await rawLlm())[0].base_url, 'http://10.0.0.9:8000/v1');
+    // Index beyond the configured count / too many entries: config.yaml edit.
+    for (const bad of [{ '2': {} }, [{}, {}, {}]]) {
+      assert.throws(() => applyGlobalSettings({ llmEndpoints: bad } as never, paths), /removing endpoints is a config\.yaml edit/);
+    }
+    // Control characters in secrets are rejected (no .env line injection).
+    for (const patch of [
+      { camofoxAccessKey: 'x\nADMIN_PASSWORD=foo' },
+      { firecrawlApiKey: 'a\rb' },
+      { llmEndpoints: { '0': { apiKey: 'k\nX=1' } } },
+    ]) {
+      assert.throws(() => applyGlobalSettings(patch as GlobalSettingsPatch, paths), /control characters/);
+    }
+    assert.doesNotMatch(await readFile(paths.envPath, 'utf8'), /ADMIN_PASSWORD/);
   } finally {
     await removeTempDir(dir);
   }

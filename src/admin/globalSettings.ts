@@ -15,8 +15,10 @@
  * YAML. Validation is all-or-nothing: every field is validated before any
  * write happens, so a bad patch can never leave a half-saved config.
  */
+import { existsSync, readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
-import { configGet, configSet, configWriteValue, loadConfig, loadEnvFile, resolveConfigPaths, type AppConfig, type ConfigPaths } from '../config.ts';
+import YAML from 'yaml';
+import { configGet, configSet, configWriteValue, loadConfig, loadEnvFile, resolveConfigPaths, setEnvVar, type AppConfig, type ConfigPaths } from '../config.ts';
 import { validateCron } from '../cron.ts';
 import { ENGINE_NAMES, type EngineName } from '../engines.ts';
 import { MAX_WEBSITE_ITEM_LIMIT } from '../server.ts';
@@ -157,6 +159,14 @@ export function stringList(value: unknown, field: string, errors: FieldError[]):
   return (value as string[]).map((s) => s.trim());
 }
 
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+function secretError(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > 512) return 'must be a string (≤ 512 chars)';
+  if (CONTROL_CHARS.test(value)) return 'must not contain newlines or other control characters';
+  return null;
+}
+
 function httpUrl(value: string): string | null {
   try {
     const u = new URL(value);
@@ -273,68 +283,73 @@ export function validateGlobalPatch(patch: GlobalSettingsPatch, config: AppConfi
   if (p.llmRequestTimeoutMs !== undefined && !isPositiveInt(p.llmRequestTimeoutMs))
     errors.push({ field: 'llmRequestTimeoutMs', message: 'must be a positive integer (ms)' });
   if (p.camofoxAccessKey !== undefined) {
-    if (typeof p.camofoxAccessKey !== 'string' || p.camofoxAccessKey.length > 512)
-      errors.push({ field: 'camofoxAccessKey', message: 'must be a string (≤ 512 chars)' });
+    const msg = secretError(p.camofoxAccessKey);
+    if (msg) errors.push({ field: 'camofoxAccessKey', message: msg });
   }
   if (p.firecrawlApiKey !== undefined) {
-    if (typeof p.firecrawlApiKey !== 'string' || p.firecrawlApiKey.length > 512)
-      errors.push({ field: 'firecrawlApiKey', message: 'must be a string (≤ 512 chars)' });
+    const msg = secretError(p.firecrawlApiKey);
+    if (msg) errors.push({ field: 'firecrawlApiKey', message: msg });
   }
   if (p.llmEndpoints !== undefined) {
     const current = (config.backends.llm ?? []).filter((e): e is LlmEndpointConfig => !!e && typeof e.name === 'string');
-    const entries = normalizeLlmEndpoints(p.llmEndpoints, errors);
+    const entries = normalizeLlmEndpoints(p.llmEndpoints, current.length, errors);
     if (entries) {
-      if (entries.length > current.length)
-        errors.push({ field: 'llmEndpoints', message: 'removing endpoints is a config.yaml edit — the dashboard edits the existing ones' });
-      else {
-        entries.forEach((e, i) => {
-          if (!current[i]) return;
-          if (e.baseUrl !== undefined && !httpUrl(e.baseUrl))
-            errors.push({ field: `llmEndpoints.${i}.baseUrl`, message: `must be a valid http(s) URL (endpoint '${current[i].name}')` });
-          if (e.model !== undefined && (e.model.trim() === '' || e.model.length > 200))
-            errors.push({ field: `llmEndpoints.${i}.model`, message: `must be a non-empty model name ≤ 200 chars (endpoint '${current[i].name}')` });
-          if (e.apiKey !== undefined && (typeof e.apiKey !== 'string' || e.apiKey.length > 512))
-            errors.push({ field: `llmEndpoints.${i}.apiKey`, message: `must be a string ≤ 512 chars (endpoint '${current[i].name}')` });
-          if (e.requestTimeoutMs !== undefined && !isPositiveInt(e.requestTimeoutMs))
-            errors.push({ field: `llmEndpoints.${i}.requestTimeoutMs`, message: `must be a positive integer (ms) (endpoint '${current[i].name}')` });
-        });
-      }
+      entries.forEach((e, i) => {
+        if (e.baseUrl !== undefined && !httpUrl(e.baseUrl))
+          errors.push({ field: `llmEndpoints.${i}.baseUrl`, message: `must be a valid http(s) URL (endpoint '${current[i].name}')` });
+        if (e.model !== undefined && (e.model.trim() === '' || e.model.length > 200))
+          errors.push({ field: `llmEndpoints.${i}.model`, message: `must be a non-empty model name ≤ 200 chars (endpoint '${current[i].name}')` });
+        if (e.apiKey !== undefined) {
+          const msg = secretError(e.apiKey);
+          if (msg) errors.push({ field: `llmEndpoints.${i}.apiKey`, message: `${msg} (endpoint '${current[i].name}')` });
+        }
+        if (e.requestTimeoutMs !== undefined && !isPositiveInt(e.requestTimeoutMs))
+          errors.push({ field: `llmEndpoints.${i}.requestTimeoutMs`, message: `must be a positive integer (ms) (endpoint '${current[i].name}')` });
+      });
     }
   }
   return errors;
 }
 
 /**
- * Accept the llmEndpoints patch value as an array. The pinned admin.js
- * builds a numeric-keyed OBJECT for `llmEndpoints.<i>.<field>` dotted names;
- * convert it to an array ordered by the numeric keys (rejecting malformed
- * shapes) so the server never depends on object key ordering.
+ * Accept the llmEndpoints patch value as an array of exactly the submitted
+ * entries, each at its own index. The pinned admin.js builds a numeric-keyed
+ * OBJECT for `llmEndpoints.<i>.<field>` dotted names (unchanged fields are
+ * omitted, so indices can be sparse): unsent slots become empty patches, and
+ * any index beyond the configured endpoint count is rejected.
  */
 function normalizeLlmEndpoints(
   value: GlobalSettingsPatch['llmEndpoints'],
+  count: number,
   errors: FieldError[],
 ): LlmEndpointPatch[] | null {
-  if (value === null || Array.isArray(value)) {
-    if (value !== null && !value.every((e) => e && typeof e === 'object')) {
-      errors.push({ field: 'llmEndpoints', message: 'entries must be objects' });
+  const tooMany = 'removing endpoints is a config.yaml edit — the dashboard edits the existing ones';
+  let arr: LlmEndpointPatch[];
+  if (Array.isArray(value)) {
+    arr = value;
+  } else {
+    const rec = value as unknown as { [index: string]: LlmEndpointPatch | undefined };
+    const keys = value && typeof value === 'object' ? Object.keys(rec) : null;
+    if (!keys || keys.some((k) => !/^(0|[1-9][0-9]{0,5})$/.test(k))) {
+      errors.push({ field: 'llmEndpoints', message: 'must be a list of endpoint definitions' });
       return null;
     }
-    return value as LlmEndpointPatch[];
+    if (keys.some((k) => Number(k) >= count)) {
+      errors.push({ field: 'llmEndpoints', message: tooMany });
+      return null;
+    }
+    const size = Math.max(-1, ...keys.map(Number)) + 1;
+    arr = Array.from({ length: size }, (_, i) => (keys.includes(String(i)) ? (rec[String(i)] as LlmEndpointPatch) : {}));
   }
-  const rec = value as unknown as { [index: string]: LlmEndpointPatch | undefined };
-  const keys = Object.keys(rec);
-  if (keys.some((k) => !/^[0-9]+$/.test(k))) {
-    errors.push({ field: 'llmEndpoints', message: 'must be a list of endpoint definitions' });
-    return null;
-  }
-  const arr = keys
-    .sort((a, b) => Number(a) - Number(b))
-    .map((k) => rec[k]);
   if (arr.some((e) => !e || typeof e !== 'object')) {
     errors.push({ field: 'llmEndpoints', message: 'entries must be objects' });
     return null;
   }
-  return arr as LlmEndpointPatch[];
+  if (arr.length > count) {
+    errors.push({ field: 'llmEndpoints', message: tooMany });
+    return null;
+  }
+  return arr;
 }
 
 /** Read the effective (merged, env-expanded) config as the admin's flat view. */
@@ -406,6 +421,16 @@ export function readGlobalSettings(paths: ConfigPaths = {}): GlobalSettings {
   };
 }
 
+/** The on-disk (unexpanded) named `backends.llm` entries, index-aligned with the view. */
+function rawLlmEndpoints(paths: ConfigPaths): Array<Record<string, unknown>> {
+  const { configPath } = resolveConfigPaths(paths);
+  if (!existsSync(configPath)) return [];
+  const disk = YAML.parse(readFileSync(configPath, 'utf8')) as { backends?: { llm?: unknown } } | null;
+  const list = disk?.backends?.llm;
+  if (!Array.isArray(list)) return [];
+  return list.filter((e): e is Record<string, unknown> => !!e && typeof e === 'object' && typeof (e as { name?: unknown }).name === 'string');
+}
+
 export interface ApplyGlobalResult {
   /**
    * Setting paths written by this save (in write order). Non-secret keys go
@@ -471,20 +496,28 @@ export function applyGlobalSettings(
     w.push(['defaults.llm.priority', p.llmPriority]);
   if (p.llmLanguage !== undefined) w.push(['defaults.llm.language', p.llmLanguage]);
   if (p.llmRequestTimeoutMs !== undefined) w.push(['defaults.llm.request_timeout_ms', p.llmRequestTimeoutMs]);
-  // LLM endpoint definitions: merge each submitted field over the existing
-  // entry (same count/order — names are identity). Nothing is written when
-  // every submitted field equals the current value.
+  // LLM endpoint definitions: merge each submitted field over the RAW
+  // on-disk entry (never the env-expanded one, so `${VAR}` references and
+  // untouched fields stay byte-identical). Names are identity. A typed API
+  // key goes to .env as LLM_<NAME>_API_KEY and config.yaml keeps the
+  // `${LLM_<NAME>_API_KEY}` reference — never the typed value.
+  const envWrites: Array<[string, string, string]> = [];
   if (p.llmEndpoints !== undefined) {
-    const entries = normalizeLlmEndpoints(p.llmEndpoints, [])!;
-    const current = (cfg.backends.llm ?? []).filter((e): e is LlmEndpointConfig => !!e && typeof e.name === 'string');
+    const expanded = (cfg.backends.llm ?? []).filter((e): e is LlmEndpointConfig => !!e && typeof e.name === 'string');
+    const entries = normalizeLlmEndpoints(p.llmEndpoints, expanded.length, [])!;
+    const current = rawLlmEndpoints(paths);
     const merged = current.map((e, i) => {
       const sub = entries[i];
       if (!sub) return e;
-      const next: LlmEndpointConfig = { ...e };
+      const next: Record<string, unknown> = { ...e };
       if (sub.baseUrl !== undefined) next.base_url = sub.baseUrl;
       if (sub.model !== undefined) next.model = sub.model;
       if (sub.requestTimeoutMs !== undefined) next.request_timeout_ms = sub.requestTimeoutMs;
-      if (sub.apiKey !== undefined && sub.apiKey.trim() !== '') next.api_key = sub.apiKey.trim();
+      if (sub.apiKey !== undefined && sub.apiKey.trim() !== '') {
+        const envVar = `LLM_${expanded[i].name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`;
+        next.api_key = `\${${envVar}}`;
+        envWrites.push([`backends.llm.${i}.api_key`, envVar, sub.apiKey.trim()]);
+      }
       return next;
     });
     if (!isDeepStrictEqual(merged, current)) w.push(['backends.llm', merged]);
@@ -494,6 +527,10 @@ export function applyGlobalSettings(
   // Secret keys take the .env path (configSet); an empty submission keeps
   // the current value, a non-empty one replaces it. Values are never logged.
   const changed = writes.map(([key]) => key);
+  for (const [key, envVar, value] of envWrites) {
+    setEnvVar(envVar, value, paths);
+    changed.push(key);
+  }
   if (p.camofoxAccessKey !== undefined && p.camofoxAccessKey.trim() !== '') {
     configSet('backends.camofox.access_key', p.camofoxAccessKey, paths);
     changed.push('backends.camofox.access_key');

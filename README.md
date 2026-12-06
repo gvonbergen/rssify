@@ -181,7 +181,9 @@ the first two). Credentials stay in `.env`; the dashboard can *replace* the
 camofox access key and the Firecrawl API key (masked inputs — stored in
 `.env`, never echoed back or logged; leaving them blank keeps the current
 value) and can edit each configured LLM endpoint's definition (base URL,
-model, per-endpoint timeout, API key). Adding, removing, or renaming LLM
+model, per-endpoint timeout, API key — a typed key is stored in `.env` as
+`LLM_<NAME>_API_KEY` and `config.yaml` keeps the `${LLM_<NAME>_API_KEY}`
+reference). Adding, removing, or renaming LLM
 endpoints — and their names — stays a `config.yaml` edit, since the names
 are referenced by the per-feed and global endpoint order.
 
