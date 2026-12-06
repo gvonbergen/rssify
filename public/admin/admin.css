@@ -118,6 +118,14 @@
   font-size: 0.92em;
 }
 
+/* Feed-view sections that inherit from the global config: the settings lane
+   marks them .is-inherited. They render in the muted ink (its contrast on
+   ground/panels is covered by the tokens above); label, value and hint text
+   inside inherit it. Individually overridden settings stay full ink. */
+.is-inherited {
+  color: var(--adm-ink-3);
+}
+
 :focus-visible {
   outline: var(--adm-focus);
   outline-offset: 2px;
