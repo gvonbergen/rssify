@@ -453,7 +453,7 @@ export async function runSiteScrape(
               if (r?.html) {
                 const fbArticle: Article = {
                   url: cand.url,
-                  title: cand.hintTitle || 'Untitled',
+                  title: cand.hintTitle || '',
                   html: r.html,
                   cleaned: true,
                   metadata: r.metadata,

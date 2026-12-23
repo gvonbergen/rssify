@@ -318,10 +318,20 @@ async function parseFirstValid(
         logBuf.push(`dry-run parse deferred ${cand.url}: ${article.skip}`);
         continue;
       }
-      if (article && article.url && article.title && typeof article.html === 'string' && article.html) {
+      // An empty title is valid here: generic modules leave the title to
+      // central metadata extraction so missing sitemap hints cannot shadow a
+      // real page headline with a placeholder (persistArticle supplies the
+      // final fallback when the page truly has none).
+      if (
+        article &&
+        article.url &&
+        typeof article.title === 'string' &&
+        typeof article.html === 'string' &&
+        article.html
+      ) {
         return article;
       }
-      lastErr = new Error(`parse returned an invalid Article for ${cand.url} (url, title, and non-empty html required)`);
+      lastErr = new Error(`parse returned an invalid Article for ${cand.url} (url and non-empty html required)`);
     } catch (e) {
       lastErr = e;
       logBuf.push(`dry-run parse of ${cand.url} failed: ${String(e).slice(0, 160)}`);
