@@ -327,11 +327,12 @@ async function loadOriginRobots(
 
 /**
  * Extract the `Sitemap:` directives of a robots.txt as valid absolute
- * http(s) URLs (normalized, deduped, document order). The field is
- * case-insensitive and a value may list several URLs comma-separated;
- * comment-stripped invalid URLs and non-http schemes are dropped — only
- * usable sitemap locations remain. The allow/deny evaluation itself ignores
- * these lines entirely (RFC 9309 gives `Sitemap:` no rule semantics).
+ * http(s) URLs (normalized, deduped, document order). Each directive line
+ * carries one URI (RFC 9309); the field is case-insensitive, literal commas
+ * inside a URL are preserved, and comment-stripped invalid values, embedded
+ * whitespace, and non-http schemes are dropped — only usable sitemap
+ * locations remain. The allow/deny evaluation itself ignores these lines
+ * entirely (RFC 9309 gives `Sitemap:` no rule semantics).
  */
 export function parseSitemapDirectives(text: string): string[] {
   const body = text.startsWith('\uFEFF') ? text.slice(1) : text;
@@ -344,22 +345,19 @@ export function parseSitemapDirectives(text: string): string[] {
     if (colon === -1) continue;
     const field = line.slice(0, colon).trim().toLowerCase();
     if (field !== 'sitemap') continue;
-    const value = line.slice(colon + 1);
-    for (const part of value.split(',')) {
-      const candidate = part.trim();
-      if (!candidate) continue;
-      let u: URL;
-      try {
-        u = new URL(candidate);
-      } catch {
-        continue; // not an absolute URL — unusable as a sitemap location
-      }
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
-      const norm = normalizeUrl(u.href);
-      if (seen.has(norm)) continue;
-      seen.add(norm);
-      out.push(norm);
+    const candidate = line.slice(colon + 1).trim();
+    if (!candidate || /\s/.test(candidate)) continue;
+    let u: URL;
+    try {
+      u = new URL(candidate);
+    } catch {
+      continue; // not an absolute URL — unusable as a sitemap location
     }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
+    const norm = normalizeUrl(u.href);
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(norm);
   }
   return out;
 }

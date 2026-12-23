@@ -949,7 +949,7 @@ robots.txt is never re-fetched at crawl time.
 | `ROBOTS_TIMEOUT_MS` | 10 s bounded budget for the robots fetch (never inherits the 60 s page-fetch timeout) |
 | `crawlerUserAgent(config)` | `backends.plain.user_agent` or `DEFAULT_PLAIN_USER_AGENT` — the UA the crawler actually sends |
 | `parseRobotsTxt(text)` | Rule groups; comments, unknown fields (`Crawl-delay`, `Sitemap`), and rules before any `User-agent` are ignored; empty `Allow:`/`Disallow:` values normalize to allow-all (RFC 9309 §2.2.2) |
-| `parseSitemapDirectives(text)` | `Sitemap:` URLs as valid absolute http(s) locations (case-insensitive field, comma-separated values tolerated, comments/invalid/non-http dropped, normalized + deduped, document order) |
+| `parseSitemapDirectives(text)` | `Sitemap:` URLs as valid absolute http(s) locations (one URI per directive line per RFC 9309, case-insensitive field, literal commas in URLs preserved, comments/invalid values/embedded whitespace/non-http dropped, normalized + deduped, document order) |
 | `groupAppliesToUserAgent(group, ua)` | Group applies when a `User-agent` field is `*` or a case-insensitive substring of the UA |
 | `MAX_ROBOTS_BYTES` | 500 KiB parse cap for robots.txt bodies (RFC 9309 §2.5) |
 | `patternMatchesPath(pattern, path)` | Path (pathname + query): `*` wildcard, trailing `$` anchor, prefix match otherwise; literal non-wildcard characters; linear segment matcher (no backtracking regex); empty pattern matches all |

@@ -491,8 +491,11 @@ test('parseSitemapDirectives extracts valid Sitemap URLs and drops everything el
     '# Sitemap: https://commented.test/nope.txt', // comment-stripped → ignored
     'Sitemap: https://a.test/sitemap.xml',
     'sitemap:https://b.test/other.xml', // case-insensitive field, no space
-    'Sitemap: https://c.test/x.xml, https://c.test/y.xml', // comma-separated values
-    'Sitemap: ftp://d.test/sitemap.xml', // non-http scheme dropped
+    'Sitemap: https://c.test/sitemap,global.xml', // literal comma in URL preserved
+    'Sitemap: https://d.test/x.xml', // separate directive line
+    'Sitemap: https://d.test/y.xml', // separate directive line
+    'Sitemap: https://e.test/x.xml https://e.test/y.xml', // two URLs on one line → dropped
+    'Sitemap: ftp://f.test/sitemap.xml', // non-http scheme dropped
     'Sitemap: not-a-url', // unparseable dropped
     'Sitemap: https://a.test/sitemap.xml', // duplicate dropped
     'Sitemap: https://a.test/sitemap.xml?utm_source=x', // normalizes to the duplicate → dropped
@@ -501,8 +504,9 @@ test('parseSitemapDirectives extracts valid Sitemap URLs and drops everything el
   assert.deepEqual(parseSitemapDirectives(text), [
     'https://a.test/sitemap.xml',
     'https://b.test/other.xml',
-    'https://c.test/x.xml',
-    'https://c.test/y.xml',
+    'https://c.test/sitemap,global.xml',
+    'https://d.test/x.xml',
+    'https://d.test/y.xml',
   ]);
   // The allow-most fixture advertises exactly its one sitemap.
   assert.deepEqual(parseSitemapDirectives(fixture('allow-most.txt')), [
@@ -689,26 +693,64 @@ test('add captures advertised sitemaps, persists them, and later discovery runs 
 test('add with no Sitemap directives registers the site without advertised-hint config', async () => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine: 'plain' });
+  const indexHtml =
+    '<html><head><title>Plain</title></head><body><p>Latest news</p>' +
+    '<a href="/news/2026/08/03/gamma">Gamma headline for the listing page</a>' +
+    '</body></html>';
+  const articleHtml =
+    '<html><head><title>Gamma</title></head><body><article><p>Gamma body text for the parse validation run.</p></article></body></html>';
   const stub = stubFetch((url) => {
     if (url === 'https://plainhints.test/robots.txt') {
       return new Response('User-agent: *\nDisallow:\n', { status: 200 });
     }
-    // Abort at the snapshot fetch: the gate passed and no hint was captured.
-    throw new Error(`SENTINEL_INDEX_FETCH ${url}`);
+    if (url === 'https://plainhints.test/news') {
+      // Serves the gate's redirect probe, the add snapshot, and listing discovery.
+      return new Response(indexHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (
+      url === 'https://plainhints.test/sitemap.xml' ||
+      url === 'https://plainhints.test/sitemap_index.xml' ||
+      url === 'https://plainhints.test/wp-sitemap.xml'
+    ) {
+      return new Response('', { status: 404 });
+    }
+    if (url === 'https://plainhints.test/news/2026/08/03/gamma') {
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
   });
+  let siteId = '';
   try {
-    await assert.rejects(
-      add(db, config, 'https://plainhints.test/news', 'Plain'),
-      /SENTINEL_INDEX_FETCH/,
-    );
-    assert.deepEqual(stub.fetched, [
+    const result = await add(db, config, 'https://plainhints.test/news', 'Plain');
+    siteId = result.site;
+    // The robots gate runs first, before any discovery fetch.
+    assert.deepEqual(stub.fetched.slice(0, 3), [
       'https://plainhints.test/robots.txt',
       'https://plainhints.test/news',
       'https://plainhints.test/news',
     ]);
-    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+    assert.deepEqual(stub.fetched.slice(3, 6), [
+      'https://plainhints.test/sitemap.xml',
+      'https://plainhints.test/sitemap_index.xml',
+      'https://plainhints.test/wp-sitemap.xml',
+    ]);
+    const row = getSite(db, siteId);
+    assert.ok(row);
+    const stored = JSON.parse(row.config_json) as Record<string, unknown>;
+    const discovery = stored['discovery'];
+    assert.ok(
+      !discovery ||
+        typeof discovery !== 'object' ||
+        Array.isArray(discovery) ||
+        !Object.prototype.hasOwnProperty.call(discovery, 'sitemaps'),
+    );
+    assert.deepEqual(advertisedSitemapUrls(stored), []);
   } finally {
     stub.restore();
+    if (siteId) {
+      rmSync(join(ROOT, 'sites', `${siteId}.ts`), { force: true });
+      rmSync(join(ROOT, 'sites', `${siteId}.config.json`), { force: true });
+    }
     db.close();
     await removeTempDir(dir);
   }
