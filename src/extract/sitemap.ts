@@ -316,45 +316,30 @@ function hostnameOf(url: string): string {
  * NOT the route — the provider returns the sitemap XML wrapped in an HTML
  * shell, which the parser reads from inside); every other engine uses
  * plain HTTP. A target 404/410/429 — reported by firecrawl as
- * `metadata.statusCode` on a successful API call — throws an error carrying
- * that structured `status`, so classification stays engine-agnostic and
- * never parses the response body. A target 429 (plain backend `status`, or
- * firecrawl `metadata.statusCode`) raises `SitemapThrottledError` — the
- * caller turns it into the per-host backoff; the plain backend's
- * `retryAfterMs` (when present) rides along. Firecrawl transport errors
- * (`/v2/scrape` non-2xx) carry no target status and are rethrown unchanged:
- * they classify `unavailable` and never persist a target-host cooldown.
+ * `metadata.statusCode` on a successful API call, or carried as structured
+ * `status` on an empty-HTML scrape error — surfaces that structured
+ * `status`, so classification stays engine-agnostic and never parses the
+ * response body. `fetchSitemapAtUrl` maps a structured 429 to the per-host
+ * throttle signal; firecrawl transport errors (`/v2/scrape` non-2xx) carry
+ * no target status, pass through unchanged, classify `unavailable`, and
+ * never persist a target-host cooldown.
  */
 async function fetchSitemapXml(
   url: string,
   backends: Backends,
   engine?: string,
 ): Promise<string> {
-  try {
-    if (engine !== 'firecrawl') return await backends.plain.fetch(url);
-    const res = await backends.firecrawl.scrape(url, {});
-    const st = Number((res.metadata as { statusCode?: unknown }).statusCode);
-    if (st === 404 || st === 410 || st === 429) {
-      const err = new Error(`firecrawl scrape ${url} -> ${st}`) as Error & {
-        status?: number;
-      };
-      err.status = st;
-      throw err;
-    }
-    return res.html;
-  } catch (err) {
-    // Only a target-site HTTP 429 becomes the throttle signal; provider
-    // transport errors carry no status and keep their throw shape
-    // (classified unavailable upstream).
-    if (errorStatus(err) === 429) {
-      throw new SitemapThrottledError(
-        url,
-        hostnameOf(url),
-        (err as { retryAfterMs?: number }).retryAfterMs,
-      );
-    }
+  if (engine !== 'firecrawl') return await backends.plain.fetch(url);
+  const res = await backends.firecrawl.scrape(url, {});
+  const st = Number((res.metadata as { statusCode?: unknown }).statusCode);
+  if (st === 404 || st === 410 || st === 429) {
+    const err = new Error(`firecrawl scrape ${url} -> ${st}`) as Error & {
+      status?: number;
+    };
+    err.status = st;
     throw err;
   }
+  return res.html;
 }
 
 /**
@@ -390,9 +375,15 @@ export async function fetchSitemapAtUrl(
   try {
     xml = await fetchSitemapXml(url, backends, engine);
   } catch (e) {
-    if (e instanceof SitemapThrottledError) throw e;
     const msg = String((e as Error)?.message ?? e);
     const st = errorStatus(e);
+    if (st === 429) {
+      throw new SitemapThrottledError(
+        url,
+        hostnameOf(url),
+        (e as { retryAfterMs?: number }).retryAfterMs,
+      );
+    }
     if (st === 404 || st === 410) {
       // Genuinely no sitemap — NOT a broken one.
       return { status: 'absent', url, doc: null, reason: `HTTP ${st}` };
@@ -816,13 +807,17 @@ export async function discoverFromSitemap(
       // probes, and return [] — no engine retry, no listing fallback this
       // run.
       const retryAfterMs = err.retryAfterMs;
-      const notBefore = Date.now() + (retryAfterMs ?? SITEMAP_BACKOFF_DEFAULT_MS);
+      const backoffMs =
+        typeof retryAfterMs === 'number' && retryAfterMs > 0
+          ? retryAfterMs
+          : SITEMAP_BACKOFF_DEFAULT_MS;
+      const notBefore = Date.now() + backoffMs;
       if (backoff) await backoff.setNotBefore(err.host, notBefore);
       ctx.logger.info(
         {
           host: err.host,
           url: err.url,
-          retry_after_ms: retryAfterMs ?? null,
+          retry_after_ms: backoffMs,
           until: new Date(notBefore).toISOString(),
         },
         'sitemap: HTTP 429 — per-host backoff recorded; no further sitemap probes and no listing fallback this run',

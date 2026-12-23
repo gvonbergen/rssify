@@ -84,6 +84,30 @@ test('scrape throws on a non-2xx response and on empty HTML', async () => {
   }
 });
 
+test('scrape preserves metadata target status when HTML is empty', async () => {
+  for (const statusCode of [404, 410, 429]) {
+    const stub = stubFetch([
+      {
+        status: 200,
+        body: JSON.stringify({ data: { html: '', metadata: { statusCode } } }),
+      },
+    ]);
+    try {
+      await assert.rejects(backend.scrape('https://firecrawl.dev/x'), (e: unknown) => {
+        const err = e as Error & { status?: number };
+        assert.equal(err.status, statusCode);
+        assert.match(
+          err.message,
+          new RegExp(`firecrawl returned no HTML for https://firecrawl\\.dev/x -> ${statusCode}`),
+        );
+        return true;
+      });
+    } finally {
+      stub.restore();
+    }
+  }
+});
+
 test('scrape honors Retry-After and retries once on a 429', async () => {
   const stub = stubFetch([
     { status: 429, body: '{"error":"rate limited"}', headers: { 'retry-after': '0' } },

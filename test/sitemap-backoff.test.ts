@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   SITEMAP_BACKOFF_DEFAULT_MS,
   discoverFromSitemap,
+  fetchSitemapAtUrl,
 } from '../src/extract/sitemap.ts';
 import { createGenericScraper } from '../src/extract/generic.ts';
 import {
@@ -197,6 +198,16 @@ test('a 429 without a usable Retry-After falls back to the default cooldown', as
   );
 });
 
+test('a 429 with a zero or past Retry-After still persists the default cooldown', async () => {
+  await runCase(
+    { plain: { 'https://t.test/sitemap.xml': throttled('https://t.test/sitemap.xml', 0) } },
+    ({ result, db }) => {
+      assert.deepEqual(result, []);
+      assert.equal(sitemapBackoffGet(db, 't.test'), BASE + SITEMAP_BACKOFF_DEFAULT_MS);
+    },
+  );
+});
+
 test('an active cooldown skips every sitemap probe and signals no listing fallback', async () => {
   await runCase(
     { seedBackoff: BASE + 3_600_000 },
@@ -241,14 +252,41 @@ test('a firecrawl metadata 429 routes through the same throttle path', async () 
   );
 });
 
-test('a firecrawl provider transport 429 is unavailable, not a target-host throttle', async () => {
+test('a firecrawl thrown structured target 429 routes through the throttle path', async () => {
   await runCase(
     {
       engine: 'firecrawl',
       firecrawl: {
-        'https://t.test/sitemap.xml': new Error(
-          'firecrawl /v2/scrape -> 429: provider quota exceeded (limit 500)',
+        'https://t.test/sitemap.xml': Object.assign(
+          new Error('firecrawl returned no HTML for https://t.test/sitemap.xml -> 429'),
+          { status: 429 },
         ),
+      },
+    },
+    ({ result, scrapeCalls, db }) => {
+      assert.deepEqual(result, []);
+      assert.deepEqual(scrapeCalls, ['https://t.test/sitemap.xml']);
+      assert.equal(sitemapBackoffGet(db, 't.test'), BASE + SITEMAP_BACKOFF_DEFAULT_MS);
+    },
+  );
+});
+
+test('a firecrawl provider transport 429 is unavailable, not a target-host throttle', async () => {
+  const transportError = new Error(
+    'firecrawl /v2/scrape -> 429: provider quota exceeded (limit 500, retry 429)',
+  );
+  const direct = await fetchSitemapAtUrl(
+    'https://t.test/sitemap.xml',
+    fakeBackends({ firecrawl: { 'https://t.test/sitemap.xml': transportError } }).backends,
+    {},
+    'firecrawl',
+  );
+  assert.equal(direct.status, 'unavailable');
+  await runCase(
+    {
+      engine: 'firecrawl',
+      firecrawl: {
+        'https://t.test/sitemap.xml': transportError,
         'https://t.test/sitemap_index.xml': {
           html: urlset(['https://t.test/news/after-provider-429']),
         },
