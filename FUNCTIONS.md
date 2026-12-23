@@ -117,7 +117,7 @@ Server built by `createApp(db, config, opts)` (`src/server.ts`), bound by `rssif
 | `GET /admin/sites/<site>`, `POST /admin/sites/<site>` | Per-feed controls/config/activity page / JSON `{patch}` save |
 | `POST /admin/sites/<site>/scrape` | Manual "Scrape now": body must be a JSON object (`{}`); launches `runSiteScrape` in the background (manual runs always scrape — no due-time gate) and answers the launch state immediately: `{ok, status: 'started'}`, `{ok, status: 'already-running'}` (the scrape service's in-flight set rejected a duplicate), 400 for a non-JSON/non-object body, or 404 for an unknown site. Never blocks on the scrape outcome |
 | `POST /admin/sites/<site>/articles/<hash>/delete` | Delete exactly one stored article + its artifacts — the `deleteStoredArticle` path `rssify delete-article` runs; the item must belong to `<site>` (a hash stored under another feed answers 404 and deletes nothing anywhere). The body must be a JSON object carrying `{"confirm": "<hash>"}` — the explicit confirmation bound to the article; a missing or mismatched confirm is a cancel (400, nothing deleted). Answers 200 `{ok, deleted}`, 400 (unconfirmed / invalid hash or body), or 404 (unknown site / article not in this feed) |
-| `POST /admin/add` | Dashboard "Add feed" registration: body `{url, name?, force?}` JSON (url required, http(s)); launches the SAME `add()` service as `rssify add` in the background (robots.txt gate with the explicit `force` override, auto-discovery, dry run, commit — no forked discovery) and answers the launch state: `{ok, status: 'started'}`, `{ok, status: 'already-running', url}` (the job registry rejected a duplicate of the same URL), or 400 with `{error, fields}` for a malformed body/URL. Never blocks on the registration outcome |
+| `POST /admin/add` | Dashboard "Add feed" registration: body `{url, name?, force?}` JSON (url required, http(s)); launches the SAME `add()` service as `rssify add` in the background (robots.txt gate with the explicit `force` override, auto-discovery, dry run, commit — no forked discovery) and answers the launch state: `{ok, status: 'started'}`, `{ok, status: 'already-running', url}` (`url` is the active job's URL; the single-active registry rejected any submission while an add runs), or 400 with `{error, fields}` for a malformed body/URL. Never blocks on the registration outcome |
 | `GET /admin/add/status` | The add job for `?url=<submitted URL>`: `{ok, job: {state: 'running'\|'done'\|'failed', url, log, result, error, startedAt, finishedAt}}` — progress lines, the committed feed identity, or the failure report; 404 for an URL never submitted in this process |
 | `GET /public/admin/*` | Admin dashboard CSS/JS assets (public, non-secret, allow-listed filenames) |
 | any other | 404 (the former `/item/<hash>/llm` route was removed with the unused LLM sidecar subsystem) |
@@ -1212,19 +1212,18 @@ Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
 The dashboard "Add feed" job registry. It does NOT reimplement registration:
 every job runs the shared `add()` service (§20) — the exact `rssify add` code
 path — and only tracks launch state so the browser never holds a long request
-and a duplicate submission is answered honestly.
+and any submission while an add is active is answered honestly with the active job's URL.
 
 | Export | Signature | Notes |
 |---|---|---|
 | `AddJob` | interface | `{ url, state: 'running'\|'done'\|'failed', log, result: { site; section; newDomain } \| null, error, startedAt, finishedAt }` |
-| `isAddInFlight` | `(url) → boolean` | True while an add of this exact URL runs in this process |
 | `getAddJob` | `(url) → AddJob \| undefined` | The job for this exact URL (the `GET /add/status` read) |
-| `startAdd` | `(db, config, url, name?, force) → 'started' \| 'already-running'` | Registers the job, then launches `add()` in the background with an `onLog` hook feeding the job's progress log; a duplicate of a running URL starts nothing; the outcome (committed identity or failure message) lands on the job |
+| `startAdd` | `(db, config, url, name?, force) → { status: 'started' } \| { status: 'already-running', url }` | Registers the job, then launches `add()` in the background with an `onLog` hook feeding the job's progress log; while any add is running it returns the active job's URL and starts nothing (no queue); the outcome (committed identity or failure message) lands on the job |
 
-State is in-memory (single-process server, like the session map): one job per
-submitted URL, kept until the same URL is added again or the process
-restarts; finished jobs are bounded (`MAX_JOBS`, oldest pruned first, running
-jobs never).
+State is in-memory (single-process server, like the session map): at most one
+add runs at a time; finished jobs are kept per submitted URL until the same
+URL is added again or the process restarts; finished jobs are bounded
+(`MAX_JOBS`, oldest pruned first, running jobs never).
 
 ### `src/admin/globalSettings.ts`
 

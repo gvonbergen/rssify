@@ -168,7 +168,7 @@ function removeGeneratedSite(site: string | undefined): void {
 
 after(() => {
   // Belt-and-braces: no generated file from this suite survives the run.
-  for (const host of ['oksite', 'gated', 'denied', 'forced']) {
+  for (const host of ['oksite', 'gated', 'denied', 'forced', 'overlap']) {
     for (const suffix of ['', '-2', '-3']) {
       rmSync(join(ROOT, `sites/${host}${suffix}.ts`), { force: true });
       rmSync(join(ROOT, `sites/${host}${suffix}.config.json`), { force: true });
@@ -349,6 +349,86 @@ test('duplicate submission while the job runs: already-running, the add executes
     assert.equal(robotsFetches, 1);
     assert.equal(stub.fetched.filter((u) => u === 'https://gated.test/robots.txt').length, 1);
     assert.equal(fx.db.prepare('SELECT site FROM sites').all().length, 1);
+  } finally {
+    stub.restore();
+    removeGeneratedSite(site);
+    fx.db.close();
+    await removeTempDir(fx.dir);
+  }
+});
+
+test('overlapping different URLs/aliases while an add runs: already-running, nothing else commits; retry works after completion', async () => {
+  const fx = await addFixture();
+  let releaseGate!: () => void;
+  const gate = new Promise<void>((r) => (releaseGate = r));
+  const routes = siteRoutes('overlap.test');
+  const homepage = `<html><head><title>Overlap News</title></head><body>
+<a href="/news/2026-08-12/alpha-story">A substantial headline about payment technology</a>
+<a href="/news/2026-08-13/beta-story">Another substantial headline about markets today</a>
+<a href="/news/2026-08-14/gamma-story">Third substantial headline about banking news</a>
+</body></html>`;
+  let robotsFetches = 0;
+  const stub = stubFetch(async (url: string) => {
+    if (url === 'https://overlap.test/robots.txt' && robotsFetches === 0) {
+      robotsFetches += 1;
+      await gate;
+    }
+    if (url === 'https://overlap.test/extra') {
+      return new Response(homepage, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    return routes(url);
+  });
+  let site: string | undefined;
+  try {
+    const cookie = await login(fx.app);
+    const firstUrl = 'https://overlap.test/news';
+    const first = await fx.app.request(`${BASE}/admin/add`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', cookie },
+      body: JSON.stringify({ url: firstUrl, name: 'Overlap Site' }),
+    });
+    assert.equal(first.status, 200);
+    assert.deepEqual(await first.json(), { ok: true, status: 'started' });
+
+    // Different path on the same origin and a trailing-slash alias are both
+    // busy answers naming the active job; neither starts or queues an add.
+    for (const url of ['https://overlap.test/sports', 'https://overlap.test/news/']) {
+      const busy = await fx.app.request(`${BASE}/admin/add`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', cookie },
+        body: JSON.stringify({ url, name: 'Overlap Site' }),
+      });
+      assert.equal(busy.status, 200);
+      assert.deepEqual(await busy.json(), { ok: true, status: 'already-running', url: firstUrl });
+    }
+    assert.equal(stub.fetched.filter((u) => u.includes('/sports')).length, 0);
+    assert.equal(fx.db.prepare('SELECT site FROM sites').all().length, 0);
+
+    releaseGate();
+    const job = await waitForTerminalJob(fx.app, cookie, firstUrl);
+    site = job.result?.site;
+    assert.equal(job.state, 'done');
+    assert.equal(job.result?.section, 'news');
+    assert.equal(job.result?.newDomain, true);
+    assert.equal(fx.db.prepare('SELECT site FROM sites').all().length, 1);
+    assert.deepEqual(listSections(fx.db, site!).map((s) => s.section), ['news']);
+
+    // After completion a new submission starts normally and attaches a section.
+    const retryUrl = 'https://overlap.test/extra';
+    const retry = await fx.app.request(`${BASE}/admin/add`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', cookie },
+      body: JSON.stringify({ url: retryUrl }),
+    });
+    assert.equal(retry.status, 200);
+    assert.deepEqual(await retry.json(), { ok: true, status: 'started' });
+    const retryJob = await waitForTerminalJob(fx.app, cookie, retryUrl);
+    assert.equal(retryJob.state, 'done');
+    assert.equal(retryJob.result?.site, site);
+    assert.equal(retryJob.result?.section, 'extra');
+    assert.equal(retryJob.result?.newDomain, false);
+    assert.equal(fx.db.prepare('SELECT site FROM sites').all().length, 1);
+    assert.deepEqual(listSections(fx.db, site!).map((s) => s.section).sort(), ['extra', 'news']);
   } finally {
     stub.restore();
     removeGeneratedSite(site);

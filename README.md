@@ -309,8 +309,10 @@ robots.txt). Auto-discovery and the dry run then validate the site before
 anything is committed. The registration runs in the background: progress
 lines show below the form, a committed feed reloads the page into the table,
 and a failed add reports the service's own failure message with nothing
-registered. A second submission of the same URL while its add runs is
-reported as already running instead of starting a duplicate.
+registered. Only one add runs at a time: any submission while an add is
+active (including another URL or alias for the same site) is reported as
+already running and starts nothing; after it finishes the next submission
+starts normally.
 
 It edits non-secret global settings (applied after a server restart) and
 per-feed settings (applied at the next scrape; schedules re-arm on restart).

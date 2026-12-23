@@ -48,7 +48,7 @@
  *   committed feed is carried across a reload via sessionStorage, a failure
  *   fills the alert slot. The submit button is aria-disabled (activation
  *   guarded here) while the launch is in flight or the job runs; the server
- *   job registry is the real duplicate-submission guard. A page reload
+ *   job registry allows only one active add and is the real guard. A page reload
  *   resumes polling a still-running job (sessionStorage remembers the URL).
  * - chip lists: start from the list's data-initial JSON; the hidden JSON input
  *   is rewritten from that state at load and on add (Enter / button) and

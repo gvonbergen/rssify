@@ -376,9 +376,9 @@ export function createAdminApp(
   // No discovery or registration logic is reimplemented here. The add runs
   // in the background (fetch + dry run can take a while); the response
   // reports only the launch state — started / already-running — and the
-  // progress/result/failure is read from GET /add/status. Duplicate
-  // submissions of the same URL are prevented by the job registry (the same
-  // in-flight contract "Scrape now" gets from the scrape service).
+  // progress/result/failure is read from GET /add/status. Only one admin add
+  // runs at a time; any submission while one is active is answered
+  // already-running with the active job's URL (nothing queued or started).
   app.post('/add', async (c) => {
     const body = await readJson(c);
     if (!body) return c.json({ error: 'Invalid request body: expected JSON {"url": …}' }, 400);
@@ -405,8 +405,12 @@ export function createAdminApp(
     }
     const name = typeof body['name'] === 'string' ? (body['name'] as string).trim() : '';
     const force = body['force'] === true;
-    const status = startAdd(db, cfg(), url, name || undefined, force);
-    return c.json(status === 'already-running' ? { ok: true, status, url } : { ok: true, status });
+    const launch = startAdd(db, cfg(), url, name || undefined, force);
+    return c.json(
+      launch.status === 'already-running'
+        ? { ok: true, status: launch.status, url: launch.url }
+        : { ok: true, status: launch.status },
+    );
   });
 
   // The launch state of an add: {state: running|done|failed, log, result,

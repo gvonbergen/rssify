@@ -68,7 +68,7 @@
  *   a reload via sessionStorage, a failure fills the alert slot. The
  *   submit button is aria-disabled (activation guarded in JS) while the
  *   launch request is in flight or the job runs; the server's job registry
- *   is the real duplicate-submission guard.
+ *   allows only one active add and is the real guard.
  * - tables: .admin-table-wrap (scroll container, tabindex=0, role=region)
  *   + .admin-table; badges: .inherit-badge, .effect-chip, .key-state
  */

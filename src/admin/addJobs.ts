@@ -6,14 +6,14 @@
  * shared `add()` service from src/add.ts — the exact code path `rssify add`
  * takes (robots.txt gate with its explicit force override, auto-discovery,
  * dry run, commit). This module only tracks launch state so the browser
- * never holds a long request and a duplicate submission is answered
- * honestly ("already-running") instead of starting a second add — the same
- * contract the scrape service's in-flight set gives "Scrape now".
+ * never holds a long request and any submission while an add is active is
+ * answered honestly ("already-running", naming the active job) instead of
+ * starting a second add.
  *
  * State is in-memory (single-process server, like the admin session map):
- * one job per submitted URL, kept until the same URL is added again or the
- * process restarts. Finished jobs are bounded (MAX_JOBS) so the registry
- * cannot grow without limit.
+ * at most one add runs at a time; finished jobs are kept per submitted URL
+ * until the same URL is added again or the process restarts. Finished jobs
+ * are bounded (MAX_JOBS) so the registry cannot grow without limit.
  */
 import type { AppConfig } from '../config.ts';
 import type { Db } from '../db.ts';
@@ -42,14 +42,16 @@ const MAX_JOBS = 50;
 
 const jobs = new Map<string, AddJob>();
 
-/** True while an add of this exact URL is running in this process. */
-export function isAddInFlight(url: string): boolean {
-  return jobs.get(url)?.state === 'running';
-}
-
 /** The job for this exact URL, or undefined when it was never submitted. */
 export function getAddJob(url: string): AddJob | undefined {
   return jobs.get(url);
+}
+
+function runningJob(): AddJob | undefined {
+  for (const job of jobs.values()) {
+    if (job.state === 'running') return job;
+  }
+  return undefined;
 }
 
 function pruneFinished(): void {
@@ -64,10 +66,11 @@ function pruneFinished(): void {
 
 /**
  * Launch the shared add() service in the background for this URL and record
- * its progress. Returns 'started', or 'already-running' when an add of the
- * same URL is in flight (nothing second is started). The add's outcome —
- * success identity or failure message — lands on the job for the status
- * poll; a rejection here is the job's honest failure report, never a crash.
+ * its progress. Returns started, or already-running with the active job's
+ * URL when any add is in flight (nothing second is started). The add's
+ * outcome — success identity or failure message — lands on the job for the
+ * status poll; a rejection here is the job's honest failure report, never a
+ * crash.
  */
 export function startAdd(
   db: Db,
@@ -75,9 +78,9 @@ export function startAdd(
   url: string,
   name: string | undefined,
   force: boolean,
-): 'started' | 'already-running' {
-  const existing = jobs.get(url);
-  if (existing && existing.state === 'running') return 'already-running';
+): { status: 'started' } | { status: 'already-running'; url: string } {
+  const active = runningJob();
+  if (active) return { status: 'already-running', url: active.url };
 
   const job: AddJob = {
     url,
@@ -111,5 +114,5 @@ export function startAdd(
       job.finishedAt = Date.now();
     },
   );
-  return 'started';
+  return { status: 'started' };
 }
