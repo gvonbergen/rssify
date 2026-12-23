@@ -25,6 +25,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | Understand the fetch cascade and engine priority | [§11 `runSiteScrape`](#11-scrape-lifecycle-srcscraperts), [§13 `engine_priority`](#13-global-config-configyaml-env) |
 | Understand junk/gate-body detection | [§10b `src/quality.ts`](#10b-srcqualityts--junk-body-classification) |
 | Skip blacklisted or non-article source URLs | [§10b-2 `src/skip.ts`](#10b-2-srcskipts--source-url-blacklist--non-article-skip-patterns), defaults `url_blacklist` / `skip_url_patterns` |
+| Respect robots.txt when adding a site | [§20b `src/robots.ts`](#20b-srcrobotsts--add-time-robotstxt-gate), `rssify add --force` |
 | Understand discovery (anchors / embedded JSON / JSON-LD) | [§8 `src/extract/discover.ts`](#8-srcextractdiscoverts--discovery-engine) |
 | See feed/HTML routes | [HTTP routes](#3-http-routes) |
 | Query the DB | [§12 `src/db.ts`](#12-database-schema-srcdbts) + [schema](#12-database-schema-srcdbts) |
@@ -39,6 +40,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | `bin/rssify.js` | Launcher; imports `src/cli.ts` |
 | `src/cli.ts` | All CLI commands (commander) |
 | `src/add.ts` | `rssify add` — site registration, pi escalation, dry-run |
+| `src/robots.ts` | Add-time robots.txt gate for `rssify add` (parse + decide + `--force` override) ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) |
 | `src/delete-article.ts` | `rssify delete-article` — deletes one item row + its own artifacts (tombstone staging, DB-commit rollback) |
 | `src/scraper.ts` | Scrape engine: discovery loop, parse phase, persist, paywall/ad filters, quality tracking, rate limiting |
 | `src/clean.ts` | Readability cleaning, ad-block stripping, metadata extraction, image stripping |
@@ -70,7 +72,7 @@ All commands open the DB via `withDb()` (creates config if missing). Invoke:
 
 | Command | Description | Options |
 |---|---|---|
-| `add <url>` | Register a site (new domain: auto-extract, pi escalation if needed; existing domain: add a section). A YouTube channel URL registers an explicit `youtube-channel` source instead (no pi, see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)). **New sites require `-n/--name`.** | `-n, --name <name>` |
+| `add <url>` | Register a site (new domain: auto-extract, pi escalation if needed; existing domain: add a section). A YouTube channel URL registers an explicit `youtube-channel` source instead (no pi, see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)). **New sites require `-n/--name`.** Before any discovery/registration side effect, the add-time robots.txt gate refuses a URL the site's robots.txt disallows (see [§20b](#20b-srcrobotsts--add-time-robotstxt-gate)). | `-n, --name <name>`; `--force` (robots override, add-time only) |
 | `rename <site> <name>` | Set site display name (feed `<title>`). | |
 | `list` | Table of sites: sections, schedule, last scrape, status, item count. | |
 | `delay <site> [lower] [upper]` | View/set per-site random scrape-delay band (seconds). | |
@@ -659,7 +661,7 @@ Internal: `esc`, `cdata` (safe `]]>` splitting).
 |---|---|---|
 | `CamofoxBackend` (`camofox.ts`) | `fetch(url, {waitMs?, evaluateJs?}) → html`; `fetchWithStatus(url, opts?) → { html, status \| null }`; internals `base`, `authHeaders`, `request`, `fetchOnce` | Stealth Firefox REST API: POST `/tabs` → POST `/tabs/:id/evaluate` (`document.documentElement.outerHTML`; status via `performance.getEntriesByType('navigation')[0].responseStatus`) → DELETE tab. One retry on 5xx. |
 | `FirecrawlBackend` (`firecrawl.ts`) | `scrape(url, opts?) → { html, metadata }` | POST `/v2/scrape`, `onlyMainContent: true`, cloud or self-hosted; honors Retry-After on 429 (one retry) |
-| `PlainBackend` (`plain.ts`) | `fetch(url, {headers?}) → html` | Plain `fetch` with browser-like headers, redirect follow, timeout |
+| `PlainBackend` (`plain.ts`) | `fetch(url, {headers?}) → html`; `DEFAULT_PLAIN_USER_AGENT` const | Plain `fetch` with browser-like headers, redirect follow, timeout. The built-in UA is shared with the add-time robots gate ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) so the politeness check evaluates the identity the crawler actually sends. |
 
 ---
 
@@ -819,6 +821,13 @@ channel feed.
 
 `rssify add <url>` flow:
 
+0. **robots.txt gate (add-time only)**: fetch `<origin>/robots.txt` with the
+   actual crawler user agent, evaluate the URL's path+query, and follow its
+   redirect chain checking every origin/target — a `denied` result at any hop
+   refuses the add unless `--force` was passed; `no-file`/`unavailable`/`allowed`
+   proceed (each logged distinctly). Runs BEFORE any discovery or registration
+   side effect; the explicit `youtube-channel` source is exempt. See
+   [§20b](#20b-srcrobotsts--add-time-robotstxt-gate).
 1. **Mode A (new domain)**: fetch index via engine → snapshot → try **auto/generic
    add** (`tryGenericAdd`: write generic module + profile, dry-run, commit); if
    generic discovery can't cover the site (< 3 candidates / dry-run fail) →
@@ -837,7 +846,7 @@ channel feed.
 | `dryRun` | `(opts) → Promise<{ candidates; article }>` | Discovers + parses the first valid candidate (up to 3 tries) without DB/file writes; a module-declared deferral (`Article.skip`) moves on to the next candidate and is never counted as a parse failure — when every inspected candidate was deferred it throws `DryRunDeferredError` (registration still succeeds, logged as "indexed once playable"); for `youtube-channel` it resolves transcript + LLM calls (the add-time best-effort check), so AI calls (but no DB/file writes) may occur |
 | `DryRunDeferredError` | class | Thrown by `parseFirstValid` when the source itself deferred every inspected dry-run candidate (an upcoming premiere/stream) — not a configuration error, so `youtubeChannelAdd` reports it without a failure warning |
 | `AddResult` | interface | `{ site; section; newDomain; log }` |
-| `add` | `(db, config, url, name?) → Promise<AddResult>` | Main registration entry |
+| `add` | `(db, config, url, name?, opts?: { force?: boolean }) → Promise<AddResult>` | Main registration entry; `opts.force` is the explicit add-time robots override (never persisted) |
 | `YOUTUBE_CHANNEL_MODULE` | const | `'sites/youtube-channel.ts'` — module for every channel site |
 | `detectYouTubeChannelUrl` | `(url) → { channelId: string \| null; handle: string \| null } \| null` | Known channel parts for a `youtube.com` channel page (`/channel/UC…`, `/@handle`, …); null otherwise |
 | `isYouTubeVideoUrl` | `(url) → boolean` | True for a single watch/shorts/embed/live video URL (rejected by `add`) |
@@ -847,6 +856,34 @@ Internal: `buildAddSnapshot`, `extractTitle`, `prettyHost`, `buildLinkInventory`
 `loadScraperFor`, `dryRunContext`, `parseFirstValid`, `tryGenericAdd`,
 `authorViaPi`, `deriveBaseIdent`, `findSiteForUrl`, `prettify`, `youtubeChannelAdd`
 (YouTube channel registration; see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)).
+
+---
+
+## 20b. `src/robots.ts` — add-time robots.txt gate
+
+`rssify add` checks the target's robots.txt BEFORE any discovery or
+registration side effect (no discovery fetch, no module write, no DB row; the
+redirect-chain probe sends only manual-redirect requests to the added URL). The
+explicit `youtube-channel` source is exempt (official Atom feed, not scraped
+pages); runtime scraping, the fetch cascade, and feed discovery never consult
+robots.txt. Delivered separately from sitemap discovery.
+
+| Export | Notes |
+|---|---|
+| `ROBOTS_TIMEOUT_MS` | 10 s bounded budget for the robots fetch (never inherits the 60 s page-fetch timeout) |
+| `crawlerUserAgent(config)` | `backends.plain.user_agent` or `DEFAULT_PLAIN_USER_AGENT` — the UA the crawler actually sends |
+| `parseRobotsTxt(text)` | Rule groups; comments, unknown fields (`Crawl-delay`, `Sitemap`), and rules before any `User-agent` are ignored; empty `Allow:`/`Disallow:` values normalize to allow-all (RFC 9309 §2.2.2) |
+| `groupAppliesToUserAgent(group, ua)` | Group applies when a `User-agent` field is `*` or a case-insensitive substring of the UA |
+| `MAX_ROBOTS_BYTES` | 500 KiB parse cap for robots.txt bodies (RFC 9309 §2.5) |
+| `patternMatchesPath(pattern, path)` | Path (pathname + query): `*` wildcard, trailing `$` anchor, prefix match otherwise; literal non-wildcard characters; linear segment matcher (no backtracking regex); empty pattern matches all |
+| `decideRobots(groups, ua, path)` | Applicable groups only; longest matching pattern wins; exact tie → allow; no match → allow |
+| `checkAddRobots(opts)` | Fetch `<origin>/robots.txt` (crawler UA header, bounded timeout/body, `fetchImpl` injectable), evaluate path+query, follow the added URL's redirect chain checking every origin/target → `allowed` / `denied` / `no-file` (404/410 — distinct from unreachable) / `unavailable` (network/timeout/error status — restrictions unknown, proceeds with a warning) |
+| `enforceAddRobots(result, opts)` | `denied` refuses (throws) unless `opts.force`; every other status proceeds; each logs its own line |
+
+Tests: `test/robots-add.test.ts` + `test/fixtures/robots/*.txt` — allow/deny/
+override, UA targeting, specificity/anchor/wildcard evaluation, and
+no-partial-registration through `add` (a denied add fetches nothing else and
+writes no DB row or module file).
 
 ---
 

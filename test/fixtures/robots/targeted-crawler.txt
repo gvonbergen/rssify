@@ -1,0 +1,9 @@
+# A targeted ban: the named misbehaving crawler is rejected outright. The
+# wildcard group still applies to EVERY crawler (the named bot included)
+# for its own rules — standard longest-pattern-wins evaluation, no tied
+# Allow//Disallow collision.
+User-agent: bad-crawler
+Disallow: /
+
+User-agent: *
+Disallow: /admin/

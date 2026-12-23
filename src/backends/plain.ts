@@ -1,5 +1,12 @@
 import type { BackendPlainConfig } from '../config.ts';
 
+/** Built-in User-Agent the plain engine sends when no custom
+ *  `backends.plain.user_agent` is configured. Shared with the add-time
+ *  robots.txt gate (src/robots.ts) so the politeness check evaluates the
+ *  SAME identity the crawler actually sends. */
+export const DEFAULT_PLAIN_USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
 /**
  * Plain `fetch` + central-Readability adapter for trivial, static,
  * SEO-friendly pages that need no JS or bot protection. Returns RAW html —
@@ -19,9 +26,7 @@ export class PlainBackend {
     const headers: Record<string, string> = {
       // Browser-like defaults: sites like Forbes' WAF 403 on minimal/"bot"
       // accept headers, but allow a realistic Chrome header set.
-      'user-agent':
-        this.cfg.user_agent ||
-        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      'user-agent': this.cfg.user_agent || DEFAULT_PLAIN_USER_AGENT,
       accept:
         'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
       'accept-language': 'en-US,en;q=0.9',

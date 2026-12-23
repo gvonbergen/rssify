@@ -1,0 +1,7 @@
+# Path-shaped rules: a private area, a public pocket inside it (the Allow
+# override), an exactly-anchored search path, and a wildcard family.
+User-agent: *
+Disallow: /private/
+Allow: /private/public/
+Disallow: /search$
+Disallow: /wild*

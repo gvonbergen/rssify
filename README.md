@@ -138,7 +138,7 @@ controlled separately by `defaults.feed_item_limit`.
 
 | Command | Purpose |
 |---|---|
-| `rssify add <url>` | Register a site — the app auto-discovers the layout; pi is optional escalation (a YouTube channel URL becomes a `youtube-channel` source, see [YouTube channels](#youtube-channels-transcript--llm-summary)) |
+| `rssify add <url> [--force]` | Register a site — the app auto-discovers the layout; pi is optional escalation (a YouTube channel URL becomes a `youtube-channel` source, see [YouTube channels](#youtube-channels-transcript--llm-summary)). A robots.txt that disallows the URL refuses the add unless `--force` (see [robots.txt at add time](#robotstxt-at-add-time-rssify-add-force)) |
 | `rssify list` | Registered sites, sections, schedule, last scrape, item count |
 | `rssify scrape <site> [section] [--force]` | Manual scrape now |
 | `rssify serve [--port] [--host]` | HTTP server + in-process scheduler |
@@ -161,6 +161,52 @@ This dedicated command removes only that article's database row and its
 cleaned, raw, and metadata files. It does not alter the site, sections,
 schedule, or configuration. `rssify remove` retains its existing whole-site or
 section meaning.
+
+## robots.txt at add time (`rssify add --force`)
+
+`rssify add` checks the target's `robots.txt` **before** it discovers or
+registers anything: it fetches `<origin>/robots.txt` with the same user agent
+the crawler actually sends (`backends.plain.user_agent`, or the built-in
+default) and evaluates the URL you passed (path plus query) against the rules
+that apply to it. It also follows the added URL's redirect chain and checks the
+`robots.txt` of every origin/path the crawler would land on; a denial at any
+hop refuses the add. A leading UTF-8 BOM, patterns with `*`/`$`, and large
+robots.txt bodies (capped at 500 KiB) are handled without backtracking.
+
+* **Disallowed** — an explicit applicable rule refuses the add. Only rule
+  groups whose `User-agent` is `*` or matches the crawler's user agent are
+  considered; among the matching rules the longest (most specific) pattern
+  wins, `*` acts as a wildcard, and a trailing `$` anchors the path. An
+  exact tie resolves to allow:
+
+  ```sh
+  rssify add https://example.com/section
+  # add failed: refusing to add https://example.com/section: robots.txt at
+  # https://example.com/robots.txt disallows crawling this path (matching
+  # rule: Disallow: /section). Pass --force to add the site anyway …
+  ```
+
+  Pass `--force` to add the site anyway. The override is **add-time only** —
+  it is not stored anywhere, and it changes nothing about runtime fetching:
+
+  ```sh
+  rssify add https://example.com/section --force
+  ```
+
+* **No robots file** (404/410) — the site declares no crawl restrictions; the
+  add proceeds. This is logged differently from an unreachable file so a
+  missing file is never confused with a broken one.
+* **Unavailable** (network error, timeout, server or auth error status) — the
+  restrictions are unknown; a refusal cannot be concluded from that, so the
+  add proceeds with a warning.
+
+The gate runs exactly once per `add` (new-domain and section adds alike),
+before any index fetch, module write, or database row — a denied add leaves no
+partial registration behind. The explicit `youtube-channel` source is exempt:
+it consumes the channel's official Atom feed, not scraped pages. Runtime
+scraping, the fetch cascade, and feed discovery never consult robots.txt —
+this check exists solely to keep `rssify add` from registering a site that has
+asked crawlers not to touch it.
 
 ## Admin dashboard (`/admin`)
 

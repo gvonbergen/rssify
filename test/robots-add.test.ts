@@ -1,0 +1,477 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { add } from '../src/add.ts';
+import { ROOT } from '../src/logger.ts';
+import { DEFAULT_PLAIN_USER_AGENT } from '../src/backends/plain.ts';
+import {
+  checkAddRobots,
+  decideRobots,
+  enforceAddRobots,
+  parseRobotsTxt,
+  patternMatchesPath,
+  type RobotsCheckResult,
+} from '../src/robots.ts';
+import { makeTempDir, openTempDb, removeTempDir } from './helpers.ts';
+
+const ROBOTS = join(import.meta.dirname, 'fixtures', 'robots');
+const fixture = (name: string): string => readFileSync(join(ROBOTS, name), 'utf8');
+
+/**
+ * Stub globalThis.fetch (the boundary the youtube-channel tests use too):
+ * records every requested URL and its user-agent header, delegates to
+ * `routes` (which may throw a sentinel to prove how far the flow got).
+ */
+function stubFetch(routes: (url: string) => Response): {
+  fetched: string[];
+  uaBy: Record<string, string | undefined>;
+  restore: () => void;
+} {
+  const original = globalThis.fetch;
+  const fetched: string[] = [];
+  const uaBy: Record<string, string | undefined> = {};
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url =
+      typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+    fetched.push(url);
+    const headers = init?.headers;
+    uaBy[url] =
+      headers instanceof Headers
+        ? (headers.get('user-agent') ?? undefined)
+        : ((headers as Record<string, string> | undefined)?.['user-agent'] ?? undefined);
+    return routes(url);
+  }) as typeof fetch;
+  return { fetched, uaBy, restore: () => void (globalThis.fetch = original) };
+}
+
+// ---------------------------------------------------------------------------
+// Parsing + rule evaluation (fixture-based, pure)
+// ---------------------------------------------------------------------------
+
+test('parseRobotsTxt reads rule groups and ignores comments, unknown fields, and orphan rules', () => {
+  const groups = parseRobotsTxt(fixture('deny-paths.txt'));
+  assert.equal(groups.length, 1);
+  assert.deepEqual(groups[0].agents, ['*']);
+  assert.deepEqual(groups[0].rules, [
+    { kind: 'disallow', path: '/private/' },
+    { kind: 'allow', path: '/private/public/' },
+    { kind: 'disallow', path: '/search$' },
+    { kind: 'disallow', path: '/wild*' },
+  ]);
+  // Crawl-delay / Sitemap are ignored for the allow/deny decision.
+  const open = parseRobotsTxt(fixture('allow-most.txt'));
+  assert.deepEqual(open[0].rules, [{ kind: 'disallow', path: '/admin/' }]);
+  // Consecutive user-agent lines after rules start a new group.
+  const targeted = parseRobotsTxt(fixture('targeted-crawler.txt'));
+  assert.deepEqual(targeted.map((g) => g.agents), [['bad-crawler'], ['*']]);
+  // A rule line before any user-agent belongs to no group; an empty
+  // Disallow value normalizes to an allow-all rule (RFC 9309 §2.2.2).
+  const orphan = parseRobotsTxt('Disallow: /\nUser-agent: *\nDisallow:\n');
+  assert.equal(orphan.length, 1);
+  assert.deepEqual(orphan[0].rules, [{ kind: 'allow', path: '' }]);
+});
+
+test('decideRobots refuses every path under Disallow: /', () => {
+  const groups = parseRobotsTxt(fixture('deny-all.txt'));
+  const decision = decideRobots(groups, DEFAULT_PLAIN_USER_AGENT, '/news/2026/story');
+  assert.equal(decision.allowed, false);
+  assert.deepEqual(decision.rule, { kind: 'disallow', path: '/' });
+});
+
+test('decideRobots honors the most specific matching rule, $ anchors, and wildcards', () => {
+  const groups = parseRobotsTxt(fixture('deny-paths.txt'));
+  const decide = (pathname: string) => decideRobots(groups, DEFAULT_PLAIN_USER_AGENT, pathname);
+  assert.equal(decide('/private/secret').allowed, false);
+  // The longer Allow pattern overrides the broader Disallow (specificity).
+  assert.equal(decide('/private/public/page').allowed, true);
+  // No rule matches at all → allowed.
+  assert.equal(decide('/public').allowed, true);
+  // Trailing $ anchors the match to the exact path.
+  assert.equal(decide('/search').allowed, false);
+  assert.equal(decide('/search/page').allowed, true);
+  // * is a wildcard for any run of characters.
+  assert.equal(decide('/wildcard/x').allowed, false);
+  assert.equal(decide('/nowild').allowed, true);
+});
+
+test('decideRobots applies only rule groups whose user agent matches the crawler', () => {
+  const groups = parseRobotsTxt(fixture('targeted-crawler.txt'));
+  const banned = decideRobots(groups, 'bad-crawler/2.0', '/anything');
+  assert.equal(banned.allowed, false);
+  assert.deepEqual(banned.rule, { kind: 'disallow', path: '/' });
+  // User-agent matching is case-insensitive.
+  assert.equal(decideRobots(groups, 'BAD-CRAWLER/9', '/x').allowed, false);
+  // The built-in browser UA does not match "bad-crawler" → the targeted
+  // ban does not apply to it.
+  assert.equal(decideRobots(groups, DEFAULT_PLAIN_USER_AGENT, '/anything').allowed, true);
+  // …but the wildcard group's rules still apply to every crawler.
+  assert.equal(decideRobots(groups, DEFAULT_PLAIN_USER_AGENT, '/admin/private').allowed, false);
+});
+
+test('an exact specificity tie between Allow and Disallow resolves to allow', () => {
+  const groups = parseRobotsTxt('User-agent: *\nDisallow: /x\nAllow: /x\n');
+  const decision = decideRobots(groups, DEFAULT_PLAIN_USER_AGENT, '/x');
+  assert.equal(decision.allowed, true);
+  assert.deepEqual(decision.rule, { kind: 'allow', path: '/x' });
+});
+
+test('patternMatchesPath escapes regex metacharacters and anchors trailing $', () => {
+  assert.equal(patternMatchesPath('', '/anything'), true); // empty = match-all
+  assert.equal(patternMatchesPath('/a.b', '/a.b'), true);
+  assert.equal(patternMatchesPath('/a.b', '/axb'), false); // "." is literal
+  assert.equal(patternMatchesPath('/a$', '/a'), true);
+  assert.equal(patternMatchesPath('/a$', '/ab'), false);
+  assert.equal(patternMatchesPath('/x/*', '/x/y/z'), true);
+  assert.equal(patternMatchesPath('/x/*', '/x'), false); // needs the slash
+});
+
+// ---------------------------------------------------------------------------
+// checkAddRobots: request shape + status distinction (fixture content)
+// ---------------------------------------------------------------------------
+
+test('checkAddRobots requests <origin>/robots.txt with the crawler UA and decides from the file', async () => {
+  const denyText = fixture('deny-all.txt');
+  let requestedUrl = '';
+  let requestedUa = '';
+  const fetchImpl = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    requestedUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+    requestedUa = ((init?.headers as Record<string, string> | undefined)?.['user-agent']) ?? '';
+    return new Response(denyText, { status: 200, headers: { 'content-type': 'text/plain' } });
+  }) as typeof fetch;
+  const result = await checkAddRobots({
+    url: 'https://blocked.test/news/story',
+    userAgent: 'rssify-crawler/1.0',
+    fetchImpl,
+  });
+  assert.equal(requestedUrl, 'https://blocked.test/robots.txt');
+  assert.equal(requestedUa, 'rssify-crawler/1.0');
+  assert.equal(result.status, 'denied');
+  if (result.status === 'denied') {
+    assert.equal(result.robotsUrl, 'https://blocked.test/robots.txt');
+    assert.deepEqual(result.rule, { kind: 'disallow', path: '/' });
+  }
+});
+
+test('checkAddRobots allows when the file exists and no applicable rule disallows', async () => {
+  const allowText = fixture('allow-most.txt');
+  const allowed = await checkAddRobots({
+    url: 'https://open.test/news',
+    userAgent: DEFAULT_PLAIN_USER_AGENT,
+    fetchImpl: (async () => new Response(allowText, { status: 200 })) as typeof fetch,
+  });
+  assert.equal(allowed.status, 'allowed');
+  // The same request shape against the targeted file: the configured UA
+  // "bad-crawler/2.0" matches the targeted ban and is denied.
+  const targetedText = fixture('targeted-crawler.txt');
+  const denied = await checkAddRobots({
+    url: 'https://open.test/news',
+    userAgent: 'bad-crawler/2.0',
+    fetchImpl: (async () => new Response(targetedText, { status: 200 })) as typeof fetch,
+  });
+  assert.equal(denied.status, 'denied');
+});
+
+test('checkAddRobots distinguishes no-file (404/410) from unavailable (errors)', async () => {
+  const noFile = await checkAddRobots({
+    url: 'https://a.test/x',
+    userAgent: 'ua',
+    fetchImpl: (async () => new Response('', { status: 404 })) as typeof fetch,
+  });
+  assert.equal(noFile.status, 'no-file');
+  const gone = await checkAddRobots({
+    url: 'https://b.test/x',
+    userAgent: 'ua',
+    fetchImpl: (async () => new Response('', { status: 410 })) as typeof fetch,
+  });
+  assert.equal(gone.status, 'no-file');
+  const serverError = await checkAddRobots({
+    url: 'https://c.test/x',
+    userAgent: 'ua',
+    fetchImpl: (async () => new Response('oops', { status: 500 })) as typeof fetch,
+  });
+  assert.equal(serverError.status, 'unavailable');
+  const network = await checkAddRobots({
+    url: 'https://d.test/x',
+    userAgent: 'ua',
+    fetchImpl: (async () => {
+      throw new Error('ECONNREFUSED');
+    }) as typeof fetch,
+  });
+  assert.equal(network.status, 'unavailable');
+  if (network.status === 'unavailable') assert.match(network.reason, /ECONNREFUSED/);
+  // Non-http(s) URLs are never fetched; the check reports them unavailable.
+  const ftp = await checkAddRobots({ url: 'ftp://example.test/pub', userAgent: 'ua' });
+  assert.equal(ftp.status, 'unavailable');
+});
+
+test('parseRobotsTxt strips a leading UTF-8 BOM so a BOM-prefixed Disallow applies', () => {
+  const groups = parseRobotsTxt('\uFEFFUser-agent: *\nDisallow: /\n');
+  const decision = decideRobots(groups, DEFAULT_PLAIN_USER_AGENT, '/news');
+  assert.equal(decision.allowed, false);
+  assert.deepEqual(decision.rule, { kind: 'disallow', path: '/' });
+});
+
+test('patternMatchesPath matches prefixes, wildcards, and $ anchors without backtracking', () => {
+  // Unanchored pattern is a prefix match even after a wildcard.
+  assert.equal(patternMatchesPath('/a*b', '/a/b/c'), true);
+  assert.equal(patternMatchesPath('/a*b$', '/a/b/c'), false);
+  assert.equal(patternMatchesPath('/a*b$', '/axxb'), true);
+  // Many wildcards against a long non-matching run must finish quickly.
+  const started = Date.now();
+  assert.equal(patternMatchesPath('/a*a*a*a*a*a*a*a*a*a*a*a*a*a*b', '/'.padEnd(2, 'a') + 'a'.repeat(20_000)), false);
+  assert.ok(Date.now() - started < 1000);
+});
+
+test('checkAddRobots matches the query string per RFC 9309 path+query', async () => {
+  const robotsText = 'User-agent: *\nDisallow: /*?q=\n';
+  const fetchImpl = (async (input: Parameters<typeof fetch>[0]) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+    if (url === 'https://query.test/robots.txt') return new Response(robotsText, { status: 200 });
+    return new Response('', { status: 200 });
+  }) as typeof fetch;
+  const denied = await checkAddRobots({
+    url: 'https://query.test/search?q=x',
+    userAgent: 'rssify-crawler/1.0',
+    fetchImpl,
+  });
+  assert.equal(denied.status, 'denied');
+  if (denied.status === 'denied') assert.deepEqual(denied.rule, { kind: 'disallow', path: '/*?q=' });
+  const allowed = await checkAddRobots({
+    url: 'https://query.test/search',
+    userAgent: 'rssify-crawler/1.0',
+    fetchImpl,
+  });
+  assert.equal(allowed.status, 'allowed');
+});
+
+test('checkAddRobots follows redirects and evaluates robots.txt at each origin target', async () => {
+  const fetchImpl = (async (input: Parameters<typeof fetch>[0]) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+    if (url === 'http://apex.test/start') {
+      return new Response('', { status: 301, headers: { location: 'https://www.apex.test/final' } });
+    }
+    if (url === 'http://apex.test/robots.txt') return new Response('', { status: 404 });
+    if (url === 'https://www.apex.test/robots.txt') {
+      return new Response('User-agent: *\nDisallow: /final\n', { status: 200 });
+    }
+    return new Response('', { status: 200 });
+  }) as typeof fetch;
+  const denied = await checkAddRobots({
+    url: 'http://apex.test/start',
+    userAgent: 'rssify-crawler/1.0',
+    fetchImpl,
+  });
+  assert.equal(denied.status, 'denied');
+  if (denied.status === 'denied') {
+    assert.equal(denied.robotsUrl, 'https://www.apex.test/robots.txt');
+    assert.deepEqual(denied.rule, { kind: 'disallow', path: '/final' });
+  }
+});
+
+test('checkAddRobots checks a redirected path on the same origin too', async () => {
+  const fetchImpl = (async (input: Parameters<typeof fetch>[0]) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+    if (url === 'https://same.test/robots.txt') {
+      return new Response('User-agent: *\nDisallow: /private/\n', { status: 200 });
+    }
+    if (url === 'https://same.test/go') {
+      return new Response('', { status: 302, headers: { location: '/private/page' } });
+    }
+    return new Response('', { status: 200 });
+  }) as typeof fetch;
+  const denied = await checkAddRobots({
+    url: 'https://same.test/go',
+    userAgent: 'rssify-crawler/1.0',
+    fetchImpl,
+  });
+  assert.equal(denied.status, 'denied');
+});
+
+// ---------------------------------------------------------------------------
+// enforceAddRobots: the refusal/override policy
+// ---------------------------------------------------------------------------
+
+test('enforceAddRobots refuses a denial unless --force, and logs each status distinctly', () => {
+  const denied: RobotsCheckResult = {
+    status: 'denied',
+    robotsUrl: 'https://blocked.test/robots.txt',
+    rule: { kind: 'disallow', path: '/private/' },
+  };
+  const refusing: string[] = [];
+  assert.throws(
+    () => enforceAddRobots(denied, { url: 'https://blocked.test/news', log: refusing }),
+    /refusing to add https:\/\/blocked\.test\/news/,
+  );
+  assert.equal(refusing.length, 0); // the refusal throws before any log line
+  // --force override: proceeds with a warning, nothing thrown.
+  const forced: string[] = [];
+  enforceAddRobots(denied, { url: 'https://blocked.test/news', force: true, log: forced });
+  assert.ok(forced.some((l) => /WARNING/.test(l) && /--force/.test(l)));
+  // no-file vs unavailable vs allowed: each proceeds with its own line.
+  const noFile: string[] = [];
+  enforceAddRobots(
+    { status: 'no-file', robotsUrl: 'https://a.test/robots.txt' },
+    { url: 'https://a.test/x', log: noFile },
+  );
+  assert.ok(noFile.some((l) => /no robots\.txt/.test(l)));
+  const unavailable: string[] = [];
+  enforceAddRobots(
+    { status: 'unavailable', robotsUrl: 'https://b.test/robots.txt', reason: 'HTTP 500' },
+    { url: 'https://b.test/x', log: unavailable },
+  );
+  assert.ok(unavailable.some((l) => /WARNING/.test(l) && /HTTP 500/.test(l)));
+  const allowed: string[] = [];
+  enforceAddRobots(
+    { status: 'allowed', robotsUrl: 'https://c.test/robots.txt', rule: null },
+    { url: 'https://c.test/x', log: allowed },
+  );
+  assert.ok(allowed.some((l) => /allows crawling/.test(l)));
+});
+
+// ---------------------------------------------------------------------------
+// add() integration: the gate runs before discovery/registration
+// ---------------------------------------------------------------------------
+
+test('add refuses a robots-denied site before discovery, with no partial registration', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain' });
+  const denyText = fixture('deny-all.txt');
+  const stub = stubFetch((url) => {
+    if (url === 'https://blocked.test/robots.txt') {
+      return new Response(denyText, { status: 200, headers: { 'content-type': 'text/plain' } });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  try {
+    await assert.rejects(
+      add(db, config, 'https://blocked.test/news', 'Blocked'),
+      /refusing to add https:\/\/blocked\.test\/news/,
+    );
+    // The ONLY request made was the robots.txt check — no index fetch, no
+    // discovery, no snapshot.
+    assert.deepEqual(stub.fetched, ['https://blocked.test/robots.txt']);
+    // The check went out with the actual crawler user agent.
+    assert.equal(stub.uaBy['https://blocked.test/robots.txt'], DEFAULT_PLAIN_USER_AGENT);
+    // No partial registration: no DB rows, no module file for the site.
+    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+    assert.deepEqual(db.prepare('SELECT section FROM sections').all(), []);
+    assert.deepEqual(
+      readdirSync(join(ROOT, 'sites')).filter((f) => f.startsWith('blocked')),
+      [],
+    );
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('add --force overrides a robots denial and proceeds into discovery', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain' });
+  const denyText = fixture('deny-all.txt');
+  const stub = stubFetch((url) => {
+    if (url === 'https://forced.test/robots.txt') {
+      return new Response(denyText, { status: 200, headers: { 'content-type': 'text/plain' } });
+    }
+    // Past the gate, the index fetch happens — the sentinel proves that
+    // discovery started despite the denial.
+    throw new Error(`SENTINEL_INDEX_FETCH ${url}`);
+  });
+  try {
+    await assert.rejects(
+      add(db, config, 'https://forced.test/news', 'Forced', { force: true }),
+      /SENTINEL_INDEX_FETCH https:\/\/forced\.test\/news/,
+    );
+    assert.deepEqual(stub.fetched, ['https://forced.test/robots.txt', 'https://forced.test/news']);
+    // The override did not register anything either (the sentinel aborts).
+    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('add evaluates the configured crawler user agent against targeted robots rules', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain' });
+  config.backends.plain.user_agent = 'bad-crawler/2.0';
+  const targetedText = fixture('targeted-crawler.txt');
+  const stub = stubFetch((url) => {
+    if (url === 'https://targeted.test/robots.txt') {
+      return new Response(targetedText, { status: 200, headers: { 'content-type': 'text/plain' } });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  try {
+    await assert.rejects(
+      add(db, config, 'https://targeted.test/news', 'Targeted'),
+      /refusing to add https:\/\/targeted\.test\/news/,
+    );
+    assert.deepEqual(stub.fetched, ['https://targeted.test/robots.txt']);
+    // The robots check went out with the CONFIGURED crawler UA, not the
+    // built-in default.
+    assert.equal(stub.uaBy['https://targeted.test/robots.txt'], 'bad-crawler/2.0');
+    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('add proceeds when robots.txt explicitly allows the URL', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain' });
+  const allowText = fixture('allow-most.txt');
+  const stub = stubFetch((url) => {
+    if (url === 'https://open.test/robots.txt') {
+      return new Response(allowText, { status: 200, headers: { 'content-type': 'text/plain' } });
+    }
+    throw new Error(`SENTINEL_INDEX_FETCH ${url}`);
+  });
+  try {
+    await assert.rejects(add(db, config, 'https://open.test/news', 'Open'), /SENTINEL_INDEX_FETCH/);
+    assert.deepEqual(stub.fetched, ['https://open.test/robots.txt', 'https://open.test/news', 'https://open.test/news']);
+    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('add proceeds when robots.txt is missing (404) or unreachable (500)', async () => {
+  // No robots file: no restrictions declared → proceed into discovery.
+  const dirA = await makeTempDir();
+  const { db: dbA, config: configA } = openTempDb(dirA, { engine: 'plain' });
+  const stubA = stubFetch((url) => {
+    if (url === 'https://nofile.test/robots.txt') return new Response('', { status: 404 });
+    throw new Error(`SENTINEL_INDEX_FETCH ${url}`);
+  });
+  try {
+    await assert.rejects(add(dbA, configA, 'https://nofile.test/news', 'No File'), /SENTINEL_INDEX_FETCH/);
+    assert.deepEqual(stubA.fetched, ['https://nofile.test/robots.txt', 'https://nofile.test/news', 'https://nofile.test/news']);
+  } finally {
+    stubA.restore();
+    dbA.close();
+    await removeTempDir(dirA);
+  }
+  // Unreachable robots file: restrictions UNKNOWN → proceed with a warning.
+  const dirB = await makeTempDir();
+  const { db: dbB, config: configB } = openTempDb(dirB, { engine: 'plain' });
+  const stubB = stubFetch((url) => {
+    if (url === 'https://down.test/robots.txt') return new Response('oops', { status: 500 });
+    throw new Error(`SENTINEL_INDEX_FETCH ${url}`);
+  });
+  try {
+    await assert.rejects(add(dbB, configB, 'https://down.test/news', 'Down'), /SENTINEL_INDEX_FETCH/);
+    assert.deepEqual(stubB.fetched, ['https://down.test/robots.txt', 'https://down.test/news', 'https://down.test/news']);
+  } finally {
+    stubB.restore();
+    dbB.close();
+    await removeTempDir(dirB);
+  }
+});

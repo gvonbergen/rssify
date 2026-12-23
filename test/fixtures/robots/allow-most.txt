@@ -1,0 +1,6 @@
+# Mostly open: only /admin/ is off limits. Unknown fields must be ignored
+# for the allow/deny decision.
+User-agent: *
+Disallow: /admin/
+Crawl-delay: 10
+Sitemap: https://allow-most.test/sitemap.xml
