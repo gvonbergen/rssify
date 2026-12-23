@@ -126,6 +126,19 @@ function resetFake(): void {
   fake.state.discoverCalls = 0;
 }
 
+async function waitForDiscoverCalls(
+  expected: number,
+  timeoutMs = 10_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (fake.state.discoverCalls < expected) {
+    if (Date.now() > deadline) {
+      throw new Error(`expected ${expected} discover call(s), saw ${fake.state.discoverCalls}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 async function waitForRunFinished(
   db: Db,
   site: string,
@@ -216,6 +229,7 @@ test('launch: 200 {started}, a run row exists immediately, the run completes in 
     const running = runsForSite(fx.db, 'heise', 5);
     assert.equal(running.length, 1);
     assert.equal(running[0].finished_at, null);
+    await waitForDiscoverCalls(1);
     assert.equal(fake.state.discoverCalls, 1);
 
     release();
@@ -257,6 +271,7 @@ test('duplicate launch while a run is in flight: already-running, nothing second
     assert.deepEqual(await second.json(), { ok: true, status: 'already-running' });
 
     assert.equal(runsForSite(fx.db, 'heise', 5).length, 1);
+    await waitForDiscoverCalls(1);
     assert.equal(fake.state.discoverCalls, 1);
 
     release();
@@ -289,6 +304,7 @@ test('manual parity: a launch always scrapes — schedule and last-scrape time d
     });
     assert.equal(res.status, 200);
     assert.deepEqual(await res.json(), { ok: true, status: 'started' });
+    await waitForDiscoverCalls(1);
     assert.equal(fake.state.discoverCalls, 1);
 
     release();
