@@ -762,6 +762,102 @@
   margin: 0 0 6px;
 }
 
+/* Per-article delete (Activity tab): the same pill action as .scrape-now-btn,
+   in the error hue — the one destructive control in the tables. The in-flight
+   state is aria-disabled (the button stays focusable) and dims here. */
+.delete-article-btn {
+  font-size: 0.85em;
+  font-weight: 600;
+  color: var(--adm-err-ink);
+  background: transparent;
+  border: 1px solid var(--adm-border-strong);
+  border-radius: 999px;
+  padding: 4px 14px;
+  cursor: pointer;
+}
+
+.delete-article-btn:hover {
+  color: var(--adm-err);
+  border-color: var(--adm-err-ink);
+}
+
+.delete-article-btn[aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* Destructive-confirmation dialog (Activity tab). Native <dialog>: the UA
+   hides the closed state, so display is never set unconditionally — only the
+   open-state box is styled here. The modal itself provides the inert page,
+   focus containment, top layer, ::backdrop, Esc dismissal and focus return;
+   no role/aria-modal/focus-trap/Esc-handler code belongs with it. */
+dialog.admin-confirm {
+  max-width: min(28rem, calc(100vw - 2rem));
+  border: 1px solid var(--adm-border-strong);
+  border-radius: var(--adm-radius);
+  padding: 18px 20px;
+  background: var(--adm-bg);
+  color: var(--adm-ink);
+  box-shadow: var(--adm-shadow);
+}
+
+dialog.admin-confirm h1 {
+  margin: 0 0 8px;
+  font-size: 1.15rem;
+}
+
+.confirm-article-message {
+  margin: 0;
+  color: var(--adm-ink-2);
+}
+
+dialog.admin-confirm form {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+dialog.admin-confirm form button {
+  font-size: 0.9rem;
+  border: 1px solid var(--adm-border-strong);
+  border-radius: 8px;
+  padding: 6px 14px;
+  cursor: pointer;
+  background: transparent;
+  color: var(--adm-ink);
+}
+
+dialog.admin-confirm form button:hover {
+  background: rgba(22, 24, 29, 0.06);
+}
+
+dialog.admin-confirm form .danger-btn {
+  background: var(--adm-err-ink);
+  border-color: var(--adm-err-ink);
+  color: #fff;
+}
+
+dialog.admin-confirm form .danger-btn:hover {
+  background: var(--adm-err);
+  border-color: var(--adm-err-ink);
+}
+
+/* Backdrop tint + MANDATORY scroll containment: without these, scrolling
+   over the backdrop or inside the dialog scrolls the page behind it.
+   overscroll-behavior is progressive enhancement (never fall back to
+   overflow:hidden / position:fixed on html/body — that removes the root
+   scrollbar and shifts the layout). */
+dialog::backdrop {
+  background: rgba(22, 24, 29, 0.45);
+  overflow: hidden; /* ::backdrop is not a scroll container by default */
+  overscroll-behavior: contain;
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
 .admin-nav-right button,
 .admin-nav button {
   font-size: 0.9rem;
@@ -860,7 +956,8 @@
   .admin-login .admin-form,
   .chip-list,
   .reorder-list,
-  .reorder-item {
+  .reorder-item,
+  dialog.admin-confirm {
     background: Canvas;
     border: 1px solid CanvasText;
   }

@@ -54,21 +54,31 @@
 <h2>Articles</h2>
 <div class="admin-table-wrap" tabindex="0" role="region" aria-label="Recent articles">
 <table class="admin-table">
-<thead><tr><th scope="col">Date</th><th scope="col">Title</th></tr></thead>
+<thead><tr><th scope="col">Date</th><th scope="col">Title</th><th scope="col">Actions</th></tr></thead>
 <tbody>
 <tr>
 <td>2026-12-05 07:30 UTC</td>
-<td><a href="/heise/item/abc123def456">Story one</a>
+<td><a href="/heise/item/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">Story one</a>
 <a href="https://www.heise.de/story-one" target="_blank" rel="noopener" class="muted">original</a></td>
+<td><button type="button" class="delete-article-btn" data-delete-article data-delete-url="/admin/sites/heise/articles/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/delete" data-delete-hash="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" data-delete-title="Story one" aria-label="Delete article: Story one">Delete</button></td>
 </tr>
 <tr>
 <td>2026-12-04 23:12 UTC</td>
-<td><a href="/heise/item/def456abc123">Story two</a>
+<td><a href="/heise/item/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb">Story two</a>
 <a href="https://www.heise.de/story-two" target="_blank" rel="noopener" class="muted">original</a></td>
+<td><button type="button" class="delete-article-btn" data-delete-article data-delete-url="/admin/sites/heise/articles/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/delete" data-delete-hash="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" data-delete-title="Story two" aria-label="Delete article: Story two">Delete</button></td>
 </tr>
 </tbody>
 </table>
 </div>
+<dialog class="admin-confirm" data-confirm-article aria-labelledby="confirm-article-title" aria-describedby="confirm-article-message">
+<h1 id="confirm-article-title">Delete article?</h1>
+<p class="confirm-article-message" id="confirm-article-message" data-confirm-article-message></p>
+<form method="dialog">
+<button value="cancel" autofocus>Cancel</button>
+<button value="delete" class="danger-btn">Delete article</button>
+</form>
+</dialog>
 <h2>Log</h2>
 <div class="admin-field">
 <label>Recent log lines (this feed)</label>
@@ -77,7 +87,7 @@
 2026-12-05T07:58:42Z info done site="heise" kept=3</pre>
 </div>
 </div>
-<p class="muted">Use Refresh to reload — a started run appears in the runs table. Deleting articles is CLI-only in v1.</p>
+<p class="muted">Use Refresh to reload — a started run appears in the runs table. Delete permanently removes one article and its stored files — every delete asks for confirmation first.</p>
 <button type="button" class="save-btn" data-admin-refresh>Refresh</button>
 <p class="admin-status" role="status"></p>
 <p class="admin-alert" role="alert" hidden></p>

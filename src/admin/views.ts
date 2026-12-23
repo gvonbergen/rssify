@@ -49,6 +49,17 @@
  *   error in the status/alert slots, and marks the button aria-disabled
  *   (activation guarded in JS, focus kept) while the launch request is in
  *   flight. Rendered per feed row (dashboard) and on the Activity tab.
+ * - delete article: button[data-delete-article] per article row with
+ *   data-delete-url (the percent-encoded POST target), data-delete-hash and
+ *   data-delete-title (the identity the dialog shows); admin.js opens the
+ *   Activity page's single dialog[data-confirm-article] — a native <dialog>
+ *   with a <form method="dialog"> Cancel (autofocus) / Delete answer — and
+ *   only on the Delete answer POSTs {confirm: <hash>} to data-delete-url.
+ *   Success removes the row and fills the status slot, errors the alert
+ *   slot, a 401-HTML answer swaps in the login page; the row button is
+ *   aria-disabled (focus kept) while its delete request is in flight. The
+ *   server treats a missing or mismatched confirm field as a cancel (400,
+ *   nothing deleted), so the dialog answer is backed by the request itself.
  * - tables: .admin-table-wrap (scroll container, tabindex=0, role=region)
  *   + .admin-table; badges: .inherit-badge, .effect-chip, .key-state
  */
@@ -809,20 +820,38 @@ ${runRows || '<tr><td colspan="6" class="muted">No runs recorded.</td></tr>'}
   const itemRows = items
     .map((it) => {
       const date = it.published_at ?? it.first_seen;
+      const label = it.title || it.hash;
+      const deleteUrl = `/admin/sites/${encodeURIComponent(site)}/articles/${encodeURIComponent(it.hash)}/delete`;
       return `<tr>
 <td>${fmtTime(date)}</td>
-<td><a href="${siteItemHref(it.site, it.hash)}">${esc(it.title || it.hash)}</a>
+<td><a href="${siteItemHref(it.site, it.hash)}">${esc(label)}</a>
 <a href="${esc(it.url)}" target="_blank" rel="noopener" class="muted">original</a></td>
+<td><button type="button" class="delete-article-btn" data-delete-article data-delete-url="${esc(deleteUrl)}" data-delete-hash="${esc(it.hash)}" data-delete-title="${esc(label)}" aria-label="Delete article: ${esc(label)}">Delete</button></td>
 </tr>`;
     })
     .join('\n');
   const itemsTable = tableWrap(
     'Recent articles',
-    `<thead><tr><th scope="col">Date</th><th scope="col">Title</th></tr></thead>
+    `<thead><tr><th scope="col">Date</th><th scope="col">Title</th><th scope="col">Actions</th></tr></thead>
 <tbody>
-${itemRows || '<tr><td colspan="2" class="muted">No articles stored.</td></tr>'}
+${itemRows || '<tr><td colspan="3" class="muted">No articles stored.</td></tr>'}
 </tbody>`,
   );
+
+  // The Activity page's single confirmation dialog for the per-row delete
+  // buttons (native <dialog>, opened by admin.js with showModal). Level-1
+  // heading per the dialog guidance: with the modal open the page behind is
+  // inert, so this is the first heading in scope. Cancel carries autofocus
+  // (the safe action of a destructive confirmation); the <form
+  // method="dialog"> answers become the dialog's returnValue on close.
+  const confirmDialog = `<dialog class="admin-confirm" data-confirm-article aria-labelledby="confirm-article-title" aria-describedby="confirm-article-message">
+<h1 id="confirm-article-title">Delete article?</h1>
+<p class="confirm-article-message" id="confirm-article-message" data-confirm-article-message></p>
+<form method="dialog">
+<button value="cancel" autofocus>Cancel</button>
+<button value="delete" class="danger-btn">Delete article</button>
+</form>
+</dialog>`;
 
   const log = logTail(site, 120);
   const logBlock = `<div class="admin-field">
@@ -842,8 +871,9 @@ ${itemRows || '<tr><td colspan="2" class="muted">No articles stored.</td></tr>'}
 
   return `${scrapeBlock}<h2>Runs</h2>${runsTable}
 <h2>Articles</h2>${itemsTable}
+${confirmDialog}
 <h2>Log</h2>${logBlock}
-<p class="muted">Use Refresh to reload — a started run appears in the runs table. Deleting articles is CLI-only in v1.</p>
+<p class="muted">Use Refresh to reload — a started run appears in the runs table. Delete permanently removes one article and its stored files — every delete asks for confirmation first.</p>
 <button type="button" class="save-btn" data-admin-refresh>Refresh</button>`;
 }
 

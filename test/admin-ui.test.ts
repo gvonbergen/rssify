@@ -33,16 +33,18 @@
  *    already-running fill the status slot, errors the alert, a 401-HTML
  *    answer swaps in the login page; while the launch is in flight the
  *    button is aria-disabled and a second click sends nothing
+ *  - [data-delete-article] opens the page's confirmation dialog (native
+ *    <dialog> — jsdom 29 lacks showModal/close, so the delete tests install
+ *    a minimal shim first): Cancel / Esc-style dismissal send nothing and a
+ *    stale returnValue never leaks into the next opening; only the Delete
+ *    answer POSTs {confirm: <hash>} to the row's data-delete-url; success
+ *    removes the row + fills the status, errors fill the alert, 401-HTML
+ *    swaps in the login page; while the request is in flight the row button
+ *    is aria-disabled and clicking it again opens nothing
  *  - 400 {error, fields} fills .field-error spans + the alert (fields without
  *    a span are listed in the alert); success {ok} reloads
  *  - [data-reset-field] posts {patch:{field:null}}, unless the form has other
  *    unsaved edits: then nothing is sent and the edits stay
- *  - password change (form[data-admin-password]): posts the flat
- *    {currentPassword, newPassword, confirmPassword} body (never a {patch});
- *    success clears the fields and announces in the status slot without a
- *    reload; 400 {error, fields} fills the field-error spans; a 401-HTML
- *    answer swaps in the login page; while the request is in flight the
- *    submit button is aria-disabled and a second submit sends nothing
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -879,6 +881,234 @@ test('scrape now: dashboard rows POST their own feed URL', async () => {
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, '/admin/sites/cnbc/scrape');
   assert.equal(calls[0].init?.method, 'POST');
+});
+
+/* ---------- delete article (confirmation dialog) ---------- */
+
+// The Activity fixture's article rows carry 40-hex hashes (as the server
+// renders them); the dialog shim below stands in for the native <dialog>
+// APIs jsdom 29 does not implement.
+const DELETE_HASH_A = 'a'.repeat(40);
+const DELETE_HASH_B = 'b'.repeat(40);
+
+/**
+ * jsdom 29 has no <dialog> support (showModal/close are missing). Install
+ * the minimal slice of the native contract admin.js's delete flow depends
+ * on, BEFORE admin.js runs:
+ *  - showModal() opens the dialog and focuses its [autofocus] control
+ *  - close(value) sets returnValue and fires exactly one close event;
+ *    close() with no value is the Esc-equivalent dismissal (sets nothing)
+ *  - clicking a button inside form[method="dialog"] sets the dialog's
+ *    returnValue to the button's value and closes it (the native default
+ *    action — admin.js adds no click handlers to those buttons)
+ */
+function installDialogShim(doc: any): void {
+  const win = doc.defaultView as any;
+  const proto = win.HTMLDialogElement && win.HTMLDialogElement.prototype;
+  if (!proto) return;
+  if (!('showModal' in proto)) {
+    proto.showModal = function (this: any): void {
+      this.open = true;
+      this.setAttribute('open', '');
+      const autofocus = this.querySelector('[autofocus]');
+      if (autofocus && typeof autofocus.focus === 'function') autofocus.focus();
+    };
+    proto.close = function (this: any, value?: string): void {
+      if (!this.open) return;
+      if (value !== undefined) this.returnValue = value;
+      this.open = false;
+      this.removeAttribute('open');
+      this.dispatchEvent(new win.Event('close'));
+    };
+  }
+  doc.addEventListener('click', (e: any) => {
+    const target = e.target;
+    if (!target || typeof target.closest !== 'function') return;
+    const btn = target.closest('form[method="dialog"] button[value]');
+    if (!btn) return;
+    const dlg = btn.closest('form')?.closest('dialog');
+    if (!dlg || !dlg.open) return;
+    dlg.returnValue = btn.value;
+    dlg.close();
+  });
+}
+
+function deleteBtns(win: any): any[] {
+  return Array.from(win.document.querySelectorAll('button[data-delete-article]'));
+}
+function confirmDlg(win: any): any {
+  return win.document.querySelector('dialog[data-confirm-article]');
+}
+function dlgButton(win: any, value: string): any {
+  return confirmDlg(win).querySelector(`button[value="${value}"]`);
+}
+
+test('delete article: the row button opens the confirmation dialog and sends nothing', async () => {
+  const { win, calls } = loadAdmin('site-activity.html', SITE_URL + '?tab=activity', {
+    restore: installDialogShim,
+  });
+  click(win, deleteBtns(win)[0]);
+  const dlg = confirmDlg(win);
+  assert.equal(dlg.open, true);
+  assert.equal(calls.length, 0, 'opening the dialog sends nothing');
+  // The dialog names the article and warns that it cannot be undone.
+  const message = win.document.querySelector('.confirm-article-message');
+  assert.match(message.textContent ?? '', /Story one/);
+  assert.match(message.textContent ?? '', /cannot be undone/);
+  // The safe action holds the initial focus (autofocus on Cancel).
+  assert.equal(win.document.activeElement, dlgButton(win, 'cancel'));
+});
+
+test('delete article: Cancel closes the dialog and sends nothing', async () => {
+  const { win, calls } = loadAdmin('site-activity.html', SITE_URL + '?tab=activity', {
+    restore: installDialogShim,
+  });
+  click(win, deleteBtns(win)[0]);
+  click(win, dlgButton(win, 'cancel'));
+  assert.equal(confirmDlg(win).open, false);
+  assert.equal(calls.length, 0);
+  // The dialog stays usable for another article.
+  click(win, deleteBtns(win)[1]);
+  assert.equal(confirmDlg(win).open, true);
+});
+
+test('delete article: Esc-style dismissal never sends — also after a confirmed delete', async () => {
+  const { win, calls } = loadAdmin('site-activity.html', SITE_URL + '?tab=activity', {
+    restore: installDialogShim,
+    fetch: async () => fakeRes(200, { json: { ok: true, deleted: { title: 'Story one' } } }),
+  });
+  const dlg = confirmDlg(win);
+  // Dismissal without a choice (Esc): nothing sent.
+  click(win, deleteBtns(win)[0]);
+  dlg.close();
+  assert.equal(calls.length, 0);
+  // Confirm one delete...
+  click(win, deleteBtns(win)[1]);
+  click(win, dlgButton(win, 'delete'));
+  await tick();
+  assert.equal(calls.length, 1);
+  // ...then dismiss the next opening without a choice: the previous
+  // returnValue must not leak into it (admin.js resets it on close).
+  click(win, deleteBtns(win)[0]);
+  dlg.close();
+  await tick();
+  assert.equal(calls.length, 1);
+});
+
+test('delete article: confirming POSTs {confirm: hash} and removes the row', async () => {
+  const { win, calls } = loadAdmin('site-activity.html', SITE_URL + '?tab=activity', {
+    restore: installDialogShim,
+    fetch: async () =>
+      fakeRes(200, {
+        json: {
+          ok: true,
+          deleted: {
+            site: 'heise',
+            hash: DELETE_HASH_A,
+            title: 'Story one',
+            url: 'https://www.heise.de/story-one',
+          },
+        },
+      }),
+  });
+  click(win, deleteBtns(win)[0]);
+  click(win, dlgButton(win, 'delete'));
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, `/admin/sites/heise/articles/${DELETE_HASH_A}/delete`);
+  assert.equal(calls[0].init?.method, 'POST');
+  assert.equal(calls[0].init?.headers?.['Content-Type'], 'application/json');
+  assert.deepEqual(sent(calls), { confirm: DELETE_HASH_A });
+  // Success: the deleted row is gone, the OTHER row stays, the status
+  // reports it, no alert.
+  const remaining = deleteBtns(win);
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].getAttribute('data-delete-hash'), DELETE_HASH_B);
+  const status = win.document.querySelector('.admin-status')!;
+  assert.equal(status.textContent, 'Deleted "Story one".');
+  assert.equal(win.document.querySelector('.admin-alert')!.hidden, true);
+});
+
+test('delete article: an error answer fills the alert and keeps the row', async () => {
+  const { win } = loadAdmin('site-activity.html', SITE_URL + '?tab=activity', {
+    restore: installDialogShim,
+    fetch: async () =>
+      fakeRes(400, { json: { error: 'Deletion not confirmed: the body must carry {"confirm":"<article hash>"}' } }),
+  });
+  const btn = deleteBtns(win)[0];
+  click(win, btn);
+  click(win, dlgButton(win, 'delete'));
+  await tick();
+  const alert = win.document.querySelector('.admin-alert')!;
+  assert.match(alert.textContent ?? '', /Deletion not confirmed/);
+  assert.equal(alert.hidden, false);
+  assert.equal(win.document.querySelector('.admin-status')!.textContent, '');
+  assert.ok(btn.isConnected, 'the row stays for retry');
+  assert.equal(btn.getAttribute('aria-disabled'), null);
+});
+
+test('delete article: 401 HTML swaps in the login page', async () => {
+  const loginHtml = `<!doctype html><html><head><title>Sign in — rssify admin</title></head>
+<body class="admin-shell admin-login-page"><main class="admin-main admin-login"><h1>rssify admin</h1>
+<p class="admin-alert" role="alert">Incorrect password.</p></main></body></html>`;
+  const { win } = loadAdmin('site-activity.html', SITE_URL + '?tab=activity', {
+    restore: installDialogShim,
+    fetch: async () => fakeRes(401, { html: loginHtml }),
+  });
+  const btn = deleteBtns(win)[0];
+  click(win, btn);
+  click(win, dlgButton(win, 'delete'));
+  await tick();
+  // The document was swapped: the old button is gone, the login alert shows.
+  assert.equal(btn.isConnected, false);
+  const alert = win.document.querySelector('.admin-alert')!;
+  assert.equal(alert.textContent, 'Incorrect password.');
+});
+
+test('delete article: in flight the row button is aria-disabled and re-clicking opens nothing', async () => {
+  let resolveFetch!: (r: unknown) => void;
+  const { win, calls } = loadAdmin('site-activity.html', SITE_URL + '?tab=activity', {
+    restore: installDialogShim,
+    fetch: () =>
+      new Promise((resolve) => {
+        resolveFetch = resolve;
+      }),
+  });
+  const btn = deleteBtns(win)[0];
+  const dlg = confirmDlg(win);
+  click(win, btn);
+  click(win, dlgButton(win, 'delete'));
+  await tick(1);
+  assert.equal(calls.length, 1);
+  assert.equal(btn.getAttribute('aria-disabled'), 'true');
+  assert.equal(dlg.open, false);
+  // Re-clicking the row button while the delete is in flight: guarded, no
+  // second dialog, no second request.
+  click(win, btn);
+  await tick(1);
+  assert.equal(calls.length, 1);
+  assert.equal(dlg.open, false);
+  resolveFetch(fakeRes(200, { json: { ok: true, deleted: { title: 'Story one' } } }));
+  await tick();
+  assert.equal(btn.getAttribute('aria-disabled'), null);
+  assert.match(win.document.querySelector('.admin-status')!.textContent ?? '', /Deleted "Story one"/);
+});
+
+test('delete article: network error re-enables the button and fills the alert', async () => {
+  const { win } = loadAdmin('site-activity.html', SITE_URL + '?tab=activity', {
+    restore: installDialogShim,
+    fetch: async () => {
+      throw new Error('boom');
+    },
+  });
+  const btn = deleteBtns(win)[0];
+  click(win, btn);
+  click(win, dlgButton(win, 'delete'));
+  await tick();
+  assert.equal(btn.getAttribute('aria-disabled'), null);
+  const alert = win.document.querySelector('.admin-alert')!;
+  assert.match(alert.textContent ?? '', /Network error: boom/);
+  assert.equal(win.document.querySelector('.admin-status')!.textContent, '');
 });
 
 /* ---------- password change ---------- */

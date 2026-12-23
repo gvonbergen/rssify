@@ -269,6 +269,13 @@ its schedule; a launch while the same feed is already being scraped reports
 that it is already running, and the started run appears in the Activity tab's
 runs table after a Refresh.
 
+The Activity tab also lists the feed's recent articles with a per-article
+**Delete** control. Each delete opens a confirmation dialog; the confirmed
+request must carry the article's hash as an explicit confirmation — a missing
+or mismatched confirmation deletes nothing. A confirmed delete removes that
+one article and its stored files (the same path as `rssify delete-article`);
+there is no bulk delete in the dashboard.
+
 It edits non-secret global settings (applied after a server restart) and
 per-feed settings (applied at the next scrape; schedules re-arm on restart).
 `server.host`, `server.port`, `server.domain`, `storage.data_dir` and

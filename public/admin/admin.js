@@ -34,6 +34,14 @@
  *   launch request is in flight the button is aria-disabled (kept focusable;
  *   activation is guarded here), so a double click never sends twice — the
  *   server's in-flight guard is the real duplicate prevention.
+ * - button[data-delete-article] → opens the page's single confirmation
+ *   dialog (native <dialog>, showModal from script) filled with the article
+ *   identity; only the dialog's Delete answer POSTs {confirm: <hash>} to
+ *   data-delete-url — Cancel / Esc send nothing. Success removes the article
+ *   row and fills the status slot, errors the alert slot, a 401-HTML answer
+ *   swaps in the login page; the row button is aria-disabled while its
+ *   delete request is in flight. The server rejects a missing or mismatched
+ *   confirm field (400), so the confirmation is backed by the request.
  * - chip lists: start from the list's data-initial JSON; the hidden JSON input
  *   is rewritten from that state at load and on add (Enter / button) and
  *   remove. Uncommitted .chip-input text blocks a save, with a .field-error in
@@ -591,6 +599,88 @@
       }
       if (await swapLoginPage(res)) return;
       showAlert('Scrape launch failed (HTTP ' + res.status + ').');
+    });
+  }
+
+  /* ---------- delete article (confirmation dialog) ---------- */
+
+  // The Activity page's single destructive-confirmation dialog: a native
+  // <dialog> opened with showModal() from script (the browser provides the
+  // inert page, focus containment, Esc dismissal and focus return). The
+  // row buttons carry the POST target and the article identity; the dialog's
+  // <form method="dialog"> answers become its returnValue on close, and only
+  // "delete" sends anything — Cancel and Esc (no value) are cancels. The
+  // server independently requires {confirm: <hash>} in the body, so a stray
+  // or replayed request deletes nothing.
+  const deleteDlg = qs('dialog[data-confirm-article]');
+  if (deleteDlg) {
+    const messageEl = qs('[data-confirm-article-message]', deleteDlg);
+    /** The row whose dialog is open: {url, hash, title, btn} | null. */
+    let pendingDelete = null;
+
+    const sendDelete = async (target) => {
+      showAlert('');
+      // aria-disabled keeps the button focusable while the request is in
+      // flight (same contract as the scrape launch buttons); activation is
+      // guarded in the click handler.
+      target.btn.setAttribute('aria-disabled', 'true');
+      setStatus('Deleting article…');
+      let res;
+      try {
+        res = await postJson(target.url, { confirm: target.hash });
+      } catch (e) {
+        target.btn.removeAttribute('aria-disabled');
+        setStatus('');
+        showAlert('Network error: ' + (e && e.message ? e.message : String(e)));
+        return;
+      }
+      target.btn.removeAttribute('aria-disabled');
+      if (res.ok && isJson(res)) {
+        const data = await res.json().catch(() => ({}));
+        const deleted = data.deleted || {};
+        setStatus('Deleted "' + (deleted.title || target.title || target.hash) + '".');
+        const row = target.btn.closest('tr');
+        if (row) row.remove();
+        return;
+      }
+      setStatus('');
+      if (isJson(res)) {
+        const data = await res.json().catch(() => ({}));
+        showAlert(
+          typeof data.error === 'string' ? data.error : 'Delete failed (HTTP ' + res.status + ').',
+        );
+        return;
+      }
+      if (await swapLoginPage(res)) return;
+      showAlert('Delete failed (HTTP ' + res.status + ').');
+    };
+
+    for (const btn of qsa('button[data-delete-article]')) {
+      btn.addEventListener('click', () => {
+        if (btn.getAttribute('aria-disabled') === 'true') return;
+        const url = btn.getAttribute('data-delete-url');
+        if (!url) return;
+        const hash = btn.getAttribute('data-delete-hash') || '';
+        const title = btn.getAttribute('data-delete-title') || hash;
+        pendingDelete = { url, hash, title, btn };
+        if (messageEl) {
+          messageEl.textContent =
+            'Permanently delete "' + title + '" from this feed? The article and its stored files are removed. This cannot be undone.';
+        }
+        deleteDlg.showModal();
+      });
+    }
+
+    deleteDlg.addEventListener('close', () => {
+      const choice = deleteDlg.returnValue;
+      // Reset right after reading: Esc and other dismissals set no value,
+      // and browsers differ on whether they clear the previous one, so a
+      // stale value must never leak into the next opening.
+      deleteDlg.returnValue = '';
+      const target = pendingDelete;
+      pendingDelete = null;
+      if (choice !== 'delete' || !target) return;
+      void sendDelete(target);
     });
   }
 })();
