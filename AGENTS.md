@@ -177,9 +177,10 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   `rssify reprocess` for a youtube site) — same hash/content file, no
   duplicate, never removed. Automatic refresh repairs only items carrying the
   durable `PREMATURE_MARKER` (an item published without its context); unmarked
-  legacy items are left for an explicit `rssify reprocess`, which repairs only
-  those whose stored body is genuinely description-only (healthy summaries are
-  untouched). A marked item runs
+  legacy items are left for an explicit `rssify reprocess`, which repairs those
+  whose stored body is description-like (exact, contained, or high token
+  overlap with the current description, including drift); this similarity
+  heuristic is not a hard guarantee for an unrelated legacy summary. A marked item runs
   the same parse path — so a changed description or a later-configured LLM can
   heal it — without touching the ingest deferral queue, then marks terminal
   only a positively verified current/refreshed body or an ordinary video's

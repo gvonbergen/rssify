@@ -65,7 +65,7 @@ export interface Article {
    * Set when parse() decided NOT to index this candidate right now, instead of
    * throwing (a transient condition the module retries on a later run — e.g. a
    * YouTube video that is not playable or whose transcript is still pending).
-   * The value is a short machine-readable reason stored on the item; the run
+   * The value is a short machine-readable reason logged with the skip; the run
    * counts it as a deliberate skip, never as an error or a new item. The module
    * owns the retry bookkeeping (it can re-discover the candidate later).
    * `html` may be empty when set.
