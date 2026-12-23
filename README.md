@@ -239,9 +239,12 @@ before anything is fetched or written.
 
 ## Admin dashboard (`/admin`)
 
-`rssify serve` mounts a password-protected settings dashboard. Set the password
-with `rssify config set admin.password <password>` (stored in `.env`). Sessions
-are in memory and expire after 12 h without activity. The session cookie is
+`rssify serve` mounts a password-protected settings dashboard. Set the initial
+password with `rssify config set admin.password <password>` (stored in `.env`).
+A signed-in operator can change it on the Settings page by entering the current
+password and a confirmed new one; the change applies immediately, keeps the
+current sign-in, and signs out every other session. Sessions are in memory and
+expire after 12 h without activity. The session cookie is
 marked `Secure` on https requests and whenever `server.public_url` is https
 (`X-Forwarded-Proto` is not trusted). v1 ships without login-attempt
 throttling, so an internet-exposed dashboard is expected to sit behind a trusted
