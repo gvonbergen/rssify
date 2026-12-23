@@ -17,6 +17,9 @@
  *   admin password       → applies immediately (.env is read on every
  *   (POST /admin/password)  sign-in); the caller's session stays, all other
  *                          sessions are revoked
+ *   delete article (POST)→ removes the item row + its stored artifacts right
+ *                          away; the body must carry {"confirm": "<hash>"} —
+ *                          a missing or mismatched confirm is a cancel
  */
 import { Hono, type Context } from 'hono';
 import { createAdminAuth, requireAdmin, type AdminAuth } from './auth.ts';
@@ -32,6 +35,7 @@ import {
 } from './siteSettings.ts';
 import { loadConfig, configSet, type AppConfig, type ConfigPaths } from '../config.ts';
 import { getSite, type Db } from '../db.ts';
+import { DeleteArticleError, deleteStoredArticle } from '../delete-article.ts';
 import { isScrapeInFlight, runSiteScrape } from '../scraper.ts';
 import { logger, siteLogger } from '../logger.ts';
 import {
@@ -256,6 +260,39 @@ export function createAdminApp(
       siteLogger(site).error({ err: String(e) }, 'admin scrape launch failed');
     });
     return c.json({ ok: true, status: 'started' });
+  });
+
+  // Per-article deletion (Activity tab) — the same deleteStoredArticle path
+  // `rssify delete-article` runs: one exact item row + its own artifacts,
+  // site/section state untouched. The article must belong to the chosen feed:
+  // the service looks the item up site-scoped, so a hash stored under another
+  // feed answers 404 here and deletes nothing anywhere. Deletion is
+  // destructive and immediate, so the request carries its own explicit
+  // confirmation bound to the exact article: the JSON body's `confirm` must
+  // equal the hash. A missing or mismatched confirmation is a cancel — 400,
+  // nothing deleted (a stray or replayed POST cannot delete).
+  app.post('/sites/:site/articles/:hash/delete', async (c) => {
+    const site = c.req.param('site') ?? '';
+    const hash = c.req.param('hash') ?? '';
+    if (!getSite(db, site)) return c.json({ error: `no such site: ${site}` }, 404);
+    const body = await readJson(c);
+    if (!body) return c.json({ error: 'Invalid request body: expected JSON object' }, 400);
+    if (body['confirm'] !== hash) {
+      return c.json(
+        { error: 'Deletion not confirmed: the body must carry {"confirm":"<article hash>"}' },
+        400,
+      );
+    }
+    try {
+      const deleted = deleteStoredArticle(db, cfg(), site, hash);
+      return c.json({ ok: true, deleted });
+    } catch (e) {
+      if (e instanceof DeleteArticleError) {
+        const msg = e.message;
+        return c.json({ error: msg }, /unknown site|not found/.test(msg) ? 404 : 400);
+      }
+      throw e;
+    }
   });
 
   return app;

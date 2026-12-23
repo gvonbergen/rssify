@@ -116,6 +116,7 @@ Server built by `createApp(db, config, opts)` (`src/server.ts`), bound by `rssif
 | `GET /admin/settings`, `POST /admin/settings` | Global-settings page / JSON `{patch}` save |
 | `GET /admin/sites/<site>`, `POST /admin/sites/<site>` | Per-feed controls/config/activity page / JSON `{patch}` save |
 | `POST /admin/sites/<site>/scrape` | Manual "Scrape now": body must be a JSON object (`{}`); launches `runSiteScrape` in the background (manual runs always scrape — no due-time gate) and answers the launch state immediately: `{ok, status: 'started'}`, `{ok, status: 'already-running'}` (the scrape service's in-flight set rejected a duplicate), 400 for a non-JSON/non-object body, or 404 for an unknown site. Never blocks on the scrape outcome |
+| `POST /admin/sites/<site>/articles/<hash>/delete` | Delete exactly one stored article + its artifacts — the `deleteStoredArticle` path `rssify delete-article` runs; the item must belong to `<site>` (a hash stored under another feed answers 404 and deletes nothing anywhere). The body must be a JSON object carrying `{"confirm": "<hash>"}` — the explicit confirmation bound to the article; a missing or mismatched confirm is a cancel (400, nothing deleted). Answers 200 `{ok, deleted}`, 400 (unconfirmed / invalid hash or body), or 404 (unknown site / article not in this feed) |
 | `GET /public/admin/*` | Admin dashboard CSS/JS assets (public, non-secret, allow-listed filenames) |
 | any other | 404 (the former `/item/<hash>/llm` route was removed with the unused LLM sidecar subsystem) |
 
@@ -1155,7 +1156,7 @@ initial bootstrap and recovery (`rssify config set admin.password`).
 
 | Export | Signature | Notes |
 |---|---|---|
-| `createAdminApp` | `(db, bootConfig, { paths, auth? }) → Hono` | Login/logout, the signed-in operator's `POST /password` change (current password required + confirmation; `configSet` → `.env`; other sessions revoked; 500 on an unwritable `.env`), dashboard data, global and per-feed page/save routes, and the per-feed `POST /sites/:site/scrape` launch route (background `runSiteScrape`; answers started / already-running / 400 / 404, never the scrape outcome); every mutation body must be JSON (`{patch}` for saves, `{}` for scrape; native urlencoded posts are accepted by the login and password routes only) |
+| `createAdminApp` | `(db, bootConfig, { paths, auth? }) → Hono` | Login/logout, the signed-in operator's `POST /password` change (current password required + confirmation; `configSet` → `.env`; other sessions revoked; 500 on an unwritable `.env`), dashboard data, global and per-feed page/save routes, the per-feed `POST /sites/:site/scrape` launch route (background `runSiteScrape`; answers started / already-running / 400 / 404, never the scrape outcome) and the per-article `POST /sites/:site/articles/:hash/delete` route (reuses `deleteStoredArticle`; the body's `confirm` must equal the hash — unconfirmed is a 400 cancel); every mutation body must be JSON (`{patch}` for saves, `{}` for scrape, `{confirm: <hash>}` for article delete; native urlencoded posts are accepted by the login and password routes only) |
 
 Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
 (field-error mapping), `isRecord`, `BAD_BODY`, `BAD_PASSWORD_BODY`, `TABS`.
@@ -1195,7 +1196,7 @@ Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
 | `dashboardPage` | `(db, config) → string` | Feeds table with a one-line last-run summary (`succeeded out of attempts`), no per-article URLs; every row carries a "Scrape now" launch button (`data-scrape-now`, accessible name disambiguated by site key) |
 | `settingsPage` | `(view: GlobalSettings, passwordSet: boolean) → string` | Global settings + LLM reorder + per-endpoint editor, plus the separate admin-password change form (`data-admin-password`, flat credentials to `/admin/password`; set-only secret UX, the value is never rendered) |
 | `Tab` | type | `'controls'`, `'config'` or `'activity'` (`?tab=` value, defaults to `controls`) |
-| `sitePage` | `(db, config, site, view, tab) → string` | Per-feed tabs, displayed in the order Activity, Controls, Extraction config; the Activity tab carries the feed's single "Scrape now" launch button (`data-scrape-now`) |
+| `sitePage` | `(db, config, site, view, tab) → string` | Per-feed tabs, displayed in the order Activity, Controls, Extraction config; the Activity tab carries the feed's single "Scrape now" launch button (`data-scrape-now`), per-article delete controls (`data-delete-article`) and the page's single confirmation dialog (`dialog[data-confirm-article]`, native `<dialog>` with a `<form method="dialog">` Cancel [autofocus] / Delete answer) |
 | `logTail` | `(site, maxLines, file=LOG_FILE) → string` | Newest log lines attributed to exactly that site, from a bounded read of the log end |
 | `notFoundPage` | `(msg) → string` | Unknown-feed admin page |
 
