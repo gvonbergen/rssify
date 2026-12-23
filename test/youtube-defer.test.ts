@@ -59,16 +59,25 @@ function watchPage(opts: {
   upcoming?: boolean;
   playabilityStatus?: string;
   captions?: boolean;
+  postLiveDvr?: boolean;
+  noVideoDetails?: boolean;
+  shortDescription?: string;
 }): string {
   const json = {
     playabilityStatus: { status: opts.playabilityStatus ?? 'OK' },
-    videoDetails: {
-      videoId: VIDEO,
-      title: TITLE,
-      defaultAudioLanguage: 'en',
-      ...(opts.upcoming ? { isUpcoming: true } : {}),
-      isLiveContent: true,
-    },
+    ...(opts.noVideoDetails
+      ? {}
+      : {
+          videoDetails: {
+            videoId: VIDEO,
+            title: TITLE,
+            defaultAudioLanguage: 'en',
+            shortDescription: opts.shortDescription ?? DESCRIPTION,
+            ...(opts.upcoming ? { isUpcoming: true } : {}),
+            ...(opts.postLiveDvr ? { isPostLiveDvr: true } : {}),
+            isLiveContent: true,
+          },
+        }),
     ...(opts.upcoming
       ? {
           microformat: {
@@ -114,6 +123,14 @@ const PENDING_PAGE = watchPage({ captions: true });
 const UNCAPTIONED_PAGE = watchPage({ captions: false });
 /** Playable AND captioned. */
 const READY_PAGE = watchPage({ captions: true });
+/** A bot/consent gate: no video details and no captions in the player response. */
+const BOT_GATED_PAGE = watchPage({
+  playabilityStatus: 'LOGIN_REQUIRED',
+  noVideoDetails: true,
+  captions: false,
+});
+/** An archived stream still flagged post-live-DVR, but its captions are ready. */
+const POST_LIVE_CAPTIONED_PAGE = watchPage({ postLiveDvr: true, captions: true });
 
 /** Any video other than the one under test: playable, uncaptioned. */
 const OTHER_PAGE = UNCAPTIONED_PAGE.replaceAll(`"videoId":"${VIDEO}"`, `"videoId":"${OTHER_VIDEO}"`);
@@ -127,6 +144,7 @@ const availability = (page: string) =>
 
 type World = {
   page: () => string;
+  otherPage?: () => string;
   transcript: () => string;
   feed: () => string;
   requests: string[];
@@ -196,7 +214,7 @@ function installWorld(overrides: Partial<World> = {}): World {
     }
     if (url.includes('/watch?v=')) {
       const id = /[?&]v=([A-Za-z0-9_-]{11})/.exec(url)?.[1] ?? '';
-      const page = id === VIDEO ? world.page() : OTHER_PAGE;
+      const page = id === VIDEO ? world.page() : (world.otherPage?.() ?? OTHER_PAGE);
       return new Response(page, { status: 200 });
     }
     if (url.includes('fmt=json3')) {
@@ -288,26 +306,6 @@ function forceDue(db: Db, videoId: string): void {
   );
 }
 
-function seedQueueEntry(db: Db, description: string, nextAttemptAt = Date.now() + 60 * 60 * 1000): void {
-  const entry: DeferredVideo = {
-    videoId: VIDEO,
-    url: WATCH_URL,
-    title: TITLE,
-    published: ANNOUNCED,
-    description,
-    thumbnail: '',
-    channelName: 'bitcoin++',
-    attempts: 1,
-    nextAttemptAt,
-    reason: 'video not playable yet / transcript pending',
-  };
-  db.prepare('INSERT OR REPLACE INTO scratch_kv (site,key,value) VALUES (?,?,?)').run(
-    SITE,
-    DEFER_KV_KEY,
-    JSON.stringify({ videos: [entry] }),
-  );
-}
-
 async function readContent(row: { content_path: string }): Promise<string> {
   const path = isAbsolute(row.content_path) ? row.content_path : join(process.cwd(), row.content_path);
   return readFile(path, 'utf8');
@@ -320,7 +318,7 @@ async function rssXml(db: Db, config: AppConfig): Promise<string> {
   return res.text();
 }
 
-/** Pre-publish an item prematurely: its stored body is the feed description. */
+/** Pre-publish an item prematurely in the exact shape the source stores. */
 async function seedPrematureItem(
   db: Db,
   config: AppConfig,
@@ -329,7 +327,9 @@ async function seedPrematureItem(
   const dir = join(config.storage.data_dir, SITE);
   await mkdir(dir, { recursive: true });
   const path = join(dir, `${hash}.html`);
-  const doc = `<html><head><title>t</title></head><body><article><p>${DESCRIPTION}</p></article></body></html>`;
+  const doc =
+    `<figure><img src="https://i.ytimg.com/vi/${VIDEO}/hqdefault.jpg"></figure>\n` +
+    `<p>${DESCRIPTION}</p>`;
   await writeFile(path, doc, 'utf8');
   insertItem(db, {
     site: SITE,
@@ -352,6 +352,10 @@ async function seedPrematureItem(
 test('availability: a scheduled stream page is upcoming; a playable one is available; unreadable is never evidence', () => {
   assert.equal(availability(UPCOMING_PAGE), 'upcoming');
   assert.equal(availability(PENDING_PAGE), 'available');
+  // A bot/consent gate and a still-processing archived stream prove nothing
+  // about the video's captions: pending, never available/unavailable.
+  assert.equal(availability(BOT_GATED_PAGE), 'pending');
+  assert.equal(availability(POST_LIVE_CAPTIONED_PAGE), 'pending');
   assert.equal(videoAvailabilityFromPlayerJson(null), 'available');
   assert.equal(videoAvailabilityFromPlayerJson('not json'), 'available');
 });
@@ -364,6 +368,13 @@ test('transcript: upcoming/pending/empty-payload are pending; a playable uncapti
 
   assert.equal((await fetchTranscriptResult(VIDEO, get({ page: UPCOMING_PAGE }))).status, 'pending');
   assert.equal((await fetchTranscriptResult(VIDEO, get({ page: UNCAPTIONED_PAGE }))).status, 'unavailable');
+  // A bot-gated player response is transient, never a permanent no-captions.
+  assert.equal((await fetchTranscriptResult(VIDEO, get({ page: BOT_GATED_PAGE }))).status, 'pending');
+  // A finished live stream still flagged post-live-DVR is transcribed normally.
+  assert.equal(
+    (await fetchTranscriptResult(VIDEO, get({ page: POST_LIVE_CAPTIONED_PAGE, payload: TRANSCRIPT }))).status,
+    'ok',
+  );
   assert.equal((await fetchTranscriptResult(VIDEO, get({ page: '<html>no player</html>' }))).status, 'pending');
   // An announced track that serves nothing (gated endpoint / captions being
   // generated): pending, never the permanent "no captions".
@@ -481,7 +492,6 @@ test('e2e: a premature item already in the feed is refreshed IN PLACE — no dup
     // Now ready, and no longer listed by the channel feed.
     world.page = () => READY_PAGE;
     world.feed = EMPTY_FEED;
-    seedQueueEntry(db, DESCRIPTION);
 
     const res = await runSiteScrape(db, config, SITE);
     assert.equal(res?.status, 'ok');
@@ -494,17 +504,26 @@ test('e2e: a premature item already in the feed is refreshed IN PLACE — no dup
     const body = storedBodyHtml(content);
     assert.ok(body.includes(SUMMARY), 'the stored item now carries the transcript summary');
     assert.ok(!body.includes(DESCRIPTION));
+    assert.ok(
+      body.includes(`<img src="https://i.ytimg.com/vi/${VIDEO}/hqdefault.jpg">`),
+      'the video thumbnail hero survives the in-place refresh',
+    );
     assert.equal(items[0].content_hash, sha1(content), 'the content hash matches the refreshed file');
 
     const xml = await rssXml(db, config);
     assert.equal((xml.match(/<item>/g) ?? []).length, 1, 'still exactly one RSS entry');
     assert.ok(xml.includes(SUMMARY));
 
-    // A further run is idempotent.
+    // A further run is idempotent (and does not re-fetch the refreshed item on
+    // every scrape).
+    const watchRequests = () =>
+      world.requests.filter((u) => u.includes(`/watch?v=${VIDEO}`)).length;
+    const requestsBefore = watchRequests();
     const again = await runSiteScrape(db, config, SITE);
     assert.equal(again?.newItems, 0);
     assert.equal(itemRows(db).length, 1);
     assert.equal(await readFile(premature.path, 'utf8'), content);
+    assert.equal(watchRequests(), requestsBefore, 'the refreshed item is not re-checked every scrape');
   });
 });
 
@@ -514,7 +533,6 @@ test('e2e: a published item whose video is STILL pending is neither removed nor 
     world.page = () => PENDING_PAGE;
     world.transcript = () => '';
     world.feed = EMPTY_FEED;
-    seedQueueEntry(db, DESCRIPTION, 0);
 
     const res = await runSiteScrape(db, config, SITE);
     assert.equal(res?.status, 'ok');
@@ -535,6 +553,30 @@ test('e2e: a playable video with genuinely no captions is published immediately 
     assert.equal(items.length, 1);
     assert.ok(storedBodyHtml(await readContent(items[0])).includes(DESCRIPTION));
     assert.equal(kvValue(db), null, 'a permanent absence is never queued');
+  });
+});
+
+test('e2e: two upcoming videos parsed concurrently are both kept in the deferral queue', async () => {
+  await withSite(async ({ db, config }) => {
+    config.defaults.scrape_concurrency = 2;
+    world.feed = () =>
+      feedXml([
+        { id: VIDEO, title: TITLE, published: ANNOUNCED },
+        { id: OTHER_VIDEO, title: 'bitcoin++ Advent 2026: PIPEs v2', published: ANNOUNCED },
+      ]);
+    world.page = () => UPCOMING_PAGE;
+    world.otherPage = () => UPCOMING_PAGE;
+
+    const res = await runSiteScrape(db, config, SITE);
+    assert.equal(res?.status, 'ok');
+    assert.equal(res?.newItems, 0);
+    assert.deepEqual(
+      deferredQueue(db)
+        .map((v) => v.videoId)
+        .sort(),
+      [VIDEO, OTHER_VIDEO].sort(),
+      'neither concurrent deferral may be lost to a stale queue write',
+    );
   });
 });
 

@@ -160,8 +160,9 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   ANNOUNCEMENT date, days before the broadcast) and never on missing captions
   alone: `videoAvailability`/`fetchTranscriptResult` (src/youtube.ts)
   distinguish `upcoming` (isUpcoming / LIVE_STREAM_OFFLINE / PREMIERE_OFFLINE),
-  `pending` (transient: still processing, announced track serving nothing, an
-  unreadable page) from `unavailable` (permanent). parse() returns
+  `pending` (transient: still processing, announced track serving nothing, a
+  non-OK/no-details bot or consent gate, an unreadable page) from
+  `unavailable` (permanent). parse() returns
   `{ skip: 'deferred' }` for upcoming/pending, which `persistArticle` stores
   nothing for, and records the video in the module-owned deferral queue
   (`ctx.kv`, `DEFER_KV_KEY`, doubling delay capped at 12 h); discover()

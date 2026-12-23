@@ -220,8 +220,8 @@ interface AudioTrack {
 interface PlayerResponse {
   videoDetails?: {
     defaultAudioLanguage?: string;
+    shortDescription?: string;
     isUpcoming?: boolean;
-    isLive?: boolean;
     isPostLiveDvr?: boolean;
   };
   microformat?: {
@@ -276,15 +276,17 @@ function pickCaptionTrack(candidates: CaptionTrack[]): CaptionTrack | undefined 
  * `upcoming` — a scheduled premiere/stream (`videoDetails.isUpcoming`, or the
  * LIVE_STREAM_OFFLINE / PREMIERE_OFFLINE playability states): it has no video
  * and no transcript yet, and its feed date is the ANNOUNCEMENT date, sometimes
- * days before the actual broadcast. `processing` — a stream that ended and
- * whose recording is still being processed (`isPostLiveDvr`); its transcript
- * follows later. `available` — everything else, including an ordinary video
- * with no captions at all (a permanent condition, never a reason to wait).
+ * days before the actual broadcast. `pending` — the video may play but the
+ * response proves nothing about its captions (a stream still processing per
+ * `isPostLiveDvr`, a non-OK/unrecognized playability status such as a bot or
+ * consent gate, or no `videoDetails` at all); retry later. `available` — an
+ * OK player response with video details, including an ordinary video with no
+ * captions at all (a permanent condition, never a reason to wait).
  *
  * This is the ONLY availability evidence RSSify gates on: never the Atom
  * `<published>` timestamp, never the mere absence of caption tracks.
  */
-export type VideoAvailability = 'available' | 'upcoming' | 'processing';
+export type VideoAvailability = 'available' | 'upcoming' | 'pending';
 
 /** Playability statuses meaning "the video itself does not exist yet". */
 const UPCOMING_PLAYABILITY_STATUSES = new Set([
@@ -306,9 +308,8 @@ export function videoAvailabilityFromPlayerJson(jsonText: string | null): VideoA
 }
 
 function videoAvailability(json: PlayerResponse): VideoAvailability {
-  const details = json.videoDetails ?? {};
-  if (details.isUpcoming === true) return 'upcoming';
-  if (details.isPostLiveDvr === true) return 'processing';
+  const details = json.videoDetails;
+  if (details?.isUpcoming === true) return 'upcoming';
   const status = (json.playabilityStatus?.status ?? '').toUpperCase();
   if (UPCOMING_PLAYABILITY_STATUSES.has(status)) return 'upcoming';
   // Defense in depth: a broadcast whose declared start is still in the future
@@ -318,7 +319,40 @@ function videoAvailability(json: PlayerResponse): VideoAvailability {
     const start = Date.parse(live.startTimestamp);
     if (Number.isFinite(start) && start > Date.now()) return 'upcoming';
   }
+  if (details?.isPostLiveDvr === true) return 'pending';
+  // A non-OK playability status (bot/consent/age gate) or a response without
+  // video details proves nothing about the video: never publish its fallback.
+  if (!details || (status !== '' && status !== 'OK')) return 'pending';
   return 'available';
+}
+
+/** The video's own description from a `ytInitialPlayerResponse` JSON text. */
+export function videoDescriptionFromPlayerJson(jsonText: string | null): string {
+  if (!jsonText) return '';
+  let json: PlayerResponse;
+  try {
+    json = JSON.parse(jsonText) as PlayerResponse;
+  } catch {
+    return '';
+  }
+  return (json.videoDetails?.shortDescription ?? '').trim();
+}
+
+/**
+ * Fetch a video's watch-page description only (for the premature-item refresh
+ * completeness check). Returns '' when the page is unreadable — callers must
+ * then fall back to their other known descriptions.
+ */
+export async function fetchVideoDescription(
+  videoId: string,
+  get: (url: string) => Promise<string>,
+): Promise<string> {
+  try {
+    const html = await get(`https://www.youtube.com/watch?v=${videoId}`);
+    return videoDescriptionFromPlayerJson(extractYtInitialJson(html, 'ytInitialPlayerResponse'));
+  } catch {
+    return '';
+  }
 }
 
 /**
@@ -432,14 +466,17 @@ export async function fetchTranscriptResult(
   } catch {
     return pending;
   }
-  // A scheduled premiere/stream is not playable: no captions exist yet, so the
-  // absence below is NOT the permanent "this video has no captions".
-  if (videoAvailability(json) !== 'available') return pending;
   const rawTracks = json.captions?.playerCaptionsTracklistRenderer?.captionTracks;
-  if (!Array.isArray(rawTracks)) return unavailable;
-  const preferred = preferredAudioLanguage(json, rawTracks);
-  const tracks = rawTracks.filter((t): t is CaptionTrack => !!t?.baseUrl);
-  if (tracks.length === 0) return unavailable;
+  const allTracks = Array.isArray(rawTracks) ? rawTracks : [];
+  const tracks = allTracks.filter((t): t is CaptionTrack => !!t?.baseUrl);
+  // Announcement caption tracks are positive evidence: use them even when the
+  // availability flags still call the video processing. Only their absence is
+  // decided by availability — a scheduled/processing/gated video is NOT the
+  // permanent "this playable video has no captions".
+  if (tracks.length === 0) {
+    return videoAvailability(json) === 'available' ? unavailable : pending;
+  }
+  const preferred = preferredAudioLanguage(json, allTracks);
   const matching = preferred
     ? tracks.filter((t) => sameLanguage(normalizedLanguage(t.languageCode), preferred))
     : [];
@@ -482,24 +519,6 @@ export async function fetchTranscriptResult(
   if (!text) return pending;
   const language = preferred || normalizedLanguage(track.languageCode) || 'en';
   return { status: 'ok', text, language };
-}
-
-/**
- * Read a video's watch page for availability evidence only (no transcript
- * request). Returns 'available' when the page cannot be fetched or parsed: an
- * unreadable page is no evidence of unavailability.
- */
-export async function fetchVideoAvailability(
-  videoId: string,
-  get: (url: string) => Promise<string>,
-): Promise<VideoAvailability> {
-  let pageHtml: string;
-  try {
-    pageHtml = await get(`https://www.youtube.com/watch?v=${videoId}`);
-  } catch {
-    return 'available';
-  }
-  return videoAvailabilityFromPlayerJson(extractYtInitialJson(pageHtml, 'ytInitialPlayerResponse'));
 }
 
 /** Max characters sent in one transcript request. */

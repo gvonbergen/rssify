@@ -472,8 +472,10 @@ async function parseFirstValid(
   logBuf: string[],
 ): Promise<Article> {
   let lastErr: unknown = null;
+  let attempted = 0;
   let deferred = 0;
   for (const cand of candidates.slice(0, 3)) {
+    attempted++;
     try {
       const article = await scraper.parse(ctx, backends, cand);
       if (article?.skip) {
@@ -493,7 +495,7 @@ async function parseFirstValid(
       logBuf.push(`dry-run parse of ${cand.url} failed: ${String(e).slice(0, 160)}`);
     }
   }
-  if (deferred > 0) {
+  if (deferred > 0 && deferred === attempted) {
     // Every inspected candidate is deferred by the source itself — not a
     // configuration error, so the caller must not report a failure.
     throw new DryRunDeferredError(`parse deferred the first candidates: ${String(lastErr)}`);

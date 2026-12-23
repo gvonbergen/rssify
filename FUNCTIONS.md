@@ -718,8 +718,10 @@ description fallback, so a BotGuard outage can never break ingestion.
 | `ChannelFeed` | interface | `{ feedTitle; authorName; videos: ChannelFeedVideo[] }` (feed order, newest first) |
 | `parseChannelFeed` | `(xml) → ChannelFeed` | XML-tolerant (works without the `yt:` namespace); `media:description`/`media:thumbnail` |
 | `extractYtInitialJson` | `(html, name) → string \| null` | Balanced-brace scanner (survives braces/escapes inside string values) |
-| `videoAvailabilityFromPlayerJson` | `(jsonText) → VideoAvailability` | Reads the watch page's own availability: `upcoming` (`videoDetails.isUpcoming`, `LIVE_STREAM_OFFLINE`/`PREMIERE_OFFLINE`/`UPCOMING` playability, or a `liveBroadcastDetails.startTimestamp` still in the future), `processing` (`isPostLiveDvr`), else `available`. Missing/unparseable JSON is `available` — an unreadable page is never evidence of unavailability |
-| `VideoAvailability` | type | `'available' \| 'upcoming' \| 'processing'` |
+| `videoAvailabilityFromPlayerJson` | `(jsonText) → VideoAvailability` | Reads the watch page's own availability: `upcoming` (`videoDetails.isUpcoming`, `LIVE_STREAM_OFFLINE`/`PREMIERE_OFFLINE`/`UPCOMING` playability, or a `liveBroadcastDetails.startTimestamp` still in the future), `pending` (`isPostLiveDvr`, a non-OK/unrecognized playability status, or no `videoDetails` — e.g. a bot/consent gate), else `available`. Missing/unparseable JSON is `available` — an unreadable page is never evidence of unavailability |
+| `VideoAvailability` | type | `'available' \| 'upcoming' \| 'pending'` |
+| `videoDescriptionFromPlayerJson` | `(jsonText) → string` | The video's `videoDetails.shortDescription` (empty when absent/unparseable) |
+| `fetchVideoDescription` | `(videoId, get) → Promise<string>` | Fetches only the watch page's own description for the premature-item refresh completeness check; `''` when the page is unreadable |
 | `fetchTranscriptResult` | `(videoId, get, deps?) → Promise<TranscriptResult>` | `fetchTranscript` plus the reason it ended: `ok`, `pending` (not yet playable, still processing, an announced track serving an empty payload, an unreadable page or a caption-endpoint failure — transient) or `unavailable` (a playable video with no caption tracks — permanent). Never throws |
 | `TranscriptResult` / `TranscriptStatus` | interface / type | `{ status; text; language }` with status `'ok' \| 'pending' \| 'unavailable'` |
 | `fetchTranscript` | `(videoId, get, deps?) → Promise<{ text; language } \| null>` | Never throws (returns `null`); uses the best available transcript text, preferring a track in the video's default audio language; `language` is that spoken/default language when known, else the chosen track's code; returns the FULL transcript. `deps.mintPotToken` (optional) is called only when the plain timedtext response is empty (the gated `exp=xpe` endpoint) to mint the BotGuard WebPO `pot` token; the retry reuses the same signed URL + the fingerprint query + `&pot=…&potc=1` (cookies not required) |
@@ -737,14 +739,16 @@ description fallback, so a BotGuard outage can never break ingestion.
 
 | Export | Signature | Notes |
 |---|---|---|
-| `DEFER_KV_KEY` | const `'youtube.pending_videos'` | `ctx.kv` key of the module-owned deferral queue (`{ videos: DeferredVideo[] }`) |
+| `DEFER_KV_KEY` | const `'youtube.pending_videos'` | `ctx.kv` key of the module-owned deferral queue (`{ videos: DeferredVideo[] }`); every read-modify-write is serialized so concurrent parses never drop each other's deferral |
+| `REFRESH_KV_KEY` | const `'youtube.refresh_checked'` | `ctx.kv` key of the per-video refresh cooldown (a stored item is not re-fetched on every scrape) |
+| `REFRESH_SCAN_LIMIT` | const `100` | Bound on how many newest stored videos one refresh scan considers |
 | `DeferredVideo` | interface | `{ videoId; url; title; published; description; thumbnail; channelName; attempts; nextAttemptAt; reason }` |
 | `DEFER_RETRY_MIN_MS` / `DEFER_RETRY_MAX_MS` | const `30 min` / `12 h` | Retry band: the first re-check, and the doubling cap |
 | `deferDelayMs` | `(attempts) → number` | `min(MIN * 2^attempts, MAX)` — the backoff before the next re-check |
 | `NO_CONTENT_PLACEHOLDER` | const | Body text of a video with no description at all (recognized by the refresh path) |
 | `looksIncompleteItem` | `(storedBodyHtml, description) → boolean` | `true` for a placeholder or a description-only body — i.e. an item published without its video context |
-| `refreshStoredArticle` | `(db, site, row, scraper, ctx, backends, log) → Promise<RefreshResult>` | Rewrites the SAME content file with the item's transcript summary and updates `content_hash`; never inserts, never deletes. `RefreshResult.status` is `current`/`refreshed`/`skipped` |
-| `refreshStoredItems` | `(ctx, backends, { db, site, log }) → Promise<{ refreshed; checked }>` | The app's optional post-scrape module hook (and `rssify reprocess` for a youtube site): runs `refreshStoredArticle` over the site's stored video items |
+| `refreshStoredArticle` | `(db, site, row, scraper, ctx, backends, log) → Promise<RefreshResult>` | Resolves the video's current description (deferral queue, else the watch page) to recognize a premature body, then rewrites the SAME content file with the transcript summary (keeping its hero figure) and updates `content_hash`; never inserts, never deletes. `RefreshResult.status` is `current`/`refreshed`/`skipped` |
+| `refreshStoredItems` | `(ctx, backends, { db, site, log }) → Promise<{ refreshed; checked }>` | The app's optional post-scrape module hook (and `rssify reprocess` for a youtube site): runs `refreshStoredArticle` over the newest `REFRESH_SCAN_LIMIT` stored video items, honoring the per-video cooldown (doubling to `DEFER_RETRY_MAX_MS` after a still-incomplete attempt) |
 
 `src/youtube-pot.ts` (BotGuard WebPO minting, `bgutils-js` + one jsdom window):
 

@@ -13,6 +13,7 @@ import {
   chunkTranscript,
   extractVideoId,
   fetchTranscriptResult,
+  fetchVideoDescription,
   parseChannelFeed,
   summarizePrompt,
   synthesizePrompt,
@@ -98,6 +99,12 @@ export const DEFER_RETRY_MAX_MS = 12 * 60 * 60 * 1000;
 /** kv key of the deferral queue (plugin-owned, per site). */
 export const DEFER_KV_KEY = 'youtube.pending_videos';
 
+/** kv key of the per-video refresh cooldown (stored items are not re-fetched every scrape). */
+export const REFRESH_KV_KEY = 'youtube.refresh_checked';
+
+/** How many of the newest stored videos one refresh scan considers. */
+export const REFRESH_SCAN_LIMIT = 100;
+
 /** One deferred video plus its retry bookkeeping. */
 export interface DeferredVideo {
   videoId: string;
@@ -152,6 +159,71 @@ async function saveQueue(kv: ScraperKV, queue: Map<string, DeferredVideo>): Prom
   await kv.set(DEFER_KV_KEY, JSON.stringify({ videos: [...queue.values()] }));
 }
 
+let queueTail: Promise<void> = Promise.resolve();
+
+/**
+ * Serialize a read-modify-write of the deferral queue. parse() runs with
+ * bounded concurrency, so two videos must never overwrite each other's
+ * deferral with a stale last-writer-wins map.
+ */
+async function mutateQueue(
+  kv: ScraperKV,
+  mutate: (queue: Map<string, DeferredVideo>) => boolean,
+): Promise<boolean> {
+  const run = queueTail.then(async () => {
+    const queue = await loadQueue(kv);
+    if (!mutate(queue)) return false;
+    await saveQueue(kv, queue);
+    return true;
+  });
+  queueTail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+interface RefreshCheck {
+  attempts: number;
+  nextAttemptAt: number;
+}
+
+async function loadRefreshChecks(kv: ScraperKV): Promise<Map<string, RefreshCheck>> {
+  const out = new Map<string, RefreshCheck>();
+  let raw: string | null = null;
+  try {
+    raw = await kv.get(REFRESH_KV_KEY);
+  } catch {
+    return out;
+  }
+  if (!raw) return out;
+  try {
+    const parsed = JSON.parse(raw) as { videos?: Record<string, RefreshCheck> };
+    const entries = parsed?.videos;
+    if (entries && typeof entries === 'object') {
+      for (const [videoId, check] of Object.entries(entries)) {
+        if (videoId && check && Number.isFinite(check.nextAttemptAt)) {
+          out.set(videoId, check);
+        }
+      }
+    }
+  } catch {
+    /* a corrupt state must never break the refresh: start from empty */
+  }
+  return out;
+}
+
+async function saveRefreshChecks(
+  kv: ScraperKV,
+  checks: Map<string, RefreshCheck>,
+): Promise<void> {
+  if (checks.size === 0) {
+    await kv.del(REFRESH_KV_KEY);
+    return;
+  }
+  await kv.set(REFRESH_KV_KEY, JSON.stringify({ videos: Object.fromEntries(checks) }));
+}
+
 function toDeferred(video: Partial<ChannelFeedVideo>, reason: string): DeferredVideo {
   const videoId = video.videoId ?? '';
   return {
@@ -176,27 +248,36 @@ function toDeferred(video: Partial<ChannelFeedVideo>, reason: string): DeferredV
  */
 async function recordDeferred(
   ctx: ScraperContext,
-  queue: Map<string, DeferredVideo>,
   video: Partial<ChannelFeedVideo>,
   reason: string,
 ): Promise<void> {
   const videoId = video.videoId ?? '';
   if (!videoId) return;
-  const known = queue.get(videoId);
-  const merged: DeferredVideo = {
-    ...(known ? toDeferred({ ...known, videoId }, reason) : toDeferred({ ...video, videoId }, reason)),
-    ...pickNonEmpty(video),
-    attempts: (known?.attempts ?? 0) + 1,
-    nextAttemptAt: 0,
-    reason,
-  };
-  merged.nextAttemptAt = Date.now() + deferDelayMs(merged.attempts);
-  queue.set(videoId, merged);
-  await saveQueue(ctx.kv, queue);
+  let logged: DeferredVideo | undefined;
+  await mutateQueue(ctx.kv, (queue) => {
+    const known = queue.get(videoId);
+    const merged: DeferredVideo = {
+      ...(known ? toDeferred({ ...known, videoId }, reason) : toDeferred({ ...video, videoId }, reason)),
+      ...pickNonEmpty(video),
+      attempts: (known?.attempts ?? 0) + 1,
+      nextAttemptAt: 0,
+      reason,
+    };
+    merged.nextAttemptAt = Date.now() + deferDelayMs(merged.attempts);
+    queue.set(videoId, merged);
+    logged = merged;
+    return true;
+  });
+  if (!logged) return;
   ctx.logger.info(
-    { videoId, title: merged.title, reason, attempts: merged.attempts, retryInMs: merged.nextAttemptAt - Date.now() },
+    { videoId, title: logged.title, reason, attempts: logged.attempts, retryInMs: logged.nextAttemptAt - Date.now() },
     'video deferred — not indexed yet; it will be re-checked on a later scrape',
   );
+}
+
+/** Remove a video from the deferral queue once it is indexed (serialized). */
+async function clearDeferred(kv: ScraperKV, videoId: string): Promise<boolean> {
+  return mutateQueue(kv, (queue) => queue.delete(videoId));
 }
 
 /** Non-empty fields of a feed/watch-page video (never blank a stored value). */
@@ -308,7 +389,6 @@ export async function parse(
   const video = (item.payload ?? {}) as Partial<ChannelFeedVideo>;
   const description = (video.description ?? '').trim();
   const videoId = extractVideoId(item.url) ?? video.videoId ?? '';
-  const queue = await loadQueue(ctx.kv);
 
   let summary = '';
   if (videoId) {
@@ -332,7 +412,6 @@ export async function parse(
       // indexed without its context: defer it and retry on a later scrape.
       await recordDeferred(
         ctx,
-        queue,
         { ...video, videoId },
         'video not playable yet / transcript pending',
       );
@@ -346,9 +425,7 @@ export async function parse(
 
   // The video is ready (a permanent no-captions absence is ready too): it leaves
   // the deferral queue.
-  if (videoId && queue.has(videoId)) {
-    queue.delete(videoId);
-    await saveQueue(ctx.kv, queue);
+  if (videoId && (await clearDeferred(ctx.kv, videoId))) {
     ctx.logger.info({ videoId }, 'deferred video is ready — indexing it now');
   }
 
@@ -508,18 +585,31 @@ export async function refreshStoredArticle(
     return { status: 'skipped', reason: 'content file missing' };
   }
   const description = await peekDescription(ctx.kv, row.url);
+  const videoId = extractVideoId(row.url);
+  const currentDescription =
+    description ||
+    (videoId
+      ? await fetchVideoDescription(videoId, (url) =>
+          backends.plain.fetch(url, { headers: { accept: 'application/json, */*' } }),
+        )
+      : '');
   const storedBody = storedBodyHtml(stored);
-  if (!looksIncompleteItem(storedBody, description)) return { status: 'current' };
+  if (!looksIncompleteItem(storedBody, currentDescription)) return { status: 'current' };
 
   const article = await scraper.parse(ctx, backends, {
     url: row.url,
     hintTitle: row.title,
     hintDate: row.published_at ? new Date(row.published_at).toISOString() : undefined,
-    payload: { videoId: extractVideoId(row.url) ?? undefined, url: row.url, title: row.title },
+    payload: {
+      videoId: videoId ?? undefined,
+      url: row.url,
+      title: row.title,
+      description: currentDescription,
+    },
   });
   if (article.skip) return { status: 'skipped', reason: article.skip };
   const body = storedBodyHtml(article.html);
-  if (looksIncompleteItem(body, description)) {
+  if (looksIncompleteItem(body, currentDescription)) {
     return { status: 'skipped', reason: 'video still has no transcript' };
   }
   const rewritten = withBody(stored, body);
@@ -542,12 +632,14 @@ function storedBodyHtml(stored: string): string {
   return (m ? m[1] : stored).trim();
 }
 
-/** Replace a stored document's `<body>` content, keeping its surrounding shell. */
+/** Replace a stored document's `<body>` content, keeping its surrounding shell and hero figure. */
 function withBody(stored: string, body: string): string {
+  const figure = /<figure\b[^>]*>[\s\S]*?<\/figure>/i.exec(storedBodyHtml(stored))?.[0];
+  const nextBody = figure && !/<img\b/i.test(body) ? `${figure}\n${body}` : body;
   if (/<body[^>]*>[\s\S]*<\/body>/i.test(stored)) {
-    return stored.replace(/(<body[^>]*>)[\s\S]*(<\/body>)/i, `$1\n${body}\n$2`);
+    return stored.replace(/(<body[^>]*>)[\s\S]*(<\/body>)/i, `$1\n${nextBody}\n$2`);
   }
-  return body;
+  return nextBody;
 }
 
 /**
@@ -581,25 +673,44 @@ export async function refreshStoredItems(
   const rows = opts.db
     .prepare('SELECT * FROM items WHERE site=? ORDER BY first_seen DESC')
     .all(opts.site) as ItemRow[];
-  const videos = rows.filter((r) => extractVideoId(r.url));
+  const videos = rows.filter((r) => extractVideoId(r.url)).slice(0, REFRESH_SCAN_LIMIT);
+  const checks = await loadRefreshChecks(ctx.kv);
+  const nextChecks = new Map<string, RefreshCheck>();
+  const now = Date.now();
   let refreshed = 0;
   let checked = 0;
   for (const row of videos) {
     const videoId = extractVideoId(row.url) as string;
-    // A description-only item has no summary; refresh it once its transcript
-    // exists. An item that already carries a summary is left untouched.
-    let result: RefreshResult;
+    const previous = checks.get(videoId);
+    if (previous && previous.nextAttemptAt > now) {
+      nextChecks.set(videoId, previous);
+      continue;
+    }
+    let result: RefreshResult | undefined;
+    let failed = false;
     try {
       result = await refreshStoredArticle(opts.db, opts.site, row, { parse }, ctx, backends, opts.log);
     } catch (e) {
+      failed = true;
       opts.log.warn({ url: row.url, err: String(e) }, 'premature-item refresh failed');
-      continue;
     }
+    const attempts = previous?.attempts ?? 0;
+    if (!failed && (result?.status === 'current' || result?.status === 'refreshed')) {
+      nextChecks.set(videoId, { attempts: 0, nextAttemptAt: now + DEFER_RETRY_MAX_MS });
+    } else {
+      const nextAttempts = attempts + 1;
+      nextChecks.set(videoId, {
+        attempts: nextAttempts,
+        nextAttemptAt: now + deferDelayMs(nextAttempts),
+      });
+    }
+    if (!result) continue;
     if (result.status === 'refreshed') refreshed++;
     if (result.status !== 'current') checked++;
     if (result.status === 'skipped') {
       opts.log.info({ videoId, url: row.url, reason: result.reason }, 'stored item not refreshed');
     }
   }
+  await saveRefreshChecks(ctx.kv, nextChecks);
   return { refreshed, checked };
 }
