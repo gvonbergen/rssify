@@ -163,16 +163,6 @@ export interface FirecrawlScrapeOpts {
   // ... passed through to the firecrawl API as needed
 }
 
-/** Options for the firecrawl URL-map endpoint (`/v2/map`). */
-export interface FirecrawlMapOpts {
-  /** Sitemap mode: `only` returns just the URLs that are in the site's
-   *  sitemap (the dedicated sitemap discovery mode), `skip` ignores the
-   *  sitemap, `include` (API default) mixes sitemap and other methods. */
-  sitemap?: 'skip' | 'include' | 'only';
-  /** Maximum number of links the API returns (API default 5000, max 100000). */
-  limit?: number;
-}
-
 /** Backend adapters injected into scraper modules. */
 export interface Backends {
   camofox: {
@@ -186,12 +176,6 @@ export interface Backends {
   firecrawl: {
     /** Returns cleaned main-content HTML plus the scrape metadata object. */
     scrape(url: string, opts?: FirecrawlScrapeOpts): Promise<FirecrawlResult>;
-    /** Firecrawl's dedicated URL-map endpoint (`/v2/map`): the site's
-     *  sitemap URLs, no page content. OPTIONAL — some self-hosted builds do
-     *  not expose it. Sitemap discovery uses it ONLY when firecrawl is the
-     *  selected engine; absence or failure classifies as unavailable and
-     *  falls back to listing discovery. Never call it for other engines. */
-    map?(url: string, opts?: FirecrawlMapOpts): Promise<string[]>;
   };
   plain: {
     /** Plain fetch → raw page HTML (cleaned by the app with readability). */

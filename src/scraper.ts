@@ -213,32 +213,10 @@ export function withRateLimit(backends: Backends, band: DelayBand, site: string,
       }
     };
 
-  const wrapMap =
-    (inner: (url: string, opts?: unknown) => Promise<string[]>) =>
-    async (url: string, opts?: unknown): Promise<string[]> => {
-      const ms = await before(url);
-      const t0 = Date.now();
-      try {
-        const res = await inner(url, opts);
-        after(url, ms, true, { latencyMs: Date.now() - t0, links: res.length });
-        return res;
-      } catch (e) {
-        after(url, ms, false, { latencyMs: Date.now() - t0, err: String((e as Error)?.message ?? e) });
-        throw e;
-      }
-    };
-
-  const innerMap = backends.firecrawl.map;
   return {
     camofox: { fetch: wrapFetch((u, o) => backends.camofox.fetch(u, o as never)) },
     firecrawl: {
       scrape: wrapScrape((u, o) => backends.firecrawl.scrape(u, o as never)),
-      // The map endpoint is optional on the contract; wrap it only when the
-      // injected backend actually exposes it (rate-limit delay must apply to
-      // sitemap discovery too — it is a real request to the same API).
-      ...(innerMap
-        ? { map: wrapMap((u, o) => innerMap.call(backends.firecrawl, u, o as never)) }
-        : {}),
     },
     plain: { fetch: wrapFetch((u, o) => backends.plain.fetch(u, o as never)) },
   } as Backends;

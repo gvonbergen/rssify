@@ -96,9 +96,8 @@ export function createGenericScraper(site: string): SiteScraper {
 
       // Sitemap-first: discover from the approved sitemap sources and skip
       // the listing-page crawl entirely when any yields candidates. Source
-      // order: the firecrawl map (sitemap only) when firecrawl is the
-      // selected engine, then the robots-advertised URLs persisted at add
-      // time (`discovery.sitemaps`), then the conventional /sitemap.xml,
+      // order: the robots-advertised URLs persisted at add time
+      // (`discovery.sitemaps`), then the conventional /sitemap.xml,
       // /sitemap_index.xml and /wp-sitemap.xml locations. Falls through
       // (null) only when every source is exhausted — the listing crawl
       // below is then the unchanged legacy discovery. Never throws.

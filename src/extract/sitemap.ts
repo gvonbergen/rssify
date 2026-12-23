@@ -12,16 +12,14 @@ import { isArticleCandidateUrl } from './discover.ts';
  * the advertised list is harvested from robots.txt `Sitemap:` directives at
  * ADD time):
  *
- *  1. the firecrawl URL-map endpoint (`/v2/map`, sitemap-only mode) — ONLY
- *     when firecrawl is the selected engine (`ctx.engine`); other engines
- *     never call it (engine isolation);
- *  2. the robots.txt-advertised sitemap URLs persisted at add time under
+ *  1. the robots.txt-advertised sitemap URLs persisted at add time under
  *     the site config's `discovery.sitemaps` (never re-fetch robots.txt at
  *     crawl time);
- *  3. the conventional XML locations `<origin>/sitemap.xml`, then the
+ *  2. the conventional XML locations `<origin>/sitemap.xml`, then the
  *     alternate index location `<origin>/sitemap_index.xml` (the
  *     WordPress/Yoast plugin convention), then the WordPress core location
- *     `<origin>/wp-sitemap.xml`, over plain HTTP.
+ *     `<origin>/wp-sitemap.xml` (plain HTTP, or via the firecrawl scrape
+ *     backend when firecrawl is the selected engine).
  *
  * Every source feeds the SAME pipeline: both standard XML shapes are
  * supported —
@@ -45,10 +43,16 @@ import { isArticleCandidateUrl } from './discover.ts';
  * without candidates, so the caller keeps its existing listing-page
  * discovery untouched.
  *
- * XML fetching is plain HTTP (sitemaps are machine-readable XML; browser
- * engines would render/mangle them). The backends handed to `discover` are
- * already rate-limit-wrapped by the app, so sitemap fetches honor
- * `scrape_delay`.
+ * XML fetching goes over plain HTTP — EXCEPT when the selected engine is
+ * firecrawl: then every concrete sitemap XML URL (advertised hints,
+ * conventional probes AND sitemap-index children) is fetched through the
+ * firecrawl scrape backend instead. The provider answers with the sitemap
+ * XML wrapped in an HTML shell (`<div id="webkit-xml-viewer-source-xml">`
+ * around the `<urlset>`/`<sitemapindex>`), which `parseSitemapXmlWith`
+ * locates inside; a target 404/410 arrives as `metadata.statusCode` on a
+ * successful API call and is classified `absent` like the plain path.
+ * The backends handed to `discover` are already rate-limit-wrapped by the
+ * app, so firecrawl-routed sitemap fetches honor `scrape_delay` too.
  */
 
 /** Maximum child sitemaps fetched from one sitemap index (nested included). */
@@ -253,7 +257,8 @@ export interface SitemapFetchResult {
   reason?: string;
 }
 
-/** Pull an HTTP status out of a plain-backend error ("plain fetch <url> -> 404"). */
+/** Pull an HTTP status out of a backend error ("plain fetch <url> -> 404",
+ *  "firecrawl scrape <url> -> 404"). */
 function statusFromError(msg: string): number | null {
   const m = msg.match(/->\s*(\d{3})\s*$/);
   if (m) return Number(m[1]);
@@ -262,33 +267,59 @@ function statusFromError(msg: string): number | null {
 }
 
 /**
- * Fetch and parse the conventional `<origin>/sitemap.xml` through the plain
- * backend. Never throws: every failure mode is classified into the result.
+ * Fetch ONE sitemap XML URL's text. Firecrawl-selected engines fetch it
+ * through the firecrawl scrape backend (the removed `/v2/map` endpoint is
+ * NOT the route — the provider returns the sitemap XML wrapped in an HTML
+ * shell, which the parser reads from inside); every other engine uses
+ * plain HTTP. A target 404/410 — reported by firecrawl as
+ * `metadata.statusCode` on a successful API call — throws the same
+ * `-> <status>` error shape the plain backend uses, so the
+ * absent/unavailable classification stays engine-agnostic.
+ */
+async function fetchSitemapXml(
+  url: string,
+  backends: Backends,
+  engine?: string,
+): Promise<string> {
+  if (engine !== 'firecrawl') return backends.plain.fetch(url);
+  const res = await backends.firecrawl.scrape(url, {});
+  const st = Number((res.metadata as { statusCode?: unknown }).statusCode);
+  if (st === 404 || st === 410) {
+    throw new Error(`firecrawl scrape ${url} -> ${st}`);
+  }
+  return res.html;
+}
+
+/**
+ * Fetch and parse the conventional `<origin>/sitemap.xml`. Never throws:
+ * every failure mode is classified into the result.
  */
 export async function fetchSitemap(
   indexUrl: string,
   backends: Backends,
   options?: SitemapParseOptions,
+  engine?: string,
 ): Promise<SitemapFetchResult> {
   const url = sitemapUrlFor(indexUrl);
   if (!url) {
     return { status: 'unavailable', url: String(indexUrl), doc: null, reason: 'invalid index URL' };
   }
-  return fetchSitemapAtUrl(url, backends, options);
+  return fetchSitemapAtUrl(url, backends, options, engine);
 }
 
 /**
- * Fetch and parse ONE specific sitemap URL through the plain backend. Never
- * throws: every failure mode is classified into the result.
+ * Fetch and parse ONE specific sitemap URL. Never throws: every failure
+ * mode is classified into the result.
  */
 export async function fetchSitemapAtUrl(
   url: string,
   backends: Backends,
   options?: SitemapParseOptions,
+  engine?: string,
 ): Promise<SitemapFetchResult> {
   let xml: string;
   try {
-    xml = await backends.plain.fetch(url);
+    xml = await fetchSitemapXml(url, backends, engine);
   } catch (e) {
     const msg = String((e as Error)?.message ?? e);
     const st = statusFromError(msg);
@@ -374,7 +405,7 @@ async function collectIndexEntries(
     budget -= 1;
     let xml: string;
     try {
-      xml = await backends.plain.fetch(norm);
+      xml = await fetchSitemapXml(norm, backends, ctx.engine);
     } catch (e) {
       ctx.logger.warn(
         { url: norm, err: String((e as Error)?.message ?? e) },
@@ -504,7 +535,7 @@ async function discoverFromSitemapLocation(
   max: number,
 ): Promise<DiscoveredItem[] | null> {
   const accept = (entry: SitemapEntry): boolean => matchSectionEntry(entry, scope) !== null;
-  const result = await fetchSitemapAtUrl(url, backends, { accept });
+  const result = await fetchSitemapAtUrl(url, backends, { accept }, ctx.engine);
   if (result.status !== 'ok' || !result.doc) {
     if (result.status === 'absent') {
       ctx.logger.info(
@@ -558,65 +589,6 @@ async function discoverFromSitemapLocation(
 }
 
 /**
- * The firecrawl-selected sitemap source: firecrawl's dedicated URL-map
- * endpoint (`/v2/map`) in sitemap-only mode — the sanctioned exception that
- * lets a firecrawl engine site discover from its sitemap through the API.
- * The map result rides the SAME article/section filters, dedupe, ordering
- * and caps as the XML sources (minus `<lastmod>` hints — the map returns
- * bare URLs). Never throws; any failure classifies as "no usable URLs" so
- * the caller advances to the next source.
- */
-async function discoverFromFirecrawlMap(
-  ctx: ScraperContext,
-  backends: Backends,
-  section: SectionRef,
-  max: number,
-): Promise<DiscoveredItem[] | null> {
-  const firecrawl = backends.firecrawl;
-  if (typeof firecrawl.map !== 'function') {
-    ctx.logger.info(
-      { url: section.indexUrl },
-      'sitemap: firecrawl engine selected but the backend exposes no map endpoint — trying the next source',
-    );
-    return null;
-  }
-  let links: string[];
-  try {
-    links = await firecrawl.map(section.indexUrl, {
-      sitemap: 'only',
-      limit: SITEMAP_MAX_ENTRIES,
-    });
-  } catch (e) {
-    ctx.logger.warn(
-      { url: section.indexUrl, err: String((e as Error)?.message ?? e) },
-      'sitemap: firecrawl map failed — trying the next source',
-    );
-    return null;
-  }
-  const entries: SitemapEntry[] = [];
-  for (const link of Array.isArray(links) ? links : []) {
-    if (typeof link === 'string' && link.trim()) entries.push({ url: link.trim() });
-  }
-  const kept = filterSitemapEntries(entries, section, max);
-  if (kept.length === 0) {
-    ctx.logger.info(
-      { url: section.indexUrl, links: entries.length },
-      'sitemap: firecrawl map yielded no usable article URLs — trying the next source',
-    );
-    return null;
-  }
-  ctx.logger.info(
-    { url: section.indexUrl, links: entries.length, candidates: kept.length },
-    'sitemap: discovered candidates via firecrawl map (sitemap only)',
-  );
-  return kept.map((e) => {
-    const item: DiscoveredItem = { url: e.url };
-    if (e.lastmod) item.hintDate = e.lastmod;
-    return item;
-  });
-}
-
-/**
  * One robots.txt-advertised sitemap URL (persisted at add time under
  * `discovery.sitemaps`). The same-origin gate runs BEFORE the fetch — the
  * same protection the sitemap-index children apply — then the full source
@@ -647,14 +619,12 @@ async function discoverFromAdvertisedSitemap(
  * Sitemap-first discovery for one section, across the approved sitemap
  * sources IN ORDER — the first source that yields usable candidates wins:
  *
- *  1. the firecrawl map (`/v2/map`, sitemap only) — ONLY when firecrawl is
- *     the selected engine (engine isolation: never called for other
- *     engines);
- *  2. the robots.txt-advertised sitemap URLs persisted at add time
+ *  1. the robots.txt-advertised sitemap URLs persisted at add time
  *     (`discovery.sitemaps`, capped at `SITEMAP_MAX_ADVERTISED`; robots.txt
  *     itself is never re-fetched at crawl time);
- *  3. the conventional XML locations `/sitemap.xml`, then
- *     `/sitemap_index.xml`, then `/wp-sitemap.xml` (plain HTTP).
+ *  2. the conventional XML locations `/sitemap.xml`, then
+ *     `/sitemap_index.xml`, then `/wp-sitemap.xml` (plain HTTP, or via the
+ *     firecrawl scrape backend when firecrawl is the selected engine).
  *
  * Returns null only when EVERY source is exhausted without usable candidates
  * (absent/unavailable/zero section URLs/cap overflow), after logging which
@@ -674,20 +644,14 @@ export async function discoverFromSitemap(
   const scope = sectionScope(section);
   if (!scope) return null;
 
-  // 1. firecrawl-selected engines discover through the dedicated map call.
-  if ((ctx.engine ?? 'plain') === 'firecrawl') {
-    const viaMap = await discoverFromFirecrawlMap(ctx, backends, section, max);
-    if (viaMap) return viaMap;
-  }
-
-  // 2. robots-advertised sitemap URLs persisted at add time.
+  // 1. robots-advertised sitemap URLs persisted at add time.
   const hints = advertisedSitemapUrls(ctx.config).slice(0, SITEMAP_MAX_ADVERTISED);
   for (const hint of hints) {
     const viaHint = await discoverFromAdvertisedSitemap(ctx, backends, section, scope, hint, max);
     if (viaHint) return viaHint;
   }
 
-  // 3. conventional XML locations.
+  // 2. conventional XML locations.
   for (const path of SITEMAP_PROBE_PATHS) {
     const viaXml = await discoverFromSitemapLocation(
       ctx,

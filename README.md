@@ -91,13 +91,15 @@ restore exact single-engine behavior via `engine`, or override per site with
 config_json. Feed discovery (index/listing pages) is not part of the cascade —
 it always stays on the `engine` setting (Google News feed discovery is
 hardcoded plain HTTP). Generic sites additionally run **sitemap-first
-discovery** across approved sources in order: the Firecrawl sitemap-only map
-(`/v2/map`, `sitemap: only`) when the site's engine is firecrawl; the
+discovery** across approved sources in order: the
 robots.txt-advertised sitemap URLs captured at add time (or refreshed on
 demand with `rssify sitemap refresh`; persisted under
 `discovery.sitemaps` — robots.txt is never re-fetched at crawl time); then the
 conventional `<origin>/sitemap.xml`, `<origin>/sitemap_index.xml`, and
-`<origin>/wp-sitemap.xml` locations (plain HTTP). The first source with usable
+`<origin>/wp-sitemap.xml` locations (plain HTTP — or, when the site's engine
+is firecrawl, fetched through the Firecrawl scrape backend, which returns the
+sitemap XML wrapped in an HTML shell that the parser reads from inside). The
+first source with usable
 candidates for the section replaces the listing-page crawl for that run; when
 every source is absent, broken, or section-empty, the unchanged listing crawl
 runs.

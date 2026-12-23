@@ -611,39 +611,23 @@ function classifySitemapLogLine(line: string): SitemapVerdict | null {
   if (msg.startsWith('all sitemap sources exhausted')) return null;
   const urlMatch = line.slice(0, msgAt).match(/(?:^|\s)url=(\S+)/);
   const probedUrl = urlMatch ? urlMatch[1] : null;
-  const firecrawl = /(?:^|\s)firecrawl /.test(msg) || msg.startsWith('firecrawl ');
-  const subject = probedUrl
-    ? firecrawl
-      ? `the firecrawl map for ${probedUrl}`
-      : probedUrl
-    : firecrawl
-      ? 'the firecrawl map'
-      : 'the sitemap probe';
+  const subject = probedUrl ?? 'the sitemap probe';
   if (msg.startsWith('discovered candidates')) {
     return {
       priority: 0,
       text: `${subject} yielded article candidates; the failure came after sitemap discovery`,
     };
   }
-  if (
-    msg.startsWith('no usable article URLs') ||
-    msg.startsWith('firecrawl map yielded no usable article URLs')
-  ) {
+  if (msg.startsWith('no usable article URLs')) {
     return {
       priority: 1,
-      text: `${subject} ${firecrawl ? 'yielded' : 'exists but yielded'} no usable article URLs for this section`,
+      text: `${subject} exists but yielded no usable article URLs for this section`,
     };
   }
-  if (msg.startsWith('location unusable') || msg.startsWith('firecrawl map failed')) {
+  if (msg.startsWith('location unusable')) {
     return {
       priority: 2,
-      text: `${subject} ${firecrawl ? 'failed' : 'exists but could not be used for discovery'}`,
-    };
-  }
-  if (msg.startsWith('firecrawl engine selected but the backend exposes no map endpoint')) {
-    return {
-      priority: 2,
-      text: `${subject} is unavailable because the firecrawl backend exposes no map endpoint`,
+      text: `${subject} exists but could not be used for discovery`,
     };
   }
   if (msg.startsWith('section entries exceed the entry cap')) {

@@ -28,7 +28,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | Respect robots.txt when adding a site | [§20b `src/robots.ts`](#20b-srcrobotsts--add-time-robotstxt-gate), `rssify add --force` |
 | Refresh sitemap hints for an already-registered feed | [§20c `src/sitemap-refresh.ts`](#20c-srcsitemap-refreshts--explicit-sitemap-hint-refresh), `rssify sitemap refresh` |
 | Understand discovery (anchors / embedded JSON / JSON-LD) | [§8 `src/extract/discover.ts`](#8-srcextractdiscoverts--discovery-engine) |
-| Understand sitemap-first discovery (firecrawl map / advertised / conventional paths) | [§8b `src/extract/sitemap.ts`](#8b-srcextractsitemapts--sitemap-first-discovery) |
+| Understand sitemap-first discovery (advertised / conventional paths) | [§8b `src/extract/sitemap.ts`](#8b-srcextractsitemapts--sitemap-first-discovery) |
 | See feed/HTML routes | [HTTP routes](#3-http-routes) |
 | Query the DB | [§12 `src/db.ts`](#12-database-schema-srcdbts) + [schema](#12-database-schema-srcdbts) |
 | Change global config | [§13 `src/config.ts`](#13-global-config-configyaml-env) + [`config.yaml`](#13-global-config-configyaml-env) |
@@ -49,7 +49,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | `src/clean.ts` | Readability cleaning, ad-block stripping, metadata extraction, image stripping |
 | `src/extract/generic.ts` | Generic scraper used by the generic `sites/<site>.ts` modules |
 | `src/extract/discover.ts` | Layout-agnostic candidate discovery + follow-link crawling |
-| `src/extract/sitemap.ts` | Sitemap-first discovery: firecrawl sitemap-only map, robots-advertised URLs, conventional `/sitemap.xml` + `/sitemap_index.xml` + `/wp-sitemap.xml` probes, shared article filter |
+| `src/extract/sitemap.ts` | Sitemap-first discovery: robots-advertised URLs, conventional `/sitemap.xml` + `/sitemap_index.xml` + `/wp-sitemap.xml` probes, shared article filter |
 | `src/extract/profile.ts` | Auto-adaptive site profile generation + re-probe |
 | `src/llm.ts` | OpenAI-compatible LLM endpoint resolution (`backends.llm` / `defaults.llm`) + `llmChat` |
 | `src/youtube.ts` | YouTube channel Atom feed / transcript / prompt helpers |
@@ -201,8 +201,7 @@ adapters — network access only via the injected `backends`.
 | `CamofoxFetchOpts` | interface | `{ waitMs?; evaluateJs? }` |
 | `PlainFetchOpts` | interface | `{ headers? }` |
 | `FirecrawlScrapeOpts` | interface | `{ waitFor?; maxDepth?; … }` |
-| `FirecrawlMapOpts` | interface | `{ sitemap?: 'skip' \| 'include' \| 'only'; limit? }` — `/v2/map` options; `sitemap: 'only'` is the dedicated sitemap discovery mode |
-| `Backends` | interface | `{ camofox: { fetch, fetchWithStatus? }, firecrawl: { scrape, map? }, plain: { fetch } }` — `firecrawl.map` is OPTIONAL (some self-hosted builds lack `/v2/map`); sitemap discovery uses it only for a firecrawl-selected engine |
+| `Backends` | interface | `{ camofox: { fetch, fetchWithStatus? }, firecrawl: { scrape }, plain: { fetch } }` |
 | `SiteScraper` | interface | required: `site`, `discover(ctx, backends, section) → DiscoveredItem[]`, `parse(ctx, backends, item) → Article`; extra fields allowed |
 
 ---
@@ -241,8 +240,7 @@ Rules (scraper-module contract):
 | `statusFromError` | `(msg: string) → number \| null` | Pulls HTTP status out of error text (`-> 404`) |
 
 `createGenericScraper().discover`: **sitemap-first** — walks the approved
-sitemap sources in order (`discoverFromSitemap`, §8b): the firecrawl
-sitemap-only map when firecrawl is the selected engine, then the
+sitemap sources in order (`discoverFromSitemap`, §8b): the
 robots-advertised URLs persisted at add time or refreshed on demand with
 `rssify sitemap refresh` (`discovery.sitemaps`, §20c), then
 the conventional `/sitemap.xml` → `/sitemap_index.xml` → `/wp-sitemap.xml`
@@ -286,9 +284,10 @@ Discovery walks the approved sitemap sources **in order** — the first source
 that yields usable candidates wins; only when EVERY source is exhausted does
 `discoverFromSitemap` return null (the caller keeps its listing crawl):
 
-1. **firecrawl map** — `backends.firecrawl.map(indexUrl, { sitemap: 'only', limit: SITEMAP_MAX_ENTRIES })`, the dedicated `/v2/map` call, **only when `ctx.engine === 'firecrawl'`** (engine isolation: other engines never call it; a backend without the optional `map` method falls through). Map links carry no `<lastmod>`.
-2. **robots-advertised URLs** — `ctx.config.discovery.sitemaps`, persisted at add time from the same robots.txt response (`parseSitemapDirectives` in §20b) or by the explicit `rssify sitemap refresh` (§20c); robots.txt itself is NEVER re-fetched at crawl time. Capped at `SITEMAP_MAX_ADVERTISED` per run (bounded fetch amplification); each hint gets the same-origin gate BEFORE fetching (the protection index children apply), then the full XML pipeline.
-3. **conventional locations** — `<origin>/sitemap.xml`, then `<origin>/sitemap_index.xml` (WordPress/Yoast), then `<origin>/wp-sitemap.xml` (WordPress core), over plain HTTP.
+1. **robots-advertised URLs** — `ctx.config.discovery.sitemaps`, persisted at add time from the same robots.txt response (`parseSitemapDirectives` in §20b) or by the explicit `rssify sitemap refresh` (§20c); robots.txt itself is NEVER re-fetched at crawl time. Capped at `SITEMAP_MAX_ADVERTISED` per run (bounded fetch amplification); each hint gets the same-origin gate BEFORE fetching (the protection index children apply), then the full XML pipeline.
+2. **conventional locations** — `<origin>/sitemap.xml`, then `<origin>/sitemap_index.xml` (WordPress/Yoast), then `<origin>/wp-sitemap.xml` (WordPress core), over plain HTTP.
+
+XML fetching is plain HTTP — **EXCEPT when the selected engine is firecrawl**: then every concrete sitemap XML URL (advertised hints, conventional probes AND sitemap-index children) is fetched through the firecrawl scrape backend (`fetchSitemapXml`, never the removed `/v2/map`). The provider returns the sitemap XML wrapped in an HTML shell (`webkit-xml-viewer-source-xml` div around the `<urlset>`/`<sitemapindex>`), which `parseSitemapXmlWith` locates inside; a target 404/410 arrives as `metadata.statusCode` on a successful API call and is classified `absent` like the plain path. Rate limiting still applies (the backends are rate-limit-wrapped).
 
 Every XML source feeds the same pipeline: `<urlset>`/`<sitemapindex>` parsing,
 index children newest-`<lastmod>`-first (same-origin only, bounded), the
@@ -317,18 +316,17 @@ Internal helpers (not exported): `localName`, `elementChildren`, `nodeText`,
 when both sides have one is an inconsistent order TimSort may expose),
 `plausibleLastmod`, `sectionScope`, `matchSectionEntry`, `collectIndexEntries`,
 `filterSitemapEntries`, `statusFromError`, `discoverFromSitemapLocation`
-(one XML source through the full pipeline), `discoverFromFirecrawlMap`
-(the map source), `discoverFromAdvertisedSitemap` (one hinted URL with the
+(one XML source through the full pipeline), `discoverFromAdvertisedSitemap` (one hinted URL with the
 same-origin gate).
 
 Regression tests: `test/sitemap-discovery.test.ts` (parsing, absent-vs-broken
 classification, filtering/dedupe/ordering/bounds, index + nested index, and
 generic-scraper preference/fallback end-to-end with route-table fake backends),
-`test/sitemap-providers.test.ts` (source order + engine isolation, firecrawl
-map success/empty/unavailable/map-less backend, advertised hints incl.
+`test/sitemap-providers.test.ts` (source order, firecrawl-selected engines
+using the same XML sources with no map call, advertised hints incl.
 custom path / index child / off-origin skip / cap / unusable-hint fallthrough,
 alternate + WordPress-core locations, early success without needless probes,
-exhaustion), `test/firecrawl-map.test.ts` (the `/v2/map` HTTP boundary).
+exhaustion), `test/firecrawl-backend.test.ts` (the `/v2/scrape` HTTP boundary).
 
 ---
 
@@ -457,10 +455,10 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
    without an API key; never returns an empty list). Discovery is NOT cascaded
    and NOT priority-driven — listing/index discovery uses the legacy
    `defaults.engine`; generic sites run sitemap-first discovery (§8b): the
-   firecrawl sitemap-only map when the site's engine is firecrawl, else the
    robots-advertised URLs persisted at add time, else the conventional
    `/sitemap.xml` → `/sitemap_index.xml` → `/wp-sitemap.xml` probes over
-   plain HTTP (the XML sitemap sources never use the cascade), and Google News
+   plain HTTP (or via the firecrawl scrape backend when the site's engine is
+   firecrawl — the XML sitemap sources never use the cascade), and Google News
    feed discovery is hardcoded plain HTTP.
 1. **discover** via the site module → candidates (deduped by normalized URL).
 2. **pre-parse skip** (no fetch): listing URLs (paths matching any registered
@@ -735,7 +733,7 @@ Internal: `esc`, `cdata` (safe `]]>` splitting).
 | Class | Key methods | Notes |
 |---|---|---|
 | `CamofoxBackend` (`camofox.ts`) | `fetch(url, {waitMs?, evaluateJs?}) → html`; `fetchWithStatus(url, opts?) → { html, status \| null }`; internals `base`, `authHeaders`, `request`, `fetchOnce` | Stealth Firefox REST API: POST `/tabs` → POST `/tabs/:id/evaluate` (`document.documentElement.outerHTML`; status via `performance.getEntriesByType('navigation')[0].responseStatus`) → DELETE tab. One retry on 5xx. |
-| `FirecrawlBackend` (`firecrawl.ts`) | `scrape(url, opts?) → { html, metadata }`; `map(url, opts?) → string[]` | Shared `postJson` (auth header, timeout, one Retry-After retry on 429): POST `/v2/scrape` (`onlyMainContent: true`) and the dedicated URL-map POST `/v2/map` (`{ sitemap: 'only', limit }` for sitemap discovery; object/string `links` normalized to `string[]`, structural invalidity throws). Cloud or self-hosted |
+| `FirecrawlBackend` (`firecrawl.ts`) | `scrape(url, opts?) → { html, metadata }` | Shared `postJson` (auth header, timeout, one Retry-After retry on 429): POST `/v2/scrape` (`onlyMainContent: true`). Cloud or self-hosted |
 | `PlainBackend` (`plain.ts`) | `fetch(url, {headers?}) → html`; `DEFAULT_PLAIN_USER_AGENT` const | Plain `fetch` with browser-like headers, redirect follow, timeout. The built-in UA is shared with the add-time robots gate ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) so the politeness check evaluates the identity the crawler actually sends. |
 
 ---
@@ -912,7 +910,7 @@ channel feed.
    When generic discovery can't cover the site (< 3 candidates / dry-run fail)
    the generated module/sidecar are removed again and the add fails with an
    actionable error whose sitemap verdict names the actual decisive source
-   (firecrawl map, advertised hint, or a conventional location — absent vs.
+   (advertised hint or a conventional location — absent vs.
    unusable vs. present-but-no-usable-candidates per probe's own logged
    outcome) — there is no escalation path.
 2. **Mode B (existing domain)**: derive section id, deep-merge the sidecar

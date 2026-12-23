@@ -29,18 +29,28 @@ cp.spawn = ((command: unknown) => {
 const { add } = await import('../src/add.ts');
 
 /** Stub globalThis.fetch (the boundary the robots-add tests use too):
- *  records every requested URL and delegates to `routes`. */
-function stubFetch(routes: (url: string) => Response): {
+ *  records every requested URL (and the firecrawl POST body's target url)
+ *  and delegates to `routes`. */
+function stubFetch(routes: (url: string, target?: string) => Response): {
   fetched: string[];
   restore: () => void;
 } {
   const original = globalThis.fetch;
   const fetched: string[] = [];
-  globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const url =
       typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
     fetched.push(url);
-    return routes(url);
+    let target: string | undefined;
+    if (typeof init?.body === 'string') {
+      try {
+        const parsed = JSON.parse(init.body) as { url?: unknown };
+        if (typeof parsed.url === 'string') target = parsed.url;
+      } catch {
+        // not a JSON body — no target to route on
+      }
+    }
+    return routes(url, target);
   }) as typeof fetch;
   return { fetched, restore: () => void (globalThis.fetch = original) };
 }
@@ -398,33 +408,38 @@ test('add attributes an empty advertised sitemap to its advertised URL', async (
   }
 });
 
-test('add attributes a failed firecrawl map to the firecrawl source', async () => {
+test('add with a firecrawl-selected engine routes sitemap XML through scrape, never /v2/map', async () => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine: 'firecrawl' });
-  const stub = stubFetch((url) => {
+  const stub = stubFetch((url, target) => {
     if (url === 'https://fc.test/robots.txt') return new Response('', { status: 404 });
-    if (url === 'https://fc.test/news') {
-      return new Response(HOMEPAGE_NO_ARTICLES, {
-        status: 200,
-        headers: { 'content-type': 'text/html' },
-      });
-    }
     if (url === 'https://api.firecrawl.dev/v2/scrape') {
-      return new Response(
-        JSON.stringify({ data: { html: HOMEPAGE_NO_ARTICLES, metadata: {} } }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      );
+      // The firecrawl engine fetches BOTH the listing page and the concrete
+      // sitemap XML URLs through /v2/scrape (routed by the body's target).
+      if (target === 'https://fc.test/news') {
+        return new Response(
+          JSON.stringify({ data: { html: HOMEPAGE_NO_ARTICLES, metadata: {} } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (
+        target === 'https://fc.test/sitemap.xml' ||
+        target === 'https://fc.test/sitemap_index.xml' ||
+        target === 'https://fc.test/wp-sitemap.xml'
+      ) {
+        // Genuinely absent sitemaps: the provider reports the target 404 as
+        // metadata.statusCode on a successful API call.
+        return new Response(
+          JSON.stringify({
+            data: { html: '<h1>404 Not Found</h1>', metadata: { statusCode: 404 } },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      throw new Error(`SENTINEL_UNEXPECTED_TARGET ${target}`);
     }
-    if (url === 'https://api.firecrawl.dev/v2/map') {
-      return new Response('boom', { status: 500 });
-    }
-    if (
-      url === 'https://fc.test/sitemap.xml' ||
-      url === 'https://fc.test/sitemap_index.xml' ||
-      url === 'https://fc.test/wp-sitemap.xml'
-    ) {
-      return new Response('', { status: 404 });
-    }
+    // No plain sitemap fetches (firecrawl is the engine), and no /v2/map:
+    // the sentinel throw below fails the test if either ever happens.
     throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
   });
   try {
@@ -432,11 +447,20 @@ test('add attributes a failed firecrawl map to the firecrawl source', async () =
       add(db, config, 'https://fc.test/news', 'FC'),
       (e: unknown) => {
         const msg = String((e as Error).message);
-        assert.match(msg, /the firecrawl map for https:\/\/fc\.test\/news failed/);
-        assert.doesNotMatch(msg, /the site publishes no \/sitemap\.xml/);
+        // The sitemap verdict comes from the firecrawl-routed conventional
+        // probes only (all absent).
+        assert.match(msg, /the site publishes no \/sitemap\.xml/);
+        assert.doesNotMatch(msg, /firecrawl map/);
         return true;
       },
     );
+    // Belt-and-braces: no /v2/map request was made at any point.
+    assert.ok(
+      !stub.fetched.some((u) => u.includes('/v2/map')),
+      `no /v2/map fetch expected, got: ${stub.fetched.join(', ')}`,
+    );
+    // The concrete sitemap URLs WERE fetched — through /v2/scrape.
+    assert.ok(stub.fetched.filter((u) => u === 'https://api.firecrawl.dev/v2/scrape').length >= 3);
     assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
   } finally {
     stub.restore();
