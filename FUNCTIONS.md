@@ -243,7 +243,8 @@ Rules (scraper-module contract):
 `createGenericScraper().discover`: **sitemap-first** — walks the approved
 sitemap sources in order (`discoverFromSitemap`, §8b): the firecrawl
 sitemap-only map when firecrawl is the selected engine, then the
-robots-advertised URLs persisted at add time (`discovery.sitemaps`), then
+robots-advertised URLs persisted at add time or refreshed on demand with
+`rssify sitemap refresh` (`discovery.sitemaps`, §20c), then
 the conventional `/sitemap.xml` → `/sitemap_index.xml` → `/wp-sitemap.xml`
 locations. The first source yielding candidates wins and the listing crawl
 is skipped entirely. Only when EVERY source is exhausted (absent/unavailable/
@@ -301,7 +302,7 @@ shared article/section filters, dedupe, ordering, caps.
 | `SITEMAP_MAX_ADVERTISED` | const `20` | Cap on robots-advertised URLs consumed per discovery run |
 | `sitemapUrlFor` | `(indexUrl) → string \| null` | The conventional `<origin>/sitemap.xml` location |
 | `advertisedSitemapUrls` | `(config) → string[]` | Reads/defensively validates `config.discovery.sitemaps` (non-strings, unparseable, non-http dropped; deduped) |
-| `withAdvertisedSitemaps` | `(inputs, sitemaps) → inputs` | Merges the captured URLs into a site config under `discovery.sitemaps` (add-time; empty list is a no-op, existing keys preserved) |
+| `withAdvertisedSitemaps` | `(inputs, sitemaps) → inputs` | Merges the captured URLs into a site config under `discovery.sitemaps` (used by add and `rssify sitemap refresh` §20c; empty list is a no-op, existing keys preserved) |
 | `parseSitemapXml` | `(xml) → SitemapDoc \| null` | Parses `<urlset>`/`<sitemapindex>` (namespace prefixes tolerated, entities decoded); null for non-sitemap responses (e.g. soft-404 HTML) |
 | `fetchSitemap` | `(indexUrl, backends, options?) → Promise<SitemapFetchResult>` | Plain-HTTP fetch + parse of the conventional location (optional `{ accept?, limit? }` filter for the root urlset); classifies `ok` / `absent` (404/410) / `unavailable` (fetch error, non-2xx, unparseable); never throws |
 | `fetchSitemapAtUrl` | `(url, backends, options?) → Promise<SitemapFetchResult>` | Same fetch+parse+classification for ONE specific URL (the per-source seam) |
