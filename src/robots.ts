@@ -32,8 +32,11 @@
  *
  * Scope: this gate runs ONLY at add time. Runtime scraping, the fetch
  * cascade, and feed discovery never consult robots.txt (see README →
- * "robots.txt at add time"). The explicit `youtube-channel` source type is
- * exempt: it consumes the channel's official Atom feed, not scraped pages.
+ * "robots.txt at add time"). The explicit `rssify sitemap refresh` command
+ * is the only other reader: it fetches robots.txt once on demand for feeds
+ * registered before the add-time capture existed (src/sitemap-refresh.ts).
+ * The explicit `youtube-channel` source type is exempt: it consumes the
+ * channel's official Atom feed, not scraped pages.
  *
  * The same add-time fetch also harvests the file's `Sitemap:` directives
  * (`parseSitemapDirectives` → `checkAddRobots().sitemaps`): `add` persists
@@ -475,6 +478,75 @@ export async function checkAddRobots(
   return {
     ...(allowed ?? { status: 'allowed' as const, robotsUrl: `${parsed.origin}/robots.txt`, rule: null }),
     sitemaps: [...sitemaps],
+  };
+}
+
+export interface FetchAdvertisedSitemapsOptions {
+  /** Any http(s) URL — only its origin's robots.txt is read. */
+  url: string;
+  /** The actual crawler user agent (see `crawlerUserAgent`). */
+  userAgent: string;
+  timeoutMs?: number;
+  /** Injection seam for tests (defaults to the global fetch). */
+  fetchImpl?: typeof globalThis.fetch;
+}
+
+/** Outcome of one on-demand robots.txt read: the same `ok`/`no-file`/
+ *  `unavailable` classification the add-time gate uses, minus the rule
+ *  evaluation (this reader only harvests `Sitemap:` directives). */
+export interface FetchAdvertisedSitemapsResult {
+  status: 'ok' | 'no-file' | 'unavailable';
+  robotsUrl: string;
+  /** Valid `Sitemap:` URLs (empty unless status === 'ok'). */
+  sitemaps: string[];
+  /** Why the file could not be read (unavailable only). */
+  reason?: string;
+}
+
+/**
+ * Read ONE origin's robots.txt — a single bounded fetch with the crawler
+ * user agent (no redirect-chain probing of the URL itself, unlike
+ * `checkAddRobots`) — and return its advertised `Sitemap:` URLs via
+ * `parseSitemapDirectives`. Used by the explicit `rssify sitemap refresh`
+ * command for feeds registered before the add-time capture existed; the
+ * only other robots.txt reader besides the add-time gate — crawl-time
+ * discovery never calls it.
+ */
+export async function fetchAdvertisedSitemaps(
+  opts: FetchAdvertisedSitemapsOptions,
+): Promise<FetchAdvertisedSitemapsResult> {
+  const fetchFn = opts.fetchImpl ?? globalThis.fetch;
+  let parsed: URL;
+  try {
+    parsed = new URL(opts.url);
+  } catch {
+    return {
+      status: 'unavailable',
+      robotsUrl: opts.url,
+      sitemaps: [],
+      reason: 'the URL could not be parsed',
+    };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return {
+      status: 'unavailable',
+      robotsUrl: opts.url,
+      sitemaps: [],
+      reason: 'only http(s) URLs are read',
+    };
+  }
+  const robots = await loadOriginRobots(parsed.origin, opts, fetchFn);
+  if (robots.status === 'rules') {
+    return { status: 'ok', robotsUrl: robots.robotsUrl, sitemaps: robots.sitemaps ?? [] };
+  }
+  if (robots.status === 'no-file') {
+    return { status: 'no-file', robotsUrl: robots.robotsUrl, sitemaps: [] };
+  }
+  return {
+    status: 'unavailable',
+    robotsUrl: robots.robotsUrl,
+    sitemaps: [],
+    reason: robots.reason,
   };
 }
 

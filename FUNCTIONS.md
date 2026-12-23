@@ -26,6 +26,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | Understand junk/gate-body detection | [§10b `src/quality.ts`](#10b-srcqualityts--junk-body-classification) |
 | Skip blacklisted or non-article source URLs | [§10b-2 `src/skip.ts`](#10b-2-srcskipts--source-url-blacklist--non-article-skip-patterns), defaults `url_blacklist` / `skip_url_patterns` |
 | Respect robots.txt when adding a site | [§20b `src/robots.ts`](#20b-srcrobotsts--add-time-robotstxt-gate), `rssify add --force` |
+| Refresh sitemap hints for an already-registered feed | [§20c `src/sitemap-refresh.ts`](#20c-srcsitemap-refreshts--explicit-sitemap-hint-refresh), `rssify sitemap refresh` |
 | Understand discovery (anchors / embedded JSON / JSON-LD) | [§8 `src/extract/discover.ts`](#8-srcextractdiscoverts--discovery-engine) |
 | Understand sitemap-first discovery (firecrawl map / advertised / conventional paths) | [§8b `src/extract/sitemap.ts`](#8b-srcextractsitemapts--sitemap-first-discovery) |
 | See feed/HTML routes | [HTTP routes](#3-http-routes) |
@@ -42,6 +43,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | `src/cli.ts` | All CLI commands (commander) |
 | `src/add.ts` | `rssify add` — site registration, dry-run |
 | `src/robots.ts` | Add-time robots.txt gate for `rssify add` (parse + decide + `--force` override + `Sitemap:` directive harvest) ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) |
+| `src/sitemap-refresh.ts` | `rssify sitemap refresh` — explicit per-feed robots.txt read + `discovery.sitemaps` save for feeds that already exist ([§20c](#20c-srcsitemap-refreshts--explicit-sitemap-hint-refresh)) |
 | `src/delete-article.ts` | `rssify delete-article` — deletes one item row + its own artifacts (tombstone staging, DB-commit rollback) |
 | `src/scraper.ts` | Scrape engine: discovery loop, parse phase, persist, paywall/ad filters, quality tracking, rate limiting |
 | `src/clean.ts` | Readability cleaning, ad-block stripping, metadata extraction, image stripping |
@@ -82,6 +84,7 @@ All commands open the DB via `withDb()` (creates config if missing). Invoke:
 | `follow <site> [action]` | View/set pagination-follow: `on \| off \| until404 \| <depth 0-8> \| none`. | |
 | `images <site> [action]` | View/set picture stripping: `on \| off \| none`. Applied at serve time. | |
 | `reprofile <site>` | Re-fetch index, re-detect extraction mode, update saved profile. Skips explicit `youtube-channel` sources (never rewrites their channel config). | |
+| `sitemap refresh <site>` | Read the site's robots.txt ONCE on demand and save its advertised `Sitemap:` URLs to the existing feed (`discovery.sitemaps`) — the explicit opt-in for feeds registered before the add-time capture ([§20c](#20c-srcsitemap-refreshts--explicit-sitemap-hint-refresh)). Discovery modules that cannot use hints (`youtube-channel`, googlenews) are refused before any fetch/write; failed/empty reads never erase valid persisted hints. | `--sitemap-url <url>` (repeatable; saves explicit URLs instead of reading robots.txt); `--dry-run` |
 | `reprocess <site>` | Re-clean **stored items from saved raw HTML** (no re-scrape). Updates content hash, title; page date only when plausible (`<= first_seen + 1 day`), and an implausible future `published_at` is reset to `first_seen`. For an explicit `youtube-channel` source it never re-cleans stored summaries but instead runs that module's in-place premature-item refresh (`refreshStoredItems` with `explicit: true`, §18c). | `--refetch` (re-fetch pages instead of using raw) |
 | `scrape <site> [section]` | Manual scrape; `<site>` may be `<site>/<section>`. | `--force` |
 | `serve` | Start HTTP server + scheduler. | `--port`, `--host`, `--all`, `--limit <n>` |
@@ -139,7 +142,7 @@ editing by hand (the CLI commands below update the DB; `remove` deletes the file
 | `ignore_images` | boolean | Per-site picture stripping (CLI: `rssify images`) |
 | `scrape_delay` | `{ lower_sec, upper_sec }` | Per-site random delay band (CLI: `rssify delay`) |
 | `llm` | `{ priority?: string[]; language?: string }` | Per-feed YouTube-summarization override: endpoint order and/or language (see [§18b](#18b-srcllmts--llm-endpoints--chat)) |
-| `discovery` | `{ sitemaps?: string[] }` | robots.txt-advertised sitemap URLs captured by `rssify add` from the same robots.txt response (app-written, never user-set); sitemap-first discovery consumes them before the conventional probe locations ([§8b](#8b-srcextractsitemapts--sitemap-first-discovery)) |
+| `discovery` | `{ sitemaps?: string[] }` | robots.txt-advertised sitemap URLs captured by `rssify add` from the same robots.txt response, or refreshed on demand by `rssify sitemap refresh` (§20c) (app-written, never user-set); sitemap-first discovery consumes them before the conventional probe locations ([§8b](#8b-srcextractsitemapts--sitemap-first-discovery)) |
 | `extract` | object | See below |
 
 For `youtube-channel` sites the top-level `youtube` key carries the resolved
@@ -283,7 +286,7 @@ that yields usable candidates wins; only when EVERY source is exhausted does
 `discoverFromSitemap` return null (the caller keeps its listing crawl):
 
 1. **firecrawl map** — `backends.firecrawl.map(indexUrl, { sitemap: 'only', limit: SITEMAP_MAX_ENTRIES })`, the dedicated `/v2/map` call, **only when `ctx.engine === 'firecrawl'`** (engine isolation: other engines never call it; a backend without the optional `map` method falls through). Map links carry no `<lastmod>`.
-2. **robots-advertised URLs** — `ctx.config.discovery.sitemaps`, persisted at add time from the same robots.txt response (`parseSitemapDirectives` in §20b); robots.txt itself is NEVER re-fetched at crawl time. Capped at `SITEMAP_MAX_ADVERTISED` per run (bounded fetch amplification); each hint gets the same-origin gate BEFORE fetching (the protection index children apply), then the full XML pipeline.
+2. **robots-advertised URLs** — `ctx.config.discovery.sitemaps`, persisted at add time from the same robots.txt response (`parseSitemapDirectives` in §20b) or by the explicit `rssify sitemap refresh` (§20c); robots.txt itself is NEVER re-fetched at crawl time. Capped at `SITEMAP_MAX_ADVERTISED` per run (bounded fetch amplification); each hint gets the same-origin gate BEFORE fetching (the protection index children apply), then the full XML pipeline.
 3. **conventional locations** — `<origin>/sitemap.xml`, then `<origin>/sitemap_index.xml` (WordPress/Yoast), then `<origin>/wp-sitemap.xml` (WordPress core), over plain HTTP.
 
 Every XML source feeds the same pipeline: `<urlset>`/`<sitemapindex>` parsing,
@@ -951,7 +954,9 @@ robots.txt. The SAME add-time robots.txt response also carries the site's
 advertised sitemap locations: `checkAddRobots` harvests every readable file's
 `Sitemap:` directives, `add` persists them under the site config's
 `discovery.sitemaps`, and sitemap-first discovery (§8b) consumes them —
-robots.txt is never re-fetched at crawl time.
+robots.txt is never re-fetched at crawl time. The explicit
+`rssify sitemap refresh` command is the only other reader: one on-demand
+robots.txt fetch per feed via `fetchAdvertisedSitemaps` (§20c).
 
 | Export | Notes |
 |---|---|
@@ -964,6 +969,7 @@ robots.txt is never re-fetched at crawl time.
 | `patternMatchesPath(pattern, path)` | Path (pathname + query): `*` wildcard, trailing `$` anchor, prefix match otherwise; literal non-wildcard characters; linear segment matcher (no backtracking regex); empty pattern matches all |
 | `decideRobots(groups, ua, path)` | Applicable groups only; longest matching pattern wins; exact tie → allow; no match → allow |
 | `checkAddRobots(opts)` | Fetch `<origin>/robots.txt` (crawler UA header, bounded timeout/body, `fetchImpl` injectable), evaluate path+query, follow the added URL's redirect chain checking every origin/target → `allowed` / `denied` / `no-file` (404/410 — distinct from unreachable) / `unavailable` (network/timeout/error status — restrictions unknown, proceeds with a warning). Returns `RobotsCheckWithSitemaps`: the decision PLUS `sitemaps` — every readable file's `Sitemap:` URLs across the chain, deduped (a `denied` result still carries them: `--force` proceeds with the add and the captured hints) |
+| `fetchAdvertisedSitemaps(opts)` | Read ONE origin's robots.txt — a single bounded fetch with the crawler UA (no redirect-chain probing of the URL itself), `fetchImpl` injectable → `ok` / `no-file` / `unavailable` + the `Sitemap:` URLs. The explicit `rssify sitemap refresh` reader (§20c); the only other robots.txt reader besides the add-time gate |
 | `enforceAddRobots(result, opts)` | `denied` refuses (throws) unless `opts.force`; every other status proceeds; each logs its own line |
 
 Tests: `test/robots-add.test.ts` + `test/fixtures/robots/*.txt` — allow/deny/
@@ -974,6 +980,45 @@ persistence → registration-time discovery via the hinted sitemap → later
 runtime-shaped discovery with NO robots fetch (plus a no-directives add that
 persists no hint config); no-partial-registration on denial (a denied add
 fetches nothing else and writes no DB row or module file).
+
+---
+
+## 20c. `src/sitemap-refresh.ts` — explicit sitemap hint refresh
+
+`rssify sitemap refresh <site>` closes the gap for feeds registered BEFORE
+the add-time robots.txt capture existed (or whose robots.txt changed
+afterwards): it reads the site's robots.txt ONCE on demand (via
+`fetchAdvertisedSitemaps` in §20b — the only new robots request path; no
+automatic crawl-time fetch, no bulk refresh), displays the advertised
+`Sitemap:` URLs, and saves them to the existing feed under the SAME
+persisted representation `add` uses (`discovery.sitemaps` via
+`withAdvertisedSitemaps`). Discovery picks the hints up on the next scrape;
+robots.txt is never fetched at crawl time. The ONE write touches config_json
+only (`updateSiteConfig`) — site/section IDs, articles, feed URLs, unrelated
+settings, and run history are preserved, and module files are never rewritten
+(custom modules included).
+
+| Export | Notes |
+|---|---|
+| `GOOGLENWS_MODULE` | const `'sites/googlenews.ts'` — the shared Google News module path |
+| `classifySitemapConsumer(site)` | Classifies the discovery from the site row (module path + `template` marker — the same markers reprofile/reprocess use): `generic` (consumes hints automatically), `youtube-channel` / `googlenews` (Atom-feed discovery — hints can never apply; REFUSED before any fetch/write), `custom` (hints saved, consumed only if the module's `discover()` reads `discovery.sitemaps` itself); every verdict carries a clear note for the CLI report |
+| `validateExplicitSitemapUrls(urls)` | `--sitemap-url` values with the robots-harvest rules (absolute http(s) only, `normalizeUrl`ded, deduped, document order); throws listing every invalid value |
+| `refreshSiteSitemaps(db, config, site, opts)` | The command logic: `{ sitemapUrls?, dryRun?, fetchImpl? }` → `SitemapRefreshOutcome` (`updated` / `unchanged` / `dry-run` / `nothing-found` / `no-file` / `fetch-failed` / `unsupported`). Failed/empty auto-detection NEVER erases valid persisted hints; an identical set leaves the config untouched (no churn write); throws `no such site` for unknown identifiers |
+
+Types: `SitemapConsumerKind`, `SitemapConsumer`, `SitemapRefreshOptions`,
+`SitemapRefreshStatus`, `SitemapRefreshOutcome`.
+
+CLI: `rssify sitemap refresh <site> [--sitemap-url <url>]... [--dry-run]`
+(exit 1 for `unsupported` / `fetch-failed` / invalid explicit URLs; the
+custom-module caveat is printed with every save/preview).
+
+Regression tests: `test/sitemap-refresh.test.ts` — consumer classification,
+one synthetic existing feed end to end (dry-run non-mutation, explicit URLs
+saved without any robots fetch, invalid URLs throwing before any write,
+unsupported modules refused before fetch/write, failed/empty reads keeping
+valid hints, identical set unchanged, custom-module caveat, unknown site),
+plus the runtime-shaped discovery reuse through the persisted hints with NO
+robots fetch at crawl time.
 
 ---
 
