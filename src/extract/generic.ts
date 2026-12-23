@@ -198,7 +198,7 @@ export function createGenericScraper(site: string): SiteScraper {
         const meta = extractMetadata(r.html, item.url);
         return {
           url: item.url,
-          title: item.hintTitle || 'Untitled',
+          title: item.hintTitle || '',
           html: r.html,
           cleaned: true,
           metadata: r.metadata,
@@ -221,7 +221,7 @@ export function createGenericScraper(site: string): SiteScraper {
           : await backends.plain.fetch(item.url, {});
       const article: Article = {
         url: item.url,
-        title: item.hintTitle || 'Untitled',
+        title: item.hintTitle || '',
         html,
       };
       // Page's own structured date wins over the discovery hint (which is
