@@ -28,6 +28,7 @@ import {
   type Db,
 } from './db.ts';
 import { add, RESERVED } from './add.ts';
+import { refreshSiteSitemaps, type SitemapRefreshOutcome } from './sitemap-refresh.ts';
 import { runSiteScrape, withRateLimit, buildBackends, delayBandMs, makeContext, type StoredItemRefresher } from './scraper.ts';
 import { reprofileSite, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
 import { createApp } from './server.ts';
@@ -405,6 +406,41 @@ program
       process.exitCode = 1;
     });
   });
+
+program
+  .command('sitemap')
+  .description('Sitemap hint management for existing feeds.')
+  .addCommand(
+    new Command('refresh')
+      .description(
+        "Read the site's robots.txt once and save its advertised Sitemap: URLs to the existing feed (discovery.sitemaps) for sitemap-first discovery — or save explicit URLs with --sitemap-url. Feeds registered before the add-time robots capture pick the hints up on their next scrape; robots.txt is never fetched at crawl time.",
+      )
+      .argument('<site>', 'site identifier')
+      .option(
+        '--sitemap-url <url>',
+        'save this explicit sitemap URL instead of reading robots.txt (repeatable)',
+        (value: string, previous: string[]) => [...previous, value],
+        [] as string[],
+      )
+      .option('--dry-run', 'show what would be saved without writing anything')
+      .action(async (site: string, opts: { sitemapUrl?: string[]; dryRun?: boolean }) => {
+        await withDb(async (db, config) => {
+          try {
+            const outcome = await refreshSiteSitemaps(db, config, site, {
+              sitemapUrls: opts.sitemapUrl,
+              dryRun: opts.dryRun,
+            });
+            printSitemapRefreshOutcome(outcome);
+            if (outcome.status === 'unsupported' || outcome.status === 'fetch-failed') {
+              process.exitCode = 1;
+            }
+          } catch (e) {
+            console.error(`sitemap refresh failed: ${(e as Error).message}`);
+            process.exitCode = 1;
+          }
+        });
+      }),
+  );
 
 program
   .command('gnews')
@@ -1051,6 +1087,59 @@ function printTable(header: string[], rows: string[][]): void {
 function lvl(n: number | undefined): string {
   if (n === undefined) return '?';
   return n === 10 ? 'trace' : n === 20 ? 'debug' : n === 30 ? 'info' : n === 40 ? 'warn' : n === 50 ? 'error' : 'fatal';
+}
+
+function sitemapUrlList(urls: string[]): string {
+  return urls.length ? urls.join(', ') : '(none)';
+}
+
+/** Report one `sitemap refresh` outcome: what was found/saved (or kept),
+ *  the added/removed diff, and the custom-module caveat. */
+function printSitemapRefreshOutcome(o: SitemapRefreshOutcome): void {
+  const prefix = o.dryRun ? 'sitemap refresh (dry run)' : 'sitemap refresh';
+  const kept = o.previous.length
+    ? `existing hints kept: ${sitemapUrlList(o.sitemaps)}`
+    : 'no hints were persisted before; none saved';
+  const customNote = o.consumer.kind === 'custom' ? `note: ${o.consumer.note}` : undefined;
+  switch (o.status) {
+    case 'unsupported':
+      console.error(`${prefix}: refusing '${o.site}' — ${o.reason}`);
+      console.error('nothing was fetched or saved.');
+      return;
+    case 'fetch-failed':
+      console.error(
+        `${prefix}: could not read ${o.robotsUrl ?? 'robots.txt'} for '${o.site}' (${o.reason}) — ${kept}`,
+      );
+      return;
+    case 'no-file':
+    case 'nothing-found':
+      console.log(`${prefix}: '${o.site}': ${o.reason} — ${kept}`);
+      return;
+    case 'unchanged':
+      console.log(
+        `${prefix}: '${o.site}' is already up to date — discovery.sitemaps: ${sitemapUrlList(o.sitemaps)}`,
+      );
+      return;
+    case 'dry-run': {
+      console.log(`${prefix}: would save ${o.sitemaps.length} sitemap URL(s) for '${o.site}':`);
+      for (const u of o.sitemaps) console.log(`  ${u}`);
+      if (o.previous.length) console.log(`  existing (would be replaced): ${sitemapUrlList(o.previous)}`);
+      if (customNote) console.log(`  ${customNote}`);
+      console.log('  nothing was written (dry run).');
+      return;
+    }
+    case 'updated': {
+      console.log(`${prefix}: saved ${o.sitemaps.length} sitemap URL(s) to '${o.site}' discovery.sitemaps:`);
+      for (const u of o.sitemaps) console.log(`  ${u}`);
+      const added = o.sitemaps.filter((u) => !o.previous.includes(u));
+      const removed = o.previous.filter((u) => !o.sitemaps.includes(u));
+      if (added.length) console.log(`  added: ${sitemapUrlList(added)}`);
+      if (removed.length) console.log(`  removed: ${sitemapUrlList(removed)}`);
+      if (customNote) console.log(`  ${customNote}`);
+      console.log('  discovery consumes these hints on the next scrape (robots.txt is never fetched at crawl time).');
+      return;
+    }
+  }
 }
 
 program.parseAsync(process.argv).catch((e) => {
