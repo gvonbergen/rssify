@@ -310,6 +310,15 @@ function hostnameOf(url: string): string {
   }
 }
 
+function throttleSignalFrom(err: unknown, url: string): SitemapThrottledError | null {
+  if (errorStatus(err) !== 429) return null;
+  return new SitemapThrottledError(
+    url,
+    hostnameOf(url),
+    (err as { retryAfterMs?: number }).retryAfterMs,
+  );
+}
+
 /**
  * Fetch ONE sitemap XML URL's text. Firecrawl-selected engines fetch it
  * through the firecrawl scrape backend (the removed `/v2/map` endpoint is
@@ -375,15 +384,10 @@ export async function fetchSitemapAtUrl(
   try {
     xml = await fetchSitemapXml(url, backends, engine);
   } catch (e) {
+    const throttle = throttleSignalFrom(e, url);
+    if (throttle) throw throttle;
     const msg = String((e as Error)?.message ?? e);
     const st = errorStatus(e);
-    if (st === 429) {
-      throw new SitemapThrottledError(
-        url,
-        hostnameOf(url),
-        (e as { retryAfterMs?: number }).retryAfterMs,
-      );
-    }
     if (st === 404 || st === 410) {
       // Genuinely no sitemap — NOT a broken one.
       return { status: 'absent', url, doc: null, reason: `HTTP ${st}` };
@@ -468,7 +472,8 @@ async function collectIndexEntries(
     try {
       xml = await fetchSitemapXml(norm, backends, ctx.engine);
     } catch (e) {
-      if (e instanceof SitemapThrottledError) throw e; // host is throttled — stop the whole index walk
+      const throttle = throttleSignalFrom(e, norm);
+      if (throttle) throw throttle;
       ctx.logger.warn(
         { url: norm, err: String((e as Error)?.message ?? e) },
         'sitemap: child fetch failed — skipping',

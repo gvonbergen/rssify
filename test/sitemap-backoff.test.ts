@@ -43,6 +43,11 @@ const urlset = (entries: string[]): string =>
     .map((loc) => `<url><loc>${loc}</loc></url>`)
     .join('')}</urlset>`;
 
+const sitemapIndex = (children: string[]): string =>
+  `<?xml version="1.0" encoding="UTF-8"?><sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${children
+    .map((loc) => `<sitemap><loc>${loc}</loc></sitemap>`)
+    .join('')}</sitemapindex>`;
+
 /** Error shape the plain backend throws on a target 429, carrying the
  *  Retry-After delay it surfaces (when the server sent one). */
 function throttled(url: string, retryAfterMs?: number): Error {
@@ -299,6 +304,122 @@ test('a firecrawl provider transport 429 is unavailable, not a target-host throt
       assert.deepEqual(scrapeCalls, [
         'https://t.test/sitemap.xml',
         'https://t.test/sitemap_index.xml',
+      ]);
+      assert.equal(sitemapBackoffGet(db, 't.test'), 0);
+    },
+  );
+});
+
+test('a plain 429 on an index child stops the walk and suppresses the listing crawl', async () => {
+  const dir = await makeTempDir();
+  const { db } = openTempDb(dir);
+  const { backends, plainRequested } = fakeBackends({
+    plain: {
+      'https://t.test/sitemap.xml': sitemapIndex([
+        'https://t.test/child-a.xml',
+        'https://t.test/child-b.xml',
+      ]),
+      'https://t.test/child-a.xml': throttled('https://t.test/child-a.xml', 90_000),
+      'https://t.test/child-b.xml': urlset(['https://t.test/news/never-probed']),
+      'https://t.test/news': '<html><body>listing</body></html>',
+    },
+  });
+  mock.timers.enable({ apis: ['Date'] });
+  mock.timers.setTime(BASE);
+  try {
+    const scraper = createGenericScraper('t');
+    const result = await scraper.discover(ctxFor(db), backends, section);
+    assert.deepEqual(result, []);
+    assert.deepEqual(plainRequested, [
+      'https://t.test/sitemap.xml',
+      'https://t.test/child-a.xml',
+    ]);
+    assert.equal(sitemapBackoffGet(db, 't.test'), BASE + 90_000);
+  } finally {
+    mock.timers.reset();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('a firecrawl metadata 429 on an index child stops the walk and persists the cooldown', async () => {
+  await runCase(
+    {
+      engine: 'firecrawl',
+      firecrawl: {
+        'https://t.test/sitemap.xml': {
+          html: sitemapIndex(['https://t.test/child-a.xml', 'https://t.test/child-b.xml']),
+        },
+        'https://t.test/child-a.xml': { html: '<html>Too Many Requests</html>', statusCode: 429 },
+        'https://t.test/child-b.xml': { html: urlset(['https://t.test/news/never-probed']) },
+      },
+    },
+    ({ result, scrapeCalls, db }) => {
+      assert.deepEqual(result, []);
+      assert.deepEqual(scrapeCalls, [
+        'https://t.test/sitemap.xml',
+        'https://t.test/child-a.xml',
+      ]);
+      assert.equal(sitemapBackoffGet(db, 't.test'), BASE + SITEMAP_BACKOFF_DEFAULT_MS);
+    },
+  );
+});
+
+test('a 404 or 410 index child is skipped without stopping the walk', async () => {
+  await runCase(
+    {
+      plain: {
+        'https://t.test/sitemap.xml': sitemapIndex([
+          'https://t.test/child-a.xml',
+          'https://t.test/child-b.xml',
+          'https://t.test/child-c.xml',
+        ]),
+        'https://t.test/child-a.xml': httpError(
+          'plain fetch',
+          'https://t.test/child-a.xml',
+          404,
+        ),
+        'https://t.test/child-b.xml': httpError(
+          'plain fetch',
+          'https://t.test/child-b.xml',
+          410,
+        ),
+        'https://t.test/child-c.xml': urlset(['https://t.test/news/from-child-c']),
+      },
+    },
+    ({ result, plainRequested, db }) => {
+      assert.deepEqual(result?.map((i) => i.url), ['https://t.test/news/from-child-c']);
+      assert.deepEqual(plainRequested, [
+        'https://t.test/sitemap.xml',
+        'https://t.test/child-a.xml',
+        'https://t.test/child-b.xml',
+        'https://t.test/child-c.xml',
+      ]);
+      assert.equal(sitemapBackoffGet(db, 't.test'), 0);
+    },
+  );
+});
+
+test('a firecrawl transport 429 on an index child is skipped without a cooldown or stopping the walk', async () => {
+  await runCase(
+    {
+      engine: 'firecrawl',
+      firecrawl: {
+        'https://t.test/sitemap.xml': {
+          html: sitemapIndex(['https://t.test/child-a.xml', 'https://t.test/child-b.xml']),
+        },
+        'https://t.test/child-a.xml': new Error(
+          'firecrawl /v2/scrape -> 429: provider limit (500, retry 429)',
+        ),
+        'https://t.test/child-b.xml': { html: urlset(['https://t.test/news/from-child-b']) },
+      },
+    },
+    ({ result, scrapeCalls, db }) => {
+      assert.deepEqual(result?.map((i) => i.url), ['https://t.test/news/from-child-b']);
+      assert.deepEqual(scrapeCalls, [
+        'https://t.test/sitemap.xml',
+        'https://t.test/child-a.xml',
+        'https://t.test/child-b.xml',
       ]);
       assert.equal(sitemapBackoffGet(db, 't.test'), 0);
     },
