@@ -65,8 +65,8 @@ This file is the project's committed home for project-intrinsic agent knowledge:
 
 ## Cleaning pipeline
 
-- All long-lived cleaning (`persistArticle` scrape path, `rssify reprocess`,
-  `rssify add` snapshots) goes through `cleanHtmlAsync` (src/cleanRunner.ts), a
+- All long-lived cleaning (`persistArticle` scrape path, `rssify reprocess`)
+  goes through `cleanHtmlAsync` (src/cleanRunner.ts), a
   worker thread recycled on a 16 MB / 200-item budget. Reason: jsdom 29 retains
   ~35–40× the document size per window even after `window.close()` + GC, and a
   whole-backlog reprocess OOM-crashed the main process at ~4 GB. Never call the
@@ -84,10 +84,10 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   `articleBody` (Moneycontrol pattern). Recovered candidates are accepted
   only when they themselves classify non-junk, and a picture-item-shaped
   primary (near-empty + `<img>`) is never replaced by either recovery pass.
-  Because it is one function, the scrape path, `rssify reprocess`, and
-  `rssify add` snapshots stay in sync automatically — don't fork the logic
-  per call site. JSON-LD is parsed leniently (`parseJsonLdLenient`): raw
-  control characters inside string literals are repaired once, other
+  Because it is one function, the scrape path and `rssify reprocess` stay in
+  sync automatically — don't fork the logic per call site. JSON-LD is parsed
+  leniently (`parseJsonLdLenient`): raw control characters inside string
+  literals are repaired once, other
   malformation is still discarded.
 
 ## Extraction quality
@@ -232,7 +232,7 @@ When updating this file, preserve this bar for all agents and keep entries conci
 
 ## URL resolution
 
-- Use the shared `resolveHref` for discovery, add snapshots, and canonical/og:url resolution; keep same-origin checks after resolution. See its contract in [FUNCTIONS.md](FUNCTIONS.md) and regressions in `test/util.test.ts` and `test/clean.test.ts`.
+- Use the shared `resolveHref` for discovery and canonical/og:url resolution; keep same-origin checks after resolution. See its contract in [FUNCTIONS.md](FUNCTIONS.md) and regressions in `test/util.test.ts` and `test/clean.test.ts`.
 
 ## Fetch cascade (engine priority)
 

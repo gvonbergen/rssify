@@ -707,7 +707,7 @@ Internal: `esc`, `cdata` (safe `]]>` splitting).
 |---|---|---|
 | `sha1` | `(s) → string` | Hex sha1 |
 | `normalizeUrl` | `(raw) → string` | Lowercases scheme+host, drops fragments + tracking params (utm_*, fbclid, gclid, ref…), collapses duplicate slashes |
-| `resolveHref` | `(href, baseUrl) → string` | Trims surrounding whitespace, prefixes scheme-less lowercase `www.` + dotted hostname links (optional port) with `https://`, then resolves against the base via `new URL`; other forms use normal URL resolution. Shared by discovery anchors/JSON/follow links, add snapshots, and canonical/og:url metadata; callers retain origin checks |
+| `resolveHref` | `(href, baseUrl) → string` | Trims surrounding whitespace, prefixes scheme-less lowercase `www.` + dotted hostname links (optional port) with `https://`, then resolves against the base via `new URL`; other forms use normal URL resolution. Shared by discovery anchors/JSON/follow links and canonical/og:url metadata; callers retain origin checks |
 | `slugify` | `(s) → string` | URL-safe identifier |
 | `isValidIdentifier` | `(id, max=40) → boolean` | `[a-z0-9-]`, non-empty, ≤ max |
 | `nowMs` | `() → number` | `Date.now()` |
@@ -951,7 +951,6 @@ data/<site>/<hash>.html            # cleaned main-content HTML (served as articl
 data/<site>/<hash>.raw.html        # raw page HTML (defaults.store_raw) — reprocess source
 data/<site>/<hash>.meta.json       # optional { author?, bylineImage?, metadata? }
 data/<site>/<hash>.llm.json        # LEGACY LLM-extraction sidecar (subsystem removed) — still cleaned up by delete-article
-data/_add_snapshot_*.html          # temporary snapshots during `rssify add` (deleted after)
 logs/rssify.log                    # pino JSON logs
 sites/<site>.ts, .config.json      # generic scraper module + sidecar config
                                    # (channel sites share sites/youtube-channel.ts)

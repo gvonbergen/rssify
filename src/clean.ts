@@ -316,8 +316,8 @@ function finalizeClean(
  * A recovered body is accepted only when it does NOT itself classify as junk,
  * so boilerplate is never promoted into article content; picture-item-shaped
  * primaries (near-empty body carrying images) are never replaced by either
- * pass. Living inside cleanHtml keeps the scrape path, `rssify reprocess`, and
- * `rssify add` snapshots in sync automatically.
+ * pass. Living inside cleanHtml keeps the scrape path and `rssify reprocess`
+ * in sync automatically.
  */
 export function cleanHtml(
   rawHtml: string,
