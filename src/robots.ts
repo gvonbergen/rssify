@@ -4,7 +4,9 @@
  *
  * Before any discovery or registration side effect, `add` fetches the
  * target's `<origin>/robots.txt` with the ACTUAL crawler user agent
- * (`crawlerUserAgent`) and evaluates the requested URL against it:
+ * (`crawlerUserAgent`) and evaluates the requested URL's path+query against
+ * it. It also follows the added URL's redirect chain and checks each origin
+ * the crawler would land on (add-time only):
  *
  *  - `denied`    — an explicit applicable rule disallows the path. `add`
  *                  refuses the site unless the caller explicitly passes
@@ -41,6 +43,12 @@ import { DEFAULT_PLAIN_USER_AGENT } from './backends/plain.ts';
  *  check never inherits the 60 s page-fetch timeout of the plain engine. */
 export const ROBOTS_TIMEOUT_MS = 10_000;
 
+/** Maximum robots.txt body bytes we fetch and parse (RFC 9309 §2.5's 500 KiB
+ *  parsing limit). Anything beyond the cap is ignored. */
+export const MAX_ROBOTS_BYTES = 500 * 1024;
+
+const MAX_REDIRECT_HOPS = 20;
+
 /** One `Allow:`/`Disallow:` line of a parsed robots.txt. */
 export interface RobotsRule {
   kind: 'allow' | 'disallow';
@@ -62,8 +70,9 @@ export type RobotsCheckResult =
   | { status: 'unavailable'; robotsUrl: string; reason: string };
 
 export interface CheckAddRobotsOptions {
-  /** The URL being added — its origin hosts robots.txt, its pathname is
-   *  matched against the rules. */
+  /** The URL being added — its origin hosts robots.txt, its path+query
+   *  (and each redirect target along its chain) is matched against the
+   *  rules. */
   url: string;
   /** The actual crawler user agent (see `crawlerUserAgent`). */
   userAgent: string;
@@ -98,7 +107,8 @@ export function parseRobotsTxt(text: string): RobotsRuleGroup[] {
   const groups: RobotsRuleGroup[] = [];
   let current: RobotsRuleGroup | null = null;
   let sawRuleInCurrent = false;
-  for (const rawLine of text.split(/\r?\n/)) {
+  const body = text.startsWith('\uFEFF') ? text.slice(1) : text;
+  for (const rawLine of body.split(/\r?\n/)) {
     const line = stripComment(rawLine).trim();
     if (!line) continue;
     const colon = line.indexOf(':');
@@ -142,20 +152,46 @@ export function groupAppliesToUserAgent(group: RobotsRuleGroup, userAgent: strin
   });
 }
 
-const REGEX_SPECIAL = /[.*+?^${}()|[\]\\]/g;
-
 /**
- * Match one robots.txt path pattern against a URL pathname. `*` is a
- * wildcard for any run of characters; a trailing `$` anchors the end of
- * the path; otherwise the pattern is a prefix match (so `Disallow: /admin`
- * also covers `/admin/x`). Malformed empty patterns match everything.
+ * Match one robots.txt path pattern against a URL path (pathname + query).
+ * `*` is a wildcard for any run of characters; a trailing `$` anchors the
+ * end of the target; otherwise the pattern is a prefix match (so
+ * `Disallow: /admin` also covers `/admin/x`). Malformed empty patterns
+ * match everything. Uses segment matching rather than a backtracking
+ * regex so attacker-controlled patterns stay linear.
  */
-export function patternMatchesPath(pattern: string, pathname: string): boolean {
+export function patternMatchesPath(pattern: string, path: string): boolean {
   if (!pattern) return true;
+  const target = path || '/';
   const anchored = pattern.endsWith('$');
   const core = anchored ? pattern.slice(0, -1) : pattern;
-  const source = `^${core.split('*').map((part) => part.replace(REGEX_SPECIAL, '\\$&')).join('.*')}${anchored ? '$' : ''}`;
-  return new RegExp(source).test(pathname || '/');
+  const parts = core.split('*');
+  if (parts.length === 1) {
+    return anchored ? target === parts[0] : target.startsWith(parts[0]);
+  }
+  let pos = 0;
+  const startsWithStar = core.startsWith('*');
+  if (!startsWithStar) {
+    if (!target.startsWith(parts[0])) return false;
+    pos = parts[0].length;
+  }
+  const endsWithStar = core.endsWith('*');
+  const needSuffix = anchored && !endsWithStar;
+  const endIdx = needSuffix ? parts.length - 1 : parts.length;
+  for (let i = 1; i < endIdx; i++) {
+    const segment = parts[i];
+    if (!segment) continue;
+    const at = target.indexOf(segment, pos);
+    if (at === -1) return false;
+    pos = at + segment.length;
+  }
+  if (needSuffix) {
+    const last = parts[parts.length - 1];
+    const lastStart = target.length - last.length;
+    if (lastStart < pos) return false;
+    if (!target.endsWith(last)) return false;
+  }
+  return true;
 }
 
 /**
@@ -189,11 +225,92 @@ function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+interface OriginRobots {
+  status: 'rules' | 'no-file' | 'unavailable';
+  robotsUrl: string;
+  groups?: RobotsRuleGroup[];
+  reason?: string;
+}
+
+async function readTextCapped(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) {
+    const text = await res.text();
+    return text.length > maxBytes ? text.slice(0, maxBytes) : text;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let truncated = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - total;
+      if (value.byteLength > remaining) {
+        if (remaining > 0) chunks.push(value.subarray(0, remaining));
+        total = maxBytes;
+        truncated = true;
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+      if (total >= maxBytes) {
+        truncated = true;
+        break;
+      }
+    }
+  } finally {
+    if (truncated) await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  if (!chunks.length) return '';
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
+async function loadOriginRobots(
+  origin: string,
+  opts: CheckAddRobotsOptions,
+  fetchFn: typeof globalThis.fetch,
+): Promise<OriginRobots> {
+  const robotsUrl = `${origin}/robots.txt`;
+  let res: Response;
+  try {
+    res = await fetchFn(robotsUrl, {
+      headers: {
+        'user-agent': opts.userAgent,
+        accept: 'text/plain,*/*;q=0.8',
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(opts.timeoutMs ?? ROBOTS_TIMEOUT_MS),
+    });
+  } catch (e) {
+    return { status: 'unavailable', robotsUrl, reason: `fetch failed: ${errorMessage(e)}` };
+  }
+  if (res.status === 404 || res.status === 410) return { status: 'no-file', robotsUrl };
+  if (!res.ok) return { status: 'unavailable', robotsUrl, reason: `HTTP ${res.status}` };
+  let text: string;
+  try {
+    text = await readTextCapped(res, MAX_ROBOTS_BYTES);
+  } catch (e) {
+    return { status: 'unavailable', robotsUrl, reason: `body read failed: ${errorMessage(e)}` };
+  }
+  return { status: 'rules', robotsUrl, groups: parseRobotsTxt(text) };
+}
+
 /**
- * Fetch `<origin>/robots.txt` for the URL being added — with the actual
- * crawler user agent — and evaluate the URL's pathname against it. The
- * fetch is a bounded, add-time-only HTTP request; it never goes through
- * the scraping engine cascade.
+ * Fetch robots.txt for the URL being added — with the actual crawler user
+ * agent — and evaluate the URL's path+query against it. Follows the
+ * added URL's redirect chain (manual redirects, bounded) and checks the
+ * robots.txt of every origin/target the crawler would land on. The fetch
+ * is a bounded, add-time-only HTTP request; it never goes through the
+ * scraping engine cascade.
  */
 export async function checkAddRobots(opts: CheckAddRobotsOptions): Promise<RobotsCheckResult> {
   const fetchFn = opts.fetchImpl ?? globalThis.fetch;
@@ -210,34 +327,75 @@ export async function checkAddRobots(opts: CheckAddRobotsOptions): Promise<Robot
       reason: 'only http(s) URLs are checked',
     };
   }
-  const robotsUrl = `${parsed.origin}/robots.txt`;
-  let res: Response;
-  try {
-    res = await fetchFn(robotsUrl, {
-      headers: {
-        'user-agent': opts.userAgent,
-        accept: 'text/plain,*/*;q=0.8',
-      },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(opts.timeoutMs ?? ROBOTS_TIMEOUT_MS),
-    });
-  } catch (e) {
-    return { status: 'unavailable', robotsUrl, reason: `fetch failed: ${errorMessage(e)}` };
+
+  const originCache = new Map<string, OriginRobots>();
+  const results: RobotsCheckResult[] = [];
+  const seen = new Set<string>();
+  let current = parsed;
+
+  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+    if (seen.has(current.href)) break;
+    seen.add(current.href);
+    let originRobots = originCache.get(current.origin);
+    if (!originRobots) {
+      originRobots = await loadOriginRobots(current.origin, opts, fetchFn);
+      originCache.set(current.origin, originRobots);
+    }
+    const target = `${current.pathname || '/'}${current.search}`;
+    if (originRobots.status === 'rules') {
+      const decision = decideRobots(originRobots.groups ?? [], opts.userAgent, target);
+      if (!decision.allowed) {
+        return { status: 'denied', robotsUrl: originRobots.robotsUrl, rule: decision.rule! };
+      }
+      results.push({ status: 'allowed', robotsUrl: originRobots.robotsUrl, rule: decision.rule });
+    } else if (originRobots.status === 'no-file') {
+      results.push({ status: 'no-file', robotsUrl: originRobots.robotsUrl });
+    } else {
+      results.push({
+        status: 'unavailable',
+        robotsUrl: originRobots.robotsUrl,
+        reason: originRobots.reason ?? 'unavailable',
+      });
+    }
+
+    let probe: Response;
+    try {
+      probe = await fetchFn(current.href, {
+        headers: {
+          'user-agent': opts.userAgent,
+          accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
+        },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(opts.timeoutMs ?? ROBOTS_TIMEOUT_MS),
+      });
+    } catch {
+      break;
+    }
+    const isRedirect =
+      probe.status === 301 ||
+      probe.status === 302 ||
+      probe.status === 303 ||
+      probe.status === 307 ||
+      probe.status === 308;
+    const location = isRedirect ? probe.headers.get('location') : null;
+    await probe.body?.cancel().catch(() => {});
+    if (!location) break;
+    let next: URL;
+    try {
+      next = new URL(location, current);
+    } catch {
+      break;
+    }
+    if (next.protocol !== 'http:' && next.protocol !== 'https:') break;
+    current = next;
   }
-  // No robots file (404/410) = no restrictions declared — distinct from an
-  // unreachable file, which leaves the restrictions UNKNOWN.
-  if (res.status === 404 || res.status === 410) return { status: 'no-file', robotsUrl };
-  if (!res.ok) return { status: 'unavailable', robotsUrl, reason: `HTTP ${res.status}` };
-  let text: string;
-  try {
-    text = await res.text();
-  } catch (e) {
-    return { status: 'unavailable', robotsUrl, reason: `body read failed: ${errorMessage(e)}` };
-  }
-  const decision = decideRobots(parseRobotsTxt(text), opts.userAgent, parsed.pathname || '/');
-  return decision.allowed
-    ? { status: 'allowed', robotsUrl, rule: decision.rule }
-    : { status: 'denied', robotsUrl, rule: decision.rule! };
+
+  const unavailable = results.find((r) => r.status === 'unavailable');
+  if (unavailable) return unavailable;
+  const noFile = results.find((r) => r.status === 'no-file');
+  if (noFile) return noFile;
+  const allowed = [...results].reverse().find((r) => r.status === 'allowed');
+  return allowed ?? { status: 'allowed', robotsUrl: `${parsed.origin}/robots.txt`, rule: null };
 }
 
 export interface AddRobotsGateOptions {

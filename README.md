@@ -167,7 +167,11 @@ section meaning.
 `rssify add` checks the target's `robots.txt` **before** it discovers or
 registers anything: it fetches `<origin>/robots.txt` with the same user agent
 the crawler actually sends (`backends.plain.user_agent`, or the built-in
-default) and evaluates the URL you passed against the rules that apply to it.
+default) and evaluates the URL you passed (path plus query) against the rules
+that apply to it. It also follows the added URL's redirect chain and checks the
+`robots.txt` of every origin/path the crawler would land on; a denial at any
+hop refuses the add. A leading UTF-8 BOM, patterns with `*`/`$`, and large
+robots.txt bodies (capped at 500 KiB) are handled without backtracking.
 
 * **Disallowed** — an explicit applicable rule refuses the add. Only rule
   groups whose `User-agent` is `*` or matches the crawler's user agent are

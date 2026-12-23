@@ -786,8 +786,9 @@ channel feed.
 `rssify add <url>` flow:
 
 0. **robots.txt gate (add-time only)**: fetch `<origin>/robots.txt` with the
-   actual crawler user agent and evaluate the URL — a `denied` result refuses
-   the add unless `--force` was passed; `no-file`/`unavailable`/`allowed`
+   actual crawler user agent, evaluate the URL's path+query, and follow its
+   redirect chain checking every origin/target — a `denied` result at any hop
+   refuses the add unless `--force` was passed; `no-file`/`unavailable`/`allowed`
    proceed (each logged distinctly). Runs BEFORE any discovery or registration
    side effect; the explicit `youtube-channel` source is exempt. See
    [§20b](#20b-srcrobotsts--add-time-robotstxt-gate).
@@ -835,9 +836,10 @@ robots.txt. Delivered separately from sitemap discovery.
 | `crawlerUserAgent(config)` | `backends.plain.user_agent` or `DEFAULT_PLAIN_USER_AGENT` — the UA the crawler actually sends |
 | `parseRobotsTxt(text)` | Rule groups; comments, unknown fields (`Crawl-delay`, `Sitemap`), and rules before any `User-agent` are ignored; empty `Disallow:` normalizes to allow-all (RFC 9309 §2.2.2) |
 | `groupAppliesToUserAgent(group, ua)` | Group applies when a `User-agent` field is `*` or a case-insensitive substring of the UA |
-| `patternMatchesPath(pattern, pathname)` | `*` wildcard, trailing `$` anchor, prefix match otherwise; regex metacharacters escaped; empty pattern matches all |
-| `decideRobots(groups, ua, pathname)` | Applicable groups only; longest matching pattern wins; exact tie → allow; no match → allow |
-| `checkAddRobots(opts)` | Fetch `<origin>/robots.txt` (crawler UA header, bounded timeout, `fetchImpl` injectable) → `allowed` / `denied` / `no-file` (404/410 — distinct from unreachable) / `unavailable` (network/timeout/error status — restrictions unknown, proceeds with a warning) |
+| `MAX_ROBOTS_BYTES` | 500 KiB parse cap for robots.txt bodies (RFC 9309 §2.5) |
+| `patternMatchesPath(pattern, path)` | Path (pathname + query): `*` wildcard, trailing `$` anchor, prefix match otherwise; literal non-wildcard characters; linear segment matcher (no backtracking regex); empty pattern matches all |
+| `decideRobots(groups, ua, path)` | Applicable groups only; longest matching pattern wins; exact tie → allow; no match → allow |
+| `checkAddRobots(opts)` | Fetch `<origin>/robots.txt` (crawler UA header, bounded timeout/body, `fetchImpl` injectable), evaluate path+query, follow the added URL's redirect chain checking every origin/target → `allowed` / `denied` / `no-file` (404/410 — distinct from unreachable) / `unavailable` (network/timeout/error status — restrictions unknown, proceeds with a warning) |
 | `enforceAddRobots(result, opts)` | `denied` refuses (throws) unless `opts.force`; every other status proceeds; each logs its own line |
 
 Tests: `test/robots-add.test.ts` + `test/fixtures/robots/*.txt` — allow/deny/
