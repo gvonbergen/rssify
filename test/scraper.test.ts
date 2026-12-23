@@ -44,12 +44,22 @@ test('generic scraper dispatches only through injected backend mocks', async () 
   const found = await scraper.discover(context, backends, { section: 'news', indexUrl: 'https://example.test/news' });
   assert.equal(found.length, 1);
   assert.equal(found[0].url, 'https://example.test/2026/08/05/article');
-  assert.deepEqual(calls, ['plain:https://example.test/news']);
+  // Sitemap-first probes <origin>/sitemap.xml before the listing crawl; this
+  // mock answers with plain HTML (not a sitemap), so discovery falls back to
+  // the unchanged listing-page crawl.
+  assert.deepEqual(calls, [
+    'plain:https://example.test/sitemap.xml',
+    'plain:https://example.test/news',
+  ]);
 
   const parsed = await scraper.parse(context, backends, found[0]);
   assert.equal(parsed.url, found[0].url);
   assert.equal(parsed.publishedAt, '2026-08-05');
-  assert.deepEqual(calls, ['plain:https://example.test/news', 'plain:https://example.test/2026/08/05/article']);
+  assert.deepEqual(calls, [
+    'plain:https://example.test/sitemap.xml',
+    'plain:https://example.test/news',
+    'plain:https://example.test/2026/08/05/article',
+  ]);
 
   const fire = await fetchHtml(backends, 'firecrawl', 'https://example.test/x');
   const stealth = await fetchHtml(backends, 'camofox', 'https://example.test/y');

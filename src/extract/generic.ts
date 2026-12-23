@@ -13,6 +13,7 @@ import {
   findFollowLinks,
   type DiscoveryMode,
 } from './discover.ts';
+import { discoverFromSitemap } from './sitemap.ts';
 
 /**
  * Generic scraper served as the default site module. It needs no per-site JS:
@@ -92,6 +93,14 @@ export function createGenericScraper(site: string): SiteScraper {
       const engine = ctx.engine ?? 'plain';
       const mode = (ext.mode ?? 'auto') as DiscoveryMode;
       const max = Number(ext.max ?? cfg.maxArticlesPerDiscover ?? ctx.discoverMax ?? 100) || 100;
+
+      // Sitemap-first: when the site publishes a usable <origin>/sitemap.xml,
+      // discover from it and skip the listing-page crawl entirely. Falls
+      // through (null) when the sitemap is absent, unavailable, or yields no
+      // usable candidates — the listing crawl below is then the unchanged
+      // legacy discovery. Never throws.
+      const fromSitemap = await discoverFromSitemap(ctx, backends, section, max);
+      if (fromSitemap) return fromSitemap;
 
       // Follow "See All News" / pagination pages within the same category to
       // collect more articles than a single page shows. Follow on/off and depth
