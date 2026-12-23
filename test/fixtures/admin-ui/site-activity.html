@@ -23,6 +23,10 @@
 <a class="admin-tab" href="/admin/sites/heise?tab=config">Extraction config</a>
 <a class="admin-tab admin-tab-current" aria-current="page" href="/admin/sites/heise?tab=activity">Activity</a>
 </nav>
+<p class="activity-actions">
+<button type="button" class="scrape-now-btn" data-scrape-now data-scrape-url="/admin/sites/heise/scrape" data-scrape-site="heise">Scrape now</button>
+<span class="muted">starts a scrape in the background — the run appears below after it starts</span>
+</p>
 <h2>Runs</h2>
 <div class="admin-table-wrap" tabindex="0" role="region" aria-label="Recent scrape runs">
 <table class="admin-table">
@@ -73,7 +77,7 @@
 2026-12-05T07:58:42Z info done site="heise" kept=3</pre>
 </div>
 </div>
-<p class="muted">This page is read-only; use Refresh to reload. (Deleting articles or re-scraping is CLI-only in v1.)</p>
+<p class="muted">Use Refresh to reload — a started run appears in the runs table. Deleting articles is CLI-only in v1.</p>
 <button type="button" class="save-btn" data-admin-refresh>Refresh</button>
 <p class="admin-status" role="status"></p>
 <p class="admin-alert" role="alert" hidden></p>

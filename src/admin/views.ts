@@ -36,6 +36,12 @@
  *   rendered for every per-feed field that currently holds an explicit
  *   site-level value (lists included: an explicit [] IS an override)
  * - logout: button[data-admin-logout]
+ * - scrape launch: button[data-scrape-now] with data-scrape-url (the
+ *   percent-encoded POST target) and data-scrape-site (the key used in the
+ *   status message); admin.js POSTs it, reports started / already-running /
+ *   error in the status/alert slots, and marks the button aria-disabled
+ *   (activation guarded in JS, focus kept) while the launch request is in
+ *   flight. Rendered per feed row (dashboard) and on the Activity tab.
  * - tables: .admin-table-wrap (scroll container, tabindex=0, role=region)
  *   + .admin-table; badges: .inherit-badge, .effect-chip, .key-state
  */
@@ -312,7 +318,8 @@ export function dashboardPage(db: Db, config: AppConfig): string {
 <td>${count}</td>
 <td class="row-actions"><a href="/${encodeURIComponent(s.site)}" target="_blank" rel="noopener">feed</a>
 <a href="/feed/${encodeURIComponent(s.site)}/articles" target="_blank" rel="noopener">articles</a>
-<a href="/admin/sites/${encodeURIComponent(s.site)}">manage</a></td>
+<a href="/admin/sites/${encodeURIComponent(s.site)}">manage</a>
+<button type="button" class="scrape-now-btn" data-scrape-now data-scrape-url="/admin/sites/${encodeURIComponent(s.site)}/scrape" data-scrape-site="${esc(s.site)}" aria-label="Scrape now: ${esc(s.site)}">Scrape now</button></td>
 </tr>`;
     })
     .join('\n');
@@ -777,10 +784,18 @@ ${itemRows || '<tr><td colspan="2" class="muted">No articles stored.</td></tr>'}
 </div>
 </div>`;
 
-  return `<h2>Runs</h2>${runsTable}
+  // Manual launch (POST /admin/sites/:site/scrape): starts a background run;
+  // the started run shows up in the table below after a Refresh. Single
+  // button on this page — no aria-label disambiguation needed.
+  const scrapeBlock = `<p class="activity-actions">
+<button type="button" class="scrape-now-btn" data-scrape-now data-scrape-url="/admin/sites/${encodeURIComponent(site)}/scrape" data-scrape-site="${esc(site)}">Scrape now</button>
+<span class="muted">starts a scrape in the background — the run appears below after it starts</span>
+</p>`;
+
+  return `${scrapeBlock}<h2>Runs</h2>${runsTable}
 <h2>Articles</h2>${itemsTable}
 <h2>Log</h2>${logBlock}
-<p class="muted">This page is read-only; use Refresh to reload. (Deleting articles or re-scraping is CLI-only in v1.)</p>
+<p class="muted">Use Refresh to reload — a started run appears in the runs table. Deleting articles is CLI-only in v1.</p>
 <button type="button" class="save-btn" data-admin-refresh>Refresh</button>`;
 }
 

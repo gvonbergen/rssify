@@ -11,6 +11,8 @@
  *   global settings      → applies after server restart
  *   per-feed scrape cfg  → applies at next scrape of that feed
  *   per-feed schedule    → stored; scheduler timers re-arm on server restart
+ *   scrape now (POST)    → launches a background run immediately; the
+ *                          response reports the launch state, not the outcome
  */
 import { Hono, type Context } from 'hono';
 import { createAdminAuth, requireAdmin, type AdminAuth } from './auth.ts';
@@ -26,6 +28,8 @@ import {
 } from './siteSettings.ts';
 import { loadConfig, type AppConfig, type ConfigPaths } from '../config.ts';
 import { getSite, type Db } from '../db.ts';
+import { isScrapeInFlight, runSiteScrape } from '../scraper.ts';
+import { siteLogger } from '../logger.ts';
 import {
   loginPage,
   notFoundPage,
@@ -149,6 +153,28 @@ export function createAdminApp(
       const status = e instanceof Error && /no such site/.test(e.message) ? 404 : 400;
       return c.json(settingsError(e), status);
     }
+  });
+
+  // Manual "Scrape now" — the same runSiteScrape path `rssify scrape` runs.
+  // Manual runs always scrape: runSiteScrape carries no due-time gate (the
+  // scheduler owns cron timing), so a launch here never waits for a feed's
+  // schedule. The run is launched in the background; the response reports
+  // only the launch state — started / already-running — never the scrape
+  // outcome, so the browser never holds a long-running request. Duplicate
+  // launches are prevented by the scrape service's own in-flight set (the
+  // same one the scheduler and CLI consult); it is checked here for an
+  // honest "already-running" answer and re-checked inside runSiteScrape.
+  app.post('/sites/:site/scrape', (c) => {
+    const site = c.req.param('site') ?? '';
+    if (!getSite(db, site)) return c.json({ error: `no such site: ${site}` }, 404);
+    if (isScrapeInFlight(site)) return c.json({ ok: true, status: 'already-running' });
+    // Fire-and-forget: runSiteScrape records every outcome (run row, site
+    // last-scrape, log lines). A rejection here is only an unexpected escape
+    // before its own try (e.g. the run-row insert) — logged, never rethrown.
+    void runSiteScrape(db, cfg(), site).catch((e) => {
+      siteLogger(site).error({ err: String(e) }, 'admin scrape launch failed');
+    });
+    return c.json({ ok: true, status: 'started' });
   });
 
   return app;

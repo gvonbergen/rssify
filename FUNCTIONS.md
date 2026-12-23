@@ -109,6 +109,7 @@ Server built by `createApp(db, config, opts)` (`src/server.ts`), bound by `rssif
 | `POST /admin/logout` | Clear the admin session (POST only) |
 | `GET /admin/settings`, `POST /admin/settings` | Global-settings page / JSON `{patch}` save |
 | `GET /admin/sites/<site>`, `POST /admin/sites/<site>` | Per-feed controls/config/activity page / JSON `{patch}` save |
+| `POST /admin/sites/<site>/scrape` | Manual "Scrape now": launches `runSiteScrape` in the background (manual runs always scrape — no due-time gate) and answers the launch state immediately: `{ok, status: 'started'}`, `{ok, status: 'already-running'}` (the scrape service's in-flight set rejected a duplicate), or 404 for an unknown site. Never blocks on the scrape outcome |
 | `GET /public/admin/*` | Admin dashboard CSS/JS assets (public, non-secret, allow-listed filenames) |
 | any other | 404 (the former `/item/<hash>/llm` route was removed with the unused LLM sidecar subsystem) |
 
@@ -420,6 +421,7 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
 | `StoredItemRefresher` | type | The optional module hook `refreshStoredItems(ctx, backends, { db; site; config; log; explicit? }) → { refreshed; checked }`, run after every scrape when the module implements it (`explicit` is set only by `rssify reprocess`); a hook failure is logged, never fails the run |
 | `makeContext` | `(db, site, config, section, engine?) → ScraperContext` | The context the app hands a module (exported so CLI paths build the same one) |
 | `runSiteScrape` | `(db, config, site, section?) → Promise<ScrapeResult \| null>` | One full scrape run; serialized per site via `inflight` |
+| `isScrapeInFlight` | `(site) → boolean` | True while a run of this site is in flight in this process; the guard the admin "Scrape now" launch consults for an honest already-running answer (the set itself stays private — `runSiteScrape` re-checks it) |
 | `persistArticle` | see below | Exported as a backend-injected test seam; identical to the internal call path |
 
 ### `persistArticle`
@@ -985,7 +987,7 @@ HttpOnly + SameSite=Lax + `Path=/admin` (+Secure on https or an https
 
 | Export | Signature | Notes |
 |---|---|---|
-| `createAdminApp` | `(db, bootConfig, { paths, auth? }) → Hono` | Login/logout, dashboard data, global and per-feed page/save routes; save bodies must be JSON `{patch}` (native urlencoded posts are accepted only by the login route) |
+| `createAdminApp` | `(db, bootConfig, { paths, auth? }) → Hono` | Login/logout, dashboard data, global and per-feed page/save routes, and the per-feed `POST /sites/:site/scrape` launch route (background `runSiteScrape`; answers started / already-running / 404, never the scrape outcome); save bodies must be JSON `{patch}` (native urlencoded posts are accepted only by the login route) |
 
 Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
 (field-error mapping), `isRecord`, `BAD_BODY`, `TABS`.
@@ -1022,7 +1024,7 @@ Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
 | Export | Signature | Notes |
 |---|---|---|
 | `loginPage` | `(error?, hint?) → string` | Password-only login page |
-| `dashboardPage` | `(db, config) → string` | Feeds table with a one-line last-run summary (`succeeded out of attempts`), no per-article URLs |
+| `dashboardPage` | `(db, config) → string` | Feeds table with a one-line last-run summary (`succeeded out of attempts`), no per-article URLs; every row carries a "Scrape now" launch button (`data-scrape-now`, accessible name disambiguated by site key) |
 | `settingsPage` | `(view: GlobalSettings) → string` | Global settings + LLM reorder + per-endpoint editor |
 | `Tab` | type | `'controls'`, `'config'` or `'activity'` (`?tab=` value, defaults to `controls`) |
 | `sitePage` | `(db, config, site, view, tab) → string` | Per-feed tabs, displayed in the order Activity, Controls, Extraction config |

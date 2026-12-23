@@ -28,6 +28,12 @@
  * - button[data-admin-logout] → POST /admin/logout; go to the login page on an
  *   ok answer, otherwise stay and report the failure in the alert slot
  * - button[data-admin-refresh]→ reload
+ * - button[data-scrape-now]   → POST the feed's data-scrape-url (empty JSON
+ *   body); started / already-running answers fill the status slot, errors
+ *   the alert slot, a 401-HTML answer swaps in the login page. While the
+ *   launch request is in flight the button is aria-disabled (kept focusable;
+ *   activation is guarded here), so a double click never sends twice — the
+ *   server's in-flight guard is the real duplicate prevention.
  * - chip lists: start from the list's data-initial JSON; the hidden JSON input
  *   is rewritten from that state at load and on add (Enter / button) and
  *   remove. Uncommitted .chip-input text blocks a save, with a .field-error in
@@ -481,4 +487,52 @@
 
   const refresh = qs('button[data-admin-refresh]');
   if (refresh) refresh.addEventListener('click', () => location.reload());
+
+  /* ---------- scrape now ---------- */
+
+  for (const btn of qsa('button[data-scrape-now]')) {
+    btn.addEventListener('click', async () => {
+      // aria-disabled keeps the button focusable while a launch is in flight
+      // (it stays reachable and announced as unavailable); activation is
+      // guarded here instead of using disabled, which would drop focus.
+      if (btn.getAttribute('aria-disabled') === 'true') return;
+      const url = btn.getAttribute('data-scrape-url');
+      if (!url) return;
+      const site = btn.getAttribute('data-scrape-site') || 'this feed';
+      showAlert('');
+      btn.setAttribute('aria-disabled', 'true');
+      setStatus('Starting scrape…');
+      let res;
+      try {
+        res = await postJson(url, {});
+      } catch (e) {
+        btn.removeAttribute('aria-disabled');
+        setStatus('');
+        showAlert('Network error: ' + (e && e.message ? e.message : String(e)));
+        return;
+      }
+      btn.removeAttribute('aria-disabled');
+      if (res.ok && isJson(res)) {
+        const data = await res.json().catch(() => ({}));
+        if (data.status === 'already-running') {
+          setStatus('A scrape of ' + site + ' is already running.');
+        } else {
+          setStatus(
+            'Scrape started for ' + site + ' — it runs in the background; use Refresh to follow progress.',
+          );
+        }
+        return;
+      }
+      setStatus('');
+      if (isJson(res)) {
+        const data = await res.json().catch(() => ({}));
+        showAlert(
+          typeof data.error === 'string' ? data.error : 'Scrape launch failed (HTTP ' + res.status + ').',
+        );
+        return;
+      }
+      if (await swapLoginPage(res)) return;
+      showAlert('Scrape launch failed (HTTP ' + res.status + ').');
+    });
+  }
 })();

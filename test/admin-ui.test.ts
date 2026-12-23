@@ -8,7 +8,8 @@
  * form[data-admin-form][action], .chip-list/.reorder-list with data-initial
  * and hidden JSON inputs, button[data-reset-field],
  * .field-error[data-error-for], .admin-status/.admin-alert slots,
- * button[data-admin-logout]/[data-admin-refresh], the follow radio group
+ * button[data-admin-logout]/[data-admin-refresh]/[data-scrape-now], the
+ * follow radio group
  * with [data-follow-depth]. admin.js is evaluated in jsdom with a mocked
  * fetch; no real endpoint is touched.
  *
@@ -28,6 +29,10 @@
  *  - uncommitted chip text blocks a save, explained inside that chip's field
  *    and referenced by the input's aria-describedby until resolved
  *  - logout navigates only on an ok answer; failures fill the alert
+ *  - [data-scrape-now] POSTs the feed's data-scrape-url: started /
+ *    already-running fill the status slot, errors the alert, a 401-HTML
+ *    answer swaps in the login page; while the launch is in flight the
+ *    button is aria-disabled and a second click sends nothing
  *  - 400 {error, fields} fills .field-error spans + the alert (fields without
  *    a span are listed in the alert); success {ok} reloads
  *  - [data-reset-field] posts {patch:{field:null}}, unless the form has other
@@ -751,4 +756,121 @@ test('activity: refresh reloads the page', async () => {
   await tick();
   assert.equal(calls.length, 0);
   assert.equal(navs.length, 1);
+});
+
+/* ---------- scrape now ---------- */
+
+const SCRAPE_URL = '/admin/sites/heise/scrape';
+
+function scrapeBtn(win: any): any {
+  return win.document.querySelector('button[data-scrape-now]');
+}
+
+test('scrape now: click POSTs the feed launch URL and reports started in the status slot', async () => {
+  const { win, calls } = loadAdmin('site-activity.html', SITE_URL + '?tab=activity', {
+    fetch: async () => fakeRes(200, { json: { ok: true, status: 'started' } }),
+  });
+  click(win, scrapeBtn(win));
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, SCRAPE_URL);
+  assert.equal(calls[0].init?.method, 'POST');
+  assert.equal(calls[0].init?.headers?.['Content-Type'], 'application/json');
+  assert.deepEqual(JSON.parse(calls[0].init!.body!), {});
+  const status = win.document.querySelector('.admin-status')!;
+  assert.equal(
+    status.textContent,
+    'Scrape started for heise — it runs in the background; use Refresh to follow progress.',
+  );
+  assert.equal(scrapeBtn(win).getAttribute('aria-disabled'), null);
+});
+
+test('scrape now: already-running answer is reported, not treated as an error', async () => {
+  const { win } = loadAdmin('site-activity.html', SITE_URL + '?tab=activity', {
+    fetch: async () => fakeRes(200, { json: { ok: true, status: 'already-running' } }),
+  });
+  click(win, scrapeBtn(win));
+  await tick();
+  const status = win.document.querySelector('.admin-status')!;
+  assert.equal(status.textContent, 'A scrape of heise is already running.');
+  assert.equal(win.document.querySelector('.admin-alert')!.hidden, true);
+});
+
+test('scrape now: error answer fills the alert slot', async () => {
+  const { win } = loadAdmin('site-activity.html', SITE_URL + '?tab=activity', {
+    fetch: async () => fakeRes(404, { json: { error: 'no such site: heise' } }),
+  });
+  click(win, scrapeBtn(win));
+  await tick();
+  const alert = win.document.querySelector('.admin-alert')!;
+  assert.equal(alert.textContent, 'no such site: heise');
+  assert.equal(alert.hidden, false);
+  assert.equal(win.document.querySelector('.admin-status')!.textContent, '');
+  assert.equal(scrapeBtn(win).getAttribute('aria-disabled'), null);
+});
+
+test('scrape now: 401 HTML swaps in the login page', async () => {
+  const loginHtml = `<!doctype html><html><head><title>Sign in — rssify admin</title></head>
+<body class="admin-shell admin-login-page"><main class="admin-main admin-login"><h1>rssify admin</h1>
+<p class="admin-alert" role="alert">Incorrect password.</p></main></body></html>`;
+  const { win } = loadAdmin('site-activity.html', SITE_URL + '?tab=activity', {
+    fetch: async () => fakeRes(401, { html: loginHtml }),
+  });
+  const before = scrapeBtn(win);
+  click(win, before);
+  await tick();
+  // The document was swapped: the old button is gone, the login alert shows.
+  assert.equal(before.isConnected, false);
+  const alert = win.document.querySelector('.admin-alert')!;
+  assert.equal(alert.textContent, 'Incorrect password.');
+  assert.equal(alert.hidden, false);
+});
+
+test('scrape now: in flight the button is aria-disabled and a second click sends nothing', async () => {
+  let resolveFetch!: (r: unknown) => void;
+  const { win, calls } = loadAdmin('site-activity.html', SITE_URL + '?tab=activity', {
+    fetch: () =>
+      new Promise((resolve) => {
+        resolveFetch = resolve;
+      }),
+  });
+  const btn = scrapeBtn(win);
+  click(win, btn);
+  await tick(1);
+  assert.equal(calls.length, 1);
+  assert.equal(btn.getAttribute('aria-disabled'), 'true');
+  // Second click while the launch request is in flight: guarded, no POST.
+  click(win, btn);
+  await tick(1);
+  assert.equal(calls.length, 1);
+  resolveFetch(fakeRes(200, { json: { ok: true, status: 'started' } }));
+  await tick();
+  assert.equal(btn.getAttribute('aria-disabled'), null);
+  assert.match(win.document.querySelector('.admin-status')!.textContent ?? '', /Scrape started/);
+});
+
+test('scrape now: network error re-enables the button and fills the alert', async () => {
+  const { win } = loadAdmin('site-activity.html', SITE_URL + '?tab=activity', {
+    fetch: async () => {
+      throw new Error('boom');
+    },
+  });
+  const btn = scrapeBtn(win);
+  click(win, btn);
+  await tick();
+  assert.equal(btn.getAttribute('aria-disabled'), null);
+  const alert = win.document.querySelector('.admin-alert')!;
+  assert.match(alert.textContent ?? '', /Network error: boom/);
+  assert.equal(win.document.querySelector('.admin-status')!.textContent, '');
+});
+
+test('scrape now: dashboard rows POST their own feed URL', async () => {
+  const { win, calls } = loadAdmin('dashboard.html', 'http://localhost/admin/');
+  const btns = win.document.querySelectorAll('button[data-scrape-now]');
+  assert.equal(btns.length, 2);
+  click(win, btns[1]); // the cnbc row
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/admin/sites/cnbc/scrape');
+  assert.equal(calls[0].init?.method, 'POST');
 });

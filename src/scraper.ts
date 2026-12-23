@@ -1064,6 +1064,15 @@ function otherMeta(
 const inflight = new Set<string>();
 
 /**
+ * True while a scrape of this site is in flight in this process. The one
+ * guard the scheduler, the CLI and the admin "Scrape now" launch all consult,
+ * so a duplicate launch can never start a second run for the site.
+ */
+export function isScrapeInFlight(site: string): boolean {
+  return inflight.has(site);
+}
+
+/**
  * Optional module hook: refresh already-published items that lack their
  * content, in place.
  */
