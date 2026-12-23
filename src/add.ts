@@ -22,6 +22,7 @@ import {
   YOUTUBE_CHANNEL_TEMPLATE,
 } from './extract/profile.ts';
 import { isValidIdentifier, nowMs, resolveHref, slugify } from './util.ts';
+import { checkAddRobots, crawlerUserAgent, enforceAddRobots } from './robots.ts';
 import { resolveLlmEndpoints, type LlmEndpointConfig } from './llm.ts';
 import {
   extractChannelHandle,
@@ -495,8 +496,19 @@ export interface AddResult {
  * `rssify add <url>` — Mode A (new domain): spawn pi, validate identifier, dry-run,
  * commit site + initial section. Mode B (existing domain): derive section id, dry-run,
  * commit section only. Returns registered identifiers + pi log for reporting.
+ *
+ * `opts.force` is the explicit add-time robots.txt override: a denied
+ * robots.txt refuses the add unless the caller passes it. The flag is
+ * scoped to this call — nothing about it is persisted, and runtime
+ * fetching never consults robots.txt.
  */
-export async function add(db: Db, config: AppConfig, url: string, name?: string): Promise<AddResult> {
+export async function add(
+  db: Db,
+  config: AppConfig,
+  url: string,
+  name?: string,
+  opts: { force?: boolean } = {},
+): Promise<AddResult> {
   const log: string[] = liveLog();
 
   // A YouTube channel URL is an explicit source type: it gets a dedicated
@@ -527,6 +539,17 @@ export async function add(db: Db, config: AppConfig, url: string, name?: string)
   if (!existingSite && deriveSectionId(url) === 'admin') {
     throw new Error("derived section 'admin' is invalid or reserved");
   }
+  // robots.txt gate (ADD-TIME ONLY) — runs before ANY discovery or
+  // registration side effect (no index fetch, no module writes, no DB rows):
+  // a robots.txt that disallows the requested URL refuses the add unless
+  // --force was explicitly passed. The explicit youtube-channel source above
+  // is exempt (it consumes the channel's official Atom feed, not scraped
+  // pages); runtime scraping/discovery never consult robots.txt.
+  enforceAddRobots(await checkAddRobots({ url, userAgent: crawlerUserAgent(config) }), {
+    url,
+    force: opts.force,
+    log,
+  });
   const backends = buildBackends(config);
   const engine = config.defaults.engine;
 

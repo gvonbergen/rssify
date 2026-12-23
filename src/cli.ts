@@ -60,10 +60,11 @@ program
   .description('Register a site — the app auto-discovers its layout; pi is optional escalation.')
   .argument('<url>', 'index URL of the site or section area')
   .option('-n, --name <name>', 'display name for the feed (required for NEW sites; optional when adding a subcategory to an already-registered site — the existing site title is kept)')
-  .action(async (url: string, opts: { name?: string }) => {
+  .option('--force', 'add the site even if its robots.txt disallows crawling the URL (add-time override only; runtime fetching never consults robots.txt)')
+  .action(async (url: string, opts: { name?: string; force?: boolean }) => {
     await withDb(async (db, config) => {
       try {
-        const result = await add(db, config, url, opts.name);
+        const result = await add(db, config, url, opts.name, { force: opts.force });
         // progress lines are echoed live to stderr by add(); stdout shows the result block
         console.log('\nFeed URLs:');
         console.log(`  merged feed:     http://127.0.0.1:3000/${result.site}`);

@@ -554,8 +554,16 @@ test('a feed named public alone leaves the dashboard enabled', () =>
 test('admin cannot be newly allocated from a URL path', () =>
   withFixture(async ({ db, config }) => {
     insertSite(db, { ...siteRow('heise'), url: 'https://heise.test' });
-    await assert.rejects(add(db, config, 'https://heise.test/admin'), /reserved/);
-    await assert.rejects(add(db, config, 'https://public.test/admin', 'Public'), /reserved/);
+    // `add` runs its add-time robots.txt check before anything else — stub
+    // the fetch boundary so the test stays hermetic (no external network).
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response('', { status: 404 })) as typeof fetch;
+    try {
+      await assert.rejects(add(db, config, 'https://heise.test/admin'), /reserved/);
+      await assert.rejects(add(db, config, 'https://public.test/admin', 'Public'), /reserved/);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   }));
 
 test('log tail: exact feed only, bounded to the end of the file', () =>
