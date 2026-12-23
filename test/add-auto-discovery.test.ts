@@ -59,7 +59,13 @@ test('add fails actionably when discovery finds no candidates and no sitemap.xml
         headers: { 'content-type': 'text/html' },
       });
     }
-    if (url === 'https://nocands.test/sitemap.xml') return new Response('', { status: 404 });
+    if (
+      url === 'https://nocands.test/sitemap.xml' ||
+      url === 'https://nocands.test/sitemap_index.xml' ||
+      url === 'https://nocands.test/wp-sitemap.xml'
+    ) {
+      return new Response('', { status: 404 });
+    }
     throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
   });
   try {
@@ -113,6 +119,12 @@ test('add distinguishes a present sitemap that yielded no usable candidates', as
         status: 200,
         headers: { 'content-type': 'application/xml' },
       });
+    }
+    if (
+      url === 'https://emptymap.test/sitemap_index.xml' ||
+      url === 'https://emptymap.test/wp-sitemap.xml'
+    ) {
+      return new Response('', { status: 404 });
     }
     throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
   });
@@ -241,5 +253,194 @@ test('generic add still registers a site end-to-end when discovery finds candida
       rmSync(join(ROOT, `sites/${resultSite}.ts`), { force: true });
       rmSync(join(ROOT, `sites/${resultSite}.config.json`), { force: true });
     }
+  }
+});
+
+test('add attributes an unusable /sitemap.xml when later conventional probes are absent', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain' });
+  const stub = stubFetch((url) => {
+    if (url === 'https://mixed.test/robots.txt') return new Response('', { status: 404 });
+    if (url === 'https://mixed.test/news') {
+      return new Response(HOMEPAGE_NO_ARTICLES, {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    if (url === 'https://mixed.test/sitemap.xml') return new Response('boom', { status: 500 });
+    if (
+      url === 'https://mixed.test/sitemap_index.xml' ||
+      url === 'https://mixed.test/wp-sitemap.xml'
+    ) {
+      return new Response('', { status: 404 });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  try {
+    await assert.rejects(
+      add(db, config, 'https://mixed.test/news', 'Mixed'),
+      (e: unknown) => {
+        const msg = String((e as Error).message);
+        assert.match(msg, /https:\/\/mixed\.test\/sitemap\.xml exists but could not be used for discovery/);
+        assert.doesNotMatch(msg, /the site publishes no \/sitemap\.xml/);
+        return true;
+      },
+    );
+    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('add attributes an empty /sitemap_index.xml when /sitemap.xml is absent', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain' });
+  const indexXml = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://indexempty.test/about</loc></url>
+  <url><loc>https://indexempty.test/category/tech</loc></url>
+</urlset>`;
+  const stub = stubFetch((url) => {
+    if (url === 'https://indexempty.test/robots.txt') return new Response('', { status: 404 });
+    if (url === 'https://indexempty.test/news') {
+      return new Response(HOMEPAGE_NO_ARTICLES, {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    if (url === 'https://indexempty.test/sitemap.xml') return new Response('', { status: 404 });
+    if (url === 'https://indexempty.test/sitemap_index.xml') {
+      return new Response(indexXml, {
+        status: 200,
+        headers: { 'content-type': 'application/xml' },
+      });
+    }
+    if (url === 'https://indexempty.test/wp-sitemap.xml') return new Response('', { status: 404 });
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  try {
+    await assert.rejects(
+      add(db, config, 'https://indexempty.test/news', 'Index Empty'),
+      (e: unknown) => {
+        const msg = String((e as Error).message);
+        assert.match(
+          msg,
+          /https:\/\/indexempty\.test\/sitemap_index\.xml exists but yielded no usable article URLs for this section/,
+        );
+        assert.doesNotMatch(msg, /\/sitemap\.xml exists/);
+        assert.doesNotMatch(msg, /the site publishes no \/sitemap\.xml/);
+        return true;
+      },
+    );
+    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('add attributes an empty advertised sitemap to its advertised URL', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain' });
+  const customXml = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://advhint.test/category/tech</loc></url>
+</urlset>`;
+  const stub = stubFetch((url) => {
+    if (url === 'https://advhint.test/robots.txt') {
+      return new Response(
+        'User-agent: *\nDisallow:\nSitemap: https://advhint.test/custom-sitemap.xml\n',
+        { status: 200, headers: { 'content-type': 'text/plain' } },
+      );
+    }
+    if (url === 'https://advhint.test/news') {
+      return new Response(HOMEPAGE_NO_ARTICLES, {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    if (url === 'https://advhint.test/custom-sitemap.xml') {
+      return new Response(customXml, {
+        status: 200,
+        headers: { 'content-type': 'application/xml' },
+      });
+    }
+    if (
+      url === 'https://advhint.test/sitemap.xml' ||
+      url === 'https://advhint.test/sitemap_index.xml' ||
+      url === 'https://advhint.test/wp-sitemap.xml'
+    ) {
+      return new Response('', { status: 404 });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  try {
+    await assert.rejects(
+      add(db, config, 'https://advhint.test/news', 'Adv Hint'),
+      (e: unknown) => {
+        const msg = String((e as Error).message);
+        assert.match(
+          msg,
+          /https:\/\/advhint\.test\/custom-sitemap\.xml exists but yielded no usable article URLs for this section/,
+        );
+        assert.doesNotMatch(msg, /the site publishes no \/sitemap\.xml/);
+        return true;
+      },
+    );
+    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('add attributes a failed firecrawl map to the firecrawl source', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'firecrawl' });
+  const stub = stubFetch((url) => {
+    if (url === 'https://fc.test/robots.txt') return new Response('', { status: 404 });
+    if (url === 'https://fc.test/news') {
+      return new Response(HOMEPAGE_NO_ARTICLES, {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    if (url === 'https://api.firecrawl.dev/v2/scrape') {
+      return new Response(
+        JSON.stringify({ data: { html: HOMEPAGE_NO_ARTICLES, metadata: {} } }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (url === 'https://api.firecrawl.dev/v2/map') {
+      return new Response('boom', { status: 500 });
+    }
+    if (
+      url === 'https://fc.test/sitemap.xml' ||
+      url === 'https://fc.test/sitemap_index.xml' ||
+      url === 'https://fc.test/wp-sitemap.xml'
+    ) {
+      return new Response('', { status: 404 });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  try {
+    await assert.rejects(
+      add(db, config, 'https://fc.test/news', 'FC'),
+      (e: unknown) => {
+        const msg = String((e as Error).message);
+        assert.match(msg, /the firecrawl map for https:\/\/fc\.test\/news failed/);
+        assert.doesNotMatch(msg, /the site publishes no \/sitemap\.xml/);
+        return true;
+      },
+    );
+    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
   }
 });
