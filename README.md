@@ -93,9 +93,9 @@ restore exact single-engine behavior via `engine`, or override per site with
 config_json. Feed discovery (index/listing pages) is not part of the cascade —
 it always stays on the `engine` setting (Google News feed discovery is
 hardcoded plain HTTP). Generic sites additionally try their
-`<origin>/sitemap.xml` first (plain HTTP): a usable sitemap replaces the
-listing-page crawl for that run; an absent or broken sitemap falls back to the
-unchanged listing crawl.
+`<origin>/sitemap.xml` first (plain HTTP): a usable sitemap with candidates for
+the section replaces the listing-page crawl for that run; an absent, broken, or
+section-empty sitemap falls back to the unchanged listing crawl.
 
 ```sh
 # Add a site (new domain) — spawns `pi` to author the scraper module:

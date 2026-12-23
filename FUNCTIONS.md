@@ -273,20 +273,21 @@ Internal helpers (not exported): `collectAnchors`, `collectJson`,
 | Export | Signature | Notes |
 |---|---|---|
 | `SITEMAP_MAX_INDEX_CHILDREN` | const `20` | Max child-sitemap fetches per sitemap tree (nested indexes count against the same budget) |
-| `SITEMAP_MAX_ENTRIES` | const `20000` | Hard cap on merged raw entries from one sitemap tree |
+| `SITEMAP_MAX_ENTRIES` | const `20000` | Hard cap on section-matching entries collected from one sitemap tree (applied per urlset and across merged index children) |
 | `sitemapUrlFor` | `(indexUrl) → string \| null` | The conventional `<origin>/sitemap.xml` location (robots.txt `Sitemap:` directives are a separate deliverable, deliberately not consulted) |
 | `parseSitemapXml` | `(xml) → SitemapDoc \| null` | Parses `<urlset>`/`<sitemapindex>` (namespace prefixes tolerated, entities decoded); null for non-sitemap responses (e.g. soft-404 HTML) |
-| `fetchSitemap` | `(indexUrl, backends) → Promise<SitemapFetchResult>` | Plain-HTTP fetch + parse; classifies `ok` / `absent` (404/410) / `unavailable` (fetch error, non-2xx, unparseable); never throws |
+| `fetchSitemap` | `(indexUrl, backends, options?) → Promise<SitemapFetchResult>` | Plain-HTTP fetch + parse (optional `{ accept?, limit? }` filter for the root urlset); classifies `ok` / `absent` (404/410) / `unavailable` (fetch error, non-2xx, unparseable); never throws |
 | `discoverFromSitemap` | `(ctx, backends, section, max) → Promise<DiscoveredItem[] \| null>` | The discovery seam used by `createGenericScraper().discover`: index children fetched newest-first (same-origin only), entries filtered with `isArticleCandidateUrl` + same-origin + section path-prefix scoping + section-index exclusion, `normalizeUrl` dedupe, newest-`<lastmod>`-first (document order without lastmod), section-filtered before the raw entry cap and before the per-section `max` cap (overflow past `SITEMAP_MAX_ENTRIES` section entries falls back rather than returning a partial set); `<lastmod>` rides as `hintDate` only when plausible (not future beyond one day; the page's own structured date still wins via `choosePublishedDate`). Returns **null** on every fallback case (absent/unavailable/zero usable URLs, including URLs outside the section prefix, or section entries exceeding the cap) so the caller keeps its listing crawl |
 
-Types: `SitemapEntry` (`{ url; lastmod? }`), `SitemapDoc` (`{ kind: 'urlset' | 'index'; entries }`),
+Types: `SitemapEntry` (`{ url; lastmod? }`), `SitemapDoc` (`{ kind: 'urlset' | 'index'; entries; truncated? }`),
 `SitemapStatus` (`'ok' | 'absent' | 'unavailable'`), `SitemapFetchResult`.
 
 Internal helpers (not exported): `localName`, `elementChildren`, `nodeText`,
-`directChildText`, `lastmodMs`, `sortByLastmodDesc` (dated-first total order —
-the rank-first shape matters: comparing dates only when both sides have one
-is an inconsistent order TimSort may expose), `plausibleLastmod`,
-`collectIndexEntries`, `filterSitemapEntries`, `statusFromError`.
+`directChildText`, `parseSitemapXmlWith`, `lastmodMs`, `sortByLastmodDesc`
+(dated-first total order — the rank-first shape matters: comparing dates only
+when both sides have one is an inconsistent order TimSort may expose),
+`plausibleLastmod`, `sectionScope`, `matchSectionEntry`, `collectIndexEntries`,
+`filterSitemapEntries`, `statusFromError`.
 
 Regression tests: `test/sitemap-discovery.test.ts` (parsing, absent-vs-broken
 classification, filtering/dedupe/ordering/bounds, index + nested index, and
@@ -417,8 +418,10 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
    `extract.enginePriority` → `defaults.engine_priority` → legacy single
    `defaults.engine`), filtered by `filterConfiguredEngines` (firecrawl skipped
    without an API key; never returns an empty list). Discovery is NOT cascaded
-   and NOT priority-driven — it always uses the legacy `defaults.engine`
-   (Google News feed discovery is hardcoded plain HTTP).
+   and NOT priority-driven — listing/index discovery uses the legacy
+   `defaults.engine`; generic sites first probe `<origin>/sitemap.xml` over
+   plain HTTP (the sitemap-first path never uses the cascade), and Google News
+   feed discovery is hardcoded plain HTTP.
 1. **discover** via the site module → candidates (deduped by normalized URL).
 2. **pre-parse skip** (no fetch): listing URLs (paths matching any registered
    section index) and already-known items (sha1 of both slash spellings).

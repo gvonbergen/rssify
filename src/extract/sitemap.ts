@@ -37,7 +37,7 @@ import { isArticleCandidateUrl } from './discover.ts';
 
 /** Maximum child sitemaps fetched from one sitemap index (nested included). */
 export const SITEMAP_MAX_INDEX_CHILDREN = 20;
-/** Hard cap on merged raw entries collected from one sitemap tree. */
+/** Hard cap on section-matching raw entries collected from one sitemap tree. */
 export const SITEMAP_MAX_ENTRIES = 20000;
 
 /** The conventional sitemap location for an index URL, or null if invalid. */
