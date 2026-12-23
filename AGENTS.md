@@ -172,8 +172,11 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   feed. An item already published prematurely is refreshed IN PLACE by the
   optional `refreshStoredItems` module hook (run after every scrape and by
   `rssify reprocess` for a youtube site) — same hash/content file, no
-  duplicate, never removed. Refresh runs the same parse path (so a changed
-  description or a later-configured LLM can heal an item), then marks terminal
+  duplicate, never removed. Automatic refresh repairs only items carrying the
+  durable `PREMATURE_MARKER` (an item published without its context); unmarked
+  legacy items are left for an explicit `rssify reprocess`. A marked item runs
+  the same parse path — so a changed description or a later-configured LLM can
+  heal it — without touching the ingest deferral queue, then marks terminal
   only a positively verified current/refreshed body or an ordinary video's
   permanent no-captions state. Deferred videos stay eligible; other ambiguous
   retries use the doubling cooldown up to `REFRESH_MAX_ATTEMPTS`. A

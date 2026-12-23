@@ -92,6 +92,9 @@ export const site = 'youtube-channel';
  */
 export const NO_CONTENT_PLACEHOLDER = 'No transcript available for this video.';
 
+/** Durable positive evidence that an item was published without its video context. */
+export const PREMATURE_MARKER = 'data-youtube-premature';
+
 /** Deferral retry band: the first re-check … */
 export const DEFER_RETRY_MIN_MS = 30 * 60 * 1000;
 /** … doubling per failed attempt up to this cap. */
@@ -398,6 +401,7 @@ async function parseVideo(
   ctx: ScraperContext,
   backends: Backends,
   item: DiscoveredItem,
+  opts: { defer?: boolean } = {},
 ): Promise<VideoParseResult> {
   const video = (item.payload ?? {}) as Partial<ChannelFeedVideo>;
   const description = (video.description ?? '').trim();
@@ -425,11 +429,13 @@ async function parseVideo(
       // No video content available yet (scheduled premiere/stream, a stream
       // being processed, captions not generated). The video must NOT be
       // indexed without its context: defer it and retry on a later scrape.
-      await recordDeferred(
-        ctx,
-        { ...video, videoId },
-        'video not playable yet / transcript pending',
-      );
+      if (opts.defer !== false) {
+        await recordDeferred(
+          ctx,
+          { ...video, videoId },
+          'video not playable yet / transcript pending',
+        );
+      }
       return {
         article: { skip: 'deferred', url: item.url, title: '', html: '' },
         transcriptStatus,
@@ -451,10 +457,11 @@ async function parseVideo(
   // them unconditionally (never pass HTML through the cleaned path).
   let body = summary ? textToHtml(summary) : '';
   if (!body) {
-    body =
+    const fallback =
       description !== ''
         ? textToHtml(description)
         : `<p>${NO_CONTENT_PLACEHOLDER}</p>`;
+    body = fallback.replace(/^<p(?=[ >])/, `<p ${PREMATURE_MARKER}="1"`);
   }
 
   const now = Date.now();
@@ -567,25 +574,30 @@ export function looksIncompleteItem(storedBodyHtml: string, description: string)
   return desc !== '' && text === desc;
 }
 
+/** True only for a real attribute on a tag, never matching escaped description text. */
+function hasPrematureMarker(html: string): boolean {
+  return new RegExp(`<[^>]*\\b${PREMATURE_MARKER}\\s*=`, 'i').test(html);
+}
+
 /** What refreshStoredArticle() did. */
 export interface RefreshResult {
   status: 'skipped' | 'current' | 'refreshed';
   reason?: string;
-  /** The item can never improve under the current configuration: stop re-checking it. */
+  /** Positively verified complete or permanently non-improvable: stop re-checking it. */
   terminal?: boolean;
 }
 
 /**
  * Refresh the already-published PREMATURE items of one site IN PLACE: an item
- * whose stored body is only the feed description (published before its
- * transcript existed) gets the transcript summary written into the SAME
- * content file and its content hash updated — never a new item (no duplicate),
- * and never a removal: an item whose video still has nothing to say is left
- * exactly as it is.
+ * marked as published without its video context gets the transcript summary
+ * written into the SAME content file and its content hash updated — never a
+ * new item (no duplicate), and never a removal: an item whose video still has
+ * nothing to say is left exactly as it is. An `explicit` run may also inspect
+ * an unmarked legacy item; the automatic post-scrape path never guesses.
  *
- * The site's own parse() builds the candidate body (it owns the deferral queue
- * and the LLM); this helper owns the file/database update so live ingest and
- * `rssify reprocess` share one implementation.
+ * The site's own parseVideo() builds the candidate body without mutating the
+ * ingest deferral queue; this helper owns the file/database update so live
+ * ingest and `rssify reprocess` share one implementation.
  */
 export async function refreshStoredArticle(
   db: Db,
@@ -594,6 +606,7 @@ export async function refreshStoredArticle(
   ctx: ScraperContext,
   backends: Backends,
   log: Logger,
+  opts: { explicit?: boolean } = {},
 ): Promise<RefreshResult> {
   const contentPath = isAbsolute(row.content_path)
     ? row.content_path
@@ -603,6 +616,10 @@ export async function refreshStoredArticle(
     stored = await readFile(contentPath, 'utf8');
   } catch {
     return { status: 'skipped', reason: 'content file missing' };
+  }
+  const storedBody = storedBodyHtml(stored);
+  if (!hasPrematureMarker(storedBody) && !opts.explicit) {
+    return { status: 'skipped', reason: 'no positive premature evidence' };
   }
   const description = await peekDescription(ctx.kv, row.url);
   const videoId = extractVideoId(row.url);
@@ -623,7 +640,7 @@ export async function refreshStoredArticle(
       title: row.title,
       description: currentDescription,
     },
-  });
+  }, { defer: false });
   const article = parsed.article;
   if (article.skip) return { status: 'skipped', reason: article.skip };
   const body = storedBodyHtml(article.html);
@@ -666,9 +683,9 @@ function withBody(stored: string, body: string): string {
 }
 
 /**
- * The video's current feed description, when the deferral queue still knows the
- * video. An unknown description makes the completeness check stricter (only an
- * exact placeholder counts), so a complete item is never refreshed.
+ * The video's last-known description, when the deferral queue still knows the
+ * video. The refresh path uses it as the parse fallback and completeness
+ * reference; eligibility itself comes from the stored PREMATURE_MARKER.
  */
 async function peekDescription(kv: ScraperKV, url: string): Promise<string> {
   const videoId = extractVideoId(url);
@@ -690,12 +707,13 @@ export default { site, discover, parse, refreshStoredItems };
  * transcript summary. Works in place: no new entry, no removal.
  *
  * Only stored watch-page item URLs are considered; a video that is still
- * pending is skipped (and re-queued by parse()) until a later run.
+ * pending is skipped without adding the already-published item to the ingest
+ * queue.
  */
 export async function refreshStoredItems(
   ctx: ScraperContext,
   backends: Backends,
-  opts: { db: Db; site: string; log: Logger },
+  opts: { db: Db; site: string; log: Logger; explicit?: boolean },
 ): Promise<{ refreshed: number; checked: number }> {
   const rows = opts.db
     .prepare('SELECT * FROM items WHERE site=? ORDER BY first_seen DESC')
@@ -715,14 +733,16 @@ export async function refreshStoredItems(
   for (const row of videos) {
     const videoId = extractVideoId(row.url) as string;
     const previous = checks.get(videoId);
-    if (previous && previous.nextAttemptAt > now) {
+    if (!opts.explicit && previous && previous.nextAttemptAt > now) {
       nextChecks.set(videoId, previous);
       continue;
     }
     let result: RefreshResult | undefined;
     let failed = false;
     try {
-      result = await refreshStoredArticle(opts.db, opts.site, row, ctx, backends, opts.log);
+      result = await refreshStoredArticle(opts.db, opts.site, row, ctx, backends, opts.log, {
+        explicit: opts.explicit,
+      });
     } catch (e) {
       failed = true;
       opts.log.warn({ url: row.url, err: String(e) }, 'premature-item refresh failed');

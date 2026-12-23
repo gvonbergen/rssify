@@ -1070,7 +1070,7 @@ const inflight = new Set<string>();
 export type StoredItemRefresher = (
   ctx: ScraperContext,
   backends: Backends,
-  opts: { db: Db; site: string; config: AppConfig; log: Logger },
+  opts: { db: Db; site: string; config: AppConfig; log: Logger; explicit?: boolean },
 ) => Promise<{ refreshed: number; checked: number }>;
 
 /**

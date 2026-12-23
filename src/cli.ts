@@ -613,7 +613,7 @@ program
           const band = delayBandMs(siteCfg, config.defaults.scrape_delay);
           const backends = withRateLimit(buildBackends(config, log), band, site, log);
           const ctx = makeContext(db, site, config, 'refresh');
-          const res = await refresh(ctx, backends, { db, site, config, log });
+          const res = await refresh(ctx, backends, { db, site, config, log, explicit: true });
           console.log(
             `reprocess: ${site} — refreshed ${res.refreshed} premature video item(s) in place (${res.checked} checked)`,
           );

@@ -16,15 +16,17 @@ import { test } from 'node:test';
 import { insertItem, insertSection, insertSite, type Db } from '../src/db.ts';
 import type { AppConfig } from '../src/config.ts';
 import type { LlmEndpointConfig } from '../src/llm.ts';
-import { runSiteScrape } from '../src/scraper.ts';
+import { buildBackends, makeContext, runSiteScrape } from '../src/scraper.ts';
 import { createApp, storedBodyHtml } from '../src/server.ts';
 import { normalizeUrl, sha1 } from '../src/util.ts';
 import { fetchTranscriptResult } from '../src/youtube.ts';
 import {
   DEFER_KV_KEY,
   DEFER_RETRY_MIN_MS,
+  PREMATURE_MARKER,
   deferDelayMs,
   looksIncompleteItem,
+  refreshStoredItems,
   type DeferredVideo,
 } from '../sites/youtube-channel.ts';
 import {
@@ -348,14 +350,16 @@ async function seedPrematureItem(
   db: Db,
   config: AppConfig,
   storedDescription = DESCRIPTION,
+  marked = true,
 ): Promise<{ hash: string; path: string; doc: string }> {
   const hash = sha1(normalizeUrl(WATCH_URL));
   const dir = join(config.storage.data_dir, SITE);
   await mkdir(dir, { recursive: true });
   const path = join(dir, `${hash}.html`);
+  const marker = marked ? ` ${PREMATURE_MARKER}="1"` : '';
   const doc =
     `<figure><img src="https://i.ytimg.com/vi/${VIDEO}/hqdefault.jpg"></figure>\n` +
-    `<p>${storedDescription}</p>`;
+    `<p${marker}>${storedDescription}</p>`;
   await writeFile(path, doc, 'utf8');
   insertItem(db, {
     site: SITE,
@@ -619,6 +623,72 @@ test('e2e: a transient LLM failure is NOT terminal — it is retried after the c
   });
 });
 
+test('e2e: automatic refresh only repairs items with positive premature evidence', async () => {
+  await withSite(async ({ db, config }) => {
+    const legacy = await seedPrematureItem(db, config, DESCRIPTION, false);
+    world.page = () => READY_PAGE;
+    world.feed = EMPTY_FEED;
+
+    const res = await runSiteScrape(db, config, SITE);
+    assert.equal(res?.status, 'ok');
+    assert.equal(await readFile(legacy.path, 'utf8'), legacy.doc);
+    assert.equal(videoWatchRequests(), 0, 'an unmarked legacy item is not fetched automatically');
+  });
+});
+
+test('e2e: a fresh complete insert is not re-summarized by the post-scrape refresh', async () => {
+  await withSite(async ({ db, config }) => {
+    world.page = () => READY_PAGE;
+
+    const res = await runSiteScrape(db, config, SITE);
+    assert.equal(res?.status, 'ok');
+    assert.equal(res?.newItems, 1);
+    assert.equal(world.llmCalls, 1, 'parse summarizes once; refresh leaves the fresh entry untouched');
+    const items = itemRows(db);
+    assert.equal(items.length, 1);
+    const content = await readContent(items[0]);
+    assert.ok(storedBodyHtml(content).includes(SUMMARY));
+
+    const watchRequests = videoWatchRequests();
+    const llmCalls = world.llmCalls;
+    const again = await runSiteScrape(db, config, SITE);
+    assert.equal(again?.newItems, 0);
+    assert.equal(videoWatchRequests(), watchRequests, 'no extra page request for a healthy stored item');
+    assert.equal(world.llmCalls, llmCalls, 'no extra LLM call for a healthy stored item');
+    assert.equal(await readContent(items[0]), content);
+  });
+});
+
+test('e2e: explicit reprocess can still repair an unmarked legacy premature item', async () => {
+  await withSite(async ({ db, config }) => {
+    const legacy = await seedPrematureItem(
+      db,
+      config,
+      'Announcement text from before the broadcast.',
+      false,
+    );
+    world.page = () => READY_PAGE;
+    world.feed = EMPTY_FEED;
+
+    const automatic = await runSiteScrape(db, config, SITE);
+    assert.equal(automatic?.status, 'ok');
+    assert.equal(await readFile(legacy.path, 'utf8'), legacy.doc);
+
+    const log = { info() {}, warn() {}, error() {}, debug() {} };
+    const ctx = makeContext(db, SITE, config, 'refresh');
+    const refreshed = await refreshStoredItems(ctx, buildBackends(config, log), {
+      db,
+      site: SITE,
+      log,
+      explicit: true,
+    });
+    assert.equal(refreshed.refreshed, 1);
+    const body = storedBodyHtml(await readFile(legacy.path, 'utf8'));
+    assert.ok(body.includes(SUMMARY));
+    assert.ok(!body.includes('Announcement text from before the broadcast.'));
+  });
+});
+
 test('e2e: a changed description does not strand a premature item as current', async () => {
   await withSite(async ({ db, config }) => {
     const oldDescription = 'Announcement text from before the broadcast.';
@@ -694,7 +764,7 @@ test('e2e: a published item whose video is STILL pending is neither removed nor 
     assert.equal(res?.status, 'ok');
     assert.equal(itemRows(db).length, 1, 'the published item is never removed');
     assert.equal(await readFile(premature.path, 'utf8'), premature.doc, 'its content is untouched');
-    assert.equal(deferredQueue(db).length, 1, 'it stays queued for a later retry');
+    assert.equal(deferredQueue(db).length, 0, 'refresh never enqueues an already-published item');
     assert.equal((await rssXml(db, config)).includes('<item>'), true);
   });
 });

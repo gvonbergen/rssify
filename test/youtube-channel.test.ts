@@ -722,7 +722,7 @@ test('youtube-channel parse: no transcript (page without caption tracks) → the
     ITEM_WITH_PAYLOAD,
   );
   assert.equal(llmCalls, 0);
-  assert.ok(article.html.includes('<p>We tried to survive 50 hours in the middle of the ocean, with no food and no sleep.</p>'));
+  assert.ok(article.html.includes('We tried to survive 50 hours in the middle of the ocean, with no food and no sleep.'));
 });
 
 test('youtube-channel parse: transcript present but every LLM endpoint fails → the description fallback', async () => {
@@ -733,7 +733,7 @@ test('youtube-channel parse: transcript present but every LLM endpoint fails →
     stubBackends(transcriptStub(playerResponsePage(GERMAN_TRACKS), JSON3)),
     ITEM_WITH_PAYLOAD,
   );
-  assert.ok(article.html.includes('<p>We tried to survive 50 hours in the middle of the ocean'));
+  assert.ok(article.html.includes('We tried to survive 50 hours in the middle of the ocean'));
 });
 
 test('youtube-channel parse: no LLM endpoints configured at all → the description fallback (no crash)', async () => {
@@ -743,7 +743,7 @@ test('youtube-channel parse: no LLM endpoints configured at all → the descript
     stubBackends(transcriptStub(playerResponsePage(GERMAN_TRACKS), JSON3)),
     ITEM_WITH_PAYLOAD,
   );
-  assert.ok(article.html.includes('<p>We tried to survive 50 hours in the middle of the ocean'));
+  assert.ok(article.html.includes('We tried to survive 50 hours in the middle of the ocean'));
 });
 
 const LONG_PREFIX =
@@ -801,7 +801,7 @@ test('youtube-channel parse: a failed chunk never yields a prefix summary — th
     ITEM_WITH_PAYLOAD,
   );
   assert.ok(requests >= 2, 'the tail chunk must be attempted');
-  assert.ok(article.html.includes('<p>We tried to survive 50 hours in the middle of the ocean'));
+  assert.ok(article.html.includes('We tried to survive 50 hours in the middle of the ocean'));
   assert.ok(!article.html.includes('PREFIX_SUMMARY_MARKER'));
 });
 
