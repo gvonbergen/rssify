@@ -105,10 +105,10 @@ sitemap XML wrapped in an HTML shell that the parser reads from inside). The
 first source with usable
 candidates for the section replaces the listing-page crawl for that run; when
 every source is absent, broken, or section-empty, the unchanged listing crawl
-runs. An HTTP 429 on any sitemap source is treated as host throttling: further
-probes stop, a short per-host cooldown (the server's `Retry-After` when
-usable) is persisted across runs, and the listing crawl is skipped while the
-cooldown is active. Add-time discovery reuses the same page-fetch pacing
+runs. A target-site HTTP 429 on a sitemap source is treated as host
+throttling: further probes stop, a short per-host cooldown (the server's
+`Retry-After` when usable) is persisted across runs, and the listing crawl is
+skipped while the cooldown is active. Add-time discovery reuses the same page-fetch pacing
 (the `scrape_delay` band via the shared rate-limit wrapper) as runtime
 scrapes.
 

@@ -261,7 +261,7 @@ When updating this file, preserve this bar for all agents and keep entries conci
   `delayBandMs` pacing the runtime applies (`src/add.ts`) — the wrapper is the
   only pacer; never add a sleep inside the discovery path (no duplicate
   sleeps). The robots gate and the Mode-A snapshot fetch stay unpaced.
-- Sitemap HTTP 429 is throttling, not "unavailable": the internal
+- Target-site sitemap HTTP 429 is throttling, not "unavailable": the internal
   `SitemapThrottledError` stops every remaining probe (index children
   included), persists a per-host cooldown (server `Retry-After` when usable,
   else `SITEMAP_BACKOFF_DEFAULT_MS`) in the `sitemap_backoff` table, and
