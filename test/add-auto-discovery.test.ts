@@ -139,6 +139,60 @@ test('add distinguishes a present sitemap that yielded no usable candidates', as
   }
 });
 
+test('add reports sitemap candidates when the dry run fails after sitemap discovery', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain' });
+  const sitemapXml = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://twocands.test/news/2026-08-12/alpha-story</loc></url>
+  <url><loc>https://twocands.test/news/2026-08-13/beta-story</loc></url>
+</urlset>`;
+  const articleHtml =
+    '<html><head><title>Alpha Story</title></head><body><article><p>Full article body text for the dry-run validation parse.</p></article></body></html>';
+  const stub = stubFetch((url) => {
+    if (url === 'https://twocands.test/robots.txt') return new Response('', { status: 404 });
+    if (url === 'https://twocands.test/news') {
+      return new Response(HOMEPAGE_NO_ARTICLES, {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    if (url === 'https://twocands.test/sitemap.xml') {
+      return new Response(sitemapXml, {
+        status: 200,
+        headers: { 'content-type': 'application/xml' },
+      });
+    }
+    if (
+      url === 'https://twocands.test/news/2026-08-12/alpha-story' ||
+      url === 'https://twocands.test/news/2026-08-13/beta-story'
+    ) {
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  try {
+    await assert.rejects(
+      add(db, config, 'https://twocands.test/news', 'Two Candidates'),
+      (e: unknown) => {
+        const msg = String((e as Error).message);
+        assert.match(msg, /auto-discovery could not register https:\/\/twocands\.test\/news/);
+        assert.match(msg, /\/sitemap\.xml yielded article candidates; the failure came after sitemap discovery/);
+        assert.match(msg, /found only 2 candidate\(s\)/);
+        assert.doesNotMatch(msg, /no verdict/);
+        return true;
+      },
+    );
+    assert.deepEqual(spawned, []);
+    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+    assert.deepEqual(readdirSync(join(ROOT, 'sites')).filter((f) => f.startsWith('twocands')), []);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
 test('generic add still registers a site end-to-end when discovery finds candidates', async () => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine: 'plain' });

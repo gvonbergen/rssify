@@ -557,12 +557,16 @@ async function tryGenericAdd(
 function discoveryFailureDetail(url: string, log: string[], why: string): string {
   const line = log.findLast((l) => l.includes('sitemap:'));
   let sitemap: string;
-  if (line && /no sitemap\.xml/.test(line)) {
+  if (line && /sitemap: discovered candidates/.test(line)) {
+    sitemap = '/sitemap.xml yielded article candidates; the failure came after sitemap discovery';
+  } else if (line && /no sitemap\.xml/.test(line)) {
     sitemap = 'the site publishes no /sitemap.xml';
   } else if (line && /no usable article URLs/.test(line)) {
     sitemap = '/sitemap.xml exists but yielded no usable article URLs for this section';
   } else if (line && /unusable|entry cap/.test(line)) {
     sitemap = '/sitemap.xml exists but could not be used for discovery';
+  } else if (line && /child fetch failed|child is not a recognizable sitemap/.test(line)) {
+    sitemap = '/sitemap.xml index had a child sitemap that could not be fetched or parsed';
   } else {
     sitemap = 'the sitemap probe recorded no verdict';
   }
