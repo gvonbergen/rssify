@@ -405,14 +405,19 @@ export async function add(
     if (getSection(db, existingSite.site, section)) {
       throw new Error(`section '${section}' already registered on site '${existingSite.site}'`);
     }
-    let configInputs: Record<string, unknown> = {};
+    let storedConfig: Record<string, unknown> = {};
     try {
-      configInputs = JSON.parse(existingSite.config_json);
+      storedConfig = JSON.parse(existingSite.config_json);
     } catch {
       /* ignore */
     }
+    let configInputs = storedConfig;
     const sidecar = sidecarConfig('sites', existingSite.site);
-    if (sidecar) configInputs = sidecar.config;
+    if (sidecar) {
+      const persistedDiscovery = storedConfig['discovery'];
+      configInputs = { ...storedConfig, ...sidecar.config };
+      if (persistedDiscovery !== undefined) configInputs['discovery'] = persistedDiscovery;
+    }
     // This add's robots.txt capture feeds the registration-time dry run;
     // the persisted site config is refreshed alongside the section commit.
     configInputs = withAdvertisedSitemaps(configInputs, advertisedSitemaps);

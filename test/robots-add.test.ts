@@ -690,6 +690,90 @@ test('add captures advertised sitemaps, persists them, and later discovery runs 
   }
 });
 
+test('Mode B add uses persisted advertised sitemaps when the current robots fetch has none', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain' });
+  let includeHint = true;
+  const siteUrl = 'https://modeb.test';
+  const customSitemap =
+    '<?xml version="1.0" encoding="UTF-8"?>' +
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' +
+    `<url><loc>${siteUrl}/news/2026/08/01/alpha</loc></url>` +
+    `<url><loc>${siteUrl}/news/2026/08/02/beta</loc></url>` +
+    `<url><loc>${siteUrl}/news/2026/08/03/gamma</loc></url>` +
+    `<url><loc>${siteUrl}/news2/2026/08/04/delta</loc></url>` +
+    `<url><loc>${siteUrl}/news2/2026/08/05/epsilon</loc></url>` +
+    `<url><loc>${siteUrl}/news2/2026/08/06/zeta</loc></url>` +
+    '</urlset>';
+  const indexHtml =
+    '<html><head><title>Section</title></head><body><p>Latest news</p></body></html>';
+  const articleHtml = (name: string) =>
+    `<html><head><title>${name}</title></head><body><article><p>${name} body text for the parse validation run.</p></article></body></html>`;
+  const stub = stubFetch((url) => {
+    if (url === `${siteUrl}/robots.txt`) {
+      const robots = includeHint
+        ? 'User-agent: *\nDisallow:\nSitemap: https://modeb.test/custom-sitemap.xml\n'
+        : 'User-agent: *\nDisallow:\n';
+      return new Response(robots, { status: 200, headers: { 'content-type': 'text/plain' } });
+    }
+    if (url === `${siteUrl}/news` || url === `${siteUrl}/news2`) {
+      return new Response(indexHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (url === `${siteUrl}/custom-sitemap.xml`) {
+      return new Response(customSitemap, {
+        status: 200,
+        headers: { 'content-type': 'application/xml' },
+      });
+    }
+    const articleMatch = url.match(/^https:\/\/modeb\.test\/news2?\/2026\/08\/0[1-6]\/([a-z]+)$/);
+    if (articleMatch) {
+      return new Response(articleHtml(articleMatch[1]), {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  let siteId = '';
+  try {
+    const first = await add(db, config, `${siteUrl}/news`, 'Mode B');
+    siteId = first.site;
+    const persistedAfterFirst = getSite(db, siteId);
+    assert.ok(persistedAfterFirst);
+    assert.deepEqual(advertisedSitemapUrls(JSON.parse(persistedAfterFirst.config_json)), [
+      `${siteUrl}/custom-sitemap.xml`,
+    ]);
+
+    includeHint = false;
+    stub.fetched.length = 0;
+    const second = await add(db, config, `${siteUrl}/news2`);
+    assert.equal(second.newDomain, false);
+    assert.equal(second.section, 'news2');
+    assert.equal(stub.fetched[0], `${siteUrl}/robots.txt`);
+    assert.ok(stub.fetched.includes(`${siteUrl}/custom-sitemap.xml`));
+    assert.ok(!stub.fetched.includes(`${siteUrl}/sitemap.xml`));
+    assert.ok(!stub.fetched.includes(`${siteUrl}/sitemap_index.xml`));
+    assert.ok(!stub.fetched.includes(`${siteUrl}/wp-sitemap.xml`));
+    assert.ok(
+      stub.fetched.some((url) => url.startsWith(`${siteUrl}/news2/2026/08/`)),
+    );
+
+    const persistedAfterSecond = getSite(db, siteId);
+    assert.ok(persistedAfterSecond);
+    assert.deepEqual(advertisedSitemapUrls(JSON.parse(persistedAfterSecond.config_json)), [
+      `${siteUrl}/custom-sitemap.xml`,
+    ]);
+  } finally {
+    stub.restore();
+    if (siteId) {
+      rmSync(join(ROOT, 'sites', `${siteId}.ts`), { force: true });
+      rmSync(join(ROOT, 'sites', `${siteId}.config.json`), { force: true });
+    }
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
 test('add with no Sitemap directives registers the site without advertised-hint config', async () => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine: 'plain' });
