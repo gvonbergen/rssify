@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  SITEMAP_MAX_ENTRIES,
   SITEMAP_MAX_INDEX_CHILDREN,
   discoverFromSitemap,
   fetchSitemap,
@@ -170,6 +171,59 @@ test('discoverFromSitemap applies the shared article filter, dedupes, and exclud
   assert.deepEqual(requested, ['https://example.test/sitemap.xml']);
 });
 
+test('discoverFromSitemap scopes each section to its own path prefix before the cap', async () => {
+  const xml = urlset([
+    { loc: 'https://example.test/payments/2026/08/01/p1', lastmod: '2026-08-01' },
+    { loc: 'https://example.test/crypto/2026/08/05/c1', lastmod: '2026-08-05' },
+    { loc: 'https://example.test/payments/2026/08/03/p3', lastmod: '2026-08-03' },
+    { loc: 'https://example.test/crypto/2026/08/06/c2', lastmod: '2026-08-06' },
+  ]);
+  const { backends } = fakeBackends({ 'https://example.test/sitemap.xml': xml });
+  const payments = await discoverFromSitemap(
+    ctx(),
+    backends,
+    { section: 'payments', indexUrl: 'https://example.test/payments' },
+    1,
+  );
+  const crypto = await discoverFromSitemap(
+    ctx(),
+    backends,
+    { section: 'crypto', indexUrl: 'https://example.test/crypto' },
+    1,
+  );
+  assert.deepEqual(payments?.map((i) => i.url), ['https://example.test/payments/2026/08/03/p3']);
+  assert.deepEqual(crypto?.map((i) => i.url), ['https://example.test/crypto/2026/08/06/c2']);
+});
+
+test('discoverFromSitemap drops future lastmod dates from hints', async () => {
+  const xml = urlset([
+    { loc: 'https://example.test/news/2026/08/future', lastmod: '2099-01-01' },
+    { loc: 'https://example.test/news/2026/08/past', lastmod: '2026-08-01' },
+  ]);
+  const { backends } = fakeBackends({ 'https://example.test/sitemap.xml': xml });
+  const items = await discoverFromSitemap(ctx(), backends, section, 100);
+  assert.ok(items);
+  assert.deepEqual(
+    items.map((i) => i.url),
+    ['https://example.test/news/2026/08/past', 'https://example.test/news/2026/08/future'],
+  );
+  assert.equal(items[0].hintDate, '2026-08-01');
+  assert.equal(items[1].hintDate, undefined);
+});
+
+test('discoverFromSitemap enforces the raw-entry cap before filtering and sorting', async () => {
+  const total = SITEMAP_MAX_ENTRIES + 5;
+  const entries = Array.from({ length: total }, (_, i) => ({
+    loc: `https://example.test/news/2026/08/story-${i}`,
+  }));
+  const { backends } = fakeBackends({ 'https://example.test/sitemap.xml': urlset(entries) });
+  const items = await discoverFromSitemap(ctx(), backends, section, total);
+  assert.ok(items);
+  assert.equal(items.length, SITEMAP_MAX_ENTRIES);
+  assert.equal(items[0].url, 'https://example.test/news/2026/08/story-0');
+  assert.equal(items.at(-1)?.url, `https://example.test/news/2026/08/story-${SITEMAP_MAX_ENTRIES - 1}`);
+});
+
 test('discoverFromSitemap orders newest-lastmod first and validates lastmod plausibility', async () => {
   const xml = urlset([
     { loc: 'https://example.test/news/2026/08/a', lastmod: '2026-08-01' },
@@ -238,6 +292,33 @@ test('discoverFromSitemap fetches sitemap-index children newest-first and skips 
     'https://example.test/sitemap-news.xml',
     'https://example.test/sitemap-gone.xml',
     'https://example.test/sitemap-old.xml',
+  ]);
+});
+
+test('discoverFromSitemap refuses cross-origin index children before fetching them', async () => {
+  const index =
+    '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' +
+    '<sitemap><loc>http://127.0.0.1:8080/internal.xml</loc></sitemap>' +
+    '<sitemap><loc>https://evil.test/sitemap.xml</loc></sitemap>' +
+    '<sitemap><loc>https://example.test/sitemap-news.xml</loc></sitemap>' +
+    '</sitemapindex>';
+  const { backends, requested } = fakeBackends({
+    'https://example.test/sitemap.xml': index,
+    'http://127.0.0.1:8080/internal.xml': urlset([
+      { loc: 'https://example.test/news/2026/08/05/internals' },
+    ]),
+    'https://evil.test/sitemap.xml': urlset([
+      { loc: 'https://example.test/news/2026/08/05/evil' },
+    ]),
+    'https://example.test/sitemap-news.xml': urlset([
+      { loc: 'https://example.test/news/2026/08/05/same-origin' },
+    ]),
+  });
+  const items = await discoverFromSitemap(ctx(), backends, section, 100);
+  assert.deepEqual(items?.map((i) => i.url), ['https://example.test/news/2026/08/05/same-origin']);
+  assert.deepEqual(requested, [
+    'https://example.test/sitemap.xml',
+    'https://example.test/sitemap-news.xml',
   ]);
 });
 
@@ -328,6 +409,25 @@ test('generic discovery falls back to the listing crawl when the sitemap is abse
 test('generic discovery falls back when the sitemap is broken (soft-404 HTML)', async () => {
   const { backends, requested } = fakeBackends({
     'https://example.test/sitemap.xml': '<html><head><title>404</title></head><body>not found</body></html>',
+    'https://example.test/news': listingHtml,
+  });
+  const scraper = createGenericScraper('test');
+  const items = await scraper.discover(ctx({ extract: { follow: false } }), backends, section);
+  assert.deepEqual(
+    items.map((i: DiscoveredItem) => i.url),
+    ['https://example.test/2026/08/05/listed-article'],
+  );
+  assert.deepEqual(requested, [
+    'https://example.test/sitemap.xml',
+    'https://example.test/news',
+  ]);
+});
+
+test('generic discovery falls back when sitemap article URLs are outside the section prefix', async () => {
+  const { backends, requested } = fakeBackends({
+    'https://example.test/sitemap.xml': urlset([
+      { loc: 'https://example.test/2026/08/05/sitemap-only' },
+    ]),
     'https://example.test/news': listingHtml,
   });
   const scraper = createGenericScraper('test');

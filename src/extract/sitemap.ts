@@ -126,6 +126,7 @@ export function parseSitemapXml(xml: string): SitemapDoc | null {
   const want = kind === 'urlset' ? 'url' : 'sitemap';
   const entries: SitemapEntry[] = [];
   for (const el of elements) {
+    if (entries.length >= SITEMAP_MAX_ENTRIES) break;
     if (localName(el) !== want) continue;
     const loc = directChildText(el, 'loc');
     if (!loc) continue;
@@ -237,18 +238,21 @@ async function collectIndexEntries(
   indexEntries: SitemapEntry[],
 ): Promise<SitemapEntry[]> {
   const queue = sortByLastmodDesc(indexEntries);
+  const rootOrigin = new URL(rootUrl).origin;
   const fetched = new Set<string>([rootUrl]);
   const out: SitemapEntry[] = [];
   let budget = SITEMAP_MAX_INDEX_CHILDREN;
   while (queue.length > 0 && budget > 0 && out.length < SITEMAP_MAX_ENTRIES) {
     const child = queue.shift()!;
-    let norm: string;
+    let resolved: URL;
     try {
-      norm = normalizeUrl(new URL(child.url, rootUrl).href);
+      resolved = new URL(child.url, rootUrl);
     } catch {
       continue;
     }
-    if (!/^https?:/i.test(norm) || fetched.has(norm)) continue;
+    if (!/^https?:$/i.test(resolved.protocol) || resolved.origin !== rootOrigin) continue;
+    const norm = normalizeUrl(resolved.href);
+    if (fetched.has(norm)) continue;
     fetched.add(norm);
     budget -= 1;
     let xml: string;
@@ -271,32 +275,37 @@ async function collectIndexEntries(
       queue.push(...sortByLastmodDesc(doc.entries));
       continue;
     }
-    out.push(...doc.entries);
+    for (const entry of doc.entries) {
+      if (out.length >= SITEMAP_MAX_ENTRIES) break;
+      out.push(entry);
+    }
   }
   return out;
 }
 
-/** Plausible `<lastmod>`: parseable and within the same date window the
- *  discovery date heuristics use (1970–2100). */
+/** Plausible `<lastmod>`: parseable, not before 1970, and never more than a
+ *  day in the future (so it can never become a future published_at). */
 function plausibleLastmod(s: string): boolean {
   const t = Date.parse(s);
   if (!Number.isFinite(t)) return false;
   const y = new Date(t).getUTCFullYear();
-  return y >= 1970 && y <= 2100;
+  if (y < 1970) return false;
+  return t <= Date.now() + 24 * 60 * 60 * 1000;
 }
 
 /**
  * Apply the discovery filters to raw sitemap entries: http(s) + same-origin
  * only, the shared article-shape filter (`isArticleCandidateUrl` — binary
  * assets, non-article path shapes, single-segment nav roots), the section's
- * own index path excluded (it is a listing page), `normalizeUrl` dedupe,
- * newest-lastmod-first ordering, and the `max` candidate cap.
+ * own path subtree (a site-root section covers the whole origin), the
+ * section's own index path excluded (it is a listing page), `normalizeUrl`
+ * dedupe, newest-lastmod-first ordering, and the `max` candidate cap.
  *
- * Scope note: entries are origin-scoped, never section-subtree-scoped — the
- * listing crawl has always collected same-origin candidates from the section
- * page (date-path articles living outside the section prefix are ordinary),
- * and the app's pre-parse blacklist/skip-pattern/known-item filters apply to
- * sitemap candidates exactly as they do to crawled ones.
+ * Section scoping runs before the per-section cap so a section's cap is filled
+ * only by its own URLs. URLs outside the section prefix are not attributed to
+ * this section; if none of the sitemap's usable article URLs belong to the
+ * section, the empty result triggers the listing-crawl fallback so legacy
+ * date-path discovery keeps working.
  */
 function filterSitemapEntries(
   entries: SitemapEntry[],
@@ -312,6 +321,7 @@ function filterSitemapEntries(
   } catch {
     return [];
   }
+  const sectionPrefix = indexPath === '/' ? '' : indexPath + '/';
   const byUrl = new Map<string, SitemapEntry>();
   for (const e of entries) {
     let u: URL;
@@ -332,6 +342,7 @@ function filterSitemapEntries(
     }
     const path = nu.pathname.replace(/\/+$/, '') || '/';
     if (path === indexPath) continue; // the section index itself is a listing page
+    if (sectionPrefix && !nu.pathname.startsWith(sectionPrefix)) continue;
     if (byUrl.has(norm)) continue; // first spelling wins
     const entry: SitemapEntry = { url: norm };
     if (e.lastmod && plausibleLastmod(e.lastmod)) entry.lastmod = e.lastmod;
@@ -372,7 +383,7 @@ export async function discoverFromSitemap(
     }
     return null;
   }
-  let entries = result.doc.entries;
+  let entries = result.doc.entries.slice(0, SITEMAP_MAX_ENTRIES);
   if (result.doc.kind === 'index') {
     entries = await collectIndexEntries(ctx, backends, result.url, entries);
   }
