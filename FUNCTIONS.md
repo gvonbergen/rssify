@@ -825,7 +825,8 @@ Internal: `buildAddSnapshot`, `extractTitle`, `prettyHost`, `buildLinkInventory`
 ## 20b. `src/robots.ts` — add-time robots.txt gate
 
 `rssify add` checks the target's robots.txt BEFORE any discovery or
-registration side effect (no index fetch, no module write, no DB row). The
+registration side effect (no discovery fetch, no module write, no DB row; the
+redirect-chain probe sends only manual-redirect requests to the added URL). The
 explicit `youtube-channel` source is exempt (official Atom feed, not scraped
 pages); runtime scraping, the fetch cascade, and feed discovery never consult
 robots.txt. Delivered separately from sitemap discovery.
@@ -834,7 +835,7 @@ robots.txt. Delivered separately from sitemap discovery.
 |---|---|
 | `ROBOTS_TIMEOUT_MS` | 10 s bounded budget for the robots fetch (never inherits the 60 s page-fetch timeout) |
 | `crawlerUserAgent(config)` | `backends.plain.user_agent` or `DEFAULT_PLAIN_USER_AGENT` — the UA the crawler actually sends |
-| `parseRobotsTxt(text)` | Rule groups; comments, unknown fields (`Crawl-delay`, `Sitemap`), and rules before any `User-agent` are ignored; empty `Disallow:` normalizes to allow-all (RFC 9309 §2.2.2) |
+| `parseRobotsTxt(text)` | Rule groups; comments, unknown fields (`Crawl-delay`, `Sitemap`), and rules before any `User-agent` are ignored; empty `Allow:`/`Disallow:` values normalize to allow-all (RFC 9309 §2.2.2) |
 | `groupAppliesToUserAgent(group, ua)` | Group applies when a `User-agent` field is `*` or a case-insensitive substring of the UA |
 | `MAX_ROBOTS_BYTES` | 500 KiB parse cap for robots.txt bodies (RFC 9309 §2.5) |
 | `patternMatchesPath(pattern, path)` | Path (pathname + query): `*` wildcard, trailing `$` anchor, prefix match otherwise; literal non-wildcard characters; linear segment matcher (no backtracking regex); empty pattern matches all |
