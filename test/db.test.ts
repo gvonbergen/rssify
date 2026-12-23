@@ -160,7 +160,7 @@ test('schema is reusable when reopened and retains data', async () => {
   try {
     assert.equal(getSite(second, 'example')?.site, 'example');
     const tables = second.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all() as { name: string }[];
-    assert.deepEqual(tables.map((t) => t.name), ['item_sections', 'items', 'scrape_runs', 'scratch_kv', 'sections', 'sites', 'sqlite_sequence']);
+    assert.deepEqual(tables.map((t) => t.name), ['item_sections', 'items', 'scrape_runs', 'scratch_kv', 'sections', 'sitemap_backoff', 'sites', 'sqlite_sequence']);
   } finally {
     second.close();
     await removeTempDir(dir);

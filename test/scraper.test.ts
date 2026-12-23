@@ -82,35 +82,27 @@ test('withRateLimit is a no-op when both delay bounds are zero', () => {
   );
 });
 
-test('withRateLimit wraps the optional firecrawl map endpoint when present', async () => {
-  const withMap = {
+test('withRateLimit wraps the firecrawl scrape endpoint', async () => {
+  let calls = 0;
+  const backends = {
     plain: { fetch: async () => 'x' },
     camofox: { fetch: async () => 'x' },
     firecrawl: {
-      scrape: async () => ({ html: 'x', metadata: {} }),
-      map: async () => ['https://example.test/a'],
+      scrape: async () => {
+        calls++;
+        return { html: 'x', metadata: {} };
+      },
     },
   } as unknown as Backends;
   const wrapped = withRateLimit(
-    withMap,
+    backends,
     { lowerMs: 1, upperMs: 2 },
     'test',
     noopLogger as unknown as Parameters<typeof withRateLimit>[3],
   );
-  assert.equal(typeof wrapped.firecrawl.map, 'function');
-  const res = await wrapped.firecrawl.map!('https://example.test', { sitemap: 'only' });
-  assert.deepEqual(res, ['https://example.test/a']);
-  // A backend without the optional map stays map-less through the wrapper.
-  const withoutMap = {
-    plain: { fetch: async () => 'x' },
-    camofox: { fetch: async () => 'x' },
-    firecrawl: { scrape: async () => ({ html: 'x', metadata: {} }) },
-  } as unknown as Backends;
-  const wrapped2 = withRateLimit(
-    withoutMap,
-    { lowerMs: 1, upperMs: 2 },
-    'test',
-    noopLogger as unknown as Parameters<typeof withRateLimit>[3],
-  );
-  assert.equal(wrapped2.firecrawl.map, undefined);
+  const res = await wrapped.firecrawl.scrape('https://example.test');
+  assert.deepEqual(res, { html: 'x', metadata: {} });
+  assert.equal(calls, 1);
+  // The removed map endpoint is not re-exposed by the wrapper.
+  assert.equal((wrapped.firecrawl as Record<string, unknown>)['map'], undefined);
 });

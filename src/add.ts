@@ -19,6 +19,7 @@ import {
 import { isValidIdentifier, nowMs, slugify } from './util.ts';
 import { checkAddRobots, crawlerUserAgent, enforceAddRobots } from './robots.ts';
 import { withAdvertisedSitemaps } from './extract/sitemap.ts';
+import { withRateLimit, delayBandMs } from './scraper.ts';
 import { resolveLlmEndpoints, type LlmEndpointConfig } from './llm.ts';
 import {
   extractChannelHandle,
@@ -30,6 +31,7 @@ import type {
   Article,
   Backends,
   DiscoveredItem,
+  Logger,
   ScraperContext,
   SectionRef,
   SiteScraper,
@@ -439,12 +441,26 @@ export async function add(
     const indexUrl = optionalIndexUrl(url, section);
     const title = prettify(section);
     const sectionRef: SectionRef = { section, indexUrl };
+    // Add-time discovery reuses the SAME page-fetch pacing the runtime scrape
+    // applies: the shared withRateLimit wrapper over the effective delay band
+    // (the site's `scrape_delay` override, else `defaults.scrape_delay`).
+    // Every sitemap request (and the dry run's other backend fetches) sleeps
+    // in the band first; the wrapper is the only pacer — no second sleep
+    // anywhere in the discovery path.
+    const pacedBackends = withRateLimit(
+      backends,
+      delayBandMs(configInputs, config.defaults.scrape_delay),
+      existingSite.site,
+      // The wrapper logs through the pino-shaped Logger; the add path logs
+      // into a string buffer, so the adapter above stands in for it.
+      rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
+    );
     await dryRun({
       site: existingSite.site,
       modulePath,
       section: sectionRef,
       configInputs,
-      backends,
+      backends: pacedBackends,
       logBuf: log,
       engine,
       discoverMax: config.defaults.discover_max,
@@ -529,6 +545,16 @@ async function tryGenericAdd(
   // the dry-run inputs and the stored config_json here.
   const configJson = withAdvertisedSitemaps(sidecar, advertisedSitemaps);
 
+  // Same pacing rule as Mode B: the shared rate-limit wrapper over the
+  // effective delay band (a new site has no stored override yet, so the
+  // global `defaults.scrape_delay` applies). The wrapper is the only pacer.
+  const pacedBackends = withRateLimit(
+    backends,
+    delayBandMs(configJson, config.defaults.scrape_delay),
+    ident,
+    rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
+  );
+
   const sectionRef: SectionRef = { section, indexUrl };
   let dry: { candidates: DiscoveredItem[]; article: Article };
   try {
@@ -537,7 +563,7 @@ async function tryGenericAdd(
       modulePath,
       section: sectionRef,
       configInputs: configJson,
-      backends,
+      backends: pacedBackends,
       logBuf: log,
       engine,
       discoverMax: config.defaults.discover_max,
@@ -599,6 +625,18 @@ function formatLogArg(arg: unknown): string {
   return String(arg);
 }
 
+/** Logger adapter so the shared rate-limit wrapper's pacing lines land in
+ *  the add log. The wrapper is the ONLY pacer on the add path — the
+ *  discovery code itself adds no sleep of its own (no duplicate sleeps). */
+function rateLimitLogger(log: string[]): Logger {
+  return {
+    info: (...a) => log.push(a.map(formatLogArg).join(' ')),
+    warn: (...a) => log.push(a.map(formatLogArg).join(' ')),
+    error: (...a) => log.push('[add:error] ' + a.map(formatLogArg).join(' ')),
+    debug: () => {},
+  };
+}
+
 interface SitemapVerdict {
   priority: number;
   text: string;
@@ -611,48 +649,38 @@ function classifySitemapLogLine(line: string): SitemapVerdict | null {
   if (msg.startsWith('all sitemap sources exhausted')) return null;
   const urlMatch = line.slice(0, msgAt).match(/(?:^|\s)url=(\S+)/);
   const probedUrl = urlMatch ? urlMatch[1] : null;
-  const firecrawl = /(?:^|\s)firecrawl /.test(msg) || msg.startsWith('firecrawl ');
-  const subject = probedUrl
-    ? firecrawl
-      ? `the firecrawl map for ${probedUrl}`
-      : probedUrl
-    : firecrawl
-      ? 'the firecrawl map'
-      : 'the sitemap probe';
+  const subject = probedUrl ?? 'the sitemap probe';
   if (msg.startsWith('discovered candidates')) {
     return {
       priority: 0,
       text: `${subject} yielded article candidates; the failure came after sitemap discovery`,
     };
   }
-  if (
-    msg.startsWith('no usable article URLs') ||
-    msg.startsWith('firecrawl map yielded no usable article URLs')
-  ) {
+  if (msg.startsWith('no usable article URLs')) {
     return {
       priority: 1,
-      text: `${subject} ${firecrawl ? 'yielded' : 'exists but yielded'} no usable article URLs for this section`,
+      text: `${subject} exists but yielded no usable article URLs for this section`,
     };
   }
-  if (msg.startsWith('location unusable') || msg.startsWith('firecrawl map failed')) {
+  if (msg.startsWith('location unusable')) {
     return {
       priority: 2,
-      text: `${subject} ${firecrawl ? 'failed' : 'exists but could not be used for discovery'}`,
-    };
-  }
-  if (msg.startsWith('firecrawl engine selected but the backend exposes no map endpoint')) {
-    return {
-      priority: 2,
-      text: `${subject} is unavailable because the firecrawl backend exposes no map endpoint`,
+      text: `${subject} exists but could not be used for discovery`,
     };
   }
   if (msg.startsWith('section entries exceed the entry cap')) {
     return { priority: 2, text: `${subject} exists but exceeded the sitemap entry cap` };
   }
-  if (msg.startsWith('advertised sitemap is not same-origin')) {
+  if (msg.startsWith('persisted sitemap URL is not same-origin')) {
     return {
       priority: 2,
-      text: `the advertised sitemap ${probedUrl ?? ''} was skipped because it is not same-origin`,
+      text: `the persisted sitemap ${probedUrl ?? ''} was skipped because it is not same-origin`,
+    };
+  }
+  if (msg.startsWith('HTTP 429 — per-host backoff recorded')) {
+    return {
+      priority: 2,
+      text: `${subject} answered HTTP 429 (rate limited); no further sitemap probes and no listing fallback ran`,
     };
   }
   if (msg.startsWith('child fetch failed') || msg.startsWith('child is not a recognizable sitemap')) {

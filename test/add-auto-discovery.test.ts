@@ -29,18 +29,28 @@ cp.spawn = ((command: unknown) => {
 const { add } = await import('../src/add.ts');
 
 /** Stub globalThis.fetch (the boundary the robots-add tests use too):
- *  records every requested URL and delegates to `routes`. */
-function stubFetch(routes: (url: string) => Response): {
+ *  records every requested URL (and the firecrawl POST body's target url)
+ *  and delegates to `routes`. */
+function stubFetch(routes: (url: string, target?: string) => Response): {
   fetched: string[];
   restore: () => void;
 } {
   const original = globalThis.fetch;
   const fetched: string[] = [];
-  globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const url =
       typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
     fetched.push(url);
-    return routes(url);
+    let target: string | undefined;
+    if (typeof init?.body === 'string') {
+      try {
+        const parsed = JSON.parse(init.body) as { url?: unknown };
+        if (typeof parsed.url === 'string') target = parsed.url;
+      } catch {
+        // not a JSON body — no target to route on
+      }
+    }
+    return routes(url, target);
   }) as typeof fetch;
   return { fetched, restore: () => void (globalThis.fetch = original) };
 }
@@ -398,30 +408,60 @@ test('add attributes an empty advertised sitemap to its advertised URL', async (
   }
 });
 
-test('add attributes a failed firecrawl map to the firecrawl source', async () => {
+test('add classifies a throttled sitemap probe instead of reporting no verdict', async () => {
   const dir = await makeTempDir();
-  const { db, config } = openTempDb(dir, { engine: 'firecrawl' });
+  const { db, config } = openTempDb(dir, { engine: 'plain' });
   const stub = stubFetch((url) => {
-    if (url === 'https://fc.test/robots.txt') return new Response('', { status: 404 });
-    if (url === 'https://fc.test/news') {
+    if (url === 'https://throttled.test/robots.txt') return new Response('', { status: 404 });
+    if (url === 'https://throttled.test/news') {
       return new Response(HOMEPAGE_NO_ARTICLES, {
         status: 200,
         headers: { 'content-type': 'text/html' },
       });
     }
-    if (url === 'https://api.firecrawl.dev/v2/scrape') {
+    if (url === 'https://throttled.test/sitemap.xml') {
+      return new Response('Too Many Requests', { status: 429 });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  try {
+    await assert.rejects(
+      add(db, config, 'https://throttled.test/news', 'Throttled'),
+      (e: unknown) => {
+        const msg = String((e as Error).message);
+        assert.match(msg, /https:\/\/throttled\.test\/sitemap\.xml answered HTTP 429/);
+        assert.doesNotMatch(msg, /no verdict/);
+        return true;
+      },
+    );
+    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('add classifies an off-origin persisted sitemap verdict', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain' });
+  const stub = stubFetch((url) => {
+    if (url === 'https://offsitemap.test/robots.txt') {
       return new Response(
-        JSON.stringify({ data: { html: HOMEPAGE_NO_ARTICLES, metadata: {} } }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
+        'User-agent: *\nDisallow:\nSitemap: https://evil.test/offsite.xml\n',
+        { status: 200, headers: { 'content-type': 'text/plain' } },
       );
     }
-    if (url === 'https://api.firecrawl.dev/v2/map') {
-      return new Response('boom', { status: 500 });
+    if (url === 'https://offsitemap.test/news') {
+      return new Response(HOMEPAGE_NO_ARTICLES, {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
     }
     if (
-      url === 'https://fc.test/sitemap.xml' ||
-      url === 'https://fc.test/sitemap_index.xml' ||
-      url === 'https://fc.test/wp-sitemap.xml'
+      url === 'https://offsitemap.test/sitemap.xml' ||
+      url === 'https://offsitemap.test/sitemap_index.xml' ||
+      url === 'https://offsitemap.test/wp-sitemap.xml'
     ) {
       return new Response('', { status: 404 });
     }
@@ -429,17 +469,179 @@ test('add attributes a failed firecrawl map to the firecrawl source', async () =
   });
   try {
     await assert.rejects(
-      add(db, config, 'https://fc.test/news', 'FC'),
+      add(db, config, 'https://offsitemap.test/news', 'Offsite'),
       (e: unknown) => {
         const msg = String((e as Error).message);
-        assert.match(msg, /the firecrawl map for https:\/\/fc\.test\/news failed/);
-        assert.doesNotMatch(msg, /the site publishes no \/sitemap\.xml/);
+        assert.match(
+          msg,
+          /the persisted sitemap https:\/\/evil\.test\/offsite\.xml was skipped because it is not same-origin/,
+        );
+        assert.doesNotMatch(msg, /no verdict/);
         return true;
       },
     );
     assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
   } finally {
     stub.restore();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('add with a firecrawl-selected engine routes sitemap XML through scrape, never /v2/map', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'firecrawl' });
+  const stub = stubFetch((url, target) => {
+    if (url === 'https://fc.test/robots.txt') return new Response('', { status: 404 });
+    if (url === 'https://api.firecrawl.dev/v2/scrape') {
+      // The firecrawl engine fetches BOTH the listing page and the concrete
+      // sitemap XML URLs through /v2/scrape (routed by the body's target).
+      if (target === 'https://fc.test/news') {
+        return new Response(
+          JSON.stringify({ data: { html: HOMEPAGE_NO_ARTICLES, metadata: {} } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (
+        target === 'https://fc.test/sitemap.xml' ||
+        target === 'https://fc.test/sitemap_index.xml' ||
+        target === 'https://fc.test/wp-sitemap.xml'
+      ) {
+        // Genuinely absent sitemaps: the provider reports the target 404 as
+        // metadata.statusCode on a successful API call.
+        return new Response(
+          JSON.stringify({
+            data: { html: '<h1>404 Not Found</h1>', metadata: { statusCode: 404 } },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      throw new Error(`SENTINEL_UNEXPECTED_TARGET ${target}`);
+    }
+    // No plain sitemap fetches (firecrawl is the engine), and no /v2/map:
+    // the sentinel throw below fails the test if either ever happens.
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  try {
+    await assert.rejects(
+      add(db, config, 'https://fc.test/news', 'FC'),
+      (e: unknown) => {
+        const msg = String((e as Error).message);
+        // The sitemap verdict comes from the firecrawl-routed conventional
+        // probes only (all absent).
+        assert.match(msg, /the site publishes no \/sitemap\.xml/);
+        assert.doesNotMatch(msg, /firecrawl map/);
+        return true;
+      },
+    );
+    // Belt-and-braces: no /v2/map request was made at any point.
+    assert.ok(
+      !stub.fetched.some((u) => u.includes('/v2/map')),
+      `no /v2/map fetch expected, got: ${stub.fetched.join(', ')}`,
+    );
+    // The concrete sitemap URLs WERE fetched — through /v2/scrape.
+    assert.ok(stub.fetched.filter((u) => u === 'https://api.firecrawl.dev/v2/scrape').length >= 3);
+    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Add-time pacing (the shared rate-limit wrapper is the only pacer)
+// ---------------------------------------------------------------------------
+
+const PACED_INDEX_HTML =
+  '<html><head><title>Latest</title></head><body><p>Latest news</p>' +
+  '<a href="/news/2026-08-01/alpha">Alpha headline for the listing page</a>' +
+  '<a href="/news/2026-08-02/beta">Beta headline for the listing page</a>' +
+  '<a href="/news/2026-08-03/gamma">Gamma headline for the listing page</a>' +
+  '</body></html>';
+
+const pacedArticleHtml = (name: string) =>
+  `<html><head><title>${name}</title></head><body><article><p>${name} body text for the parse validation run.</p></article></body></html>`;
+
+function pacedStub(host: string) {
+  return stubFetch((url) => {
+    if (url === `https://${host}/robots.txt`) {
+      return new Response('User-agent: *\nDisallow:\n', { status: 200 });
+    }
+    if (url === `https://${host}/news`) {
+      return new Response(PACED_INDEX_HTML, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (
+      url === `https://${host}/sitemap.xml` ||
+      url === `https://${host}/sitemap_index.xml` ||
+      url === `https://${host}/wp-sitemap.xml`
+    ) {
+      return new Response('', { status: 404 });
+    }
+    const articleMatch = url.match(new RegExp(`^https://${host}/news/2026-08-0[1-3]/([a-z]+)$`));
+    if (articleMatch) {
+      return new Response(pacedArticleHtml(articleMatch[1]), {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+}
+
+test('add-time discovery paces its sitemap requests with the effective page delay', async () => {
+  const dir = await makeTempDir();
+  // A 1 ms band keeps the test fast while still exercising the wrapper:
+  // delayBandMs rounds 0.001 s up to a 1 ms sleep per request.
+  const { db, config } = openTempDb(dir, {
+    engine: 'plain',
+    scrape_delay: { lower_sec: 0.001, upper_sec: 0.001 },
+  });
+  const stub = pacedStub('pacedadd.test');
+  let siteId = '';
+  try {
+    const result = await add(db, config, 'https://pacedadd.test/news', 'Paced');
+    siteId = result.site;
+    // The shared rate-limit wrapper logged a pacing sleep before each
+    // sitemap probe — the wrapper is the only pacer on the add path.
+    const pacing = result.log.filter((l) => l.includes('rate-limit: sleeping before request'));
+    for (const path of ['sitemap.xml', 'sitemap_index.xml', 'wp-sitemap.xml']) {
+      assert.ok(
+        pacing.some((l) => l.includes(`url=https://pacedadd.test/${path}`)),
+        `expected a pacing sleep before ${path}; log: ${result.log.join('\n')}`,
+      );
+    }
+  } finally {
+    stub.restore();
+    if (siteId) {
+      rmSync(join(ROOT, 'sites', `${siteId}.ts`), { force: true });
+      rmSync(join(ROOT, 'sites', `${siteId}.config.json`), { force: true });
+    }
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('a zero delay band leaves add-time discovery unpaced', async () => {
+  const dir = await makeTempDir();
+  // testConfig defaults `scrape_delay` to zero: the wrapper is a no-op and
+  // no pacing lines appear anywhere in the add log.
+  const { db, config } = openTempDb(dir, { engine: 'plain' });
+  const stub = pacedStub('unpacedadd.test');
+  let siteId = '';
+  try {
+    const result = await add(db, config, 'https://unpacedadd.test/news', 'Unpaced');
+    siteId = result.site;
+    assert.ok(
+      !result.log.some((l) => l.includes('rate-limit')),
+      `expected no rate-limit lines; log: ${result.log.join('\n')}`,
+    );
+  } finally {
+    stub.restore();
+    if (siteId) {
+      rmSync(join(ROOT, 'sites', `${siteId}.ts`), { force: true });
+      rmSync(join(ROOT, 'sites', `${siteId}.config.json`), { force: true });
+    }
     db.close();
     await removeTempDir(dir);
   }

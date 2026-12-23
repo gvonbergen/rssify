@@ -96,12 +96,14 @@ export function createGenericScraper(site: string): SiteScraper {
 
       // Sitemap-first: discover from the approved sitemap sources and skip
       // the listing-page crawl entirely when any yields candidates. Source
-      // order: the firecrawl map (sitemap only) when firecrawl is the
-      // selected engine, then the robots-advertised URLs persisted at add
-      // time (`discovery.sitemaps`), then the conventional /sitemap.xml,
-      // /sitemap_index.xml and /wp-sitemap.xml locations. Falls through
-      // (null) only when every source is exhausted — the listing crawl
-      // below is then the unchanged legacy discovery. Never throws.
+      // order: the section's last good sitemap (when promoted), the
+      // robots-advertised URLs persisted at add time (`discovery.sitemaps`),
+      // then the conventional /sitemap.xml, /sitemap_index.xml and
+      // /wp-sitemap.xml locations. Falls through (null) only when every
+      // source is exhausted — the listing crawl below is then the unchanged
+      // legacy discovery. An EMPTY (non-null) result means the host is in a
+      // throttle backoff (HTTP 429): the listing crawl must be skipped too.
+      // Never throws.
       const fromSitemap = await discoverFromSitemap(ctx, backends, section, max);
       if (fromSitemap) return fromSitemap;
 

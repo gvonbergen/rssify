@@ -80,12 +80,27 @@ export interface ScraperKV {
   del(key: string): Promise<void>;
 }
 
+/** Per-host sitemap throttle backoff (HTTP 429 cooldown). App-wired over the
+ *  `sitemap_backoff` table so a host that answered 429 stays backed off
+ *  across runs — and across sites that share the host. Optional on
+ *  ScraperContext: contexts without it (dry runs, tests) simply never
+ *  consult or persist a cooldown. */
+export interface SitemapBackoffStore {
+  /** Cooldown expiry for a host (epoch ms); 0 when none is stored. */
+  notBefore(host: string): Promise<number>;
+  /** Start/extend a cooldown for a host until an epoch-ms timestamp. */
+  setNotBefore(host: string, notBeforeMs: number): Promise<void>;
+}
+
 /** Context injected into discover/parse: logger + the site's config inputs. */
 export interface ScraperContext {
   logger: Logger;
   /** The per-site configurable inputs registered at add time (opaque to the app). */
   config: Record<string, unknown>;
   kv: ScraperKV;
+  /** App-wired per-host sitemap throttle backoff (see SitemapBackoffStore);
+   *  absent in dry-run/test contexts, which never persist a cooldown. */
+  sitemapBackoff?: SitemapBackoffStore;
   /** The primary scrape engine for this site (the head of the configured
    * engine-priority cascade — `defaults.engine` when no priority list is
    * configured). Fallbacks through the rest of the list are handled by the
@@ -163,16 +178,6 @@ export interface FirecrawlScrapeOpts {
   // ... passed through to the firecrawl API as needed
 }
 
-/** Options for the firecrawl URL-map endpoint (`/v2/map`). */
-export interface FirecrawlMapOpts {
-  /** Sitemap mode: `only` returns just the URLs that are in the site's
-   *  sitemap (the dedicated sitemap discovery mode), `skip` ignores the
-   *  sitemap, `include` (API default) mixes sitemap and other methods. */
-  sitemap?: 'skip' | 'include' | 'only';
-  /** Maximum number of links the API returns (API default 5000, max 100000). */
-  limit?: number;
-}
-
 /** Backend adapters injected into scraper modules. */
 export interface Backends {
   camofox: {
@@ -186,12 +191,6 @@ export interface Backends {
   firecrawl: {
     /** Returns cleaned main-content HTML plus the scrape metadata object. */
     scrape(url: string, opts?: FirecrawlScrapeOpts): Promise<FirecrawlResult>;
-    /** Firecrawl's dedicated URL-map endpoint (`/v2/map`): the site's
-     *  sitemap URLs, no page content. OPTIONAL — some self-hosted builds do
-     *  not expose it. Sitemap discovery uses it ONLY when firecrawl is the
-     *  selected engine; absence or failure classifies as unavailable and
-     *  falls back to listing discovery. Never call it for other engines. */
-    map?(url: string, opts?: FirecrawlMapOpts): Promise<string[]>;
   };
   plain: {
     /** Plain fetch → raw page HTML (cleaned by the app with readability). */

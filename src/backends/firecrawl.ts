@@ -1,6 +1,5 @@
 import type { BackendFirecrawlConfig } from '../config.ts';
 import type {
-  FirecrawlMapOpts,
   FirecrawlResult,
   FirecrawlScrapeOpts,
 } from '../contract.ts';
@@ -91,48 +90,26 @@ export class FirecrawlBackend {
     let res = await this.postJson('/v2/scrape', body, url);
     if (!res.ok) {
       const text = await res.text();
-      throw new Error(`firecrawl /v2/scrape -> ${res.status}: ${text.slice(0, 300)}`);
+      throw new Error(
+        `firecrawl /v2/scrape -> ${res.status}: ${text.slice(0, 300)}`,
+      );
     }
     const json = (await res.json()) as { data?: { html?: string; metadata?: Record<string, unknown> } };
     const data = json.data ?? {};
-    const html = typeof data.html === 'string' ? data.html : '';
-    if (!html) throw new Error('firecrawl returned no HTML for ' + url);
     const metadata: Record<string, unknown> =
       data.metadata && typeof data.metadata === 'object' ? data.metadata : {};
+    const html = typeof data.html === 'string' ? data.html : '';
+    if (!html) {
+      const statusCode = Number(metadata.statusCode);
+      if (Number.isFinite(statusCode) && statusCode >= 100 && statusCode <= 599) {
+        const err = new Error(
+          `firecrawl returned no HTML for ${url} -> ${statusCode}`,
+        ) as Error & { status?: number };
+        err.status = statusCode;
+        throw err;
+      }
+      throw new Error('firecrawl returned no HTML for ' + url);
+    }
     return { html, metadata };
-  }
-
-  /**
-   * The dedicated URL-map endpoint (`/v2/map`) — the sitemap-only discovery
-   * call. Returns the mapped URLs as plain strings; the cloud API returns
-   * `links` as objects (`{ url, ... }`), some variants return bare strings —
-   * both shapes normalize to `string[]`. Throws on a non-2xx response or a
-   * structurally invalid answer (no `links` array); the sitemap discovery
-   * caller classifies a throw as unavailable and falls back.
-   */
-  async map(url: string, opts?: FirecrawlMapOpts): Promise<string[]> {
-    const body: Record<string, unknown> = { url, ...(opts ?? {}) };
-    const res = await this.postJson('/v2/map', body, url);
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`firecrawl /v2/map -> ${res.status}: ${text.slice(0, 300)}`);
-    }
-    const json = (await res.json().catch(() => null)) as
-      | { success?: boolean; links?: unknown }
-      | null;
-    if (!json || json.success === false || !Array.isArray(json.links)) {
-      throw new Error('firecrawl /v2/map returned no links array for ' + url);
-    }
-    const out: string[] = [];
-    for (const link of json.links) {
-      const u =
-        typeof link === 'string'
-          ? link
-          : typeof link === 'object' && link !== null
-            ? (link as { url?: unknown }).url
-            : undefined;
-      if (typeof u === 'string' && u.trim()) out.push(u.trim());
-    }
-    return out;
   }
 }

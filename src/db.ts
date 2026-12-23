@@ -3,6 +3,7 @@ import { dirname, isAbsolute, resolve } from 'node:path';
 import Database from 'better-sqlite3';
 import { ROOT } from './logger.ts';
 import type { AppConfig } from './config.ts';
+import type { SitemapBackoffStore } from './contract.ts';
 
 export type Db = Database.Database;
 
@@ -121,6 +122,10 @@ CREATE TABLE IF NOT EXISTS scratch_kv (
   key TEXT NOT NULL,
   value TEXT NOT NULL,
   PRIMARY KEY (site, key)
+);
+CREATE TABLE IF NOT EXISTS sitemap_backoff (
+  host TEXT PRIMARY KEY,
+  not_before INTEGER NOT NULL
 );
 `;
 
@@ -359,6 +364,37 @@ export function finishRun(
 }
 export function runsForSite(db: Db, site: string, limit = 50): RunRow[] {
   return db.prepare('SELECT * FROM scrape_runs WHERE site=? ORDER BY id DESC LIMIT ?').all(site, limit) as RunRow[];
+}
+
+// ---- sitemap_backoff (per-host sitemap throttle cooldown) ----
+
+/** Cooldown expiry (epoch ms) for a host; 0 when no cooldown is stored. */
+export function sitemapBackoffGet(db: Db, host: string): number {
+  const r = db.prepare('SELECT not_before FROM sitemap_backoff WHERE host=?').get(host) as
+    | { not_before: number }
+    | undefined;
+  return r?.not_before ?? 0;
+}
+
+/** Store (or extend) a host's sitemap cooldown until an epoch-ms timestamp. */
+export function sitemapBackoffSet(db: Db, host: string, notBefore: number): void {
+  db.prepare(
+    'INSERT INTO sitemap_backoff (host, not_before) VALUES (?,?) ' +
+      'ON CONFLICT(host) DO UPDATE SET not_before=MAX(sitemap_backoff.not_before, excluded.not_before)',
+  ).run(host, notBefore);
+}
+
+/** App-wired SitemapBackoffStore over the sitemap_backoff table (the
+ *  per-host 429 cooldown discovery consults and persists). */
+export function sitemapBackoffStore(db: Db): SitemapBackoffStore {
+  return {
+    async notBefore(host) {
+      return sitemapBackoffGet(db, host);
+    },
+    async setNotBefore(host, notBeforeMs) {
+      sitemapBackoffSet(db, host, notBeforeMs);
+    },
+  };
 }
 
 // ---- scratch_kv (per-site module persistence) ----

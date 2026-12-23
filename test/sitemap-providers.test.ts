@@ -4,14 +4,13 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   SITEMAP_MAX_ADVERTISED,
-  SITEMAP_MAX_ENTRIES,
   SITEMAP_PROBE_PATHS,
   advertisedSitemapUrls,
   discoverFromSitemap,
   withAdvertisedSitemaps,
 } from '../src/extract/sitemap.ts';
 import { createGenericScraper } from '../src/extract/generic.ts';
-import type { Backends, DiscoveredItem, FirecrawlMapOpts, ScraperContext } from '../src/contract.ts';
+import type { Backends, DiscoveredItem, ScraperContext } from '../src/contract.ts';
 
 const FIXTURES = join(import.meta.dirname, 'fixtures');
 const fixture = (name: string): string => readFileSync(join(FIXTURES, name), 'utf8');
@@ -37,46 +36,41 @@ const urlset = (entries: Array<{ loc: string; lastmod?: string }>): string =>
     .join('')}</urlset>`;
 
 /**
- * Provider-aware fake backends: records every plain fetch, every firecrawl
- * map call (with its options) and every firecrawl scrape. A URL without a
- * plain route throws the same error shape the plain backend uses for HTTP
- * 404, so an unexpected fetch fails loudly. `firecrawlMap: 'absent'` models
- * a backend (e.g. an older self-hosted build) that exposes no map method.
+ * Provider-aware fake backends: records every plain fetch and every
+ * firecrawl scrape (routed per target URL). A URL without a route throws the
+ * same error shape the real backend uses for HTTP 404, so an unexpected
+ * fetch fails loudly. `statusCode` on a firecrawl route mimics the provider's
+ * `metadata.statusCode` (a target 404/410 arrives on a successful API call).
  */
 interface FakeOpts {
   plain?: Record<string, string | Error>;
-  firecrawlMap?: string[] | Error | 'absent';
-  firecrawlScrape?: string;
+  firecrawl?: Record<string, { html: string; statusCode?: number } | Error>;
 }
+
+const httpError = (kind: 'plain fetch' | 'firecrawl scrape', url: string, status: number): Error =>
+  Object.assign(new Error(`${kind} ${url} -> ${status}`), { status });
 
 function fakeBackends(opts: FakeOpts = {}) {
   const plainRequested: string[] = [];
-  const mapCalls: { url: string; opts?: FirecrawlMapOpts }[] = [];
   const scrapeCalls: string[] = [];
   const firecrawl: Backends['firecrawl'] = {
     async scrape(url: string) {
       scrapeCalls.push(url);
-      if (opts.firecrawlScrape === undefined) {
-        throw new Error(`firecrawl scrape unexpected: ${url}`);
-      }
-      return { html: opts.firecrawlScrape, metadata: {} };
+      const r = opts.firecrawl?.[url];
+      if (r === undefined) throw httpError('firecrawl scrape', url, 404);
+      if (r instanceof Error) throw r;
+      return {
+        html: r.html,
+        metadata: r.statusCode === undefined ? {} : { statusCode: r.statusCode },
+      };
     },
   };
-  if (opts.firecrawlMap !== 'absent') {
-    const mapResult = opts.firecrawlMap; // string[] | Error | undefined
-    firecrawl.map = async (url: string, mapOpts?: FirecrawlMapOpts) => {
-      mapCalls.push({ url, opts: mapOpts });
-      if (mapResult instanceof Error) throw mapResult;
-      if (mapResult === undefined) throw new Error(`firecrawl map unexpected: ${url}`);
-      return mapResult;
-    };
-  }
   const backends: Backends = {
     plain: {
       async fetch(url: string) {
         plainRequested.push(url);
         const r = opts.plain?.[url];
-        if (r === undefined) throw new Error(`plain fetch ${url} -> 404`);
+        if (r === undefined) throw httpError('plain fetch', url, 404);
         if (r instanceof Error) throw r;
         return r;
       },
@@ -84,71 +78,80 @@ function fakeBackends(opts: FakeOpts = {}) {
     camofox: { async fetch() { throw new Error('camofox must not be used'); } },
     firecrawl,
   };
-  return { backends, plainRequested, mapCalls, scrapeCalls };
+  return { backends, plainRequested, scrapeCalls };
 }
 
-/** The firecrawl.dev map fixture's URLs (the backend normalizes links to
- *  strings; the fixture is the raw cloud-API response shape). */
-const firecrawlDevLinks = (): string[] => {
-  const json = JSON.parse(fixture('firecrawl-map-firecrawl-dev.json')) as {
-    links: { url: string }[];
-  };
-  return json.links.map((l) => l.url);
-};
+/** The firecrawl provider's response shape for sitemap XML: the document
+ *  wrapped in an HTML shell (observed live: a `webkit-xml-viewer-source-xml`
+ *  div around the `<urlset>`/`<sitemapindex>`). */
+const fcWrapped = (xml: string): string =>
+  `<html xmlns="http://www.w3.org/1999/xhtml"><body><div id="webkit-xml-viewer-source-xml">${xml}</div></body></html>`;
 
 // ---------------------------------------------------------------------------
-// Firecrawl sitemap-only map (selected-engine source)
+// Firecrawl-selected engines: sitemap XML via the firecrawl scrape backend
+// (the removed /v2/map is NOT the route); plain HTTP for every other engine
 // ---------------------------------------------------------------------------
 
-test('firecrawl-selected discovery uses the sitemap-only map and never touches plain HTTP', async () => {
-  const root = { section: 'index', indexUrl: 'https://firecrawl.dev' };
-  const { backends, plainRequested, mapCalls } = fakeBackends({
-    firecrawlMap: firecrawlDevLinks(),
+test('firecrawl-selected discovery fetches the sitemap XML through the firecrawl backend', async () => {
+  const { backends, plainRequested, scrapeCalls } = fakeBackends({
+    firecrawl: {
+      'https://example.test/sitemap.xml': {
+        html: fcWrapped(
+          urlset([{ loc: 'https://example.test/news/2026/08/05/via-xml', lastmod: '2026-08-05' }]),
+        ),
+      },
+    },
   });
-  const items = await discoverFromSitemap(ctx({}, 'firecrawl'), backends, root, 100);
+  const items = await discoverFromSitemap(ctx({}, 'firecrawl'), backends, section, 100);
   assert.ok(items);
-  // Article-shaped URLs in map (document) order; /pricing is a single-segment
-  // nav root (shared filter) and the utm duplicate dedupes away.
-  assert.deepEqual(
-    items.map((i) => i.url),
-    [
-      'https://firecrawl.dev/blog/what-is-firecrawl',
-      'https://firecrawl.dev/docs/api-reference',
-      'https://firecrawl.dev/blog/scraping-with-ai',
-      'https://firecrawl.dev/changelog/map-endpoint',
-    ],
-  );
-  // The map link carries no <lastmod>, so no date hints ride along.
-  assert.ok(items.every((i) => i.hintDate === undefined));
-  // The dedicated call: sitemap-only mode, entry-cap limit.
-  assert.deepEqual(mapCalls, [
-    { url: 'https://firecrawl.dev', opts: { sitemap: 'only', limit: SITEMAP_MAX_ENTRIES } },
-  ]);
-  // Engine isolation in the other direction: the XML sources are untouched.
+  assert.deepEqual(items.map((i) => i.url), ['https://example.test/news/2026/08/05/via-xml']);
+  // Default routing: the firecrawl engine fetches the concrete sitemap URL
+  // through its scrape backend — plain HTTP is never touched.
+  assert.deepEqual(scrapeCalls, ['https://example.test/sitemap.xml']);
   assert.deepEqual(plainRequested, []);
 });
 
-test('firecrawl map result is section-scoped like every other source', async () => {
-  const blog = { section: 'blog', indexUrl: 'https://firecrawl.dev/blog' };
-  const { backends } = fakeBackends({ firecrawlMap: firecrawlDevLinks() });
-  const items = await discoverFromSitemap(ctx({}, 'firecrawl'), backends, blog, 100);
+test('firecrawl-selected discovery fetches sitemap index children through firecrawl too', async () => {
+  const index =
+    '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' +
+    '<sitemap><loc>https://example.test/child.xml</loc><lastmod>2026-08-06</lastmod></sitemap>' +
+    '</sitemapindex>';
+  const { backends, plainRequested, scrapeCalls } = fakeBackends({
+    firecrawl: {
+      'https://example.test/sitemap.xml': { html: fcWrapped(index) },
+      'https://example.test/child.xml': {
+        html: fcWrapped(
+          urlset([{ loc: 'https://example.test/news/2026/08/06/from-child', lastmod: '2026-08-06' }]),
+        ),
+      },
+    },
+  });
+  const items = await discoverFromSitemap(ctx({}, 'firecrawl'), backends, section, 100);
   assert.ok(items);
-  assert.deepEqual(
-    items.map((i) => i.url),
-    [
-      'https://firecrawl.dev/blog/what-is-firecrawl',
-      'https://firecrawl.dev/blog/scraping-with-ai',
-    ],
-  );
+  assert.deepEqual(items.map((i) => i.url), ['https://example.test/news/2026/08/06/from-child']);
+  assert.equal(items[0].hintDate, '2026-08-06');
+  // The index AND its child both ride the firecrawl backend; plain stays out.
+  assert.deepEqual(scrapeCalls, [
+    'https://example.test/sitemap.xml',
+    'https://example.test/child.xml',
+  ]);
+  assert.deepEqual(plainRequested, []);
 });
 
-test('firecrawl map unavailable falls through all conventional sources, then listing', async () => {
+test('firecrawl-selected discovery classifies unusable and absent responses like the plain path', async () => {
   const blog = { section: 'blog', indexUrl: 'https://firecrawl.dev/blog' };
   const listingHtml =
     '<html><body><a href="/blog/2026/08/05/listed-article">A listed article headline for the crawl</a></body></html>';
-  const { backends, plainRequested, mapCalls, scrapeCalls } = fakeBackends({
-    firecrawlMap: new Error('firecrawl /v2/map -> 403: forbidden'),
-    firecrawlScrape: listingHtml,
+  const { backends, plainRequested, scrapeCalls } = fakeBackends({
+    firecrawl: {
+      // Soft-404 HTML at the first location: unparseable -> unavailable.
+      'https://firecrawl.dev/sitemap.xml': { html: '<html><body>nope</body></html>' },
+      // The other two locations genuinely absent (provider statusCode).
+      'https://firecrawl.dev/sitemap_index.xml': { html: '<h1>404</h1>', statusCode: 404 },
+      'https://firecrawl.dev/wp-sitemap.xml': { html: '<h1>404</h1>', statusCode: 404 },
+      // The unchanged listing crawl through the same backend.
+      'https://firecrawl.dev/blog': { html: listingHtml },
+    },
   });
   const scraper = createGenericScraper('test');
   const items = await scraper.discover(
@@ -160,68 +163,31 @@ test('firecrawl map unavailable falls through all conventional sources, then lis
     items.map((i: DiscoveredItem) => i.url),
     ['https://firecrawl.dev/blog/2026/08/05/listed-article'],
   );
-  // One map attempt, then ALL THREE conventional paths (the map produced no
-  // usable links), then the unchanged listing crawl through firecrawl.
-  assert.equal(mapCalls.length, 1);
-  assert.deepEqual(plainRequested, [
+  // All three conventional locations probed through firecrawl (no map call,
+  // no plain fetch), then the listing crawl.
+  assert.deepEqual(scrapeCalls, [
     'https://firecrawl.dev/sitemap.xml',
     'https://firecrawl.dev/sitemap_index.xml',
     'https://firecrawl.dev/wp-sitemap.xml',
+    'https://firecrawl.dev/blog',
   ]);
-  assert.ok(scrapeCalls.includes('https://firecrawl.dev/blog'));
+  assert.equal(scrapeCalls.length, SITEMAP_PROBE_PATHS.length + 1);
+  assert.deepEqual(plainRequested, []);
 });
 
-test('firecrawl map with no links falls back like an unavailable map', async () => {
-  const { backends, plainRequested, mapCalls, scrapeCalls } = fakeBackends({
-    firecrawlMap: [],
-    firecrawlScrape:
-      '<html><body><a href="/blog/2026/08/05/listed-article">A listed article headline for the crawl</a></body></html>',
-  });
-  const scraper = createGenericScraper('test');
-  const items = await scraper.discover(
-    ctx({ extract: { follow: false } }, 'firecrawl'),
-    backends,
-    { section: 'blog', indexUrl: 'https://firecrawl.dev/blog' },
-  );
-  assert.deepEqual(
-    items.map((i: DiscoveredItem) => i.url),
-    ['https://firecrawl.dev/blog/2026/08/05/listed-article'],
-  );
-  assert.equal(mapCalls.length, 1);
-  assert.equal(plainRequested.length, SITEMAP_PROBE_PATHS.length);
-  assert.ok(scrapeCalls.length > 0);
-});
-
-test('firecrawl engine without a map backend falls back to the XML sources', async () => {
-  const { backends, plainRequested } = fakeBackends({
-    firecrawlMap: 'absent',
+test('non-firecrawl engines keep the plain-HTTP sitemap path', async () => {
+  const { backends, plainRequested, scrapeCalls } = fakeBackends({
     plain: {
       'https://example.test/sitemap.xml': urlset([
         { loc: 'https://example.test/news/2026/08/05/via-xml', lastmod: '2026-08-05' },
       ]),
     },
   });
-  const items = await discoverFromSitemap(ctx({}, 'firecrawl'), backends, section, 100);
+  const items = await discoverFromSitemap(ctx({}, 'plain'), backends, section, 100);
   assert.ok(items);
   assert.deepEqual(items.map((i) => i.url), ['https://example.test/news/2026/08/05/via-xml']);
   assert.deepEqual(plainRequested, ['https://example.test/sitemap.xml']);
-});
-
-test('non-firecrawl engines never call the firecrawl map', async () => {
-  for (const engine of ['plain', 'camofox']) {
-    const { backends, mapCalls, plainRequested } = fakeBackends({
-      firecrawlMap: firecrawlDevLinks(),
-      plain: {
-        'https://example.test/sitemap.xml': urlset([
-          { loc: 'https://example.test/news/2026/08/05/a' },
-        ]),
-      },
-    });
-    const items = await discoverFromSitemap(ctx({}, engine), backends, section, 100);
-    assert.ok(items, `engine ${engine} must discover through the XML source`);
-    assert.deepEqual(mapCalls, [], `the map must not be called for engine ${engine}`);
-    assert.deepEqual(plainRequested, ['https://example.test/sitemap.xml']);
-  }
+  assert.deepEqual(scrapeCalls, []);
 });
 
 // ---------------------------------------------------------------------------
@@ -450,7 +416,7 @@ test('an existing site with no saved hints uses the conventional probes unchange
   // No `discovery` config at all: the chain is the three conventional
   // locations only (the pre-feature behavior, extended by the two extra
   // locations).
-  const { backends, plainRequested, mapCalls } = fakeBackends({
+  const { backends, plainRequested } = fakeBackends({
     plain: {
       'https://example.test/sitemap.xml': urlset([
         { loc: 'https://example.test/news/2026/08/05/legacy' },
@@ -461,7 +427,6 @@ test('an existing site with no saved hints uses the conventional probes unchange
   assert.ok(items);
   assert.deepEqual(items.map((i) => i.url), ['https://example.test/news/2026/08/05/legacy']);
   assert.deepEqual(plainRequested, ['https://example.test/sitemap.xml']);
-  assert.deepEqual(mapCalls, []);
 });
 
 test('every source exhausted yields null so the caller keeps its listing crawl', async () => {

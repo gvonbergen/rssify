@@ -12,16 +12,18 @@ import { isArticleCandidateUrl } from './discover.ts';
  * the advertised list is harvested from robots.txt `Sitemap:` directives at
  * ADD time):
  *
- *  1. the firecrawl URL-map endpoint (`/v2/map`, sitemap-only mode) — ONLY
- *     when firecrawl is the selected engine (`ctx.engine`); other engines
- *     never call it (engine isolation);
+ *  1. the last sitemap that produced accepted candidates for THIS section
+ *     (promoted first when still same-origin — the memory is per-section, so
+ *     a video-only sitemap that fed a video section is never auto-promoted
+ *     into a written-article section);
  *  2. the robots.txt-advertised sitemap URLs persisted at add time under
  *     the site config's `discovery.sitemaps` (never re-fetch robots.txt at
  *     crawl time);
  *  3. the conventional XML locations `<origin>/sitemap.xml`, then the
  *     alternate index location `<origin>/sitemap_index.xml` (the
  *     WordPress/Yoast plugin convention), then the WordPress core location
- *     `<origin>/wp-sitemap.xml`, over plain HTTP.
+ *     `<origin>/wp-sitemap.xml` (plain HTTP, or via the firecrawl scrape
+ *     backend when firecrawl is the selected engine).
  *
  * Every source feeds the SAME pipeline: both standard XML shapes are
  * supported —
@@ -45,10 +47,27 @@ import { isArticleCandidateUrl } from './discover.ts';
  * without candidates, so the caller keeps its existing listing-page
  * discovery untouched.
  *
- * XML fetching is plain HTTP (sitemaps are machine-readable XML; browser
- * engines would render/mangle them). The backends handed to `discover` are
- * already rate-limit-wrapped by the app, so sitemap fetches honor
- * `scrape_delay`.
+ * HTTP 429 is NOT "unavailable": it raises the internal throttle signal,
+ * which stops every remaining probe and makes `discoverFromSitemap` return
+ * an EMPTY (non-null) list — the caller must treat that as a final answer
+ * and skip the listing crawl too. The per-host cooldown (server Retry-After
+ * when usable, else `SITEMAP_BACKOFF_DEFAULT_MS`) is persisted in the
+ * `sitemap_backoff` table; while it is active, later runs skip the probes
+ * the same way instead of re-hammering a throttled host.
+ *
+ * XML fetching goes over plain HTTP — EXCEPT when the selected engine is
+ * firecrawl: then every concrete sitemap XML URL (advertised hints,
+ * conventional probes AND sitemap-index children) is fetched through the
+ * firecrawl scrape backend instead. The provider answers with the sitemap
+ * XML wrapped in an HTML shell (`<div id="webkit-xml-viewer-source-xml">`
+ * around the `<urlset>`/`<sitemapindex>`), which `parseSitemapXmlWith`
+ * locates inside; a target 404/410 arrives as `metadata.statusCode` on a
+ * successful API call and is classified `absent` like the plain path; a
+ * target 429 (either backend) raises the throttle signal, while a
+ * firecrawl transport 429 is provider-level throttling and stays
+ * unavailable without a target-host cooldown. The backends handed to
+ * `discover` are already rate-limit-wrapped by the app, so
+ * firecrawl-routed sitemap fetches honor `scrape_delay` too.
  */
 
 /** Maximum child sitemaps fetched from one sitemap index (nested included). */
@@ -70,6 +89,11 @@ export const SITEMAP_PROBE_PATHS = [
  *  robots.txt is a fetched, site-controlled document, so its `Sitemap:`
  *  lines must not become unbounded fetch amplification. */
 export const SITEMAP_MAX_ADVERTISED = 20;
+
+/** Default per-host sitemap backoff when a 429 carries no usable
+ *  Retry-After: long enough that a throttled host is not re-probed within
+ *  the same scheduling window, short enough that a later run retries soon. */
+export const SITEMAP_BACKOFF_DEFAULT_MS = 60 * 60 * 1000; // 1 h
 
 /** The conventional sitemap location for an index URL, or null if invalid. */
 export function sitemapUrlFor(indexUrl: string): string | null {
@@ -253,45 +277,117 @@ export interface SitemapFetchResult {
   reason?: string;
 }
 
-/** Pull an HTTP status out of a plain-backend error ("plain fetch <url> -> 404"). */
-function statusFromError(msg: string): number | null {
-  const m = msg.match(/->\s*(\d{3})\s*$/);
-  if (m) return Number(m[1]);
-  const alt = (msg.match(/\b[45]\d\d\b/g) || []).at(-1);
-  return alt ? Number(alt) : null;
+/** Structured HTTP status attached by the fetch layer, when present. */
+function errorStatus(err: unknown): number | null {
+  const st = (err as { status?: unknown } | null | undefined)?.status;
+  return typeof st === 'number' ? st : null;
+}
+
+/** Internal throttle signal: a sitemap source answered HTTP 429. Raised by
+ *  the fetch layer (which otherwise never throws), it stops every remaining
+ *  probe and — in `discoverFromSitemap` — becomes the persisted per-host
+ *  cooldown. It never escapes as a failure: the exported fetch helpers
+ *  classify everything else into their results, and the ONE caller that
+ *  knows how to back off catches it here. */
+class SitemapThrottledError extends Error {
+  readonly url: string;
+  readonly host: string;
+  readonly retryAfterMs?: number;
+  constructor(url: string, host: string, retryAfterMs?: number) {
+    super(`sitemap throttled (429): ${url}`);
+    this.name = 'SitemapThrottledError';
+    this.url = url;
+    this.host = host;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+function hostnameOf(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return url;
+  }
+}
+
+function throttleSignalFrom(err: unknown, url: string): SitemapThrottledError | null {
+  if (errorStatus(err) !== 429) return null;
+  return new SitemapThrottledError(
+    url,
+    hostnameOf(url),
+    (err as { retryAfterMs?: number }).retryAfterMs,
+  );
 }
 
 /**
- * Fetch and parse the conventional `<origin>/sitemap.xml` through the plain
- * backend. Never throws: every failure mode is classified into the result.
+ * Fetch ONE sitemap XML URL's text. Firecrawl-selected engines fetch it
+ * through the firecrawl scrape backend (the removed `/v2/map` endpoint is
+ * NOT the route — the provider returns the sitemap XML wrapped in an HTML
+ * shell, which the parser reads from inside); every other engine uses
+ * plain HTTP. A target 404/410/429 — reported by firecrawl as
+ * `metadata.statusCode` on a successful API call, or carried as structured
+ * `status` on an empty-HTML scrape error — surfaces that structured
+ * `status`, so classification stays engine-agnostic and never parses the
+ * response body. `fetchSitemapAtUrl` maps a structured 429 to the per-host
+ * throttle signal; firecrawl transport errors (`/v2/scrape` non-2xx) carry
+ * no target status, pass through unchanged, classify `unavailable`, and
+ * never persist a target-host cooldown.
+ */
+async function fetchSitemapXml(
+  url: string,
+  backends: Backends,
+  engine?: string,
+): Promise<string> {
+  if (engine !== 'firecrawl') return await backends.plain.fetch(url);
+  const res = await backends.firecrawl.scrape(url, {});
+  const st = Number((res.metadata as { statusCode?: unknown }).statusCode);
+  if (st === 404 || st === 410 || st === 429) {
+    const err = new Error(`firecrawl scrape ${url} -> ${st}`) as Error & {
+      status?: number;
+    };
+    err.status = st;
+    throw err;
+  }
+  return res.html;
+}
+
+/**
+ * Fetch and parse the conventional `<origin>/sitemap.xml`. Every failure
+ * mode is classified into the result — except HTTP 429, which rethrows the
+ * internal throttle signal (see fetchSitemapAtUrl).
  */
 export async function fetchSitemap(
   indexUrl: string,
   backends: Backends,
   options?: SitemapParseOptions,
+  engine?: string,
 ): Promise<SitemapFetchResult> {
   const url = sitemapUrlFor(indexUrl);
   if (!url) {
     return { status: 'unavailable', url: String(indexUrl), doc: null, reason: 'invalid index URL' };
   }
-  return fetchSitemapAtUrl(url, backends, options);
+  return fetchSitemapAtUrl(url, backends, options, engine);
 }
 
 /**
- * Fetch and parse ONE specific sitemap URL through the plain backend. Never
- * throws: every failure mode is classified into the result.
+ * Fetch and parse ONE specific sitemap URL. Every failure mode is
+ * classified into the result — EXCEPT HTTP 429, which rethrows the internal
+ * throttle signal so the discovery caller can persist the per-host backoff.
  */
 export async function fetchSitemapAtUrl(
   url: string,
   backends: Backends,
   options?: SitemapParseOptions,
+  engine?: string,
 ): Promise<SitemapFetchResult> {
   let xml: string;
   try {
-    xml = await backends.plain.fetch(url);
+    xml = await fetchSitemapXml(url, backends, engine);
   } catch (e) {
+    const throttle = throttleSignalFrom(e, url);
+    if (throttle) throw throttle;
     const msg = String((e as Error)?.message ?? e);
-    const st = statusFromError(msg);
+    const st = errorStatus(e);
     if (st === 404 || st === 410) {
       // Genuinely no sitemap — NOT a broken one.
       return { status: 'absent', url, doc: null, reason: `HTTP ${st}` };
@@ -374,8 +470,10 @@ async function collectIndexEntries(
     budget -= 1;
     let xml: string;
     try {
-      xml = await backends.plain.fetch(norm);
+      xml = await fetchSitemapXml(norm, backends, ctx.engine);
     } catch (e) {
+      const throttle = throttleSignalFrom(e, norm);
+      if (throttle) throw throttle;
       ctx.logger.warn(
         { url: norm, err: String((e as Error)?.message ?? e) },
         'sitemap: child fetch failed — skipping',
@@ -504,7 +602,7 @@ async function discoverFromSitemapLocation(
   max: number,
 ): Promise<DiscoveredItem[] | null> {
   const accept = (entry: SitemapEntry): boolean => matchSectionEntry(entry, scope) !== null;
-  const result = await fetchSitemapAtUrl(url, backends, { accept });
+  const result = await fetchSitemapAtUrl(url, backends, { accept }, ctx.engine);
   if (result.status !== 'ok' || !result.doc) {
     if (result.status === 'absent') {
       ctx.logger.info(
@@ -558,71 +656,13 @@ async function discoverFromSitemapLocation(
 }
 
 /**
- * The firecrawl-selected sitemap source: firecrawl's dedicated URL-map
- * endpoint (`/v2/map`) in sitemap-only mode — the sanctioned exception that
- * lets a firecrawl engine site discover from its sitemap through the API.
- * The map result rides the SAME article/section filters, dedupe, ordering
- * and caps as the XML sources (minus `<lastmod>` hints — the map returns
- * bare URLs). Never throws; any failure classifies as "no usable URLs" so
- * the caller advances to the next source.
+ * One PERSISTED sitemap URL (a robots-advertised hint from
+ * `discovery.sitemaps`, or the section's remembered last-good sitemap).
+ * The same-origin gate runs BEFORE the fetch — the same protection the
+ * sitemap-index children apply — then the full source pipeline runs on the
+ * resolved URL.
  */
-async function discoverFromFirecrawlMap(
-  ctx: ScraperContext,
-  backends: Backends,
-  section: SectionRef,
-  max: number,
-): Promise<DiscoveredItem[] | null> {
-  const firecrawl = backends.firecrawl;
-  if (typeof firecrawl.map !== 'function') {
-    ctx.logger.info(
-      { url: section.indexUrl },
-      'sitemap: firecrawl engine selected but the backend exposes no map endpoint — trying the next source',
-    );
-    return null;
-  }
-  let links: string[];
-  try {
-    links = await firecrawl.map(section.indexUrl, {
-      sitemap: 'only',
-      limit: SITEMAP_MAX_ENTRIES,
-    });
-  } catch (e) {
-    ctx.logger.warn(
-      { url: section.indexUrl, err: String((e as Error)?.message ?? e) },
-      'sitemap: firecrawl map failed — trying the next source',
-    );
-    return null;
-  }
-  const entries: SitemapEntry[] = [];
-  for (const link of Array.isArray(links) ? links : []) {
-    if (typeof link === 'string' && link.trim()) entries.push({ url: link.trim() });
-  }
-  const kept = filterSitemapEntries(entries, section, max);
-  if (kept.length === 0) {
-    ctx.logger.info(
-      { url: section.indexUrl, links: entries.length },
-      'sitemap: firecrawl map yielded no usable article URLs — trying the next source',
-    );
-    return null;
-  }
-  ctx.logger.info(
-    { url: section.indexUrl, links: entries.length, candidates: kept.length },
-    'sitemap: discovered candidates via firecrawl map (sitemap only)',
-  );
-  return kept.map((e) => {
-    const item: DiscoveredItem = { url: e.url };
-    if (e.lastmod) item.hintDate = e.lastmod;
-    return item;
-  });
-}
-
-/**
- * One robots.txt-advertised sitemap URL (persisted at add time under
- * `discovery.sitemaps`). The same-origin gate runs BEFORE the fetch — the
- * same protection the sitemap-index children apply — then the full source
- * pipeline runs on the resolved URL.
- */
-async function discoverFromAdvertisedSitemap(
+async function discoverFromPersistedSitemap(
   ctx: ScraperContext,
   backends: Backends,
   section: SectionRef,
@@ -637,29 +677,79 @@ async function discoverFromAdvertisedSitemap(
     return null;
   }
   if (!/^https?:$/i.test(u.protocol) || u.origin !== scope.origin) {
-    ctx.logger.info({ url: hint }, 'sitemap: advertised sitemap is not same-origin — skipping');
+    ctx.logger.info({ url: hint }, 'sitemap: persisted sitemap URL is not same-origin — skipping');
     return null;
   }
   return discoverFromSitemapLocation(ctx, backends, section, scope, normalizeUrl(u.href), max);
+}
+
+/** The per-section KV key holding the last sitemap that produced accepted
+ *  candidates for a section (JSON `{ url, at }`). Per-section on purpose: a
+ *  source that fed a different section (e.g. a video-only sitemap for a
+ *  video section) is never auto-promoted into this section's discovery. */
+const SITEMAP_GOOD_KV = 'sitemap_good';
+
+/** The section's last good sitemap URL (null when none was recorded or the
+ *  record is unreadable — promotion is an optimization, never a failure). */
+async function rememberedSitemapUrl(
+  ctx: ScraperContext,
+  section: SectionRef,
+): Promise<string | null> {
+  try {
+    const raw = await ctx.kv.get(`${SITEMAP_GOOD_KV}:${section.section}`);
+    if (!raw) return null;
+    const rec: unknown = JSON.parse(raw);
+    if (rec && typeof rec === 'object' && typeof (rec as { url?: unknown }).url === 'string') {
+      const url = (rec as { url: string }).url;
+      return url ? url : null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Best-effort: remember the sitemap URL that just produced accepted
+ *  candidates for THIS section, so the next run probes it first. */
+async function rememberGoodSitemap(
+  ctx: ScraperContext,
+  section: SectionRef,
+  url: string,
+): Promise<void> {
+  try {
+    await ctx.kv.set(
+      `${SITEMAP_GOOD_KV}:${section.section}`,
+      JSON.stringify({ url, at: Date.now() }),
+    );
+  } catch {
+    /* promotion is an optimization — a KV failure must not sink discovery */
+  }
 }
 
 /**
  * Sitemap-first discovery for one section, across the approved sitemap
  * sources IN ORDER — the first source that yields usable candidates wins:
  *
- *  1. the firecrawl map (`/v2/map`, sitemap only) — ONLY when firecrawl is
- *     the selected engine (engine isolation: never called for other
- *     engines);
+ *  1. the last sitemap that produced accepted candidates for THIS section
+ *     (promoted only when still same-origin; the per-section memory means a
+ *     video-only sitemap that fed a video section is never auto-promoted
+ *     into a written-article section),
  *  2. the robots.txt-advertised sitemap URLs persisted at add time
  *     (`discovery.sitemaps`, capped at `SITEMAP_MAX_ADVERTISED`; robots.txt
- *     itself is never re-fetched at crawl time);
+ *     itself is never re-fetched at crawl time),
  *  3. the conventional XML locations `/sitemap.xml`, then
- *     `/sitemap_index.xml`, then `/wp-sitemap.xml` (plain HTTP).
+ *     `/sitemap_index.xml`, then `/wp-sitemap.xml` (plain HTTP, or via the
+ *     firecrawl scrape backend when firecrawl is the selected engine).
  *
  * Returns null only when EVERY source is exhausted without usable candidates
  * (absent/unavailable/zero section URLs/cap overflow), after logging which
  * cases applied — the caller then falls back to its existing listing
- * discovery. Never throws.
+ * discovery. An HTTP 429 is the exception: it stops every remaining probe,
+ * persists the per-host cooldown (server Retry-After when usable, else
+ * `SITEMAP_BACKOFF_DEFAULT_MS`) and returns an EMPTY (non-null) list — the
+ * caller must treat that as a final answer and skip the listing crawl too.
+ * An active cooldown at run start skips the probes the same way. Never
+ * throws.
  *
  * The `<lastmod>` rides along as the discovery date hint: the article page's
  * own structured date still wins downstream (`choosePublishedDate`), and the
@@ -674,30 +764,76 @@ export async function discoverFromSitemap(
   const scope = sectionScope(section);
   if (!scope) return null;
 
-  // 1. firecrawl-selected engines discover through the dedicated map call.
-  if ((ctx.engine ?? 'plain') === 'firecrawl') {
-    const viaMap = await discoverFromFirecrawlMap(ctx, backends, section, max);
-    if (viaMap) return viaMap;
+  // 0. Per-host throttle backoff from an earlier run: skip EVERY sitemap
+  //    probe — and return an empty (non-null) list so the caller skips the
+  //    listing crawl too. A host that answered 429 must not be hammered.
+  const backoff = ctx.sitemapBackoff;
+  const host = hostnameOf(scope.origin);
+  if (backoff) {
+    const notBefore = await backoff.notBefore(host);
+    if (notBefore > Date.now()) {
+      ctx.logger.info(
+        { host, until: new Date(notBefore).toISOString() },
+        'sitemap: host is in a throttle backoff from an earlier run — skipping sitemap probes and listing fallback',
+      );
+      return [];
+    }
   }
 
-  // 2. robots-advertised sitemap URLs persisted at add time.
-  const hints = advertisedSitemapUrls(ctx.config).slice(0, SITEMAP_MAX_ADVERTISED);
-  for (const hint of hints) {
-    const viaHint = await discoverFromAdvertisedSitemap(ctx, backends, section, scope, hint, max);
-    if (viaHint) return viaHint;
-  }
+  try {
+    // Sources, in order: the section's last good sitemap (if any), then the
+    // robots-advertised URLs persisted at add time, then the conventional
+    // locations. Persisted URLs (1-2) are re-vetted same-origin before the
+    // fetch; conventional URLs are built from the section origin. Duplicates
+    // are probed once.
+    const hints = advertisedSitemapUrls(ctx.config).slice(0, SITEMAP_MAX_ADVERTISED);
+    const good = await rememberedSitemapUrl(ctx, section);
+    const sources: Array<{ url: string; persisted: boolean }> = [];
+    const push = (url: string, persisted: boolean): void => {
+      if (!sources.some((s) => s.url === url)) sources.push({ url, persisted });
+    };
+    if (good) push(good, true);
+    for (const hint of hints) push(hint, true);
+    for (const path of SITEMAP_PROBE_PATHS) push(scope.origin + path, false);
 
-  // 3. conventional XML locations.
-  for (const path of SITEMAP_PROBE_PATHS) {
-    const viaXml = await discoverFromSitemapLocation(
-      ctx,
-      backends,
-      section,
-      scope,
-      scope.origin + path,
-      max,
+    for (const source of sources) {
+      const via = source.persisted
+        ? await discoverFromPersistedSitemap(ctx, backends, section, scope, source.url, max)
+        : await discoverFromSitemapLocation(ctx, backends, section, scope, source.url, max);
+      if (via) {
+        await rememberGoodSitemap(ctx, section, source.url);
+        return via;
+      }
+    }
+  } catch (err) {
+    if (err instanceof SitemapThrottledError) {
+      // HTTP 429 on a sitemap source: persist the per-host cooldown (server
+      // Retry-After when usable, else the short default), stop further
+      // probes, and return [] — no engine retry, no listing fallback this
+      // run.
+      const retryAfterMs = err.retryAfterMs;
+      const backoffMs =
+        typeof retryAfterMs === 'number' && retryAfterMs > 0
+          ? retryAfterMs
+          : SITEMAP_BACKOFF_DEFAULT_MS;
+      const notBefore = Date.now() + backoffMs;
+      if (backoff) await backoff.setNotBefore(err.host, notBefore);
+      ctx.logger.info(
+        {
+          host: err.host,
+          url: err.url,
+          retry_after_ms: backoffMs,
+          until: new Date(notBefore).toISOString(),
+        },
+        'sitemap: HTTP 429 — per-host backoff recorded; no further sitemap probes and no listing fallback this run',
+      );
+      return [];
+    }
+    ctx.logger.warn(
+      { err: String((err as Error)?.message ?? err) },
+      'sitemap: discovery error — falling back to listing discovery',
     );
-    if (viaXml) return viaXml;
+    return null;
   }
 
   ctx.logger.info(
