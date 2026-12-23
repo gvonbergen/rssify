@@ -20,6 +20,10 @@
  *   delete article (POST)→ removes the item row + its stored artifacts right
  *                          away; the body must carry {"confirm": "<hash>"} —
  *                          a missing or mismatched confirm is a cancel
+ *   add feed (POST /add) → launches the shared `rssify add` service in the
+ *                          background; the response reports the launch state,
+ *                          the job (progress/result/failure) is read from
+ *                          GET /add/status — never a forked discovery path
  */
 import { Hono, type Context } from 'hono';
 import { createAdminAuth, requireAdmin, type AdminAuth } from './auth.ts';
@@ -33,6 +37,7 @@ import {
   readSiteSettings,
   type SiteSettingsPatch,
 } from './siteSettings.ts';
+import { getAddJob, startAdd } from './addJobs.ts';
 import { loadConfig, configSet, resolveSitemapLanguages, type AppConfig, type ConfigPaths } from '../config.ts';
 import {
   getSite,
@@ -363,6 +368,55 @@ export function createAdminApp(
       }
       throw e;
     }
+  });
+
+  // Manual "Add feed" — the registration form on the dashboard. The launch
+  // runs the SAME add() service as `rssify add` (src/add.ts): robots.txt
+  // gate with its explicit force override, auto-discovery, dry run, commit.
+  // No discovery or registration logic is reimplemented here. The add runs
+  // in the background (fetch + dry run can take a while); the response
+  // reports only the launch state — started / already-running — and the
+  // progress/result/failure is read from GET /add/status. Duplicate
+  // submissions of the same URL are prevented by the job registry (the same
+  // in-flight contract "Scrape now" gets from the scrape service).
+  app.post('/add', async (c) => {
+    const body = await readJson(c);
+    if (!body) return c.json({ error: 'Invalid request body: expected JSON {"url": …}' }, 400);
+    const url = typeof body['url'] === 'string' ? (body['url'] as string).trim() : '';
+    // Input shape only — the add service owns every registration decision
+    // (robots.txt, name-required-for-new-sites, discovery), and its answers
+    // reach the operator through the job's failure report.
+    const fields: Record<string, string> = {};
+    if (!url) {
+      fields['url'] = 'Enter the site or section URL to register.';
+    } else {
+      let parsed: URL | null = null;
+      try {
+        parsed = new URL(url);
+      } catch {
+        /* reported below */
+      }
+      if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+        fields['url'] = 'Enter a full http(s) URL, e.g. https://example.com/news.';
+      }
+    }
+    if (Object.keys(fields).length > 0) {
+      return c.json({ error: 'Invalid feed URL', fields }, 400);
+    }
+    const name = typeof body['name'] === 'string' ? (body['name'] as string).trim() : '';
+    const force = body['force'] === true;
+    const status = startAdd(db, cfg(), url, name || undefined, force);
+    return c.json(status === 'already-running' ? { ok: true, status, url } : { ok: true, status });
+  });
+
+  // The launch state of an add: {state: running|done|failed, log, result,
+  // error}. The dashboard polls it while an add runs; the job keeps its
+  // outcome until the same URL is added again (or the process restarts).
+  app.get('/add/status', (c) => {
+    const url = c.req.query('url') ?? '';
+    const job = getAddJob(url);
+    if (!job) return c.json({ error: `no add job for URL: ${url}` }, 404);
+    return c.json({ ok: true, job });
   });
 
   return app;

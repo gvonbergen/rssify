@@ -58,7 +58,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | `src/db.ts` | SQLite schema + all queries |
 | `src/config.ts` | config.yaml + .env loading, deep-merge, `config set` |
 | `src/server.ts` | Hono HTTP server (feeds, item pages, status, root, admin mount) |
-| `src/admin/` | Password-protected `/admin` dashboard: auth, routes, global/per-feed settings writers, views ([§24](#24-srcadmin--dashboard)) |
+| `src/admin/` | Password-protected `/admin` dashboard: auth, routes, global/per-feed settings writers, add-feed job registry, views ([§24](#24-srcadmin--dashboard)) |
 | `src/rss.ts` | RSS 2.0 document builder |
 | `src/scheduler.ts` | In-process per-site staggered cron timers |
 | `src/cron.ts` | Cron validation + next-run computation |
@@ -117,6 +117,8 @@ Server built by `createApp(db, config, opts)` (`src/server.ts`), bound by `rssif
 | `GET /admin/sites/<site>`, `POST /admin/sites/<site>` | Per-feed controls/config/activity page / JSON `{patch}` save |
 | `POST /admin/sites/<site>/scrape` | Manual "Scrape now": body must be a JSON object (`{}`); launches `runSiteScrape` in the background (manual runs always scrape — no due-time gate) and answers the launch state immediately: `{ok, status: 'started'}`, `{ok, status: 'already-running'}` (the scrape service's in-flight set rejected a duplicate), 400 for a non-JSON/non-object body, or 404 for an unknown site. Never blocks on the scrape outcome |
 | `POST /admin/sites/<site>/articles/<hash>/delete` | Delete exactly one stored article + its artifacts — the `deleteStoredArticle` path `rssify delete-article` runs; the item must belong to `<site>` (a hash stored under another feed answers 404 and deletes nothing anywhere). The body must be a JSON object carrying `{"confirm": "<hash>"}` — the explicit confirmation bound to the article; a missing or mismatched confirm is a cancel (400, nothing deleted). Answers 200 `{ok, deleted}`, 400 (unconfirmed / invalid hash or body), or 404 (unknown site / article not in this feed) |
+| `POST /admin/add` | Dashboard "Add feed" registration: body `{url, name?, force?}` JSON (url required, http(s)); launches the SAME `add()` service as `rssify add` in the background (robots.txt gate with the explicit `force` override, auto-discovery, dry run, commit — no forked discovery) and answers the launch state: `{ok, status: 'started'}`, `{ok, status: 'already-running', url}` (the job registry rejected a duplicate of the same URL), or 400 with `{error, fields}` for a malformed body/URL. Never blocks on the registration outcome |
+| `GET /admin/add/status` | The add job for `?url=<submitted URL>`: `{ok, job: {state: 'running'\|'done'\|'failed', url, log, result, error, startedAt, finishedAt}}` — progress lines, the committed feed identity, or the failure report; 404 for an URL never submitted in this process |
 | `GET /public/admin/*` | Admin dashboard CSS/JS assets (public, non-secret, allow-listed filenames) |
 | any other | 404 (the former `/item/<hash>/llm` route was removed with the unused LLM sidecar subsystem) |
 
@@ -1004,7 +1006,7 @@ gate and the Mode-A snapshot fetch keep their own (unpaced) one-shot fetches.
 | `dryRun` | `(opts) → Promise<{ candidates; article }>` | Discovers + parses the first valid candidate (up to 3 tries) without DB/file writes; a module-declared deferral (`Article.skip`) moves on to the next candidate and is never counted as a parse failure — when every inspected candidate was deferred it throws `DryRunDeferredError` (registration still succeeds, logged as "indexed once playable"); for `youtube-channel` it resolves transcript + LLM calls (the add-time best-effort check), so AI calls (but no DB/file writes) may occur |
 | `DryRunDeferredError` | class | Thrown by `parseFirstValid` when the source itself deferred every inspected dry-run candidate (an upcoming premiere/stream) — not a configuration error, so `youtubeChannelAdd` reports it without a failure warning |
 | `AddResult` | interface | `{ site; section; newDomain; log }` |
-| `add` | `(db, config, url, name?, opts?: { force?: boolean }) → Promise<AddResult>` | Main registration entry; `opts.force` is the explicit add-time robots override (never persisted) |
+| `add` | `(db, config, url, name?, opts?: { force?: boolean; onLog?: (line: string) => void }) → Promise<AddResult>` | Main registration entry; `opts.force` is the explicit add-time robots override (never persisted); `opts.onLog` receives every progress line as it is produced (the admin "Add feed" launch reports them while the add runs; the CLI passes nothing and keeps the live stderr echo) |
 | `YOUTUBE_CHANNEL_MODULE` | const | `'sites/youtube-channel.ts'` — module for every channel site |
 | `detectYouTubeChannelUrl` | `(url) → { channelId: string \| null; handle: string \| null } \| null` | Known channel parts for a `youtube.com` channel page (`/channel/UC…`, `/@handle`, …); null otherwise |
 | `isYouTubeVideoUrl` | `(url) → boolean` | True for a single watch/shorts/embed/live video URL (rejected by `add`) |
@@ -1200,10 +1202,29 @@ initial bootstrap and recovery (`rssify config set admin.password`).
 
 | Export | Signature | Notes |
 |---|---|---|
-| `createAdminApp` | `(db, bootConfig, { paths, auth? }) → Hono` | Login/logout, the signed-in operator's `POST /password` change (current password required + confirmation; `configSet` → `.env`; other sessions revoked; 500 on an unwritable `.env`), dashboard data, global and per-feed page/save routes, the per-feed `POST /sites/:site/sitemaps/discover` bounded inventory refresh (discovers/verifies sources without changing saved selections), the per-feed `POST /sites/:site/scrape` launch route (background `runSiteScrape`; answers started / already-running / 400 / 404, never the scrape outcome) and the per-article `POST /sites/:site/articles/:hash/delete` route (reuses `deleteStoredArticle`; the body's `confirm` must equal the hash — unconfirmed is a 400 cancel); every mutation body must be JSON (`{patch}` for saves, `{}` for scrape/discover, `{confirm: <hash>}` for article delete; native urlencoded posts are accepted by the login and password routes only) |
+| `createAdminApp` | `(db, bootConfig, { paths, auth? }) → Hono` | Login/logout, the signed-in operator's `POST /password` change (current password required + confirmation; `configSet` → `.env`; other sessions revoked; 500 on an unwritable `.env`), dashboard data, global and per-feed page/save routes, the per-feed `POST /sites/:site/sitemaps/discover` bounded inventory refresh (discovers/verifies sources without changing saved selections), the per-feed `POST /sites/:site/scrape` launch route (background `runSiteScrape`; answers started / already-running / 400 / 404, never the scrape outcome), the per-article `POST /sites/:site/articles/:hash/delete` route (reuses `deleteStoredArticle`; the body's `confirm` must equal the hash — unconfirmed is a 400 cancel), and the dashboard registration routes `POST /add` + `GET /add/status` (background `add()` via §24's addJobs registry; answers started / already-running / 400 field errors, the outcome via the status poll); every mutation body must be JSON (`{patch}` for saves, `{}` for scrape/discover, `{confirm: <hash>}` for article delete, `{url, name?, force?}` for add; native urlencoded posts are accepted by the login and password routes only) |
 
 Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
 (field-error mapping), `isRecord`, `BAD_BODY`, `BAD_PASSWORD_BODY`, `TABS`.
+
+### `src/admin/addJobs.ts`
+
+The dashboard "Add feed" job registry. It does NOT reimplement registration:
+every job runs the shared `add()` service (§20) — the exact `rssify add` code
+path — and only tracks launch state so the browser never holds a long request
+and a duplicate submission is answered honestly.
+
+| Export | Signature | Notes |
+|---|---|---|
+| `AddJob` | interface | `{ url, state: 'running'\|'done'\|'failed', log, result: { site; section; newDomain } \| null, error, startedAt, finishedAt }` |
+| `isAddInFlight` | `(url) → boolean` | True while an add of this exact URL runs in this process |
+| `getAddJob` | `(url) → AddJob \| undefined` | The job for this exact URL (the `GET /add/status` read) |
+| `startAdd` | `(db, config, url, name?, force) → 'started' \| 'already-running'` | Registers the job, then launches `add()` in the background with an `onLog` hook feeding the job's progress log; a duplicate of a running URL starts nothing; the outcome (committed identity or failure message) lands on the job |
+
+State is in-memory (single-process server, like the session map): one job per
+submitted URL, kept until the same URL is added again or the process
+restarts; finished jobs are bounded (`MAX_JOBS`, oldest pruned first, running
+jobs never).
 
 ### `src/admin/globalSettings.ts`
 
@@ -1237,7 +1258,7 @@ Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
 | Export | Signature | Notes |
 |---|---|---|
 | `loginPage` | `(error?, hint?) → string` | Password-only login page |
-| `dashboardPage` | `(db, config) → string` | Feeds table with a one-line last-run summary (`succeeded out of attempts`), no per-article URLs; every row carries a "Scrape now" launch button (`data-scrape-now`, accessible name disambiguated by site key) |
+| `dashboardPage` | `(db, config) → string` | Feeds table with a one-line last-run summary (`succeeded out of attempts`), no per-article URLs; every row carries a "Scrape now" launch button (`data-scrape-now`, accessible name disambiguated by site key); above the table, the "Add a feed" registration form (`data-add-feed`: url/name/force fields, explicit unchecked robots-override checkbox) launching the shared add service |
 | `settingsPage` | `(view: GlobalSettings, passwordSet: boolean) → string` | Global settings + LLM reorder + per-endpoint editor, plus the separate admin-password change form (`data-admin-password`, flat credentials to `/admin/password`; set-only secret UX, the value is never rendered) |
 | `Tab` | type | `'controls'`, `'config'` or `'activity'` (`?tab=` value, defaults to `controls`) |
 | `sitePage` | `(db, config, site, view, tab) → string` | Per-feed tabs, displayed in the order Activity, Controls, Extraction config; the Activity tab carries the feed's single "Scrape now" launch button (`data-scrape-now`), per-article delete controls (`data-delete-article`) and the page's single confirmation dialog (`dialog[data-confirm-article]`, native `<dialog>` with a `<form method="dialog">` Cancel [autofocus] / Delete answer) |
@@ -1246,6 +1267,6 @@ Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
 
 Internal: `shell`, `head`, `statusSlots`, `tableWrap`, `group`, `textField`,
 `checkField`, `selectField`, `reorderList`, `chipList`, `fieldHeading`, `inheritBadge`,
-`resetButton`, `effectChip`, `siteControls`, `siteConfig`, `siteActivity`,
+`resetButton`, `effectChip`, `addFeedForm`, `siteControls`, `siteConfig`, `siteActivity`,
 `llmEndpointEditor`, `sitemapSourcePicker`, `passwordGroup`, `readFileEnd`,
 `loggedSite`, `LOG_TAIL_BYTES`, `esc`, `fmtTime`.

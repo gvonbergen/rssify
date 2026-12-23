@@ -8,7 +8,8 @@
  * form[data-admin-form][action], .chip-list/.reorder-list with data-initial
  * and hidden JSON inputs, button[data-reset-field],
  * .field-error[data-error-for], .admin-status/.admin-alert slots,
- * button[data-admin-logout]/[data-admin-refresh]/[data-scrape-now], the
+ * button[data-admin-logout]/[data-admin-refresh]/[data-scrape-now],
+ * form[data-add-feed] (the dashboard registration form), the
  * follow radio group
  * with [data-follow-depth]. admin.js is evaluated in jsdom with a mocked
  * fetch; no real endpoint is touched.
@@ -43,6 +44,20 @@
  *    is aria-disabled and clicking it again opens nothing
  *  - 400 {error, fields} fills .field-error spans + the alert (fields without
  *    a span are listed in the alert); success {ok} reloads
+ *  - form[data-add-feed] POSTs {url, name, force} JSON and then polls
+ *    /admin/add/status: progress lines fill the status slot, a committed
+ *    feed is carried across the reload via sessionStorage, a failure fills
+ *    the alert, a 400 {error, fields} answer fills the field span +
+ *    aria-invalid (cleared on input), an empty URL is blocked client-side
+ *    with focus, the button is aria-disabled while the launch/job runs (a
+ *    second submit sends nothing), and a page reload resumes polling a
+ *    still-running job (sessionStorage remembers the URL)
+ *  - password change (form[data-admin-password]): posts the flat
+ *    {currentPassword, newPassword, confirmPassword} body (never a {patch});
+ *    success clears the fields and announces in the status slot without a
+ *    reload; 400 {error, fields} fills the field-error spans; a 401-HTML
+ *    answer swaps in the login page; while the request is in flight the
+ *    submit button is aria-disabled and a second submit sends nothing
  *  - [data-reset-field] posts {patch:{field:null}}, unless the form has other
  *    unsaved edits: then nothing is sent and the edits stay
  */
@@ -1274,4 +1289,280 @@ test('sitemap picker omits unchanged sitemapSelected and submits changed selecti
   assert.deepEqual(sent(fx.calls).patch.sitemapSelectionChanges, [
     { url: 'https://x.test/b.xml', selected: true },
   ]);
+});
+
+
+/* ---------- add a feed ---------- */
+
+const ADD_URL = 'https://example.test/news';
+
+function addFeedFormEl(win: any): any {
+  return win.document.querySelector('form[data-add-feed]');
+}
+function addSubmitBtn(win: any): any {
+  return win.document.querySelector('button[data-add-submit]');
+}
+function addFieldErrorEl(win: any, name: string): any {
+  return win.document.querySelector('.field-error[data-error-for="' + name + '"]');
+}
+
+test('add feed: submit POSTs {url, name, force} and reports the launch in the status slot', async () => {
+  const { win, calls } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
+    fetch: async (url) => {
+      if (url === '/admin/add') return fakeRes(200, { json: { ok: true, status: 'started' } });
+      return fakeRes(200, {
+        json: { ok: true, job: { state: 'running', url: ADD_URL, log: [], result: null, error: null } },
+      });
+    },
+  });
+  const form = addFeedFormEl(win);
+  form.querySelector('input[name="url"]').value = ADD_URL;
+  form.querySelector('input[name="name"]').value = 'Example Site';
+  submit(win, form);
+  await tick();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, '/admin/add');
+  assert.equal(calls[0].init?.method, 'POST');
+  assert.equal(calls[0].init?.headers?.['Content-Type'], 'application/json');
+  assert.deepEqual(JSON.parse(calls[0].init!.body!), { url: ADD_URL, name: 'Example Site', force: false });
+  // The launch is reported, then the job's progress is polled.
+  assert.match(
+    win.document.querySelector('.admin-status')!.textContent ?? '',
+    /Adding https:\/\/example\.test\/news/,
+  );
+  assert.equal(calls[1].url, '/admin/add/status?url=' + encodeURIComponent(ADD_URL));
+  // The button stays aria-disabled while the job runs (double-submit guard).
+  assert.equal(addSubmitBtn(win).getAttribute('aria-disabled'), 'true');
+  win.close();
+});
+
+test('add feed: progress lines from the job fill the status slot', async () => {
+  const { win } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
+    fetch: async (url) => {
+      if (url === '/admin/add') return fakeRes(200, { json: { ok: true, status: 'started' } });
+      return fakeRes(200, {
+        json: {
+          ok: true,
+          job: {
+            state: 'running',
+            url: ADD_URL,
+            log: [
+              'robots: no robots.txt at https://example.test/robots.txt — proceeding',
+              'add: fetching index page…',
+            ],
+            result: null,
+            error: null,
+          },
+        },
+      });
+    },
+  });
+  const form = addFeedFormEl(win);
+  form.querySelector('input[name="url"]').value = ADD_URL;
+  submit(win, form);
+  await tick();
+  const status = win.document.querySelector('.admin-status')!;
+  assert.match(status.textContent ?? '', /Adding https:\/\/example\.test\/news/);
+  assert.match(status.textContent ?? '', /add: fetching index page…/);
+  win.close();
+});
+
+test('add feed: already-running is reported and followed, not treated as an error', async () => {
+  const { win, calls } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
+    fetch: async (url) => {
+      if (url === '/admin/add')
+        return fakeRes(200, { json: { ok: true, status: 'already-running', url: ADD_URL } });
+      return fakeRes(200, {
+        json: { ok: true, job: { state: 'running', url: ADD_URL, log: [], result: null, error: null } },
+      });
+    },
+  });
+  const form = addFeedFormEl(win);
+  form.querySelector('input[name="url"]').value = ADD_URL;
+  submit(win, form);
+  await tick();
+  // The follow-up poll reports the running job's progress (the honest
+  // state behind "already running"); it is never treated as an error.
+  assert.match(
+    win.document.querySelector('.admin-status')!.textContent ?? '',
+    /Adding https:\/\/example\.test\/news/,
+  );
+  assert.equal(win.document.querySelector('.admin-alert')!.hidden, true);
+  assert.equal(calls[1].url, '/admin/add/status?url=' + encodeURIComponent(ADD_URL));
+  win.close();
+});
+
+test('add feed: a committed feed is carried across the reload via sessionStorage', async () => {
+  const { win, navs } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
+    fetch: async (url) => {
+      if (url === '/admin/add') return fakeRes(200, { json: { ok: true, status: 'started' } });
+      return fakeRes(200, {
+        json: {
+          ok: true,
+          job: {
+            state: 'done',
+            url: ADD_URL,
+            log: ['Registered site'],
+            result: { site: 'example', section: 'news', newDomain: true },
+            error: null,
+          },
+        },
+      });
+    },
+  });
+  const form = addFeedFormEl(win);
+  form.querySelector('input[name="url"]').value = ADD_URL;
+  submit(win, form);
+  await tick();
+  // The reload is what surfaces the new feed in the table; the message and
+  // the poll key travel with it (the key is consumed on the terminal state).
+  assert.equal(navs.length, 1);
+  assert.equal(
+    win.sessionStorage.getItem('rssify-admin-add-result'),
+    'Registered feed "example" (section: news) — live at /example',
+  );
+  assert.equal(win.sessionStorage.getItem('rssify-admin-add-url'), null);
+  assert.equal(addSubmitBtn(win).getAttribute('aria-disabled'), null);
+  win.close();
+});
+
+test('add feed: a carried result message is shown on load and consumed', async () => {
+  const { win } = loadAdmin(
+    'dashboard.html',
+    'http://localhost/admin/',
+    {
+      restore: (doc: any) => {
+        doc.defaultView.sessionStorage.setItem('rssify-admin-add-result', 'Registered feed "example" (section: news) — live at /example');
+      },
+    },
+  );
+  // No submit needed: the message survived a previous page's success reload.
+  assert.equal(
+    win.document.querySelector('.admin-status')!.textContent,
+    'Registered feed "example" (section: news) — live at /example',
+  );
+  assert.equal(win.sessionStorage.getItem('rssify-admin-add-result'), null);
+  assert.equal(win.document.querySelector('.admin-alert')!.hidden, true);
+  win.close();
+});
+
+test('add feed: a failed add fills the alert slot with the service failure report', async () => {
+  const { win } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
+    fetch: async (url) => {
+      if (url === '/admin/add') return fakeRes(200, { json: { ok: true, status: 'started' } });
+      return fakeRes(200, {
+        json: {
+          ok: true,
+          job: {
+            state: 'failed',
+            url: ADD_URL,
+            log: ['robots: … disallows'],
+            result: null,
+            error: 'refusing to add https://example.test/news: robots.txt disallows crawling this path',
+          },
+        },
+      });
+    },
+  });
+  const form = addFeedFormEl(win);
+  form.querySelector('input[name="url"]').value = ADD_URL;
+  submit(win, form);
+  await tick();
+  const alert = win.document.querySelector('.admin-alert')!;
+  assert.match(alert.textContent ?? '', /Add failed: refusing to add https:\/\/example\.test\/news/);
+  assert.equal(alert.hidden, false);
+  assert.equal(win.document.querySelector('.admin-status')!.textContent, '');
+  assert.equal(addSubmitBtn(win).getAttribute('aria-disabled'), null);
+  win.close();
+});
+
+test('add feed: a 400 field answer fills the field span, aria-invalid and the alert', async () => {
+  const { win } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
+    fetch: async () =>
+      fakeRes(400, {
+        json: {
+          error: 'Invalid feed URL',
+          fields: { url: 'Enter a full http(s) URL, e.g. https://example.com/news.' },
+        },
+      }),
+  });
+  const form = addFeedFormEl(win);
+  form.querySelector('input[name="url"]').value = 'ftp://example.test/news';
+  submit(win, form);
+  await tick();
+  const span = addFieldErrorEl(win, 'url');
+  assert.equal(span.hidden, false);
+  assert.match(span.textContent ?? '', /http\(s\)/);
+  assert.equal(form.querySelector('input[name="url"]').getAttribute('aria-invalid'), 'true');
+  assert.match(win.document.querySelector('.admin-alert')!.textContent ?? '', /Invalid feed URL/);
+  assert.equal(addSubmitBtn(win).getAttribute('aria-disabled'), null);
+  // Editing the field clears its error state (validate-on-submit stays).
+  const input = form.querySelector('input[name="url"]');
+  input.value = 'https://example.test/news';
+  input.dispatchEvent(new win.Event('input', { bubbles: true }));
+  assert.equal(span.hidden, true);
+  assert.equal(input.getAttribute('aria-invalid'), null);
+});
+
+test('add feed: an empty URL is blocked client-side with a field error and focus', async () => {
+  const { win, calls } = loadAdmin('dashboard.html', 'http://localhost/admin/');
+  const form = addFeedFormEl(win);
+  form.querySelector('input[name="url"]').value = '';
+  submit(win, form);
+  await tick();
+  assert.equal(calls.length, 0, 'nothing may be POSTed for an empty URL');
+  const span = addFieldErrorEl(win, 'url');
+  assert.equal(span.hidden, false);
+  assert.equal(win.document.activeElement, form.querySelector('input[name="url"]'));
+  win.close();
+});
+
+test('add feed: while the launch is in flight the button is aria-disabled and a second submit sends nothing', async () => {
+  let resolveFetch!: (r: unknown) => void;
+  const { win, calls } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
+    fetch: () =>
+      new Promise((resolve) => {
+        resolveFetch = resolve;
+      }),
+  });
+  const form = addFeedFormEl(win);
+  form.querySelector('input[name="url"]').value = ADD_URL;
+  submit(win, form);
+  await tick(1);
+  assert.equal(calls.length, 1);
+  assert.equal(addSubmitBtn(win).getAttribute('aria-disabled'), 'true');
+  // Second submit while the launch request is in flight: guarded, no POST.
+  submit(win, form);
+  await tick(1);
+  assert.equal(calls.length, 1);
+  resolveFetch(fakeRes(200, { json: { ok: true, status: 'started' } }));
+  await tick();
+  // The job now runs: polling continues and the button stays guarded.
+  assert.equal(addSubmitBtn(win).getAttribute('aria-disabled'), 'true');
+  win.close();
+});
+
+test('add feed: a page reload resumes polling a still-running job', async () => {
+  const { win, calls } = loadAdmin(
+    'dashboard.html',
+    'http://localhost/admin/',
+    {
+      fetch: async () =>
+        fakeRes(200, {
+          json: {
+            ok: true,
+            job: { state: 'running', url: ADD_URL, log: ['add: fetching index page…'], result: null, error: null },
+          },
+        }),
+      restore: (doc: any) => {
+        doc.defaultView.sessionStorage.setItem('rssify-admin-add-url', ADD_URL);
+      },
+    },
+  );
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/admin/add/status?url=' + encodeURIComponent(ADD_URL));
+  assert.match(win.document.querySelector('.admin-status')!.textContent ?? '', /Adding https:\/\/example\.test\/news/);
+  assert.equal(addSubmitBtn(win).getAttribute('aria-disabled'), 'true');
+  win.close();
 });

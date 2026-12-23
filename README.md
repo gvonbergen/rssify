@@ -300,6 +300,18 @@ or mismatched confirmation deletes nothing. A confirmed delete removes that
 one article and its stored files (the same path as `rssify delete-article`);
 there is no bulk delete in the dashboard.
 
+The Feeds dashboard also carries an **Add a feed** form — the same
+registration as `rssify add` (no separate discovery path): the add-time
+robots.txt gate runs first, and a URL its robots.txt disallows is refused
+unless the explicit, unchecked-by-default override checkbox is set (the
+override is add-time only and never stored; runtime fetching never consults
+robots.txt). Auto-discovery and the dry run then validate the site before
+anything is committed. The registration runs in the background: progress
+lines show below the form, a committed feed reloads the page into the table,
+and a failed add reports the service's own failure message with nothing
+registered. A second submission of the same URL while its add runs is
+reported as already running instead of starting a duplicate.
+
 It edits non-secret global settings (applied after a server restart) and
 per-feed settings (applied at the next scrape; schedules re-arm on restart).
 `server.host`, `server.port`, `server.domain`, `storage.data_dir` and
