@@ -152,17 +152,56 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   transcript that fits one request is a single LLM call; a
   longer one is chunked and its chunk summaries synthesized so all sections are
   covered — any chunk failure is a description fallback, never a silent prefix
-  summary. The description fallback is stored as the item body and is not
-  regenerated later. All LLM config is resolved centrally by
+  summary. The description fallback is stored (marked `PREMATURE_MARKER` for
+  later in-place repair) whenever the transcript is ok but summarization is
+  unavailable/failed, or the video permanently has no caption tracks.
+  Pending/upcoming/live candidates are deferred instead; a video that never
+  becomes ready after the bounded retries is kept out of the feed entirely,
+  never published description-only.
+  Availability is gated on the watch page's own `ytInitialPlayerResponse`,
+  never on the Atom `<published>` (a scheduled stream's feed date is its
+  ANNOUNCEMENT date, days before the broadcast) and never on missing captions
+  alone: `videoAvailability`/`fetchTranscriptResult` (src/youtube.ts)
+  distinguish `upcoming` (isUpcoming / LIVE_STREAM_OFFLINE / PREMIERE_OFFLINE),
+  `live` (isLiveNow — defer even announced/partial caption tracks until it
+  ends), and `pending` (transient: still processing, a finished broadcast
+  waiting for captions, announced track serving nothing, a non-OK/no-details
+  bot or consent gate, an unreadable page) from `unavailable` (permanent, an
+  ordinary playable video without captions). parse() returns
+  `{ skip: 'deferred' }` for upcoming/live/pending, which `persistArticle` stores
+  nothing for, and records the video in the module-owned deferral queue
+  (`ctx.kv`, `DEFER_KV_KEY`, doubling delay capped at 12 h); discover()
+  re-checks queued videos once due EVEN AFTER they age out of the 15-entry
+  feed. Scheduled/airing broadcasts wait indefinitely; a video that never
+  becomes ready is marked `exhausted` after `DEFER_MAX_ATTEMPTS` and is then
+  skipped by discover() even while the feed still lists it — never published
+  without context. An item already published prematurely is refreshed IN PLACE by the
+  optional `refreshStoredItems` module hook (run after every scrape and by
+  `rssify reprocess` for a youtube site) — same hash/content file, no
+  duplicate, never removed. Automatic refresh repairs only items carrying the
+  durable `PREMATURE_MARKER` (an item published without its context); unmarked
+  legacy items are left for an explicit `rssify reprocess`, which repairs those
+  whose stored body is description-like (exact, contained, or high token
+  overlap with the current description, including drift); this similarity
+  heuristic is not a hard guarantee for an unrelated legacy summary. A marked item runs
+  the same parse path — so a changed description or a later-configured LLM can
+  heal it — without touching the ingest deferral queue, then marks terminal
+  only a positively verified current/refreshed body or an ordinary video's
+  permanent no-captions state. Scheduled/airing broadcast deferrals stay
+  eligible without consuming the budget; finite pending and other ambiguous
+  retries use the doubling cooldown up to `REFRESH_MAX_ATTEMPTS`. A
+  deferral-queue or refresh-state READ failure aborts the mutation/refresh
+  instead of rewriting it as an empty state. All LLM config is resolved centrally by
   `resolveLlmEndpoints` (src/llm.ts): `backends.llm` defines named endpoints,
   `defaults.llm.priority`/`language` order/default them, and per-feed
   `config_json.llm` overrides. Configured endpoints are never silently disabled:
   a default priority list naming unconfigured endpoints falls back to config
   order. `llmChat` throws so the caller advances to the next endpoint;
   `backends.llm: []` disables summarization (description only).
-  The generic `reprofile`/`reprocess` commands skip `template: youtube-channel`
-  sites: they must never rewrite the channel config or replace stored
-  summaries. `rssify add <channel>` resolves `/@handle` pages with plain HTTP
+  The generic `reprofile` command skips `template: youtube-channel` sites, and
+  `reprocess` skips re-cleaning them too: neither may rewrite the channel
+  config or replace stored summaries (reprocess only runs the in-place
+  premature-item refresh above). `rssify add <channel>` resolves `/@handle` pages with plain HTTP
   (cleaned engines drop the canonical/embedded channel metadata), reuses an
   existing registration by the resolved canonical
   `config_json.youtube.channelId`, and rejects unsupported YouTube URL shapes

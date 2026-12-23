@@ -218,7 +218,18 @@ interface AudioTrack {
 }
 
 interface PlayerResponse {
-  videoDetails?: { defaultAudioLanguage?: string };
+  videoDetails?: {
+    defaultAudioLanguage?: string;
+    shortDescription?: string;
+    isUpcoming?: boolean;
+    isPostLiveDvr?: boolean;
+  };
+  microformat?: {
+    playerMicroformatRenderer?: {
+      liveBroadcastDetails?: { isLiveNow?: boolean; startTimestamp?: string; endTimestamp?: string };
+    };
+  };
+  playabilityStatus?: { status?: string };
   captions?: {
     playerCaptionsTracklistRenderer?: {
       captionTracks?: CaptionTrack[];
@@ -257,6 +268,112 @@ function pickCaptionTrack(candidates: CaptionTrack[]): CaptionTrack | undefined 
     candidates.find((t) => t && t.kind === 'asr') ??
     candidates[0]
   );
+}
+
+/**
+ * A video's availability as declared by the watch page's own player response.
+ *
+ * `upcoming` — a scheduled premiere/stream (`videoDetails.isUpcoming`, or the
+ * LIVE_STREAM_OFFLINE / PREMIERE_OFFLINE playability states): it has no video
+ * and no transcript yet, and its feed date is the ANNOUNCEMENT date, sometimes
+ * days before the actual broadcast. `live` — a broadcast that is currently
+ * airing: its captions (when present) are only partial, so it waits for the
+ * broadcast to end. `pending` — the video may play but the response proves
+ * nothing about its captions (a stream still processing per `isPostLiveDvr`,
+ * a non-OK/unrecognized playability status such as a bot or consent gate, or
+ * no `videoDetails` at all); retry later. `available` — an OK player response
+ * with video details, including an ordinary video with no captions at all (a
+ * permanent condition, never a reason to wait).
+ *
+ * This is the ONLY availability evidence RSSify gates on: never the Atom
+ * `<published>` timestamp, never the mere absence of caption tracks.
+ */
+type VideoAvailability = 'available' | 'upcoming' | 'live' | 'pending';
+
+/** Playability statuses meaning "the video itself does not exist yet". */
+const UPCOMING_PLAYABILITY_STATUSES = new Set([
+  'LIVE_STREAM_OFFLINE', // a scheduled stream, before it starts
+  'PREMIERE_OFFLINE', // a scheduled premiere that has not run yet
+  'UPCOMING',
+]);
+
+function liveBroadcast(json: PlayerResponse) {
+  return json.microformat?.playerMicroformatRenderer?.liveBroadcastDetails;
+}
+
+/** A live broadcast (airing now or already aired), not an ordinary upload. */
+function isBroadcast(json: PlayerResponse): boolean {
+  const live = liveBroadcast(json);
+  return !!live && (live.isLiveNow === true || !!live.startTimestamp || !!live.endTimestamp);
+}
+
+function videoAvailability(json: PlayerResponse): VideoAvailability {
+  const details = json.videoDetails;
+  if (details?.isUpcoming === true) return 'upcoming';
+  const status = (json.playabilityStatus?.status ?? '').toUpperCase();
+  if (UPCOMING_PLAYABILITY_STATUSES.has(status)) return 'upcoming';
+  const live = liveBroadcast(json);
+  // A broadcast that is airing right now has only partial captions (or none
+  // until it ends): it must wait, even when caption tracks are announced.
+  if (live?.isLiveNow === true) return 'live';
+  // Defense in depth: a broadcast whose declared start is still in the future
+  // has not played yet, even if neither flag above says so.
+  if (live && live.startTimestamp) {
+    const start = Date.parse(live.startTimestamp);
+    if (Number.isFinite(start) && start > Date.now()) return 'upcoming';
+  }
+  if (details?.isPostLiveDvr === true) return 'pending';
+  // A non-OK playability status (bot/consent/age gate) or a response without
+  // video details proves nothing about the video: never publish its fallback.
+  if (!details || (status !== '' && status !== 'OK')) return 'pending';
+  return 'available';
+}
+
+/** The video's own description from a `ytInitialPlayerResponse` JSON text. */
+export function videoDescriptionFromPlayerJson(jsonText: string | null): string {
+  if (!jsonText) return '';
+  let json: PlayerResponse;
+  try {
+    json = JSON.parse(jsonText) as PlayerResponse;
+  } catch {
+    return '';
+  }
+  return (json.videoDetails?.shortDescription ?? '').trim();
+}
+
+/**
+ * Fetch a video's watch-page description only (for the premature-item refresh
+ * completeness check). Returns '' when the page is unreadable — callers must
+ * then fall back to their other known descriptions.
+ */
+export async function fetchVideoDescription(
+  videoId: string,
+  get: (url: string) => Promise<string>,
+): Promise<string> {
+  try {
+    const html = await get(`https://www.youtube.com/watch?v=${videoId}`);
+    return videoDescriptionFromPlayerJson(extractYtInitialJson(html, 'ytInitialPlayerResponse'));
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * How a transcript fetch ended (see {@link fetchTranscriptResult}):
+ *  - `ok`          — the transcript text is present;
+ *  - `pending`     — not playable yet, still being processed, or the caption
+ *                    endpoint served nothing this time. Transient: retry on a
+ *                    later scrape;
+ *  - `unavailable` — a fully playable video has no captions. Permanent.
+ */
+export type TranscriptStatus = 'ok' | 'pending' | 'unavailable';
+
+export interface TranscriptResult {
+  status: TranscriptStatus;
+  text: string;
+  language: string;
+  /** A scheduled/airing broadcast keeps waiting; other pending outcomes are budgeted. */
+  indefinite?: boolean;
 }
 
 /**
@@ -309,48 +426,86 @@ export function joinJson3Events(payload: string): string {
  *    `&pot=<minted token>&potc=1` appended — the form a real browser's
  *    request takes.
  *
- * Returns null on any failure mode (unfetchable page, no caption tracks,
- * empty text, empty gated retry) — the caller falls back to the video's
- * description, or chunks the full transcript for long videos. `language` is
- * the spoken/default audio language when the page exposes it, else the chosen
- * track's language code.
+ * Returns null on any non-ok outcome (unfetchable page, no caption tracks,
+ * empty text, empty gated retry). A caller that must tell a permanent absence
+ * from a transient pending state uses {@link fetchTranscriptResult} instead —
+ * the channel module defers pending videos rather than publishing the
+ * description fallback. `language` is the spoken/default audio language when
+ * the page exposes it, else the chosen track's language code.
  */
 export async function fetchTranscript(
   videoId: string,
   get: (url: string) => Promise<string>,
   deps?: FetchTranscriptDeps,
 ): Promise<{ text: string; language: string } | null> {
+  const r = await fetchTranscriptResult(videoId, get, deps);
+  return r.status === 'ok' ? { text: r.text, language: r.language } : null;
+}
+
+/**
+ * {@link fetchTranscript} that also reports WHY there is no transcript — the
+ * distinction the caller needs: `pending` (a scheduled premiere/stream, a
+ * stream still being processed, or a caption endpoint that served nothing
+ * now) is transient, while `unavailable` (a playable video genuinely without
+ * captions) is permanent. Never throws.
+ */
+export async function fetchTranscriptResult(
+  videoId: string,
+  get: (url: string) => Promise<string>,
+  deps?: FetchTranscriptDeps,
+): Promise<TranscriptResult> {
+  const pending: TranscriptResult = { status: 'pending', text: '', language: '' };
+  const waiting: TranscriptResult = {
+    status: 'pending',
+    text: '',
+    language: '',
+    indefinite: true,
+  };
+  const unavailable: TranscriptResult = { status: 'unavailable', text: '', language: '' };
   let pageHtml: string;
   try {
     pageHtml = await get(`https://www.youtube.com/watch?v=${videoId}`);
   } catch {
-    return null;
+    return pending;
   }
   const jsonText = extractYtInitialJson(pageHtml, 'ytInitialPlayerResponse');
-  if (!jsonText) return null;
+  // No player response at all: the page could not be parsed (blocked or
+  // partially rendered), which proves nothing about the video — retry later.
+  if (!jsonText) return pending;
   let json: PlayerResponse;
   try {
     json = JSON.parse(jsonText);
   } catch {
-    return null;
+    return pending;
   }
+  const availability = videoAvailability(json);
+  // A scheduled or currently-airing broadcast has no complete captions yet,
+  // even when a partial track is announced: wait for it to finish.
+  if (availability === 'upcoming' || availability === 'live') return waiting;
   const rawTracks = json.captions?.playerCaptionsTracklistRenderer?.captionTracks;
-  if (!Array.isArray(rawTracks)) return null;
-  const preferred = preferredAudioLanguage(json, rawTracks);
-  const tracks = rawTracks.filter((t): t is CaptionTrack => !!t?.baseUrl);
-  if (tracks.length === 0) return null;
+  const allTracks = Array.isArray(rawTracks) ? rawTracks : [];
+  const tracks = allTracks.filter((t): t is CaptionTrack => !!t?.baseUrl);
+  // Announcement caption tracks are positive evidence: use them even when the
+  // availability flags still call the video processing. Their absence is only
+  // the permanent "no captions" for an ordinary (non-broadcast) video: a
+  // broadcast can gain its captions after it ends.
+  if (tracks.length === 0) {
+    return availability === 'available' && !isBroadcast(json) ? unavailable : pending;
+  }
+  const preferred = preferredAudioLanguage(json, allTracks);
   const matching = preferred
     ? tracks.filter((t) => sameLanguage(normalizedLanguage(t.languageCode), preferred))
     : [];
   const track = pickCaptionTrack(matching.length > 0 ? matching : tracks);
-  if (!track?.baseUrl) return null;
+  if (!track?.baseUrl) return unavailable;
 
   const timedtextUrl = `${track.baseUrl}${track.baseUrl.includes('?') ? '&' : '?'}fmt=json3`;
   let payload: string;
   try {
     payload = await get(timedtextUrl);
   } catch {
-    return null;
+    // The caption endpoint failed on this attempt (gated or transient).
+    return pending;
   }
   // The gated endpoint answers an unauthenticated plain request with an
   // empty body (HTTP 200, 0 bytes). Retry with the client-computed pot token
@@ -374,9 +529,12 @@ export async function fetchTranscript(
     }
   }
   const text = joinJson3Events(payload);
-  if (!text) return null;
+  // A track was announced but served no text: the gated endpoint also answers
+  // an empty body right after a premiere ends, while captions are generated.
+  // Pending, never a permanent "no captions".
+  if (!text) return pending;
   const language = preferred || normalizedLanguage(track.languageCode) || 'en';
-  return { text, language };
+  return { status: 'ok', text, language };
 }
 
 /** Max characters sent in one transcript request. */

@@ -146,7 +146,7 @@ controlled separately by `defaults.feed_item_limit`.
 | `rssify delete-article <site> <hash>` | Delete exactly one stored article and all of its artifacts |
 | `rssify delay <site> [lower upper]` | View or set a site's random scrape-delay band in seconds |
 | `rssify reprofile <site>` | Re-probe a site and update its auto-adaptive extraction profile |
-| `rssify reprocess <site>` | Re-clean stored items from saved raw HTML (no re-scrape) — refreshes content/date after extraction fixes |
+| `rssify reprocess <site>` | Re-clean stored items from saved raw HTML (no re-scrape) — refreshes content/date after extraction fixes; for a YouTube channel it instead refreshes premature video items in place from their transcripts (see [YouTube channels](#youtube-channels-transcript--llm-summary)) |
 | `rssify logs <site> [--tail N]` | Recent scrape runs + log lines |
 | `rssify config show / config set <key> <value>` | Edit config; secret values (`*.api_key`, `admin.password`) write to `.env` |
 
@@ -279,11 +279,21 @@ page → `ytInitialPlayerResponse` → caption tracks → `json3`), asks a confi
 **OpenAI-compatible LLM** for a full multi-paragraph summary in the video's
 spoken/default audio language (an explicit language override still wins), and
 falls back to the video's own `media:description` whenever the transcript or
-every LLM endpoint is unavailable. That description fallback is the item body
-for good — it is not automatically re-summarized later. The result is an
-ordinary RSSify item: the video is the link, the summary is the body, and the
-thumbnail is the article hero. Items show up in both the RSS feed and the
-cleaned article view like any other article.
+every LLM endpoint is unavailable.
+
+A video that is not playable yet — an upcoming premiere/stream, or one whose
+transcript is still being generated — is **not indexed at all**: RSSify defers
+it and retries on later scrapes, so an item never appears without its video
+context (a scheduled stream's feed date is its announcement date, days before
+the broadcast). When a description-only item was published before its
+transcript existed (or before an LLM endpoint was configured), the summary is
+written into that **same** item in place — no duplicate and no removal —
+automatically on later scrapes, or on demand with
+`rssify reprocess <site>`.
+
+The result is an ordinary RSSify item: the video is the link, the summary is
+the body, and the thumbnail is the article hero. Items show up in both the RSS
+feed and the cleaned article view like any other article.
 
 A single-video or otherwise unsupported YouTube URL is rejected — pass the
 channel page (or its `@handle`). Re-adding the same channel reports the existing
