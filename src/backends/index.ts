@@ -34,15 +34,3 @@ export type EngineName = 'camofox' | 'firecrawl' | 'plain';
 export function engineName(config: AppConfig): EngineName {
   return config.defaults.engine;
 }
-
-/** Short guidance string describing how to use each engine (for pi prompts). */
-export function engineGuide(engine: EngineName): string {
-  switch (engine) {
-    case 'camofox':
-      return 'backends.camofox.fetch(url, { waitMs, evaluateJs }) -> RAW page HTML (app cleans it). Use for JS-heavy / bot-protected sites.';
-    case 'firecrawl':
-      return 'backends.firecrawl.scrape(url, opts) -> { html, metadata } (html is ALREADY cleaned). Set Article.cleaned=true and Article.metadata=result.metadata.';
-    case 'plain':
-      return 'backends.plain.fetch(url, { headers }) -> RAW page HTML (app cleans it with readability). Use for simple, static, fetch-friendly pages.';
-  }
-}

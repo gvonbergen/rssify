@@ -58,7 +58,7 @@ program
 
 program
   .command('add')
-  .description('Register a site — the app auto-discovers its layout; pi is optional escalation.')
+  .description('Register a site — the app auto-discovers its layout.')
   .argument('<url>', 'index URL of the site or section area')
   .option('-n, --name <name>', 'display name for the feed (required for NEW sites; optional when adding a subcategory to an already-registered site — the existing site title is kept)')
   .option('--force', 'add the site even if its robots.txt disallows crawling the URL (add-time override only; runtime fetching never consults robots.txt)')

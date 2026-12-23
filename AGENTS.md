@@ -131,7 +131,7 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   extractor bolted onto generic scraping.
 - YouTube channels are an explicit source type, not generic scraping: one
   shared module `sites/youtube-channel.ts` (chosen at add time, never
-  pi-authored) polls the channel's native Atom feed
+  per-site) polls the channel's native Atom feed
   (`/feeds/videos.xml?channel_id=UC…`, keyless) and, per new video, fetches the
   keyless timedtext transcript, summarizes it via `ctx.llm` and falls back to
   the Atom `media:description`. The timedtext fetch is pot-gated: some signed

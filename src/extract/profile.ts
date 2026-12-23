@@ -12,7 +12,7 @@ export const YOUTUBE_CHANNEL_TEMPLATE = 'youtube-channel';
 
 /**
  * Build the sidecar config for a site the app realizes on its own: a generic
- * extraction profile derived from the fetched index page (no pi, no hand JS).
+ * extraction profile derived from the fetched index page (no hand JS).
  */
 export function profileFromSnapshot(opts: {
   html: string;
