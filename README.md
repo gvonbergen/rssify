@@ -16,8 +16,6 @@ This repository is the **Phase 1 MVP** implementation of [`PLAN.md`](PLAN.md).
 ## Requirements
 
 - **Node.js ≥ 25** (uses native TypeScript type-stripping — no build step).
-- `pi` (the coding agent) at `/opt/homebrew/bin/pi` for `rssify add` of new
-  domains (set `PI_BIN` env if elsewhere).
 
 ## Install & run
 
@@ -98,9 +96,9 @@ the section replaces the listing-page crawl for that run; an absent, broken, or
 section-empty sitemap falls back to the unchanged listing crawl.
 
 ```sh
-# Add a site (new domain) — spawns `pi` to author the scraper module:
+# Add a site (new domain) — the app auto-discovers its layout:
 rssify add https://example.com/section
-# Add another section of an already-registered domain (no pi invocation):
+# Add another section of an already-registered domain:
 rssify add https://example.com/other
 
 rssify list                 # registered sites
@@ -141,7 +139,7 @@ controlled separately by `defaults.feed_item_limit`.
 
 | Command | Purpose |
 |---|---|
-| `rssify add <url> [--force]` | Register a site — the app auto-discovers the layout; pi is optional escalation (a YouTube channel URL becomes a `youtube-channel` source, see [YouTube channels](#youtube-channels-transcript--llm-summary)). A robots.txt that disallows the URL refuses the add unless `--force` (see [robots.txt at add time](#robotstxt-at-add-time-rssify-add-force)) |
+| `rssify add <url> [--force]` | Register a site — the app auto-discovers the layout (a YouTube channel URL becomes a `youtube-channel` source, see [YouTube channels](#youtube-channels-transcript--llm-summary)). A robots.txt that disallows the URL refuses the add unless `--force` (see [robots.txt at add time](#robotstxt-at-add-time-rssify-add-force)) |
 | `rssify list` | Registered sites, sections, schedule, last scrape, item count |
 | `rssify scrape <site> [section] [--force]` | Manual scrape now |
 | `rssify serve [--port] [--host]` | HTTP server + in-process scheduler |
@@ -258,8 +256,9 @@ what it finds by how “article-like” it is:
 
 When you `rssify add <url>`, RSSify fetches the page, auto-detects which of these the
 site uses, and writes a thin generic module + a small per-site **profile** in
-`config_json` (e.g. `extract.mode = "embedded-json"`). No `pi` needed for normal sites —
-`pi` is only escalated when generic discovery can't cover a hard site.
+`config_json` (e.g. `extract.mode = "embedded-json"`). When generic discovery
+cannot cover the site (no article candidates), the add fails with an actionable
+error — nothing is registered.
 
 Extraction **quality is measured on every scrape** (fraction of parsed articles with a
 real body and a real date). If it drops below threshold on a generic site, RSSify

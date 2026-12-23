@@ -40,7 +40,7 @@ without re-reading the whole codebase. Written from the source (verified against
 |---|---|
 | `bin/rssify.js` | Launcher; imports `src/cli.ts` |
 | `src/cli.ts` | All CLI commands (commander) |
-| `src/add.ts` | `rssify add` — site registration, pi escalation, dry-run |
+| `src/add.ts` | `rssify add` — site registration, dry-run |
 | `src/robots.ts` | Add-time robots.txt gate for `rssify add` (parse + decide + `--force` override) ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) |
 | `src/delete-article.ts` | `rssify delete-article` — deletes one item row + its own artifacts (tombstone staging, DB-commit rollback) |
 | `src/scraper.ts` | Scrape engine: discovery loop, parse phase, persist, paywall/ad filters, quality tracking, rate limiting |
@@ -74,7 +74,7 @@ All commands open the DB via `withDb()` (creates config if missing). Invoke:
 
 | Command | Description | Options |
 |---|---|---|
-| `add <url>` | Register a site (new domain: auto-extract, pi escalation if needed; existing domain: add a section). A YouTube channel URL registers an explicit `youtube-channel` source instead (no pi, see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)). **New sites require `-n/--name`.** Before any discovery/registration side effect, the add-time robots.txt gate refuses a URL the site's robots.txt disallows (see [§20b](#20b-srcrobotsts--add-time-robotstxt-gate)). | `-n, --name <name>`; `--force` (robots override, add-time only) |
+| `add <url>` | Register a site (new domain: auto-extract; existing domain: add a section). A YouTube channel URL registers an explicit `youtube-channel` source instead (see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)). **New sites require `-n/--name`.** Before any discovery/registration side effect, the add-time robots.txt gate refuses a URL the site's robots.txt disallows (see [§20b](#20b-srcrobotsts--add-time-robotstxt-gate)). | `-n, --name <name>`; `--force` (robots override, add-time only) |
 | `rename <site> <name>` | Set site display name (feed `<title>`). | |
 | `list` | Table of sites: sections, schedule, last scrape, status, item count. | |
 | `delay <site> [lower] [upper]` | View/set per-site random scrape-delay band (seconds). | |
@@ -218,7 +218,7 @@ export async function parse(ctx, backends, item) { return inner.parse(ctx, backe
 export default { site, discover, parse };
 ```
 
-Rules (from `piPrompt` in `src/add.ts`):
+Rules (scraper-module contract):
 - Type-strippable TS only (no enums/namespaces/parameter properties); relative imports use explicit `.ts`.
 - `discover` is called once per registered section and must only return article URLs reachable from `section.indexUrl` — never crawl the whole site.
 - For camofox/plain: return **raw** page HTML in `Article.html` (app cleans it). For firecrawl: return already-cleaned html + `cleaned: true` + `metadata`.
@@ -692,7 +692,6 @@ Internal: `esc`, `cdata` (safe `]]>` splitting).
 | `buildBackends` | `(config, logger?) → Backends` | Wires camofox/firecrawl/plain from config |
 | `EngineName` | type `'camofox' \| 'firecrawl' \| 'plain'` | |
 | `engineName` | `(config) → EngineName` | |
-| `engineGuide` | `(engine) → string` | Usage guidance string used in pi prompts |
 
 | Class | Key methods | Notes |
 |---|---|---|
@@ -708,7 +707,7 @@ Internal: `esc`, `cdata` (safe `]]>` splitting).
 |---|---|---|
 | `sha1` | `(s) → string` | Hex sha1 |
 | `normalizeUrl` | `(raw) → string` | Lowercases scheme+host, drops fragments + tracking params (utm_*, fbclid, gclid, ref…), collapses duplicate slashes |
-| `resolveHref` | `(href, baseUrl) → string` | Trims surrounding whitespace, prefixes scheme-less lowercase `www.` + dotted hostname links (optional port) with `https://`, then resolves against the base via `new URL`; other forms use normal URL resolution. Shared by discovery anchors/JSON/follow links, add snapshots, and canonical/og:url metadata; callers retain origin checks |
+| `resolveHref` | `(href, baseUrl) → string` | Trims surrounding whitespace, prefixes scheme-less lowercase `www.` + dotted hostname links (optional port) with `https://`, then resolves against the base via `new URL`; other forms use normal URL resolution. Shared by discovery anchors/JSON/follow links and canonical/og:url metadata; callers retain origin checks |
 | `slugify` | `(s) → string` | URL-safe identifier |
 | `isValidIdentifier` | `(id, max=40) → boolean` | `[a-z0-9-]`, non-empty, ≤ max |
 | `nowMs` | `() → number` | `Date.now()` |
@@ -850,7 +849,7 @@ channel feed.
 | `logger` | pino Logger | JSON to stdout + `logs/rssify.log` (sync file destination) |
 | `siteLogger` | `(site, extra?) → Logger` | Child logger bound to a site |
 | `loader.ts` `register` | — | Registers the `.js`→`.ts` import hook at CLI entry |
-| `loader-hook.ts` `resolve` | `(specifier, context, nextResolve)` | Rewrites relative `.js`/extensionless imports to `.ts` when a `.ts` sibling exists (for pi-authored modules) |
+| `loader-hook.ts` `resolve` | `(specifier, context, nextResolve)` | Rewrites relative `.js`/extensionless imports to `.ts` when a `.ts` sibling exists (for site modules) |
 
 ---
 
@@ -865,21 +864,20 @@ channel feed.
    proceed (each logged distinctly). Runs BEFORE any discovery or registration
    side effect; the explicit `youtube-channel` source is exempt. See
    [§20b](#20b-srcrobotsts--add-time-robotstxt-gate).
-1. **Mode A (new domain)**: fetch index via engine → snapshot → try **auto/generic
-   add** (`tryGenericAdd`: write generic module + profile, dry-run, commit); if
-   generic discovery can't cover the site (< 3 candidates / dry-run fail) →
-   **escalate to `pi`** (`authorViaPi`, up to 3 attempts) with a pre-built prompt
-   (`piPrompt`) + local snapshot file.
+1. **Mode A (new domain)**: fetch index via engine → snapshot → **auto/generic
+   add** (`tryGenericAdd`: write generic module + profile, dry-run, commit).
+   When generic discovery can't cover the site (< 3 candidates / dry-run fail)
+   the generated module/sidecar are removed again and the add fails with an
+   actionable error that states the sitemap situation (no sitemap.xml vs.
+   present-but-no-usable-candidates) — there is no escalation path.
 2. **Mode B (existing domain)**: derive section id, dry-run the module, commit
-   section only — no pi invocation.
+   section only.
 
 | Export | Signature | Notes |
 |---|---|---|
-| `PI_BIN` | const | `process.env.PI_BIN ?? '/opt/homebrew/bin/pi'` |
 | `RESERVED` | Set | `health, opml, item, status, admin` (never valid site/section ids) |
 | `deriveSectionId` | `(url) → string` | Last path segment slugified, fallback `index` |
-| `AddSnapshot` | interface | `{ url; title; text; links; html; htmlPath }` |
-| `piPrompt` | `(opts) → string` | Prompt handed to `pi` (contract + snapshot + rules) |
+| `AddSnapshot` | interface | `{ url; title; html }` |
 | `dryRun` | `(opts) → Promise<{ candidates; article }>` | Discovers + parses the first valid candidate (up to 3 tries) without DB/file writes; a module-declared deferral (`Article.skip`) moves on to the next candidate and is never counted as a parse failure — when every inspected candidate was deferred it throws `DryRunDeferredError` (registration still succeeds, logged as "indexed once playable"); for `youtube-channel` it resolves transcript + LLM calls (the add-time best-effort check), so AI calls (but no DB/file writes) may occur |
 | `DryRunDeferredError` | class | Thrown by `parseFirstValid` when the source itself deferred every inspected dry-run candidate (an upcoming premiere/stream) — not a configuration error, so `youtubeChannelAdd` reports it without a failure warning |
 | `AddResult` | interface | `{ site; section; newDomain; log }` |
@@ -888,10 +886,10 @@ channel feed.
 | `detectYouTubeChannelUrl` | `(url) → { channelId: string \| null; handle: string \| null } \| null` | Known channel parts for a `youtube.com` channel page (`/channel/UC…`, `/@handle`, …); null otherwise |
 | `isYouTubeVideoUrl` | `(url) → boolean` | True for a single watch/shorts/embed/live video URL (rejected by `add`) |
 
-Internal: `buildAddSnapshot`, `extractTitle`, `prettyHost`, `buildLinkInventory`,
-`liveLog`, `runPi`, `snapshotSiteFiles`, `newlyWrittenFiles`, `sidecarConfig`,
-`loadScraperFor`, `dryRunContext`, `parseFirstValid`, `tryGenericAdd`,
-`authorViaPi`, `deriveBaseIdent`, `findSiteForUrl`, `prettify`, `youtubeChannelAdd`
+Internal: `buildAddSnapshot`, `extractTitle`, `prettyHost`, `liveLog`,
+`sidecarConfig`, `loadScraperFor`, `dryRunContext`, `parseFirstValid`,
+`tryGenericAdd`, `discoveryFailureDetail`, `deriveBaseIdent`, `findSiteForUrl`,
+`prettify`, `youtubeChannelAdd`
 (YouTube channel registration; see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)).
 
 ---
@@ -953,7 +951,6 @@ data/<site>/<hash>.html            # cleaned main-content HTML (served as articl
 data/<site>/<hash>.raw.html        # raw page HTML (defaults.store_raw) — reprocess source
 data/<site>/<hash>.meta.json       # optional { author?, bylineImage?, metadata? }
 data/<site>/<hash>.llm.json        # LEGACY LLM-extraction sidecar (subsystem removed) — still cleaned up by delete-article
-data/_add_snapshot_*.html          # temporary snapshots during `rssify add` (deleted after)
 logs/rssify.log                    # pino JSON logs
 sites/<site>.ts, .config.json      # generic scraper module + sidecar config
                                    # (channel sites share sites/youtube-channel.ts)

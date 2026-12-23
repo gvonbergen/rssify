@@ -1,5 +1,5 @@
 /**
- * The scraper-module contract shared between the app and `pi`-authored modules
+ * The scraper-module contract shared between the app and the site modules
  * (loaded from `sites/<site>.ts`). Scraper modules may `import type` these
  * interfaces, plus pure helpers from `../src/util.ts`. They must NEVER import
  * the backend adapters — all network access goes through the injected
@@ -83,7 +83,7 @@ export interface ScraperKV {
 /** Context injected into discover/parse: logger + the site's config inputs. */
 export interface ScraperContext {
   logger: Logger;
-  /** The per-site configurable inputs `pi` registered (opaque to the app). */
+  /** The per-site configurable inputs registered at add time (opaque to the app). */
   config: Record<string, unknown>;
   kv: ScraperKV;
   /** The primary scrape engine for this site (the head of the configured
