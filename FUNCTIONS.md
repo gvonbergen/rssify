@@ -112,6 +112,7 @@ Server built by `createApp(db, config, opts)` (`src/server.ts`), bound by `rssif
 | `GET /admin`, `GET /admin/` | Password-protected dashboard (feeds list); redirects to `/admin/login` when unauthenticated |
 | `GET /admin/login`, `POST /admin/login` | Login page / password submit (JSON or native urlencoded form) |
 | `POST /admin/logout` | Clear the admin session (POST only) |
+| `POST /admin/password` | Change the admin password for the signed-in operator: requires the current password (constant-time check) and a confirmed, different new password; writes `ADMIN_PASSWORD` to `.env` via the CLI's `configSet`; the caller's session stays, every other session is revoked; 400 `{error, fields}` for validation, 500 when `.env` is unwritable (never a success claim). JSON or native urlencoded body, like the login route; no GET action exists |
 | `GET /admin/settings`, `POST /admin/settings` | Global-settings page / JSON `{patch}` save |
 | `GET /admin/sites/<site>`, `POST /admin/sites/<site>` | Per-feed controls/config/activity page / JSON `{patch}` save |
 | `POST /admin/sites/<site>/scrape` | Manual "Scrape now": body must be a JSON object (`{}`); launches `runSiteScrape` in the background (manual runs always scrape — no due-time gate) and answers the launch state immediately: `{ok, status: 'started'}`, `{ok, status: 'already-running'}` (the scrape service's in-flight set rejected a duplicate), 400 for a non-JSON/non-object body, or 404 for an unknown site. Never blocks on the scrape outcome |
@@ -1106,13 +1107,16 @@ Password-protected settings surface served by `createApp` (§14). Sessions are
 in-memory; the password is read from `.env` on every login; the cookie is
 HttpOnly + SameSite=Lax + `Path=/admin` (+Secure on https or an https
 `server.public_url`). Mutation services share the CLI's config_json keys.
+An authenticated operator can rotate the password from the settings page
+(`POST /admin/password`, §5.1-3 of the parity audit); the CLI keeps the
+initial bootstrap and recovery (`rssify config set admin.password`).
 
 ### `src/admin/auth.ts`
 
 | Export | Signature | Notes |
 |---|---|---|
 | `ADMIN_COOKIE` | const | Session cookie name (`rssify_admin`) |
-| `AdminAuth` | interface | `hasPassword`, `checkPassword`, `signIn`, `authenticate`, `signOut` |
+| `AdminAuth` | interface | `hasPassword`, `checkPassword`, `signIn`, `authenticate`, `signOut`, `revokeOtherSessions` (password rotation: drop every session except the caller's) |
 | `createAdminAuth` | `(paths?, publicUrl?) → AdminAuth` | Fresh `.env` password read, constant-time compare, 12 h sliding in-memory sessions, cookie issue/refresh/clear |
 | `requireAdmin` | `(auth) → middleware` | 302 to the login page for unauthenticated HTML GETs, 401 JSON for other methods |
 
@@ -1120,10 +1124,10 @@ HttpOnly + SameSite=Lax + `Path=/admin` (+Secure on https or an https
 
 | Export | Signature | Notes |
 |---|---|---|
-| `createAdminApp` | `(db, bootConfig, { paths, auth? }) → Hono` | Login/logout, dashboard data, global and per-feed page/save routes, and the per-feed `POST /sites/:site/scrape` launch route (background `runSiteScrape`; answers started / already-running / 400 / 404, never the scrape outcome); every mutation body must be JSON (`{patch}` for saves, `{}` for scrape; native urlencoded posts are accepted only by the login route) |
+| `createAdminApp` | `(db, bootConfig, { paths, auth? }) → Hono` | Login/logout, the signed-in operator's `POST /password` change (current password required + confirmation; `configSet` → `.env`; other sessions revoked; 500 on an unwritable `.env`), dashboard data, global and per-feed page/save routes, and the per-feed `POST /sites/:site/scrape` launch route (background `runSiteScrape`; answers started / already-running / 400 / 404, never the scrape outcome); every mutation body must be JSON (`{patch}` for saves, `{}` for scrape; native urlencoded posts are accepted by the login and password routes only) |
 
 Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
-(field-error mapping), `isRecord`, `BAD_BODY`, `TABS`.
+(field-error mapping), `isRecord`, `BAD_BODY`, `BAD_PASSWORD_BODY`, `TABS`.
 
 ### `src/admin/globalSettings.ts`
 
@@ -1158,7 +1162,7 @@ Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
 |---|---|---|
 | `loginPage` | `(error?, hint?) → string` | Password-only login page |
 | `dashboardPage` | `(db, config) → string` | Feeds table with a one-line last-run summary (`succeeded out of attempts`), no per-article URLs; every row carries a "Scrape now" launch button (`data-scrape-now`, accessible name disambiguated by site key) |
-| `settingsPage` | `(view: GlobalSettings) → string` | Global settings + LLM reorder + per-endpoint editor |
+| `settingsPage` | `(view: GlobalSettings, passwordSet: boolean) → string` | Global settings + LLM reorder + per-endpoint editor, plus the separate admin-password change form (`data-admin-password`, flat credentials to `/admin/password`; set-only secret UX, the value is never rendered) |
 | `Tab` | type | `'controls'`, `'config'` or `'activity'` (`?tab=` value, defaults to `controls`) |
 | `sitePage` | `(db, config, site, view, tab) → string` | Per-feed tabs, displayed in the order Activity, Controls, Extraction config; the Activity tab carries the feed's single "Scrape now" launch button (`data-scrape-now`) |
 | `logTail` | `(site, maxLines, file=LOG_FILE) → string` | Newest log lines attributed to exactly that site, from a bounded read of the log end |
@@ -1167,5 +1171,5 @@ Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
 Internal: `shell`, `head`, `statusSlots`, `tableWrap`, `group`, `textField`,
 `checkField`, `selectField`, `reorderList`, `chipList`, `fieldHeading`, `inheritBadge`,
 `resetButton`, `effectChip`, `siteControls`, `siteConfig`, `siteActivity`,
-`llmEndpointEditor`, `readFileEnd`, `loggedSite`, `LOG_TAIL_BYTES`, `esc`,
+`llmEndpointEditor`, `passwordGroup`, `readFileEnd`, `loggedSite`, `LOG_TAIL_BYTES`, `esc`,
 `fmtTime`.
