@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync, rmSync } from 'node:fs';
+import { readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { add } from '../src/add.ts';
 import { ROOT } from '../src/logger.ts';
@@ -8,7 +8,7 @@ import { DEFAULT_PLAIN_USER_AGENT } from '../src/backends/plain.ts';
 import { buildBackends } from '../src/backends/index.ts';
 import { createGenericScraper } from '../src/extract/generic.ts';
 import { advertisedSitemapUrls } from '../src/extract/sitemap.ts';
-import { getSection, getSite } from '../src/db.ts';
+import { getSection, getSite, updateSiteConfig } from '../src/db.ts';
 import {
   checkAddRobots,
   decideRobots,
@@ -763,6 +763,98 @@ test('Mode B add uses persisted advertised sitemaps when the current robots fetc
     assert.deepEqual(advertisedSitemapUrls(JSON.parse(persistedAfterSecond.config_json)), [
       `${siteUrl}/custom-sitemap.xml`,
     ]);
+  } finally {
+    stub.restore();
+    if (siteId) {
+      rmSync(join(ROOT, 'sites', `${siteId}.ts`), { force: true });
+      rmSync(join(ROOT, 'sites', `${siteId}.config.json`), { force: true });
+    }
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('Mode B add validates and persists the merged config with persisted extract settings winning', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain' });
+  const siteUrl = 'https://modebextract.test';
+  const customSitemap =
+    '<?xml version="1.0" encoding="UTF-8"?>' +
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' +
+    `<url><loc>${siteUrl}/news/2026/08/01/alpha</loc></url>` +
+    `<url><loc>${siteUrl}/news/2026/08/02/beta</loc></url>` +
+    `<url><loc>${siteUrl}/news/2026/08/03/gamma</loc></url>` +
+    `<url><loc>${siteUrl}/news2/2026/08/04/delta</loc></url>` +
+    `<url><loc>${siteUrl}/news2/2026/08/05/epsilon</loc></url>` +
+    `<url><loc>${siteUrl}/news2/2026/08/06/zeta</loc></url>` +
+    '</urlset>';
+  const indexHtml =
+    '<html><head><title>Section</title></head><body><p>Latest news</p></body></html>';
+  const articleHtml = (name: string) =>
+    `<html><head><title>${name}</title></head><body><article><p>${name} body text for the parse validation run.</p></article></body></html>`;
+  let includeHint = true;
+  const stub = stubFetch((url) => {
+    if (url === `${siteUrl}/robots.txt`) {
+      const robots = includeHint
+        ? `User-agent: *\nDisallow:\nSitemap: ${siteUrl}/custom-sitemap.xml\n`
+        : 'User-agent: *\nDisallow:\n';
+      return new Response(robots, { status: 200, headers: { 'content-type': 'text/plain' } });
+    }
+    if (url === `${siteUrl}/news` || url === `${siteUrl}/news2`) {
+      return new Response(indexHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (url === `${siteUrl}/custom-sitemap.xml`) {
+      return new Response(customSitemap, {
+        status: 200,
+        headers: { 'content-type': 'application/xml' },
+      });
+    }
+    const articleMatch = url.match(/^https:\/\/modebextract\.test\/news2?\/2026\/08\/0[1-6]\/([a-z]+)$/);
+    if (articleMatch) {
+      return new Response(articleHtml(articleMatch[1]), {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  let siteId = '';
+  try {
+    const first = await add(db, config, `${siteUrl}/news`, 'Mode B Extract');
+    siteId = first.site;
+    const site = getSite(db, siteId);
+    assert.ok(site);
+    const stored = JSON.parse(site.config_json) as Record<string, unknown>;
+    const storedExtract = stored.extract as Record<string, unknown>;
+    updateSiteConfig(
+      db,
+      siteId,
+      JSON.stringify({
+        ...stored,
+        extract: { ...storedExtract, max: 1, follow: false, followDepth: 0 },
+      }),
+    );
+    const sidecarPath = join(ROOT, 'sites', `${siteId}.config.json`);
+    const sidecar = JSON.parse(readFileSync(sidecarPath, 'utf8')) as Record<string, unknown>;
+    sidecar.extract = { ...(sidecar.extract as Record<string, unknown>), stale: true };
+    writeFileSync(sidecarPath, JSON.stringify(sidecar), 'utf8');
+
+    includeHint = false;
+    stub.fetched.length = 0;
+    const second = await add(db, config, `${siteUrl}/news2`);
+    assert.ok(
+      second.log.some((line) => line.includes('custom-sitemap.xml') && line.includes('candidates=1')),
+    );
+
+    const after = getSite(db, siteId);
+    assert.ok(after);
+    const persisted = JSON.parse(after.config_json) as Record<string, unknown>;
+    const persistedExtract = persisted.extract as Record<string, unknown>;
+    assert.equal(persistedExtract.max, 1);
+    assert.equal(persistedExtract.follow, false);
+    assert.equal(persistedExtract.followDepth, 0);
+    assert.equal(persistedExtract.stale, true);
+    assert.deepEqual(advertisedSitemapUrls(persisted), [`${siteUrl}/custom-sitemap.xml`]);
   } finally {
     stub.restore();
     if (siteId) {

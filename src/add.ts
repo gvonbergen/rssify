@@ -188,6 +188,24 @@ function sidecarConfig(moduleDir: string, ident: string): { config: Record<strin
   return { config: config as Record<string, unknown>, title: String(title || ident), description: String(description || '') };
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function mergeConfigDefaults(
+  defaults: Record<string, unknown>,
+  overrides: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...defaults };
+  for (const [key, value] of Object.entries(overrides)) {
+    const prior = out[key];
+    out[key] = isPlainObject(prior) && isPlainObject(value)
+      ? mergeConfigDefaults(prior, value)
+      : value;
+  }
+  return out;
+}
+
 async function loadScraperFor(site: string, modulePath: string): Promise<SiteScraper> {
   const abs = join(ROOT, modulePath);
   const mod = await import(pathToFileURL(abs).href );
@@ -411,16 +429,13 @@ export async function add(
     } catch {
       /* ignore */
     }
-    let configInputs = storedConfig;
     const sidecar = sidecarConfig('sites', existingSite.site);
-    if (sidecar) {
-      const persistedDiscovery = storedConfig['discovery'];
-      configInputs = { ...storedConfig, ...sidecar.config };
-      if (persistedDiscovery !== undefined) configInputs['discovery'] = persistedDiscovery;
-    }
+    const mergedConfig = sidecar
+      ? mergeConfigDefaults(sidecar.config, storedConfig)
+      : storedConfig;
     // This add's robots.txt capture feeds the registration-time dry run;
     // the persisted site config is refreshed alongside the section commit.
-    configInputs = withAdvertisedSitemaps(configInputs, advertisedSitemaps);
+    const configInputs = withAdvertisedSitemaps(mergedConfig, advertisedSitemaps);
     const indexUrl = optionalIndexUrl(url, section);
     const title = prettify(section);
     const sectionRef: SectionRef = { section, indexUrl };
@@ -445,19 +460,7 @@ export async function add(
       description: '',
       created_at: nowMs(),
     });
-    if (advertisedSitemaps.length) {
-      let stored: Record<string, unknown> = {};
-      try {
-        stored = JSON.parse(existingSite.config_json);
-      } catch {
-        /* ignore */
-      }
-      updateSiteConfig(
-        db,
-        existingSite.site,
-        JSON.stringify(withAdvertisedSitemaps(stored, advertisedSitemaps)),
-      );
-    }
+    updateSiteConfig(db, existingSite.site, JSON.stringify(configInputs));
     log.push(`Registered section '${section}' on existing site '${existingSite.site}' (index: ${indexUrl})`);
     return { site: existingSite.site, section, newDomain: false, log };
   }
