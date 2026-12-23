@@ -9,8 +9,8 @@ import { isArticleCandidateUrl } from './discover.ts';
  * Discovery reads the site's sitemaps instead of crawling index/follow
  * pages whenever an approved sitemap source yields usable article URLs.
  * The approved sources, IN ORDER (the first that yields candidates wins;
- * robots.txt `Sitemap:` directives at ADD time are a separate deliverable
- * and are the source of the advertised list):
+ * the advertised list is harvested from robots.txt `Sitemap:` directives at
+ * ADD time):
  *
  *  1. the firecrawl URL-map endpoint (`/v2/map`, sitemap-only mode) — ONLY
  *     when firecrawl is the selected engine (`ctx.engine`); other engines

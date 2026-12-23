@@ -1,6 +1,6 @@
 /**
- * Add-time robots.txt gate for `rssify add` (politeness check, delivered
- * separately from sitemap discovery and from runtime fetching).
+ * Add-time robots.txt gate for `rssify add` (politeness check; the same
+ * response also supplies advertised sitemap locations, never runtime fetching).
  *
  * Before any discovery or registration side effect, `add` fetches the
  * target's `<origin>/robots.txt` with the ACTUAL crawler user agent

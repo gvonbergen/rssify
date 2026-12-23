@@ -695,10 +695,12 @@ test('add with no Sitemap directives registers the site without advertised-hint 
   const { db, config } = openTempDb(dir, { engine: 'plain' });
   const indexHtml =
     '<html><head><title>Plain</title></head><body><p>Latest news</p>' +
+    '<a href="/news/2026/08/01/alpha">Alpha headline for the listing page</a>' +
+    '<a href="/news/2026/08/02/beta">Beta headline for the listing page</a>' +
     '<a href="/news/2026/08/03/gamma">Gamma headline for the listing page</a>' +
     '</body></html>';
-  const articleHtml =
-    '<html><head><title>Gamma</title></head><body><article><p>Gamma body text for the parse validation run.</p></article></body></html>';
+  const articleHtml = (name: string) =>
+    `<html><head><title>${name}</title></head><body><article><p>${name} body text for the parse validation run.</p></article></body></html>`;
   const stub = stubFetch((url) => {
     if (url === 'https://plainhints.test/robots.txt') {
       return new Response('User-agent: *\nDisallow:\n', { status: 200 });
@@ -714,8 +716,12 @@ test('add with no Sitemap directives registers the site without advertised-hint 
     ) {
       return new Response('', { status: 404 });
     }
-    if (url === 'https://plainhints.test/news/2026/08/03/gamma') {
-      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    const articleMatch = url.match(/^https:\/\/plainhints\.test\/news\/2026\/08\/0[1-3]\/([a-z]+)$/);
+    if (articleMatch) {
+      return new Response(articleHtml(articleMatch[1]), {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
     }
     throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
   });
