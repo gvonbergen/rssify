@@ -158,6 +158,7 @@ type World = {
   requests: string[];
   llmCalls: number;
   llmStatus?: number;
+  llmText?: string;
 };
 
 function feedXml(videos: Array<{ id: string; title: string; published: string }>): string {
@@ -220,7 +221,7 @@ function installWorld(overrides: Partial<World> = {}): World {
         return new Response('llm down', { status: world.llmStatus });
       }
       return new Response(
-        JSON.stringify({ choices: [{ message: { content: SUMMARY } }] }),
+        JSON.stringify({ choices: [{ message: { content: world.llmText ?? SUMMARY } }] }),
         { status: 200 },
       );
     }
@@ -352,15 +353,19 @@ async function seedPrematureItem(
   config: AppConfig,
   storedDescription = DESCRIPTION,
   marked = true,
+  wrapped = false,
 ): Promise<{ hash: string; path: string; doc: string }> {
   const hash = sha1(normalizeUrl(WATCH_URL));
   const dir = join(config.storage.data_dir, SITE);
   await mkdir(dir, { recursive: true });
   const path = join(dir, `${hash}.html`);
   const marker = marked ? ` ${PREMATURE_MARKER}="1"` : '';
-  const doc =
+  const article =
     `<figure><img src="https://i.ytimg.com/vi/${VIDEO}/hqdefault.jpg"></figure>\n` +
     `<p${marker}>${storedDescription}</p>`;
+  const doc = wrapped
+    ? `<html><head><title>t</title></head><body>${article}</body></html>`
+    : article;
   await writeFile(path, doc, 'utf8');
   insertItem(db, {
     site: SITE,
@@ -695,6 +700,20 @@ test('e2e: explicit reprocess can still repair an unmarked legacy premature item
     assert.equal(again.refreshed, 0, 'a healthy stored summary is not rewritten');
     assert.equal(world.llmCalls, llmCalls, 'a healthy stored summary is not re-summarized');
     assert.equal(await readFile(legacy.path, 'utf8'), content);
+  });
+});
+
+test('e2e: dollar sequences in a refreshed summary are inserted literally', async () => {
+  await withSite(async ({ db, config }) => {
+    const premature = await seedPrematureItem(db, config, DESCRIPTION, true, true);
+    world.page = () => READY_PAGE;
+    world.feed = EMPTY_FEED;
+    world.llmText = 'The attack costs $1 billion and $& more.';
+
+    const res = await runSiteScrape(db, config, SITE);
+    assert.equal(res?.status, 'ok');
+    const body = storedBodyHtml(await readFile(premature.path, 'utf8'));
+    assert.ok(body.includes('The attack costs $1 billion and $&amp; more.'));
   });
 });
 

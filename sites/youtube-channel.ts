@@ -706,7 +706,10 @@ function withBody(stored: string, body: string): string {
   const figure = /<figure\b[^>]*>[\s\S]*?<\/figure>/i.exec(storedBodyHtml(stored))?.[0];
   const nextBody = figure && !/<img\b/i.test(body) ? `${figure}\n${body}` : body;
   if (/<body[^>]*>[\s\S]*<\/body>/i.test(stored)) {
-    return stored.replace(/(<body[^>]*>)[\s\S]*(<\/body>)/i, `$1\n${nextBody}\n$2`);
+    return stored.replace(
+      /(<body[^>]*>)[\s\S]*(<\/body>)/i,
+      (_match: string, open: string, close: string) => `${open}\n${nextBody}\n${close}`,
+    );
   }
   return nextBody;
 }
