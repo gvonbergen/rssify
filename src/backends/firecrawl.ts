@@ -3,6 +3,7 @@ import type {
   FirecrawlResult,
   FirecrawlScrapeOpts,
 } from '../contract.ts';
+import { parseRetryAfterMs } from './retry-after.ts';
 
 /**
  * firecrawl adapter — works against both cloud (api.firecrawl.dev) and
@@ -76,6 +77,13 @@ export class FirecrawlBackend {
       await sleep(waitSeconds * 1000);
       res = await post();
     }
+    if (res.status === 429) {
+      // Still throttled after honoring Retry-After: surface the server's
+      // remaining delay on the response so throttle-aware callers (the
+      // sitemap backoff) can honour it instead of guessing a cooldown.
+      const ra = parseRetryAfterMs(res.headers.get('retry-after'));
+      if (ra !== null) (res as Response & { retryAfterMs?: number }).retryAfterMs = ra;
+    }
     return res;
   }
 
@@ -90,7 +98,13 @@ export class FirecrawlBackend {
     let res = await this.postJson('/v2/scrape', body, url);
     if (!res.ok) {
       const text = await res.text();
-      throw new Error(`firecrawl /v2/scrape -> ${res.status}: ${text.slice(0, 300)}`);
+      const err = new Error(
+        `firecrawl /v2/scrape -> ${res.status}: ${text.slice(0, 300)}`,
+      ) as Error & { status?: number; retryAfterMs?: number };
+      err.status = res.status;
+      const ra = (res as Response & { retryAfterMs?: number }).retryAfterMs;
+      if (typeof ra === 'number') err.retryAfterMs = ra;
+      throw err;
     }
     const json = (await res.json()) as { data?: { html?: string; metadata?: Record<string, unknown> } };
     const data = json.data ?? {};

@@ -468,3 +468,101 @@ test('add with a firecrawl-selected engine routes sitemap XML through scrape, ne
     await removeTempDir(dir);
   }
 });
+
+// ---------------------------------------------------------------------------
+// Add-time pacing (the shared rate-limit wrapper is the only pacer)
+// ---------------------------------------------------------------------------
+
+const PACED_INDEX_HTML =
+  '<html><head><title>Latest</title></head><body><p>Latest news</p>' +
+  '<a href="/news/2026-08-01/alpha">Alpha headline for the listing page</a>' +
+  '<a href="/news/2026-08-02/beta">Beta headline for the listing page</a>' +
+  '<a href="/news/2026-08-03/gamma">Gamma headline for the listing page</a>' +
+  '</body></html>';
+
+const pacedArticleHtml = (name: string) =>
+  `<html><head><title>${name}</title></head><body><article><p>${name} body text for the parse validation run.</p></article></body></html>`;
+
+function pacedStub(host: string) {
+  return stubFetch((url) => {
+    if (url === `https://${host}/robots.txt`) {
+      return new Response('User-agent: *\nDisallow:\n', { status: 200 });
+    }
+    if (url === `https://${host}/news`) {
+      return new Response(PACED_INDEX_HTML, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (
+      url === `https://${host}/sitemap.xml` ||
+      url === `https://${host}/sitemap_index.xml` ||
+      url === `https://${host}/wp-sitemap.xml`
+    ) {
+      return new Response('', { status: 404 });
+    }
+    const articleMatch = url.match(new RegExp(`^https://${host}/news/2026-08-0[1-3]/([a-z]+)$`));
+    if (articleMatch) {
+      return new Response(pacedArticleHtml(articleMatch[1]), {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+}
+
+test('add-time discovery paces its sitemap requests with the effective page delay', async () => {
+  const dir = await makeTempDir();
+  // A 1 ms band keeps the test fast while still exercising the wrapper:
+  // delayBandMs rounds 0.001 s up to a 1 ms sleep per request.
+  const { db, config } = openTempDb(dir, {
+    engine: 'plain',
+    scrape_delay: { lower_sec: 0.001, upper_sec: 0.001 },
+  });
+  const stub = pacedStub('pacedadd.test');
+  let siteId = '';
+  try {
+    const result = await add(db, config, 'https://pacedadd.test/news', 'Paced');
+    siteId = result.site;
+    // The shared rate-limit wrapper logged a pacing sleep before each
+    // sitemap probe — the wrapper is the only pacer on the add path.
+    const pacing = result.log.filter((l) => l.includes('rate-limit: sleeping before request'));
+    for (const path of ['sitemap.xml', 'sitemap_index.xml', 'wp-sitemap.xml']) {
+      assert.ok(
+        pacing.some((l) => l.includes(`url=https://pacedadd.test/${path}`)),
+        `expected a pacing sleep before ${path}; log: ${result.log.join('\n')}`,
+      );
+    }
+  } finally {
+    stub.restore();
+    if (siteId) {
+      rmSync(join(ROOT, 'sites', `${siteId}.ts`), { force: true });
+      rmSync(join(ROOT, 'sites', `${siteId}.config.json`), { force: true });
+    }
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('a zero delay band leaves add-time discovery unpaced', async () => {
+  const dir = await makeTempDir();
+  // testConfig defaults `scrape_delay` to zero: the wrapper is a no-op and
+  // no pacing lines appear anywhere in the add log.
+  const { db, config } = openTempDb(dir, { engine: 'plain' });
+  const stub = pacedStub('unpacedadd.test');
+  let siteId = '';
+  try {
+    const result = await add(db, config, 'https://unpacedadd.test/news', 'Unpaced');
+    siteId = result.site;
+    assert.ok(
+      !result.log.some((l) => l.includes('rate-limit')),
+      `expected no rate-limit lines; log: ${result.log.join('\n')}`,
+    );
+  } finally {
+    stub.restore();
+    if (siteId) {
+      rmSync(join(ROOT, 'sites', `${siteId}.ts`), { force: true });
+      rmSync(join(ROOT, 'sites', `${siteId}.config.json`), { force: true });
+    }
+    db.close();
+    await removeTempDir(dir);
+  }
+});

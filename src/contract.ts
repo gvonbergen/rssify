@@ -80,12 +80,27 @@ export interface ScraperKV {
   del(key: string): Promise<void>;
 }
 
+/** Per-host sitemap throttle backoff (HTTP 429 cooldown). App-wired over the
+ *  `sitemap_backoff` table so a host that answered 429 stays backed off
+ *  across runs — and across sites that share the host. Optional on
+ *  ScraperContext: contexts without it (dry runs, tests) simply never
+ *  consult or persist a cooldown. */
+export interface SitemapBackoffStore {
+  /** Cooldown expiry for a host (epoch ms); 0 when none is stored. */
+  notBefore(host: string): Promise<number>;
+  /** Start/extend a cooldown for a host until an epoch-ms timestamp. */
+  setNotBefore(host: string, notBeforeMs: number): Promise<void>;
+}
+
 /** Context injected into discover/parse: logger + the site's config inputs. */
 export interface ScraperContext {
   logger: Logger;
   /** The per-site configurable inputs registered at add time (opaque to the app). */
   config: Record<string, unknown>;
   kv: ScraperKV;
+  /** App-wired per-host sitemap throttle backoff (see SitemapBackoffStore);
+   *  absent in dry-run/test contexts, which never persist a cooldown. */
+  sitemapBackoff?: SitemapBackoffStore;
   /** The primary scrape engine for this site (the head of the configured
    * engine-priority cascade — `defaults.engine` when no priority list is
    * configured). Fallbacks through the rest of the list are handled by the

@@ -254,3 +254,22 @@ When updating this file, preserve this bar for all agents and keep entries conci
 - Tests: test/fetch-cascade.test.ts (resolution rules, near-empty advance,
   picture exemption, exhaustion, end-to-end runSiteScrape via a fake module
   written into git-ignored sites/ at test time).
+
+## Sitemap discovery: pacing + 429 backoff
+
+- Add-time dry runs wrap their backends with the SAME `withRateLimit` +
+  `delayBandMs` pacing the runtime applies (`src/add.ts`) — the wrapper is the
+  only pacer; never add a sleep inside the discovery path (no duplicate
+  sleeps). The robots gate and the Mode-A snapshot fetch stay unpaced.
+- Sitemap HTTP 429 is throttling, not "unavailable": the internal
+  `SitemapThrottledError` stops every remaining probe (index children
+  included), persists a per-host cooldown (server `Retry-After` when usable,
+  else `SITEMAP_BACKOFF_DEFAULT_MS`) in the `sitemap_backoff` table, and
+  `discoverFromSitemap` returns an EMPTY (non-null) list — an active cooldown
+  at run start skips the probes the same way — so the listing crawl is skipped
+  while the host is throttled. Never retry a throttled sitemap request via
+  another engine.
+- Last-good sitemap promotion is per-section (kv `sitemap_good:<section>`):
+  only a source that produced accepted candidates for THIS section is
+  promoted first next run — a video-only sitemap that fed a video section is
+  never auto-promoted into a written-article section.

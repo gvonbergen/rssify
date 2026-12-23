@@ -19,6 +19,7 @@ import {
 import { isValidIdentifier, nowMs, slugify } from './util.ts';
 import { checkAddRobots, crawlerUserAgent, enforceAddRobots } from './robots.ts';
 import { withAdvertisedSitemaps } from './extract/sitemap.ts';
+import { withRateLimit, delayBandMs } from './scraper.ts';
 import { resolveLlmEndpoints, type LlmEndpointConfig } from './llm.ts';
 import {
   extractChannelHandle,
@@ -30,6 +31,7 @@ import type {
   Article,
   Backends,
   DiscoveredItem,
+  Logger,
   ScraperContext,
   SectionRef,
   SiteScraper,
@@ -439,12 +441,26 @@ export async function add(
     const indexUrl = optionalIndexUrl(url, section);
     const title = prettify(section);
     const sectionRef: SectionRef = { section, indexUrl };
+    // Add-time discovery reuses the SAME page-fetch pacing the runtime scrape
+    // applies: the shared withRateLimit wrapper over the effective delay band
+    // (the site's `scrape_delay` override, else `defaults.scrape_delay`).
+    // Every sitemap request (and the dry run's other backend fetches) sleeps
+    // in the band first; the wrapper is the only pacer — no second sleep
+    // anywhere in the discovery path.
+    const pacedBackends = withRateLimit(
+      backends,
+      delayBandMs(configInputs, config.defaults.scrape_delay),
+      existingSite.site,
+      // The wrapper logs through the pino-shaped Logger; the add path logs
+      // into a string buffer, so the adapter above stands in for it.
+      rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
+    );
     await dryRun({
       site: existingSite.site,
       modulePath,
       section: sectionRef,
       configInputs,
-      backends,
+      backends: pacedBackends,
       logBuf: log,
       engine,
       discoverMax: config.defaults.discover_max,
@@ -529,6 +545,16 @@ async function tryGenericAdd(
   // the dry-run inputs and the stored config_json here.
   const configJson = withAdvertisedSitemaps(sidecar, advertisedSitemaps);
 
+  // Same pacing rule as Mode B: the shared rate-limit wrapper over the
+  // effective delay band (a new site has no stored override yet, so the
+  // global `defaults.scrape_delay` applies). The wrapper is the only pacer.
+  const pacedBackends = withRateLimit(
+    backends,
+    delayBandMs(configJson, config.defaults.scrape_delay),
+    ident,
+    rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
+  );
+
   const sectionRef: SectionRef = { section, indexUrl };
   let dry: { candidates: DiscoveredItem[]; article: Article };
   try {
@@ -537,7 +563,7 @@ async function tryGenericAdd(
       modulePath,
       section: sectionRef,
       configInputs: configJson,
-      backends,
+      backends: pacedBackends,
       logBuf: log,
       engine,
       discoverMax: config.defaults.discover_max,
@@ -597,6 +623,18 @@ function formatLogArg(arg: unknown): string {
       .join(' ');
   }
   return String(arg);
+}
+
+/** Logger adapter so the shared rate-limit wrapper's pacing lines land in
+ *  the add log. The wrapper is the ONLY pacer on the add path — the
+ *  discovery code itself adds no sleep of its own (no duplicate sleeps). */
+function rateLimitLogger(log: string[]): Logger {
+  return {
+    info: (...a) => log.push(a.map(formatLogArg).join(' ')),
+    warn: (...a) => log.push(a.map(formatLogArg).join(' ')),
+    error: (...a) => log.push('[add:error] ' + a.map(formatLogArg).join(' ')),
+    debug: () => {},
+  };
 }
 
 interface SitemapVerdict {

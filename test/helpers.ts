@@ -25,7 +25,14 @@ export function testConfig(dir: string, overrides: Partial<AppConfig['defaults']
   const config = structuredClone(DEFAULT_CONFIG);
   config.storage.data_dir = join(dir, 'data');
   config.storage.db_path = join(dir, 'state.sqlite');
-  config.defaults = { ...config.defaults, ...overrides };
+  // Tests never wait on the production delay band: default `scrape_delay` to
+  // zero so add/scrape tests stay fast; pacing-specific tests opt in with an
+  // explicit (tiny) band via `overrides`.
+  config.defaults = {
+    ...config.defaults,
+    scrape_delay: { lower_sec: 0, upper_sec: 0 },
+    ...overrides,
+  };
   return config;
 }
 

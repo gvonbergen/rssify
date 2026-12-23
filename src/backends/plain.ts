@@ -1,4 +1,5 @@
 import type { BackendPlainConfig } from '../config.ts';
+import { parseRetryAfterMs } from './retry-after.ts';
 
 /** Built-in User-Agent the plain engine sends when no custom
  *  `backends.plain.user_agent` is configured. Shared with the add-time
@@ -46,7 +47,18 @@ export class PlainBackend {
     });
     const ct = res.headers.get('content-type') ?? '';
     if (!res.ok) {
-      throw new Error(`plain fetch ${url} -> ${res.status}`);
+      const err = new Error(`plain fetch ${url} -> ${res.status}`) as Error & {
+        status?: number;
+        retryAfterMs?: number;
+      };
+      err.status = res.status;
+      if (res.status === 429) {
+        // Surface the server's Retry-After so throttle-aware callers (the
+        // sitemap backoff) can honour it instead of guessing a cooldown.
+        const ra = parseRetryAfterMs(res.headers.get('retry-after'));
+        if (ra !== null) err.retryAfterMs = ra;
+      }
+      throw err;
     }
     if (!ct.includes('html') && !ct.includes('text')) {
       // Not HTML; still return whatever text we can.

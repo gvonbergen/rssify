@@ -91,18 +91,26 @@ restore exact single-engine behavior via `engine`, or override per site with
 config_json. Feed discovery (index/listing pages) is not part of the cascade —
 it always stays on the `engine` setting (Google News feed discovery is
 hardcoded plain HTTP). Generic sites additionally run **sitemap-first
-discovery** across approved sources in order: the
-robots.txt-advertised sitemap URLs captured at add time (or refreshed on
-demand with `rssify sitemap refresh`; persisted under
-`discovery.sitemaps` — robots.txt is never re-fetched at crawl time); then the
-conventional `<origin>/sitemap.xml`, `<origin>/sitemap_index.xml`, and
+discovery** across approved sources in order: the last sitemap that produced
+accepted candidates for the section (promoted first — the memory is
+per-section, so a video-only sitemap that fed a video section is never
+auto-promoted into a written-article section); the robots.txt-advertised
+sitemap URLs captured at add time (or refreshed on demand with
+`rssify sitemap refresh`; persisted under `discovery.sitemaps` —
+robots.txt is never re-fetched at crawl time); then the conventional
+`<origin>/sitemap.xml`, `<origin>/sitemap_index.xml`, and
 `<origin>/wp-sitemap.xml` locations (plain HTTP — or, when the site's engine
 is firecrawl, fetched through the Firecrawl scrape backend, which returns the
 sitemap XML wrapped in an HTML shell that the parser reads from inside). The
 first source with usable
 candidates for the section replaces the listing-page crawl for that run; when
 every source is absent, broken, or section-empty, the unchanged listing crawl
-runs.
+runs. An HTTP 429 on any sitemap source is treated as host throttling: further
+probes stop, a short per-host cooldown (the server's `Retry-After` when
+usable) is persisted across runs, and the listing crawl is skipped while the
+cooldown is active. Add-time discovery reuses the same page-fetch pacing
+(the `scrape_delay` band via the shared rate-limit wrapper) as runtime
+scrapes.
 
 ```sh
 # Add a site (new domain) — the app auto-discovers its layout:
