@@ -259,6 +259,9 @@ Honors `followUntil404` (stops at HTTP 404; uses `camofox.fetchWithStatus`).
 
 `createGenericScraper().parse`: returns `{ url, title, html }` (+ `publishedAt`
 from `extractMetadata` of the article page, falling back to the discovery hint).
+`title` is the discovery hint when present and empty otherwise — it is NOT
+pre-filled with `Untitled`, so `persistArticle` can still pick up the real page
+metadata title (`Untitled` remains only the final save-time fallback).
 firecrawl path passes through `metadata` and marks `cleaned: true`.
 
 ---
@@ -542,7 +545,7 @@ firecrawl fallback inside step 2).
 3. **Paywall filter** (before any insert): if `extract.paywall_markers` non-empty
    and the cleaned plain text contains any marker → returns
    `{ inserted: 0, paywalled: true }` (never stored, not counted as failure).
-4. Field precedence: module explicit > `extractMetadata` > hint.
+4. Field precedence: module explicit > `extractMetadata` > hint > `Untitled`.
 5. Canonical URL (same-origin only, fallback `og:url` → fetched URL) → sha1 hash;
    re-checks dedup (slash-insensitive) → `addItemSection` if known.
 6. Writes `data/<site>/<hash>.html` (+ `.raw.html` when `storeRaw`,
