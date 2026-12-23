@@ -408,6 +408,86 @@ test('add attributes an empty advertised sitemap to its advertised URL', async (
   }
 });
 
+test('add classifies a throttled sitemap probe instead of reporting no verdict', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain' });
+  const stub = stubFetch((url) => {
+    if (url === 'https://throttled.test/robots.txt') return new Response('', { status: 404 });
+    if (url === 'https://throttled.test/news') {
+      return new Response(HOMEPAGE_NO_ARTICLES, {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    if (url === 'https://throttled.test/sitemap.xml') {
+      return new Response('Too Many Requests', { status: 429 });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  try {
+    await assert.rejects(
+      add(db, config, 'https://throttled.test/news', 'Throttled'),
+      (e: unknown) => {
+        const msg = String((e as Error).message);
+        assert.match(msg, /https:\/\/throttled\.test\/sitemap\.xml answered HTTP 429/);
+        assert.doesNotMatch(msg, /no verdict/);
+        return true;
+      },
+    );
+    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('add classifies an off-origin persisted sitemap verdict', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain' });
+  const stub = stubFetch((url) => {
+    if (url === 'https://offsitemap.test/robots.txt') {
+      return new Response(
+        'User-agent: *\nDisallow:\nSitemap: https://evil.test/offsite.xml\n',
+        { status: 200, headers: { 'content-type': 'text/plain' } },
+      );
+    }
+    if (url === 'https://offsitemap.test/news') {
+      return new Response(HOMEPAGE_NO_ARTICLES, {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    if (
+      url === 'https://offsitemap.test/sitemap.xml' ||
+      url === 'https://offsitemap.test/sitemap_index.xml' ||
+      url === 'https://offsitemap.test/wp-sitemap.xml'
+    ) {
+      return new Response('', { status: 404 });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  try {
+    await assert.rejects(
+      add(db, config, 'https://offsitemap.test/news', 'Offsite'),
+      (e: unknown) => {
+        const msg = String((e as Error).message);
+        assert.match(
+          msg,
+          /the persisted sitemap https:\/\/evil\.test\/offsite\.xml was skipped because it is not same-origin/,
+        );
+        assert.doesNotMatch(msg, /no verdict/);
+        return true;
+      },
+    );
+    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
 test('add with a firecrawl-selected engine routes sitemap XML through scrape, never /v2/map', async () => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine: 'firecrawl' });

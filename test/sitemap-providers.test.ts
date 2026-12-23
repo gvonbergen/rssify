@@ -47,6 +47,9 @@ interface FakeOpts {
   firecrawl?: Record<string, { html: string; statusCode?: number } | Error>;
 }
 
+const httpError = (kind: 'plain fetch' | 'firecrawl scrape', url: string, status: number): Error =>
+  Object.assign(new Error(`${kind} ${url} -> ${status}`), { status });
+
 function fakeBackends(opts: FakeOpts = {}) {
   const plainRequested: string[] = [];
   const scrapeCalls: string[] = [];
@@ -54,7 +57,7 @@ function fakeBackends(opts: FakeOpts = {}) {
     async scrape(url: string) {
       scrapeCalls.push(url);
       const r = opts.firecrawl?.[url];
-      if (r === undefined) throw new Error(`firecrawl scrape ${url} -> 404`);
+      if (r === undefined) throw httpError('firecrawl scrape', url, 404);
       if (r instanceof Error) throw r;
       return {
         html: r.html,
@@ -67,7 +70,7 @@ function fakeBackends(opts: FakeOpts = {}) {
       async fetch(url: string) {
         plainRequested.push(url);
         const r = opts.plain?.[url];
-        if (r === undefined) throw new Error(`plain fetch ${url} -> 404`);
+        if (r === undefined) throw httpError('plain fetch', url, 404);
         if (r instanceof Error) throw r;
         return r;
       },
@@ -103,11 +106,9 @@ test('firecrawl-selected discovery fetches the sitemap XML through the firecrawl
   assert.ok(items);
   assert.deepEqual(items.map((i) => i.url), ['https://example.test/news/2026/08/05/via-xml']);
   // Default routing: the firecrawl engine fetches the concrete sitemap URL
-  // through its scrape backend — plain HTTP is never touched, and the
-  // removed map endpoint is not re-exposed.
+  // through its scrape backend — plain HTTP is never touched.
   assert.deepEqual(scrapeCalls, ['https://example.test/sitemap.xml']);
   assert.deepEqual(plainRequested, []);
-  assert.equal((backends.firecrawl as Record<string, unknown>)['map'], undefined);
 });
 
 test('firecrawl-selected discovery fetches sitemap index children through firecrawl too', async () => {

@@ -62,9 +62,12 @@ import { isArticleCandidateUrl } from './discover.ts';
  * XML wrapped in an HTML shell (`<div id="webkit-xml-viewer-source-xml">`
  * around the `<urlset>`/`<sitemapindex>`), which `parseSitemapXmlWith`
  * locates inside; a target 404/410 arrives as `metadata.statusCode` on a
- * successful API call and is classified `absent` like the plain path.
- * The backends handed to `discover` are already rate-limit-wrapped by the
- * app, so firecrawl-routed sitemap fetches honor `scrape_delay` too.
+ * successful API call and is classified `absent` like the plain path; a
+ * target 429 (either backend) raises the throttle signal, while a
+ * firecrawl transport 429 is provider-level throttling and stays
+ * unavailable without a target-host cooldown. The backends handed to
+ * `discover` are already rate-limit-wrapped by the app, so
+ * firecrawl-routed sitemap fetches honor `scrape_delay` too.
  */
 
 /** Maximum child sitemaps fetched from one sitemap index (nested included). */
@@ -274,13 +277,10 @@ export interface SitemapFetchResult {
   reason?: string;
 }
 
-/** Pull an HTTP status out of a backend error ("plain fetch <url> -> 404",
- *  "firecrawl scrape <url> -> 404"). */
-function statusFromError(msg: string): number | null {
-  const m = msg.match(/->\s*(\d{3})\s*$/);
-  if (m) return Number(m[1]);
-  const alt = (msg.match(/\b[45]\d\d\b/g) || []).at(-1);
-  return alt ? Number(alt) : null;
+/** Structured HTTP status attached by the fetch layer, when present. */
+function errorStatus(err: unknown): number | null {
+  const st = (err as { status?: unknown } | null | undefined)?.status;
+  return typeof st === 'number' ? st : null;
 }
 
 /** Internal throttle signal: a sitemap source answered HTTP 429. Raised by
@@ -315,13 +315,15 @@ function hostnameOf(url: string): string {
  * through the firecrawl scrape backend (the removed `/v2/map` endpoint is
  * NOT the route — the provider returns the sitemap XML wrapped in an HTML
  * shell, which the parser reads from inside); every other engine uses
- * plain HTTP. A target 404/410 — reported by firecrawl as
- * `metadata.statusCode` on a successful API call — throws the same
- * `-> <status>` error shape the plain backend uses, so the
- * absent/unavailable classification stays engine-agnostic. A target 429
- * (either engine, or firecrawl `metadata.statusCode`) raises
- * `SitemapThrottledError` instead — the caller turns it into the per-host
- * backoff; the backend-surfaced `retryAfterMs` (when present) rides along.
+ * plain HTTP. A target 404/410/429 — reported by firecrawl as
+ * `metadata.statusCode` on a successful API call — throws an error carrying
+ * that structured `status`, so classification stays engine-agnostic and
+ * never parses the response body. A target 429 (plain backend `status`, or
+ * firecrawl `metadata.statusCode`) raises `SitemapThrottledError` — the
+ * caller turns it into the per-host backoff; the plain backend's
+ * `retryAfterMs` (when present) rides along. Firecrawl transport errors
+ * (`/v2/scrape` non-2xx) carry no target status and are rethrown unchanged:
+ * they classify `unavailable` and never persist a target-host cooldown.
  */
 async function fetchSitemapXml(
   url: string,
@@ -333,13 +335,18 @@ async function fetchSitemapXml(
     const res = await backends.firecrawl.scrape(url, {});
     const st = Number((res.metadata as { statusCode?: unknown }).statusCode);
     if (st === 404 || st === 410 || st === 429) {
-      throw new Error(`firecrawl scrape ${url} -> ${st}`);
+      const err = new Error(`firecrawl scrape ${url} -> ${st}`) as Error & {
+        status?: number;
+      };
+      err.status = st;
+      throw err;
     }
     return res.html;
   } catch (err) {
-    // HTTP 429 becomes the throttle signal; every other error keeps its
-    // plain throw shape (classified absent/unavailable upstream).
-    if (statusFromError(String((err as Error)?.message ?? err)) === 429) {
+    // Only a target-site HTTP 429 becomes the throttle signal; provider
+    // transport errors carry no status and keep their throw shape
+    // (classified unavailable upstream).
+    if (errorStatus(err) === 429) {
       throw new SitemapThrottledError(
         url,
         hostnameOf(url),
@@ -385,7 +392,7 @@ export async function fetchSitemapAtUrl(
   } catch (e) {
     if (e instanceof SitemapThrottledError) throw e;
     const msg = String((e as Error)?.message ?? e);
-    const st = statusFromError(msg);
+    const st = errorStatus(e);
     if (st === 404 || st === 410) {
       // Genuinely no sitemap — NOT a broken one.
       return { status: 'absent', url, doc: null, reason: `HTTP ${st}` };

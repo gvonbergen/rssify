@@ -45,10 +45,15 @@ const urlset = (entries: string[]): string =>
 /** Error shape the plain backend throws on a target 429, carrying the
  *  Retry-After delay it surfaces (when the server sent one). */
 function throttled(url: string, retryAfterMs?: number): Error {
-  const e = new Error(`plain fetch ${url} -> 429`) as Error & { retryAfterMs?: number };
+  const e = Object.assign(new Error(`plain fetch ${url} -> 429`), {
+    status: 429,
+  }) as Error & { status: number; retryAfterMs?: number };
   if (retryAfterMs !== undefined) e.retryAfterMs = retryAfterMs;
   return e;
 }
+
+const httpError = (kind: 'plain fetch' | 'firecrawl scrape', url: string, status: number): Error =>
+  Object.assign(new Error(`${kind} ${url} -> ${status}`), { status });
 
 interface FakeOpts {
   plain?: Record<string, string | Error>;
@@ -65,7 +70,7 @@ function fakeBackends(opts: FakeOpts = {}) {
       async fetch(url: string) {
         plainRequested.push(url);
         const r = opts.plain?.[url];
-        if (r === undefined) throw new Error(`plain fetch ${url} -> 404`);
+        if (r === undefined) throw httpError('plain fetch', url, 404);
         if (r instanceof Error) throw r;
         return r;
       },
@@ -75,7 +80,7 @@ function fakeBackends(opts: FakeOpts = {}) {
       async scrape(url: string) {
         scrapeCalls.push(url);
         const r = opts.firecrawl?.[url];
-        if (r === undefined) throw new Error(`firecrawl scrape ${url} -> 404`);
+        if (r === undefined) throw httpError('firecrawl scrape', url, 404);
         if (r instanceof Error) throw r;
         return {
           html: r.html,
@@ -234,6 +239,47 @@ test('a firecrawl metadata 429 routes through the same throttle path', async () 
       assert.equal(sitemapBackoffGet(db, 't.test'), BASE + SITEMAP_BACKOFF_DEFAULT_MS);
     },
   );
+});
+
+test('a firecrawl provider transport 429 is unavailable, not a target-host throttle', async () => {
+  await runCase(
+    {
+      engine: 'firecrawl',
+      firecrawl: {
+        'https://t.test/sitemap.xml': new Error(
+          'firecrawl /v2/scrape -> 429: provider quota exceeded (limit 500)',
+        ),
+        'https://t.test/sitemap_index.xml': {
+          html: urlset(['https://t.test/news/after-provider-429']),
+        },
+      },
+    },
+    ({ result, scrapeCalls, db }) => {
+      // The provider-level 429 is unavailable: discovery advances to the next
+      // sitemap source instead of treating the target host as throttled.
+      assert.deepEqual(result?.map((i) => i.url), ['https://t.test/news/after-provider-429']);
+      assert.deepEqual(scrapeCalls, [
+        'https://t.test/sitemap.xml',
+        'https://t.test/sitemap_index.xml',
+      ]);
+      assert.equal(sitemapBackoffGet(db, 't.test'), 0);
+    },
+  );
+});
+
+test('sitemap backoff writes only extend an existing cooldown', async () => {
+  const dir = await makeTempDir();
+  const { db } = openTempDb(dir);
+  try {
+    sitemapBackoffSet(db, 't.test', BASE + 3_600_000);
+    sitemapBackoffSet(db, 't.test', BASE + 10_000);
+    assert.equal(sitemapBackoffGet(db, 't.test'), BASE + 3_600_000);
+    sitemapBackoffSet(db, 't.test', BASE + 7_200_000);
+    assert.equal(sitemapBackoffGet(db, 't.test'), BASE + 7_200_000);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
 });
 
 test('generic discover returns the empty backoff result without crawling the listing', async () => {

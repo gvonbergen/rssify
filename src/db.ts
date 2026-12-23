@@ -380,7 +380,7 @@ export function sitemapBackoffGet(db: Db, host: string): number {
 export function sitemapBackoffSet(db: Db, host: string, notBefore: number): void {
   db.prepare(
     'INSERT INTO sitemap_backoff (host, not_before) VALUES (?,?) ' +
-      'ON CONFLICT(host) DO UPDATE SET not_before=excluded.not_before',
+      'ON CONFLICT(host) DO UPDATE SET not_before=MAX(sitemap_backoff.not_before, excluded.not_before)',
   ).run(host, notBefore);
 }
 

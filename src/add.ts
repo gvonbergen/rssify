@@ -671,10 +671,16 @@ function classifySitemapLogLine(line: string): SitemapVerdict | null {
   if (msg.startsWith('section entries exceed the entry cap')) {
     return { priority: 2, text: `${subject} exists but exceeded the sitemap entry cap` };
   }
-  if (msg.startsWith('advertised sitemap is not same-origin')) {
+  if (msg.startsWith('persisted sitemap URL is not same-origin')) {
     return {
       priority: 2,
-      text: `the advertised sitemap ${probedUrl ?? ''} was skipped because it is not same-origin`,
+      text: `the persisted sitemap ${probedUrl ?? ''} was skipped because it is not same-origin`,
+    };
+  }
+  if (msg.startsWith('HTTP 429 — per-host backoff recorded')) {
+    return {
+      priority: 2,
+      text: `${subject} answered HTTP 429 (rate limited); no further sitemap probes and no listing fallback ran`,
     };
   }
   if (msg.startsWith('child fetch failed') || msg.startsWith('child is not a recognizable sitemap')) {

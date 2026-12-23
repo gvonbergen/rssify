@@ -1,7 +1,7 @@
 /** Parse an HTTP `Retry-After` header (delta-seconds or HTTP-date) into
  *  milliseconds. Returns null when the header is missing or unparseable.
- *  Shared by the plain and firecrawl backends so every 429 surfaces the same
- *  delay shape to throttle-aware callers (the sitemap backoff). */
+ *  Used by the plain backend to surface the target-site 429 delay shape to
+ *  throttle-aware callers (the sitemap backoff). */
 export function parseRetryAfterMs(header: string | null): number | null {
   if (!header) return null;
   const trimmed = header.trim();

@@ -289,9 +289,9 @@ that yields usable candidates wins; only when EVERY source is exhausted does
 2. **robots-advertised URLs** — `ctx.config.discovery.sitemaps`, persisted at add time from the same robots.txt response (`parseSitemapDirectives` in §20b) or by the explicit `rssify sitemap refresh` (§20c); robots.txt itself is NEVER re-fetched at crawl time. Capped at `SITEMAP_MAX_ADVERTISED` per run (bounded fetch amplification); each hint gets the same-origin gate BEFORE fetching (the protection index children apply), then the full XML pipeline.
 3. **conventional locations** — `<origin>/sitemap.xml`, then `<origin>/sitemap_index.xml` (WordPress/Yoast), then `<origin>/wp-sitemap.xml` (WordPress core), over plain HTTP.
 
-**Throttle backoff (HTTP 429):** a 429 on any sitemap source (plain error, or firecrawl `metadata.statusCode`) raises the internal `SitemapThrottledError`, stops every remaining probe (index children included), persists a per-host cooldown — the server's `Retry-After` when usable, else `SITEMAP_BACKOFF_DEFAULT_MS` — in the `sitemap_backoff` table, and returns an EMPTY (non-null) list so the caller skips the listing crawl too. While a cooldown is active, later runs skip the probes the same way. A throttled sitemap request is never retried via another engine. The backends surface `Retry-After` as `retryAfterMs` on the 429 error (§17).
+**Throttle backoff (HTTP 429):** a TARGET-site 429 on any sitemap source raises the internal `SitemapThrottledError`, stops every remaining probe (index children included), persists a per-host cooldown — the server's `Retry-After` when usable, else `SITEMAP_BACKOFF_DEFAULT_MS` — in the `sitemap_backoff` table, and returns an EMPTY (non-null) list so the caller skips the listing crawl too. Target 429s are recognized from the structured `status` the plain backend attaches (with `retryAfterMs` from `Retry-After`) or the firecrawl `metadata.statusCode === 429` target status — never by regexing a response body. While a cooldown is active, later runs skip the probes the same way. A throttled sitemap request is never retried via another engine. A firecrawl `/v2/scrape` transport 429 is PROVIDER-level throttling, not a target-host throttle: it carries no target status, classifies the source `unavailable`, persists no cooldown, and discovery moves on to the next source.
 
-XML fetching is plain HTTP — **EXCEPT when the selected engine is firecrawl**: then every concrete sitemap XML URL (advertised hints, conventional probes AND sitemap-index children) is fetched through the firecrawl scrape backend (`fetchSitemapXml`, never the removed `/v2/map`). The provider returns the sitemap XML wrapped in an HTML shell (`webkit-xml-viewer-source-xml` div around the `<urlset>`/`<sitemapindex>`), which `parseSitemapXmlWith` locates inside; a target 404/410 arrives as `metadata.statusCode` on a successful API call and is classified `absent` like the plain path. Rate limiting still applies (the backends are rate-limit-wrapped).
+XML fetching is plain HTTP — **EXCEPT when the selected engine is firecrawl**: then every concrete sitemap XML URL (advertised hints, conventional probes AND sitemap-index children) is fetched through the firecrawl scrape backend (`fetchSitemapXml`, never the removed `/v2/map`). The provider returns the sitemap XML wrapped in an HTML shell (`webkit-xml-viewer-source-xml` div around the `<urlset>`/`<sitemapindex>`), which `parseSitemapXmlWith` locates inside; a target 404/410/429 arrives as `metadata.statusCode` on a successful API call (404/410 classify `absent` like the plain path; 429 raises the target throttle). Rate limiting still applies (the backends are rate-limit-wrapped).
 
 Every XML source feeds the same pipeline: `<urlset>`/`<sitemapindex>` parsing,
 index children newest-`<lastmod>`-first (same-origin only, bounded), the
@@ -320,8 +320,9 @@ Internal helpers (not exported): `localName`, `elementChildren`, `nodeText`,
 (dated-first total order — the rank-first shape matters: comparing dates only
 when both sides have one is an inconsistent order TimSort may expose),
 `plausibleLastmod`, `sectionScope`, `matchSectionEntry`, `collectIndexEntries`,
-`filterSitemapEntries`, `statusFromError`, `SitemapThrottledError` (the 429
-signal: url + host + optional retryAfterMs), `hostnameOf`,
+`filterSitemapEntries`, `errorStatus` (structured HTTP status on a backend
+error), `SitemapThrottledError` (the 429 signal: url + host + optional
+retryAfterMs), `hostnameOf`,
 `discoverFromSitemapLocation`
 (one XML source through the full pipeline), `discoverFromPersistedSitemap` (one persisted URL —
 advertised hint or promoted last-good — with the same-origin gate),
@@ -749,12 +750,12 @@ Internal: `esc`, `cdata` (safe `]]>` splitting).
 | Class | Key methods | Notes |
 |---|---|---|
 | `CamofoxBackend` (`camofox.ts`) | `fetch(url, {waitMs?, evaluateJs?}) → html`; `fetchWithStatus(url, opts?) → { html, status \| null }`; internals `base`, `authHeaders`, `request`, `fetchOnce` | Stealth Firefox REST API: POST `/tabs` → POST `/tabs/:id/evaluate` (`document.documentElement.outerHTML`; status via `performance.getEntriesByType('navigation')[0].responseStatus`) → DELETE tab. One retry on 5xx. |
-| `FirecrawlBackend` (`firecrawl.ts`) | `scrape(url, opts?) → { html, metadata }` | Shared `postJson` (auth header, timeout, one Retry-After retry on 429): POST `/v2/scrape` (`onlyMainContent: true`). A still-429 response carries `retryAfterMs` (parsed header) on the thrown error so throttle-aware callers can honor the delay (§8b). Cloud or self-hosted |
+| `FirecrawlBackend` (`firecrawl.ts`) | `scrape(url, opts?) → { html, metadata }` | Shared `postJson` (auth header, timeout, one Retry-After retry on 429): POST `/v2/scrape` (`onlyMainContent: true`). A still-429 response throws a transport error (`firecrawl /v2/scrape -> 429: <body>`) with no target status — provider-level throttling, not a target-site sitemap throttle (§8b). Cloud or self-hosted |
 | `PlainBackend` (`plain.ts`) | `fetch(url, {headers?}) → html`; `DEFAULT_PLAIN_USER_AGENT` const | Plain `fetch` with browser-like headers, redirect follow, timeout. The built-in UA is shared with the add-time robots gate ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) so the politeness check evaluates the identity the crawler actually sends. A 429 error carries `status` + `retryAfterMs` (§8b). |
 
 `src/backends/retry-after.ts`: `parseRetryAfterMs(header) → number | null` —
-shared `Retry-After` parsing (delta-seconds or HTTP-date) the plain and
-firecrawl backends use to surface 429 delays.
+`Retry-After` parsing (delta-seconds or HTTP-date) the plain backend uses to
+surface target 429 delays.
 
 ---
 

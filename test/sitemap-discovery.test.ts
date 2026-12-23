@@ -19,10 +19,13 @@ const ctx = (config: Record<string, unknown> = {}, discoverMax = 100): ScraperCo
 
 const section = { section: 'news', indexUrl: 'https://example.test/news' };
 
+const httpError = (url: string, status: number): Error =>
+  Object.assign(new Error(`plain fetch ${url} -> ${status}`), { status });
+
 /**
  * Route-table fake backends: every request is recorded; a URL without a
- * route throws the same error shape the plain backend uses for HTTP 404, so
- * an unexpected fetch fails loudly instead of silently passing.
+ * route throws the same structured-error shape the plain backend uses for
+ * HTTP 404, so an unexpected fetch fails loudly instead of silently passing.
  */
 function fakeBackends(routes: Record<string, string | Error>) {
   const requested: string[] = [];
@@ -31,7 +34,7 @@ function fakeBackends(routes: Record<string, string | Error>) {
       async fetch(url: string) {
         requested.push(url);
         const r = Object.prototype.hasOwnProperty.call(routes, url) ? routes[url] : undefined;
-        if (r === undefined) throw new Error(`plain fetch ${url} -> 404`);
+        if (r === undefined) throw httpError(url, 404);
         if (r instanceof Error) throw r;
         return r;
       },
@@ -113,7 +116,7 @@ test('fetchSitemap classifies ok, absent (404/410), and unavailable responses', 
   for (const status of [404, 410]) {
     const r = await fetchSitemap(
       section.indexUrl,
-      fakeBackends({ 'https://example.test/sitemap.xml': new Error(`plain fetch https://example.test/sitemap.xml -> ${status}`) }).backends,
+      fakeBackends({ 'https://example.test/sitemap.xml': httpError('https://example.test/sitemap.xml', status) }).backends,
     );
     assert.equal(r.status, 'absent', `HTTP ${status} must read as absent`);
     assert.equal(r.doc, null);
@@ -123,7 +126,7 @@ test('fetchSitemap classifies ok, absent (404/410), and unavailable responses', 
   // back to the browser-capable listing crawl.
   const gated = await fetchSitemap(
     section.indexUrl,
-    fakeBackends({ 'https://example.test/sitemap.xml': new Error('plain fetch https://example.test/sitemap.xml -> 403') }).backends,
+    fakeBackends({ 'https://example.test/sitemap.xml': httpError('https://example.test/sitemap.xml', 403) }).backends,
   );
   assert.equal(gated.status, 'unavailable');
 
@@ -435,7 +438,7 @@ test('generic discovery prefers the sitemap and never fetches the listing page',
 
 test('generic discovery falls back to the listing crawl when the sitemap is absent (404)', async () => {
   const { backends, requested } = fakeBackends({
-    'https://example.test/sitemap.xml': new Error('plain fetch https://example.test/sitemap.xml -> 404'),
+    'https://example.test/sitemap.xml': httpError('https://example.test/sitemap.xml', 404),
     // The alternate location is probed too (also absent here) before the
     // listing crawl takes over.
     'https://example.test/news': listingHtml,
@@ -527,7 +530,7 @@ test('generic discovery keeps follow crawling after a sitemap fallback', async (
   const archivePage =
     '<html><body><a href="/2026/07/01/archived-article">An archived article headline from the follow page</a></body></html>';
   const { backends, requested } = fakeBackends({
-    'https://example.test/sitemap.xml': new Error('plain fetch https://example.test/sitemap.xml -> 404'),
+    'https://example.test/sitemap.xml': httpError('https://example.test/sitemap.xml', 404),
     'https://example.test/news': indexWithFollow,
     'https://example.test/news/archive': archivePage,
   });
