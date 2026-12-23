@@ -94,11 +94,14 @@ export function createGenericScraper(site: string): SiteScraper {
       const mode = (ext.mode ?? 'auto') as DiscoveryMode;
       const max = Number(ext.max ?? cfg.maxArticlesPerDiscover ?? ctx.discoverMax ?? 100) || 100;
 
-      // Sitemap-first: when the site publishes a usable <origin>/sitemap.xml,
-      // discover from it and skip the listing-page crawl entirely. Falls
-      // through (null) when the sitemap is absent, unavailable, or yields no
-      // usable candidates — the listing crawl below is then the unchanged
-      // legacy discovery. Never throws.
+      // Sitemap-first: discover from the approved sitemap sources and skip
+      // the listing-page crawl entirely when any yields candidates. Source
+      // order: the firecrawl map (sitemap only) when firecrawl is the
+      // selected engine, then the robots-advertised URLs persisted at add
+      // time (`discovery.sitemaps`), then the conventional /sitemap.xml,
+      // /sitemap_index.xml and /wp-sitemap.xml locations. Falls through
+      // (null) only when every source is exhausted — the listing crawl
+      // below is then the unchanged legacy discovery. Never throws.
       const fromSitemap = await discoverFromSitemap(ctx, backends, section, max);
       if (fromSitemap) return fromSitemap;
 

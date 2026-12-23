@@ -436,6 +436,8 @@ test('generic discovery prefers the sitemap and never fetches the listing page',
 test('generic discovery falls back to the listing crawl when the sitemap is absent (404)', async () => {
   const { backends, requested } = fakeBackends({
     'https://example.test/sitemap.xml': new Error('plain fetch https://example.test/sitemap.xml -> 404'),
+    // The alternate location is probed too (also absent here) before the
+    // listing crawl takes over.
     'https://example.test/news': listingHtml,
   });
   const scraper = createGenericScraper('test');
@@ -446,6 +448,8 @@ test('generic discovery falls back to the listing crawl when the sitemap is abse
   );
   assert.deepEqual(requested, [
     'https://example.test/sitemap.xml',
+    'https://example.test/sitemap_index.xml',
+    'https://example.test/wp-sitemap.xml',
     'https://example.test/news',
   ]);
 });
@@ -463,6 +467,8 @@ test('generic discovery falls back when the sitemap is broken (soft-404 HTML)', 
   );
   assert.deepEqual(requested, [
     'https://example.test/sitemap.xml',
+    'https://example.test/sitemap_index.xml',
+    'https://example.test/wp-sitemap.xml',
     'https://example.test/news',
   ]);
 });
@@ -480,8 +486,12 @@ test('generic discovery falls back when sitemap article URLs are outside the sec
     items.map((i: DiscoveredItem) => i.url),
     ['https://example.test/2026/08/05/listed-article'],
   );
+  // The parsed-but-section-empty sitemap still lets the alternate location
+  // be probed before the listing crawl takes over.
   assert.deepEqual(requested, [
     'https://example.test/sitemap.xml',
+    'https://example.test/sitemap_index.xml',
+    'https://example.test/wp-sitemap.xml',
     'https://example.test/news',
   ]);
 });
@@ -502,6 +512,8 @@ test('generic discovery falls back when a parsed sitemap yields no usable articl
   );
   assert.deepEqual(requested, [
     'https://example.test/sitemap.xml',
+    'https://example.test/sitemap_index.xml',
+    'https://example.test/wp-sitemap.xml',
     'https://example.test/news',
   ]);
 });

@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { ROOT } from './logger.ts';
 import type { AppConfig } from './config.ts';
 import { buildBackends, type EngineName } from './backends/index.ts';
-import { getSection, getSite, insertSection, insertSite, type Db } from './db.ts';
+import { getSection, getSite, insertSection, insertSite, updateSiteConfig, type Db } from './db.ts';
 import { extractMetadata } from './clean.ts';
 import {
   genericModuleSource,
@@ -18,6 +18,7 @@ import {
 } from './extract/profile.ts';
 import { isValidIdentifier, nowMs, slugify } from './util.ts';
 import { checkAddRobots, crawlerUserAgent, enforceAddRobots } from './robots.ts';
+import { withAdvertisedSitemaps } from './extract/sitemap.ts';
 import { resolveLlmEndpoints, type LlmEndpointConfig } from './llm.ts';
 import {
   extractChannelHandle,
@@ -187,6 +188,24 @@ function sidecarConfig(moduleDir: string, ident: string): { config: Record<strin
   return { config: config as Record<string, unknown>, title: String(title || ident), description: String(description || '') };
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function mergeConfigDefaults(
+  defaults: Record<string, unknown>,
+  overrides: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...defaults };
+  for (const [key, value] of Object.entries(overrides)) {
+    const prior = out[key];
+    out[key] = isPlainObject(prior) && isPlainObject(value)
+      ? mergeConfigDefaults(prior, value)
+      : value;
+  }
+  return out;
+}
+
 async function loadScraperFor(site: string, modulePath: string): Promise<SiteScraper> {
   const abs = join(ROOT, modulePath);
   const mod = await import(pathToFileURL(abs).href );
@@ -210,9 +229,9 @@ function dryRunContext(
 ): ScraperContext {
   return {
     logger: {
-      info: (...a) => logBuf.push('[dry] ' + a.map(String).join(' ')),
-      warn: (...a) => logBuf.push('[dry:warn] ' + a.map(String).join(' ')),
-      error: (...a) => logBuf.push('[dry:error] ' + a.map(String).join(' ')),
+      info: (...a) => logBuf.push('[dry] ' + a.map(formatLogArg).join(' ')),
+      warn: (...a) => logBuf.push('[dry:warn] ' + a.map(formatLogArg).join(' ')),
+      error: (...a) => logBuf.push('[dry:error] ' + a.map(formatLogArg).join(' ')),
       debug: () => {},
     },
     config: configInputs,
@@ -375,11 +394,22 @@ export async function add(
   // --force was explicitly passed. The explicit youtube-channel source above
   // is exempt (it consumes the channel's official Atom feed, not scraped
   // pages); runtime scraping/discovery never consult robots.txt.
-  enforceAddRobots(await checkAddRobots({ url, userAgent: crawlerUserAgent(config) }), {
+  const robots = await checkAddRobots({ url, userAgent: crawlerUserAgent(config) });
+  enforceAddRobots(robots, {
     url,
     force: opts.force,
     log,
   });
+  // The same robots.txt response also carries the site's advertised sitemap
+  // locations (`Sitemap:` directives). They feed registration-time discovery
+  // and are persisted with the site config for later runs — runtime
+  // discovery reads the persisted list and never re-fetches robots.txt.
+  const advertisedSitemaps = robots.sitemaps;
+  if (advertisedSitemaps.length) {
+    log.push(
+      `robots: ${advertisedSitemaps.length} advertised sitemap URL(s) captured for discovery: ${advertisedSitemaps.join(', ')}`,
+    );
+  }
   const backends = buildBackends(config);
   const engine = config.defaults.engine;
 
@@ -393,14 +423,19 @@ export async function add(
     if (getSection(db, existingSite.site, section)) {
       throw new Error(`section '${section}' already registered on site '${existingSite.site}'`);
     }
-    let configInputs: Record<string, unknown> = {};
+    let storedConfig: Record<string, unknown> = {};
     try {
-      configInputs = JSON.parse(existingSite.config_json);
+      storedConfig = JSON.parse(existingSite.config_json);
     } catch {
       /* ignore */
     }
     const sidecar = sidecarConfig('sites', existingSite.site);
-    if (sidecar) configInputs = sidecar.config;
+    const mergedConfig = sidecar
+      ? mergeConfigDefaults(sidecar.config, storedConfig)
+      : storedConfig;
+    // This add's robots.txt capture feeds the registration-time dry run;
+    // the persisted site config is refreshed alongside the section commit.
+    const configInputs = withAdvertisedSitemaps(mergedConfig, advertisedSitemaps);
     const indexUrl = optionalIndexUrl(url, section);
     const title = prettify(section);
     const sectionRef: SectionRef = { section, indexUrl };
@@ -425,6 +460,7 @@ export async function add(
       description: '',
       created_at: nowMs(),
     });
+    updateSiteConfig(db, existingSite.site, JSON.stringify(configInputs));
     log.push(`Registered section '${section}' on existing site '${existingSite.site}' (index: ${indexUrl})`);
     return { site: existingSite.site, section, newDomain: false, log };
   }
@@ -436,7 +472,7 @@ export async function add(
   //      site the add fails with an actionable error and nothing is registered.
   const siteName = name as string;
   const snapshot = await buildAddSnapshot(backends, engine, url, log);
-  const auto = await tryGenericAdd(db, config, url, engine, snapshot, siteName, log);
+  const auto = await tryGenericAdd(db, config, url, engine, snapshot, siteName, advertisedSitemaps, log);
   if (auto.ok) return auto.result;
   throw new Error(auto.detail);
 }
@@ -457,6 +493,7 @@ async function tryGenericAdd(
   engine: EngineName,
   snapshot: AddSnapshot,
   name: string,
+  advertisedSitemaps: string[],
   log: string[],
 ): Promise<GenericAddOutcome> {
   const backends = buildBackends(config);
@@ -487,6 +524,11 @@ async function tryGenericAdd(
   const configFile = join(ROOT, 'sites', `${ident}.config.json`);
   writeFileSync(configFile, JSON.stringify(sidecar, null, 2), 'utf8');
 
+  // The sidecar FILE stays authoring-owned (profile knobs only); the
+  // robots-advertised sitemap URLs are app-persisted config, merged into
+  // the dry-run inputs and the stored config_json here.
+  const configJson = withAdvertisedSitemaps(sidecar, advertisedSitemaps);
+
   const sectionRef: SectionRef = { section, indexUrl };
   let dry: { candidates: DiscoveredItem[]; article: Article };
   try {
@@ -494,7 +536,7 @@ async function tryGenericAdd(
       site: ident,
       modulePath,
       section: sectionRef,
-      configInputs: sidecar,
+      configInputs: configJson,
       backends,
       logBuf: log,
       engine,
@@ -531,7 +573,7 @@ async function tryGenericAdd(
     title,
     description: (sidecar.description as string) || '',
     schedule: config.defaults.schedule,
-    config_json: JSON.stringify(sidecar),
+    config_json: JSON.stringify(configJson),
     module_path: modulePath,
     private: 0,
     created_at: nowMs(),
@@ -548,33 +590,101 @@ async function tryGenericAdd(
   return { ok: true, result: { site: ident, section, newDomain: true, log } };
 }
 
+function formatLogArg(arg: unknown): string {
+  if (arg && typeof arg === 'object') {
+    return Object.entries(arg as Record<string, unknown>)
+      .map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`)
+      .join(' ');
+  }
+  return String(arg);
+}
+
+interface SitemapVerdict {
+  priority: number;
+  text: string;
+}
+
+function classifySitemapLogLine(line: string): SitemapVerdict | null {
+  const msgAt = line.indexOf('sitemap: ');
+  if (msgAt === -1) return null;
+  const msg = line.slice(msgAt + 'sitemap: '.length);
+  if (msg.startsWith('all sitemap sources exhausted')) return null;
+  const urlMatch = line.slice(0, msgAt).match(/(?:^|\s)url=(\S+)/);
+  const probedUrl = urlMatch ? urlMatch[1] : null;
+  const firecrawl = /(?:^|\s)firecrawl /.test(msg) || msg.startsWith('firecrawl ');
+  const subject = probedUrl
+    ? firecrawl
+      ? `the firecrawl map for ${probedUrl}`
+      : probedUrl
+    : firecrawl
+      ? 'the firecrawl map'
+      : 'the sitemap probe';
+  if (msg.startsWith('discovered candidates')) {
+    return {
+      priority: 0,
+      text: `${subject} yielded article candidates; the failure came after sitemap discovery`,
+    };
+  }
+  if (
+    msg.startsWith('no usable article URLs') ||
+    msg.startsWith('firecrawl map yielded no usable article URLs')
+  ) {
+    return {
+      priority: 1,
+      text: `${subject} ${firecrawl ? 'yielded' : 'exists but yielded'} no usable article URLs for this section`,
+    };
+  }
+  if (msg.startsWith('location unusable') || msg.startsWith('firecrawl map failed')) {
+    return {
+      priority: 2,
+      text: `${subject} ${firecrawl ? 'failed' : 'exists but could not be used for discovery'}`,
+    };
+  }
+  if (msg.startsWith('firecrawl engine selected but the backend exposes no map endpoint')) {
+    return {
+      priority: 2,
+      text: `${subject} is unavailable because the firecrawl backend exposes no map endpoint`,
+    };
+  }
+  if (msg.startsWith('section entries exceed the entry cap')) {
+    return { priority: 2, text: `${subject} exists but exceeded the sitemap entry cap` };
+  }
+  if (msg.startsWith('advertised sitemap is not same-origin')) {
+    return {
+      priority: 2,
+      text: `the advertised sitemap ${probedUrl ?? ''} was skipped because it is not same-origin`,
+    };
+  }
+  if (msg.startsWith('child fetch failed') || msg.startsWith('child is not a recognizable sitemap')) {
+    return {
+      priority: 3,
+      text: `the sitemap index child ${probedUrl ?? ''} could not be fetched or parsed`,
+    };
+  }
+  if (msg.startsWith('no sitemap at this location')) {
+    return { priority: 4, text: 'the site publishes no /sitemap.xml, /sitemap_index.xml, or /wp-sitemap.xml' };
+  }
+  return { priority: 5, text: 'the sitemap probe recorded no verdict' };
+}
+
 /**
  * Actionable failure detail for a generic add that could not cover the site.
- * States the sitemap distinction the discovery log already makes — no
- * sitemap.xml at all vs. one present that yielded no usable candidates — so
- * the operator learns which probe came up empty.
+ * Classifies each concrete source outcome from the discovery log so the
+ * reported verdict names the actual probe that failed.
  */
 function discoveryFailureDetail(url: string, log: string[], why: string): string {
-  const line = log.findLast((l) => l.includes('sitemap:'));
-  let sitemap: string;
-  if (line && /sitemap: discovered candidates/.test(line)) {
-    sitemap = '/sitemap.xml yielded article candidates; the failure came after sitemap discovery';
-  } else if (line && /no sitemap\.xml/.test(line)) {
-    sitemap = 'the site publishes no /sitemap.xml';
-  } else if (line && /no usable article URLs/.test(line)) {
-    sitemap = '/sitemap.xml exists but yielded no usable article URLs for this section';
-  } else if (line && /unusable|entry cap/.test(line)) {
-    sitemap = '/sitemap.xml exists but could not be used for discovery';
-  } else if (line && /child fetch failed|child is not a recognizable sitemap/.test(line)) {
-    sitemap = '/sitemap.xml index had a child sitemap that could not be fetched or parsed';
-  } else {
-    sitemap = 'the sitemap probe recorded no verdict';
+  let best: SitemapVerdict | null = null;
+  for (const line of log) {
+    const verdict = classifySitemapLogLine(line);
+    if (!verdict) continue;
+    if (!best || verdict.priority <= best.priority) best = verdict;
   }
+  const sitemap = best ? best.text : 'the sitemap probe recorded no verdict';
   return (
     `auto-discovery could not register ${url}: ${why}. ` +
     `Sitemap: ${sitemap}. ` +
     `Nothing was registered. Retry with a section URL that lists articles directly, ` +
-    `or check that the site serves its pages and /sitemap.xml to plain HTTP clients.`
+    `or check that the site serves its pages and sitemaps to plain HTTP clients.`
   );
 }
 

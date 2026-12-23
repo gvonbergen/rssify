@@ -6,13 +6,25 @@ import { isArticleCandidateUrl } from './discover.ts';
 /**
  * Sitemap-first discovery.
  *
- * When a site publishes the conventional `<origin>/sitemap.xml`, its URLs are
- * a superset (or at least a cleaner list) of what the listing pages show —
- * discovery reads them instead of crawling index/follow pages. Only the
- * standard `/sitemap.xml` location is probed; robots.txt `Sitemap:` directives
- * are a separate deliverable and deliberately NOT consulted here.
+ * Discovery reads the site's sitemaps instead of crawling index/follow
+ * pages whenever an approved sitemap source yields usable article URLs.
+ * The approved sources, IN ORDER (the first that yields candidates wins;
+ * the advertised list is harvested from robots.txt `Sitemap:` directives at
+ * ADD time):
  *
- * Both standard shapes are supported:
+ *  1. the firecrawl URL-map endpoint (`/v2/map`, sitemap-only mode) — ONLY
+ *     when firecrawl is the selected engine (`ctx.engine`); other engines
+ *     never call it (engine isolation);
+ *  2. the robots.txt-advertised sitemap URLs persisted at add time under
+ *     the site config's `discovery.sitemaps` (never re-fetch robots.txt at
+ *     crawl time);
+ *  3. the conventional XML locations `<origin>/sitemap.xml`, then the
+ *     alternate index location `<origin>/sitemap_index.xml` (the
+ *     WordPress/Yoast plugin convention), then the WordPress core location
+ *     `<origin>/wp-sitemap.xml`, over plain HTTP.
+ *
+ * Every source feeds the SAME pipeline: both standard XML shapes are
+ * supported —
  *  - `<urlset>` with `<url><loc>` (+ optional `<lastmod>`) entries;
  *  - `<sitemapindex>` whose `<sitemap><loc>` children are fetched (bounded)
  *    and merged, nested indexes included.
@@ -23,22 +35,41 @@ import { isArticleCandidateUrl } from './discover.ts';
  * and capped at the discovery candidate limit — so sitemap candidates obey
  * every bound the listing crawl obeys.
  *
- * Absent vs. broken is distinguished and both fall back:
- *  - `absent` — HTTP 404/410: the site simply has no sitemap;
+ * Absent vs. broken is distinguished and BOTH fall through to the next
+ * source:
+ *  - `absent` — HTTP 404/410: this location simply has no sitemap;
  *  - `unavailable` — fetch error, non-2xx, unparseable response, or zero
- *    usable article URLs (a soft-404 HTML page at /sitemap.xml lands here).
- * `discoverFromSitemap` returns null in every fallback case, so the caller
- * keeps its existing listing-page discovery untouched.
+ *    usable article URLs (a soft-404 HTML page at a sitemap location lands
+ *    here).
+ * `discoverFromSitemap` returns null only when EVERY source is exhausted
+ * without candidates, so the caller keeps its existing listing-page
+ * discovery untouched.
  *
- * Fetching is plain HTTP (sitemaps are machine-readable XML; browser engines
- * would render/mangle them). The backends handed to `discover` are already
- * rate-limit-wrapped by the app, so sitemap fetches honor `scrape_delay`.
+ * XML fetching is plain HTTP (sitemaps are machine-readable XML; browser
+ * engines would render/mangle them). The backends handed to `discover` are
+ * already rate-limit-wrapped by the app, so sitemap fetches honor
+ * `scrape_delay`.
  */
 
 /** Maximum child sitemaps fetched from one sitemap index (nested included). */
 export const SITEMAP_MAX_INDEX_CHILDREN = 20;
 /** Hard cap on section-matching raw entries collected from one sitemap tree. */
 export const SITEMAP_MAX_ENTRIES = 20000;
+
+/** The conventional sitemap locations direct XML discovery probes, in
+ *  order: `/sitemap.xml` first, then the alternate index location
+ *  `/sitemap_index.xml` (the WordPress/Yoast plugin convention), then the
+ *  WordPress core location `/wp-sitemap.xml`. */
+export const SITEMAP_PROBE_PATHS = [
+  '/sitemap.xml',
+  '/sitemap_index.xml',
+  '/wp-sitemap.xml',
+] as const;
+
+/** Cap on robots-advertised sitemap URLs consumed per discovery run — a
+ *  robots.txt is a fetched, site-controlled document, so its `Sitemap:`
+ *  lines must not become unbounded fetch amplification. */
+export const SITEMAP_MAX_ADVERTISED = 20;
 
 /** The conventional sitemap location for an index URL, or null if invalid. */
 export function sitemapUrlFor(indexUrl: string): string | null {
@@ -47,6 +78,58 @@ export function sitemapUrlFor(indexUrl: string): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Read the robots.txt-advertised sitemap URLs persisted at add time under
+ * the site config's `discovery.sitemaps` key. Defensive: malformed entries
+ * (non-strings, unparseable, non-http) are dropped and duplicates removed,
+ * so a hand-edited config_json can never inject a bad fetch target.
+ */
+export function advertisedSitemapUrls(config: Record<string, unknown> | undefined): string[] {
+  const discovery = config?.['discovery'];
+  const list =
+    discovery && typeof discovery === 'object' && !Array.isArray(discovery)
+      ? (discovery as Record<string, unknown>)['sitemaps']
+      : undefined;
+  if (!Array.isArray(list)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const v of list) {
+    if (typeof v !== 'string') continue;
+    let u: URL;
+    try {
+      u = new URL(v);
+    } catch {
+      continue;
+    }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
+    const norm = normalizeUrl(u.href);
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(norm);
+  }
+  return out;
+}
+
+/**
+ * Merge the robots-advertised sitemap URLs into a site config under the
+ * `discovery.sitemaps` key (the add-time capture; `add` persists the result
+ * in the site row's config_json). Existing keys — including any other
+ * `discovery` contents — are preserved. An empty list is a no-op (the
+ * persisted config is returned untouched).
+ */
+export function withAdvertisedSitemaps(
+  inputs: Record<string, unknown>,
+  sitemaps: string[],
+): Record<string, unknown> {
+  if (!sitemaps.length) return inputs;
+  const existing = inputs['discovery'];
+  const base =
+    existing && typeof existing === 'object' && !Array.isArray(existing)
+      ? (existing as Record<string, unknown>)
+      : {};
+  return { ...inputs, discovery: { ...base, sitemaps: [...sitemaps] } };
 }
 
 export interface SitemapEntry {
@@ -179,8 +262,8 @@ function statusFromError(msg: string): number | null {
 }
 
 /**
- * Fetch and parse `<origin>/sitemap.xml` through the plain backend. Never
- * throws: every failure mode is classified into the result.
+ * Fetch and parse the conventional `<origin>/sitemap.xml` through the plain
+ * backend. Never throws: every failure mode is classified into the result.
  */
 export async function fetchSitemap(
   indexUrl: string,
@@ -191,6 +274,18 @@ export async function fetchSitemap(
   if (!url) {
     return { status: 'unavailable', url: String(indexUrl), doc: null, reason: 'invalid index URL' };
   }
+  return fetchSitemapAtUrl(url, backends, options);
+}
+
+/**
+ * Fetch and parse ONE specific sitemap URL through the plain backend. Never
+ * throws: every failure mode is classified into the result.
+ */
+export async function fetchSitemapAtUrl(
+  url: string,
+  backends: Backends,
+  options?: SitemapParseOptions,
+): Promise<SitemapFetchResult> {
   let xml: string;
   try {
     xml = await backends.plain.fetch(url);
@@ -394,10 +489,176 @@ function filterSitemapEntries(
 }
 
 /**
- * Sitemap-first discovery for one section. Returns the candidates when a
- * usable sitemap yields at least one article URL; returns null — after
- * logging which case applied — when the sitemap is absent, unavailable, or
- * yields nothing usable, so the caller falls back to its existing listing
+ * Run ONE sitemap SOURCE (a single URL — an advertised hint or a
+ * conventional probe location) through the full discovery pipeline: fetch +
+ * parse, index children (bounded, same-origin), the shared article/section
+ * filters, dedupe, ordering, and caps. Returns the candidates, or null when
+ * this source yields nothing usable — the caller then tries the next source.
+ */
+async function discoverFromSitemapLocation(
+  ctx: ScraperContext,
+  backends: Backends,
+  section: SectionRef,
+  scope: SectionScope,
+  url: string,
+  max: number,
+): Promise<DiscoveredItem[] | null> {
+  const accept = (entry: SitemapEntry): boolean => matchSectionEntry(entry, scope) !== null;
+  const result = await fetchSitemapAtUrl(url, backends, { accept });
+  if (result.status !== 'ok' || !result.doc) {
+    if (result.status === 'absent') {
+      ctx.logger.info(
+        { url: result.url, reason: result.reason },
+        'sitemap: no sitemap at this location — trying the next source',
+      );
+    } else {
+      ctx.logger.warn(
+        { url: result.url, reason: result.reason },
+        'sitemap: location unusable — trying the next source',
+      );
+    }
+    return null;
+  }
+  if (result.doc.truncated) {
+    ctx.logger.warn(
+      { url: result.url, kind: result.doc.kind, cap: SITEMAP_MAX_ENTRIES },
+      'sitemap: section entries exceed the entry cap — trying the next source',
+    );
+    return null;
+  }
+  let entries = result.doc.entries;
+  if (result.doc.kind === 'index') {
+    const collected = await collectIndexEntries(ctx, backends, result.url, entries, accept);
+    if (!collected) {
+      ctx.logger.warn(
+        { url: result.url, kind: result.doc.kind, cap: SITEMAP_MAX_ENTRIES },
+        'sitemap: section entries exceed the entry cap — trying the next source',
+      );
+      return null;
+    }
+    entries = collected;
+  }
+  const kept = filterSitemapEntries(entries, section, max);
+  if (kept.length === 0) {
+    ctx.logger.info(
+      { url: result.url, kind: result.doc.kind, entries: entries.length },
+      'sitemap: no usable article URLs at this location — trying the next source',
+    );
+    return null;
+  }
+  ctx.logger.info(
+    { url: result.url, kind: result.doc.kind, entries: entries.length, candidates: kept.length },
+    'sitemap: discovered candidates',
+  );
+  return kept.map((e) => {
+    const item: DiscoveredItem = { url: e.url };
+    if (e.lastmod) item.hintDate = e.lastmod;
+    return item;
+  });
+}
+
+/**
+ * The firecrawl-selected sitemap source: firecrawl's dedicated URL-map
+ * endpoint (`/v2/map`) in sitemap-only mode — the sanctioned exception that
+ * lets a firecrawl engine site discover from its sitemap through the API.
+ * The map result rides the SAME article/section filters, dedupe, ordering
+ * and caps as the XML sources (minus `<lastmod>` hints — the map returns
+ * bare URLs). Never throws; any failure classifies as "no usable URLs" so
+ * the caller advances to the next source.
+ */
+async function discoverFromFirecrawlMap(
+  ctx: ScraperContext,
+  backends: Backends,
+  section: SectionRef,
+  max: number,
+): Promise<DiscoveredItem[] | null> {
+  const firecrawl = backends.firecrawl;
+  if (typeof firecrawl.map !== 'function') {
+    ctx.logger.info(
+      { url: section.indexUrl },
+      'sitemap: firecrawl engine selected but the backend exposes no map endpoint — trying the next source',
+    );
+    return null;
+  }
+  let links: string[];
+  try {
+    links = await firecrawl.map(section.indexUrl, {
+      sitemap: 'only',
+      limit: SITEMAP_MAX_ENTRIES,
+    });
+  } catch (e) {
+    ctx.logger.warn(
+      { url: section.indexUrl, err: String((e as Error)?.message ?? e) },
+      'sitemap: firecrawl map failed — trying the next source',
+    );
+    return null;
+  }
+  const entries: SitemapEntry[] = [];
+  for (const link of Array.isArray(links) ? links : []) {
+    if (typeof link === 'string' && link.trim()) entries.push({ url: link.trim() });
+  }
+  const kept = filterSitemapEntries(entries, section, max);
+  if (kept.length === 0) {
+    ctx.logger.info(
+      { url: section.indexUrl, links: entries.length },
+      'sitemap: firecrawl map yielded no usable article URLs — trying the next source',
+    );
+    return null;
+  }
+  ctx.logger.info(
+    { url: section.indexUrl, links: entries.length, candidates: kept.length },
+    'sitemap: discovered candidates via firecrawl map (sitemap only)',
+  );
+  return kept.map((e) => {
+    const item: DiscoveredItem = { url: e.url };
+    if (e.lastmod) item.hintDate = e.lastmod;
+    return item;
+  });
+}
+
+/**
+ * One robots.txt-advertised sitemap URL (persisted at add time under
+ * `discovery.sitemaps`). The same-origin gate runs BEFORE the fetch — the
+ * same protection the sitemap-index children apply — then the full source
+ * pipeline runs on the resolved URL.
+ */
+async function discoverFromAdvertisedSitemap(
+  ctx: ScraperContext,
+  backends: Backends,
+  section: SectionRef,
+  scope: SectionScope,
+  hint: string,
+  max: number,
+): Promise<DiscoveredItem[] | null> {
+  let u: URL;
+  try {
+    u = new URL(hint, section.indexUrl);
+  } catch {
+    return null;
+  }
+  if (!/^https?:$/i.test(u.protocol) || u.origin !== scope.origin) {
+    ctx.logger.info({ url: hint }, 'sitemap: advertised sitemap is not same-origin — skipping');
+    return null;
+  }
+  return discoverFromSitemapLocation(ctx, backends, section, scope, normalizeUrl(u.href), max);
+}
+
+/**
+ * Sitemap-first discovery for one section, across the approved sitemap
+ * sources IN ORDER — the first source that yields usable candidates wins:
+ *
+ *  1. the firecrawl map (`/v2/map`, sitemap only) — ONLY when firecrawl is
+ *     the selected engine (engine isolation: never called for other
+ *     engines);
+ *  2. the robots.txt-advertised sitemap URLs persisted at add time
+ *     (`discovery.sitemaps`, capped at `SITEMAP_MAX_ADVERTISED`; robots.txt
+ *     itself is never re-fetched at crawl time);
+ *  3. the conventional XML locations `/sitemap.xml`, then
+ *     `/sitemap_index.xml`, then `/wp-sitemap.xml` (plain HTTP).
+ *
+ * Returns null only when EVERY source is exhausted without usable candidates
+ * (absent/unavailable/zero section URLs/cap overflow), after logging which
+ * cases applied — the caller then falls back to its existing listing
  * discovery. Never throws.
  *
  * The `<lastmod>` rides along as the discovery date hint: the article page's
@@ -412,56 +673,36 @@ export async function discoverFromSitemap(
 ): Promise<DiscoveredItem[] | null> {
   const scope = sectionScope(section);
   if (!scope) return null;
-  const accept = (entry: SitemapEntry): boolean => matchSectionEntry(entry, scope) !== null;
-  const result = await fetchSitemap(section.indexUrl, backends, { accept });
-  if (result.status !== 'ok' || !result.doc) {
-    if (result.status === 'absent') {
-      ctx.logger.info(
-        { url: result.url, reason: result.reason },
-        'sitemap: no sitemap.xml at the site origin — falling back to listing discovery',
-      );
-    } else {
-      ctx.logger.warn(
-        { url: result.url, reason: result.reason },
-        'sitemap: sitemap.xml unusable — falling back to listing discovery',
-      );
-    }
-    return null;
+
+  // 1. firecrawl-selected engines discover through the dedicated map call.
+  if ((ctx.engine ?? 'plain') === 'firecrawl') {
+    const viaMap = await discoverFromFirecrawlMap(ctx, backends, section, max);
+    if (viaMap) return viaMap;
   }
-  if (result.doc.truncated) {
-    ctx.logger.warn(
-      { url: result.url, kind: result.doc.kind, cap: SITEMAP_MAX_ENTRIES },
-      'sitemap: section entries exceed the entry cap — falling back to listing discovery',
+
+  // 2. robots-advertised sitemap URLs persisted at add time.
+  const hints = advertisedSitemapUrls(ctx.config).slice(0, SITEMAP_MAX_ADVERTISED);
+  for (const hint of hints) {
+    const viaHint = await discoverFromAdvertisedSitemap(ctx, backends, section, scope, hint, max);
+    if (viaHint) return viaHint;
+  }
+
+  // 3. conventional XML locations.
+  for (const path of SITEMAP_PROBE_PATHS) {
+    const viaXml = await discoverFromSitemapLocation(
+      ctx,
+      backends,
+      section,
+      scope,
+      scope.origin + path,
+      max,
     );
-    return null;
+    if (viaXml) return viaXml;
   }
-  let entries = result.doc.entries;
-  if (result.doc.kind === 'index') {
-    const collected = await collectIndexEntries(ctx, backends, result.url, entries, accept);
-    if (!collected) {
-      ctx.logger.warn(
-        { url: result.url, kind: result.doc.kind, cap: SITEMAP_MAX_ENTRIES },
-        'sitemap: section entries exceed the entry cap — falling back to listing discovery',
-      );
-      return null;
-    }
-    entries = collected;
-  }
-  const kept = filterSitemapEntries(entries, section, max);
-  if (kept.length === 0) {
-    ctx.logger.info(
-      { url: result.url, kind: result.doc.kind, entries: entries.length },
-      'sitemap: no usable article URLs — falling back to listing discovery',
-    );
-    return null;
-  }
+
   ctx.logger.info(
-    { url: result.url, kind: result.doc.kind, entries: entries.length, candidates: kept.length },
-    'sitemap: discovered candidates',
+    { url: section.indexUrl },
+    'sitemap: all sitemap sources exhausted — falling back to listing discovery',
   );
-  return kept.map((e) => {
-    const item: DiscoveredItem = { url: e.url };
-    if (e.lastmod) item.hintDate = e.lastmod;
-    return item;
-  });
+  return null;
 }

@@ -27,7 +27,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | Skip blacklisted or non-article source URLs | [§10b-2 `src/skip.ts`](#10b-2-srcskipts--source-url-blacklist--non-article-skip-patterns), defaults `url_blacklist` / `skip_url_patterns` |
 | Respect robots.txt when adding a site | [§20b `src/robots.ts`](#20b-srcrobotsts--add-time-robotstxt-gate), `rssify add --force` |
 | Understand discovery (anchors / embedded JSON / JSON-LD) | [§8 `src/extract/discover.ts`](#8-srcextractdiscoverts--discovery-engine) |
-| Understand sitemap-first discovery (`/sitemap.xml`) | [§8b `src/extract/sitemap.ts`](#8b-srcextractsitemapts--sitemap-first-discovery) |
+| Understand sitemap-first discovery (firecrawl map / advertised / conventional paths) | [§8b `src/extract/sitemap.ts`](#8b-srcextractsitemapts--sitemap-first-discovery) |
 | See feed/HTML routes | [HTTP routes](#3-http-routes) |
 | Query the DB | [§12 `src/db.ts`](#12-database-schema-srcdbts) + [schema](#12-database-schema-srcdbts) |
 | Change global config | [§13 `src/config.ts`](#13-global-config-configyaml-env) + [`config.yaml`](#13-global-config-configyaml-env) |
@@ -41,13 +41,13 @@ without re-reading the whole codebase. Written from the source (verified against
 | `bin/rssify.js` | Launcher; imports `src/cli.ts` |
 | `src/cli.ts` | All CLI commands (commander) |
 | `src/add.ts` | `rssify add` — site registration, dry-run |
-| `src/robots.ts` | Add-time robots.txt gate for `rssify add` (parse + decide + `--force` override) ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) |
+| `src/robots.ts` | Add-time robots.txt gate for `rssify add` (parse + decide + `--force` override + `Sitemap:` directive harvest) ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) |
 | `src/delete-article.ts` | `rssify delete-article` — deletes one item row + its own artifacts (tombstone staging, DB-commit rollback) |
 | `src/scraper.ts` | Scrape engine: discovery loop, parse phase, persist, paywall/ad filters, quality tracking, rate limiting |
 | `src/clean.ts` | Readability cleaning, ad-block stripping, metadata extraction, image stripping |
 | `src/extract/generic.ts` | Generic scraper used by the generic `sites/<site>.ts` modules |
 | `src/extract/discover.ts` | Layout-agnostic candidate discovery + follow-link crawling |
-| `src/extract/sitemap.ts` | Sitemap-first discovery: `/sitemap.xml` + sitemap indexes, shared article filter |
+| `src/extract/sitemap.ts` | Sitemap-first discovery: firecrawl sitemap-only map, robots-advertised URLs, conventional `/sitemap.xml` + `/sitemap_index.xml` + `/wp-sitemap.xml` probes, shared article filter |
 | `src/extract/profile.ts` | Auto-adaptive site profile generation + re-probe |
 | `src/llm.ts` | OpenAI-compatible LLM endpoint resolution (`backends.llm` / `defaults.llm`) + `llmChat` |
 | `src/youtube.ts` | YouTube channel Atom feed / transcript / prompt helpers |
@@ -139,6 +139,7 @@ editing by hand (the CLI commands below update the DB; `remove` deletes the file
 | `ignore_images` | boolean | Per-site picture stripping (CLI: `rssify images`) |
 | `scrape_delay` | `{ lower_sec, upper_sec }` | Per-site random delay band (CLI: `rssify delay`) |
 | `llm` | `{ priority?: string[]; language?: string }` | Per-feed YouTube-summarization override: endpoint order and/or language (see [§18b](#18b-srcllmts--llm-endpoints--chat)) |
+| `discovery` | `{ sitemaps?: string[] }` | robots.txt-advertised sitemap URLs captured by `rssify add` from the same robots.txt response (app-written, never user-set); sitemap-first discovery consumes them before the conventional probe locations ([§8b](#8b-srcextractsitemapts--sitemap-first-discovery)) |
 | `extract` | object | See below |
 
 For `youtube-channel` sites the top-level `youtube` key carries the resolved
@@ -197,7 +198,8 @@ adapters — network access only via the injected `backends`.
 | `CamofoxFetchOpts` | interface | `{ waitMs?; evaluateJs? }` |
 | `PlainFetchOpts` | interface | `{ headers? }` |
 | `FirecrawlScrapeOpts` | interface | `{ waitFor?; maxDepth?; … }` |
-| `Backends` | interface | `{ camofox: { fetch, fetchWithStatus? }, firecrawl: { scrape }, plain: { fetch } }` |
+| `FirecrawlMapOpts` | interface | `{ sitemap?: 'skip' \| 'include' \| 'only'; limit? }` — `/v2/map` options; `sitemap: 'only'` is the dedicated sitemap discovery mode |
+| `Backends` | interface | `{ camofox: { fetch, fetchWithStatus? }, firecrawl: { scrape, map? }, plain: { fetch } }` — `firecrawl.map` is OPTIONAL (some self-hosted builds lack `/v2/map`); sitemap discovery uses it only for a firecrawl-selected engine |
 | `SiteScraper` | interface | required: `site`, `discover(ctx, backends, section) → DiscoveredItem[]`, `parse(ctx, backends, item) → Article`; extra fields allowed |
 
 ---
@@ -235,11 +237,14 @@ Rules (scraper-module contract):
 | `createGenericScraper` | `(site: string) → SiteScraper` | The default scraper used by every site module |
 | `statusFromError` | `(msg: string) → number \| null` | Pulls HTTP status out of error text (`-> 404`) |
 
-`createGenericScraper().discover`: **sitemap-first** — probes `<origin>/sitemap.xml`
-via plain HTTP (`discoverFromSitemap`, §8b) and discovers from it when a usable
-sitemap yields candidates (the listing crawl is then skipped entirely). When the
-sitemap is absent (404/410), unavailable (fetch error, unparseable/soft-404
-response, zero usable URLs), the unchanged listing crawl runs: BFS over index +
+`createGenericScraper().discover`: **sitemap-first** — walks the approved
+sitemap sources in order (`discoverFromSitemap`, §8b): the firecrawl
+sitemap-only map when firecrawl is the selected engine, then the
+robots-advertised URLs persisted at add time (`discovery.sitemaps`), then
+the conventional `/sitemap.xml` → `/sitemap_index.xml` → `/wp-sitemap.xml`
+locations. The first source yielding candidates wins and the listing crawl
+is skipped entirely. Only when EVERY source is exhausted (absent/unavailable/
+zero usable URLs), the unchanged listing crawl runs: BFS over index +
 follow pages (bounded by
 `extract.max`, `followDepth` ≤ 8, safety ≤ 40 pages), merges candidates from
 `discoverCandidates`, follows category-scoped listing links via `findFollowLinks`.
@@ -273,14 +278,31 @@ Internal helpers (not exported): `collectAnchors`, `collectJson`,
 
 ## 8b. `src/extract/sitemap.ts` — sitemap-first discovery
 
+Discovery walks the approved sitemap sources **in order** — the first source
+that yields usable candidates wins; only when EVERY source is exhausted does
+`discoverFromSitemap` return null (the caller keeps its listing crawl):
+
+1. **firecrawl map** — `backends.firecrawl.map(indexUrl, { sitemap: 'only', limit: SITEMAP_MAX_ENTRIES })`, the dedicated `/v2/map` call, **only when `ctx.engine === 'firecrawl'`** (engine isolation: other engines never call it; a backend without the optional `map` method falls through). Map links carry no `<lastmod>`.
+2. **robots-advertised URLs** — `ctx.config.discovery.sitemaps`, persisted at add time from the same robots.txt response (`parseSitemapDirectives` in §20b); robots.txt itself is NEVER re-fetched at crawl time. Capped at `SITEMAP_MAX_ADVERTISED` per run (bounded fetch amplification); each hint gets the same-origin gate BEFORE fetching (the protection index children apply), then the full XML pipeline.
+3. **conventional locations** — `<origin>/sitemap.xml`, then `<origin>/sitemap_index.xml` (WordPress/Yoast), then `<origin>/wp-sitemap.xml` (WordPress core), over plain HTTP.
+
+Every XML source feeds the same pipeline: `<urlset>`/`<sitemapindex>` parsing,
+index children newest-`<lastmod>`-first (same-origin only, bounded), the
+shared article/section filters, dedupe, ordering, caps.
+
 | Export | Signature | Notes |
 |---|---|---|
 | `SITEMAP_MAX_INDEX_CHILDREN` | const `20` | Max child-sitemap fetches per sitemap tree (nested indexes count against the same budget) |
 | `SITEMAP_MAX_ENTRIES` | const `20000` | Hard cap on section-matching entries collected from one sitemap tree (applied per urlset and across merged index children) |
-| `sitemapUrlFor` | `(indexUrl) → string \| null` | The conventional `<origin>/sitemap.xml` location (robots.txt `Sitemap:` directives are a separate deliverable, deliberately not consulted) |
+| `SITEMAP_PROBE_PATHS` | const `['/sitemap.xml', '/sitemap_index.xml', '/wp-sitemap.xml']` | The conventional locations direct XML discovery probes, in order |
+| `SITEMAP_MAX_ADVERTISED` | const `20` | Cap on robots-advertised URLs consumed per discovery run |
+| `sitemapUrlFor` | `(indexUrl) → string \| null` | The conventional `<origin>/sitemap.xml` location |
+| `advertisedSitemapUrls` | `(config) → string[]` | Reads/defensively validates `config.discovery.sitemaps` (non-strings, unparseable, non-http dropped; deduped) |
+| `withAdvertisedSitemaps` | `(inputs, sitemaps) → inputs` | Merges the captured URLs into a site config under `discovery.sitemaps` (add-time; empty list is a no-op, existing keys preserved) |
 | `parseSitemapXml` | `(xml) → SitemapDoc \| null` | Parses `<urlset>`/`<sitemapindex>` (namespace prefixes tolerated, entities decoded); null for non-sitemap responses (e.g. soft-404 HTML) |
-| `fetchSitemap` | `(indexUrl, backends, options?) → Promise<SitemapFetchResult>` | Plain-HTTP fetch + parse (optional `{ accept?, limit? }` filter for the root urlset); classifies `ok` / `absent` (404/410) / `unavailable` (fetch error, non-2xx, unparseable); never throws |
-| `discoverFromSitemap` | `(ctx, backends, section, max) → Promise<DiscoveredItem[] \| null>` | The discovery seam used by `createGenericScraper().discover`: index children fetched newest-first (same-origin only), entries filtered with `isArticleCandidateUrl` + same-origin + section path-prefix scoping + section-index exclusion, `normalizeUrl` dedupe, newest-`<lastmod>`-first (document order without lastmod), section-filtered before the raw entry cap and before the per-section `max` cap (overflow past `SITEMAP_MAX_ENTRIES` section entries falls back rather than returning a partial set); `<lastmod>` rides as `hintDate` only when plausible (not future beyond one day; the page's own structured date still wins via `choosePublishedDate`). Returns **null** on every fallback case (absent/unavailable/zero usable URLs, including URLs outside the section prefix, or section entries exceeding the cap) so the caller keeps its listing crawl |
+| `fetchSitemap` | `(indexUrl, backends, options?) → Promise<SitemapFetchResult>` | Plain-HTTP fetch + parse of the conventional location (optional `{ accept?, limit? }` filter for the root urlset); classifies `ok` / `absent` (404/410) / `unavailable` (fetch error, non-2xx, unparseable); never throws |
+| `fetchSitemapAtUrl` | `(url, backends, options?) → Promise<SitemapFetchResult>` | Same fetch+parse+classification for ONE specific URL (the per-source seam) |
+| `discoverFromSitemap` | `(ctx, backends, section, max) → Promise<DiscoveredItem[] \| null>` | The discovery seam used by `createGenericScraper().discover`: walks the source order above; index children fetched newest-first (same-origin only), entries filtered with `isArticleCandidateUrl` + same-origin + section path-prefix scoping + section-index exclusion, `normalizeUrl` dedupe, newest-`<lastmod>`-first (document order without lastmod), section-filtered before the raw entry cap and before the per-section `max` cap (overflow past `SITEMAP_MAX_ENTRIES` section entries falls through to the next source rather than returning a partial set); `<lastmod>` rides as `hintDate` only when plausible (not future beyond one day; the page's own structured date still wins via `choosePublishedDate`). Returns **null** only when every source is exhausted (absent/unavailable/zero usable URLs, including URLs outside the section prefix, or section entries exceeding the cap) so the caller keeps its listing crawl |
 
 Types: `SitemapEntry` (`{ url; lastmod? }`), `SitemapDoc` (`{ kind: 'urlset' | 'index'; entries; truncated? }`),
 `SitemapStatus` (`'ok' | 'absent' | 'unavailable'`), `SitemapFetchResult`.
@@ -290,11 +312,19 @@ Internal helpers (not exported): `localName`, `elementChildren`, `nodeText`,
 (dated-first total order — the rank-first shape matters: comparing dates only
 when both sides have one is an inconsistent order TimSort may expose),
 `plausibleLastmod`, `sectionScope`, `matchSectionEntry`, `collectIndexEntries`,
-`filterSitemapEntries`, `statusFromError`.
+`filterSitemapEntries`, `statusFromError`, `discoverFromSitemapLocation`
+(one XML source through the full pipeline), `discoverFromFirecrawlMap`
+(the map source), `discoverFromAdvertisedSitemap` (one hinted URL with the
+same-origin gate).
 
 Regression tests: `test/sitemap-discovery.test.ts` (parsing, absent-vs-broken
 classification, filtering/dedupe/ordering/bounds, index + nested index, and
-generic-scraper preference/fallback end-to-end with route-table fake backends).
+generic-scraper preference/fallback end-to-end with route-table fake backends),
+`test/sitemap-providers.test.ts` (source order + engine isolation, firecrawl
+map success/empty/unavailable/map-less backend, advertised hints incl.
+custom path / index child / off-origin skip / cap / unusable-hint fallthrough,
+alternate + WordPress-core locations, early success without needless probes,
+exhaustion), `test/firecrawl-map.test.ts` (the `/v2/map` HTTP boundary).
 
 ---
 
@@ -422,8 +452,11 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
    `defaults.engine`), filtered by `filterConfiguredEngines` (firecrawl skipped
    without an API key; never returns an empty list). Discovery is NOT cascaded
    and NOT priority-driven — listing/index discovery uses the legacy
-   `defaults.engine`; generic sites first probe `<origin>/sitemap.xml` over
-   plain HTTP (the sitemap-first path never uses the cascade), and Google News
+   `defaults.engine`; generic sites run sitemap-first discovery (§8b): the
+   firecrawl sitemap-only map when the site's engine is firecrawl, else the
+   robots-advertised URLs persisted at add time, else the conventional
+   `/sitemap.xml` → `/sitemap_index.xml` → `/wp-sitemap.xml` probes over
+   plain HTTP (the XML sitemap sources never use the cascade), and Google News
    feed discovery is hardcoded plain HTTP.
 1. **discover** via the site module → candidates (deduped by normalized URL).
 2. **pre-parse skip** (no fetch): listing URLs (paths matching any registered
@@ -698,7 +731,7 @@ Internal: `esc`, `cdata` (safe `]]>` splitting).
 | Class | Key methods | Notes |
 |---|---|---|
 | `CamofoxBackend` (`camofox.ts`) | `fetch(url, {waitMs?, evaluateJs?}) → html`; `fetchWithStatus(url, opts?) → { html, status \| null }`; internals `base`, `authHeaders`, `request`, `fetchOnce` | Stealth Firefox REST API: POST `/tabs` → POST `/tabs/:id/evaluate` (`document.documentElement.outerHTML`; status via `performance.getEntriesByType('navigation')[0].responseStatus`) → DELETE tab. One retry on 5xx. |
-| `FirecrawlBackend` (`firecrawl.ts`) | `scrape(url, opts?) → { html, metadata }` | POST `/v2/scrape`, `onlyMainContent: true`, cloud or self-hosted; honors Retry-After on 429 (one retry) |
+| `FirecrawlBackend` (`firecrawl.ts`) | `scrape(url, opts?) → { html, metadata }`; `map(url, opts?) → string[]` | Shared `postJson` (auth header, timeout, one Retry-After retry on 429): POST `/v2/scrape` (`onlyMainContent: true`) and the dedicated URL-map POST `/v2/map` (`{ sitemap: 'only', limit }` for sitemap discovery; object/string `links` normalized to `string[]`, structural invalidity throws). Cloud or self-hosted |
 | `PlainBackend` (`plain.ts`) | `fetch(url, {headers?}) → html`; `DEFAULT_PLAIN_USER_AGENT` const | Plain `fetch` with browser-like headers, redirect follow, timeout. The built-in UA is shared with the add-time robots gate ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) so the politeness check evaluates the identity the crawler actually sends. |
 
 ---
@@ -863,17 +896,27 @@ channel feed.
    actual crawler user agent, evaluate the URL's path+query, and follow its
    redirect chain checking every origin/target — a `denied` result at any hop
    refuses the add unless `--force` was passed; `no-file`/`unavailable`/`allowed`
-   proceed (each logged distinctly). Runs BEFORE any discovery or registration
-   side effect; the explicit `youtube-channel` source is exempt. See
+   proceed (each logged distinctly). The same response's `Sitemap:` directives
+   are harvested into `advertisedSitemaps` (valid URLs, redirect-chain origins
+   included) and persisted with the site config (`discovery.sitemaps`) for
+   sitemap-first discovery (§8b) — never re-fetched at crawl time. Runs BEFORE
+   any discovery or registration side effect; the explicit `youtube-channel`
+   source is exempt. See
    [§20b](#20b-srcrobotsts--add-time-robotstxt-gate).
 1. **Mode A (new domain)**: fetch index via engine → snapshot → **auto/generic
    add** (`tryGenericAdd`: write generic module + profile, dry-run, commit).
    When generic discovery can't cover the site (< 3 candidates / dry-run fail)
    the generated module/sidecar are removed again and the add fails with an
-   actionable error that states the sitemap situation (no sitemap.xml vs.
-   present-but-no-usable-candidates) — there is no escalation path.
-2. **Mode B (existing domain)**: derive section id, dry-run the module, commit
-   section only.
+   actionable error whose sitemap verdict names the actual decisive source
+   (firecrawl map, advertised hint, or a conventional location — absent vs.
+   unusable vs. present-but-no-usable-candidates per probe's own logged
+   outcome) — there is no escalation path.
+2. **Mode B (existing domain)**: derive section id, deep-merge the sidecar
+   profile with the stored `config_json` (stored values win over stale sidecar
+   keys; nested objects merge) so the dry run validates the same config the
+   runtime uses, overlay this add's advertised sitemap hints (an empty capture
+   preserves the stored `discovery.sitemaps`), dry-run the module, then commit
+   the section and refresh the site's `config_json` with that merged config.
 
 | Export | Signature | Notes |
 |---|---|---|
@@ -889,9 +932,10 @@ channel feed.
 | `isYouTubeVideoUrl` | `(url) → boolean` | True for a single watch/shorts/embed/live video URL (rejected by `add`) |
 
 Internal: `buildAddSnapshot`, `extractTitle`, `prettyHost`, `liveLog`,
-`sidecarConfig`, `loadScraperFor`, `dryRunContext`, `parseFirstValid`,
-`tryGenericAdd`, `discoveryFailureDetail`, `deriveBaseIdent`, `findSiteForUrl`,
-`prettify`, `youtubeChannelAdd`
+`sidecarConfig`, `isPlainObject`, `mergeConfigDefaults`, `loadScraperFor`,
+`dryRunContext`, `formatLogArg`, `parseFirstValid`, `tryGenericAdd`,
+`classifySitemapLogLine`, `discoveryFailureDetail`, `deriveBaseIdent`,
+`findSiteForUrl`, `prettify`, `youtubeChannelAdd`
 (YouTube channel registration; see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)).
 
 ---
@@ -903,24 +947,33 @@ registration side effect (no discovery fetch, no module write, no DB row; the
 redirect-chain probe sends only manual-redirect requests to the added URL). The
 explicit `youtube-channel` source is exempt (official Atom feed, not scraped
 pages); runtime scraping, the fetch cascade, and feed discovery never consult
-robots.txt. Delivered separately from sitemap discovery.
+robots.txt. The SAME add-time robots.txt response also carries the site's
+advertised sitemap locations: `checkAddRobots` harvests every readable file's
+`Sitemap:` directives, `add` persists them under the site config's
+`discovery.sitemaps`, and sitemap-first discovery (§8b) consumes them —
+robots.txt is never re-fetched at crawl time.
 
 | Export | Notes |
 |---|---|
 | `ROBOTS_TIMEOUT_MS` | 10 s bounded budget for the robots fetch (never inherits the 60 s page-fetch timeout) |
 | `crawlerUserAgent(config)` | `backends.plain.user_agent` or `DEFAULT_PLAIN_USER_AGENT` — the UA the crawler actually sends |
 | `parseRobotsTxt(text)` | Rule groups; comments, unknown fields (`Crawl-delay`, `Sitemap`), and rules before any `User-agent` are ignored; empty `Allow:`/`Disallow:` values normalize to allow-all (RFC 9309 §2.2.2) |
+| `parseSitemapDirectives(text)` | `Sitemap:` URLs as valid absolute http(s) locations (one URI per directive line per RFC 9309, case-insensitive field, literal commas in URLs preserved, comments/invalid values/embedded whitespace/non-http dropped, normalized + deduped, document order) |
 | `groupAppliesToUserAgent(group, ua)` | Group applies when a `User-agent` field is `*` or a case-insensitive substring of the UA |
 | `MAX_ROBOTS_BYTES` | 500 KiB parse cap for robots.txt bodies (RFC 9309 §2.5) |
 | `patternMatchesPath(pattern, path)` | Path (pathname + query): `*` wildcard, trailing `$` anchor, prefix match otherwise; literal non-wildcard characters; linear segment matcher (no backtracking regex); empty pattern matches all |
 | `decideRobots(groups, ua, path)` | Applicable groups only; longest matching pattern wins; exact tie → allow; no match → allow |
-| `checkAddRobots(opts)` | Fetch `<origin>/robots.txt` (crawler UA header, bounded timeout/body, `fetchImpl` injectable), evaluate path+query, follow the added URL's redirect chain checking every origin/target → `allowed` / `denied` / `no-file` (404/410 — distinct from unreachable) / `unavailable` (network/timeout/error status — restrictions unknown, proceeds with a warning) |
+| `checkAddRobots(opts)` | Fetch `<origin>/robots.txt` (crawler UA header, bounded timeout/body, `fetchImpl` injectable), evaluate path+query, follow the added URL's redirect chain checking every origin/target → `allowed` / `denied` / `no-file` (404/410 — distinct from unreachable) / `unavailable` (network/timeout/error status — restrictions unknown, proceeds with a warning). Returns `RobotsCheckWithSitemaps`: the decision PLUS `sitemaps` — every readable file's `Sitemap:` URLs across the chain, deduped (a `denied` result still carries them: `--force` proceeds with the add and the captured hints) |
 | `enforceAddRobots(result, opts)` | `denied` refuses (throws) unless `opts.force`; every other status proceeds; each logs its own line |
 
 Tests: `test/robots-add.test.ts` + `test/fixtures/robots/*.txt` — allow/deny/
-override, UA targeting, specificity/anchor/wildcard evaluation, and
-no-partial-registration through `add` (a denied add fetches nothing else and
-writes no DB row or module file).
+override, UA targeting, specificity/anchor/wildcard evaluation,
+Sitemap-directive parsing + redirect-chain aggregation + a denied check
+carrying its hints, and through `add`: capture → `discovery.sitemaps`
+persistence → registration-time discovery via the hinted sitemap → later
+runtime-shaped discovery with NO robots fetch (plus a no-directives add that
+persists no hint config); no-partial-registration on denial (a denied add
+fetches nothing else and writes no DB row or module file).
 
 ---
 

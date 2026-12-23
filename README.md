@@ -90,10 +90,16 @@ restore exact single-engine behavior via `engine`, or override per site with
 `{"extract": {"enginePriority": ["plain", "camofox"]}}` in the site's
 config_json. Feed discovery (index/listing pages) is not part of the cascade —
 it always stays on the `engine` setting (Google News feed discovery is
-hardcoded plain HTTP). Generic sites additionally try their
-`<origin>/sitemap.xml` first (plain HTTP): a usable sitemap with candidates for
-the section replaces the listing-page crawl for that run; an absent, broken, or
-section-empty sitemap falls back to the unchanged listing crawl.
+hardcoded plain HTTP). Generic sites additionally run **sitemap-first
+discovery** across approved sources in order: the Firecrawl sitemap-only map
+(`/v2/map`, `sitemap: only`) when the site's engine is firecrawl; the
+robots.txt-advertised sitemap URLs captured at add time (persisted under
+`discovery.sitemaps` — robots.txt is never re-fetched at crawl time); then the
+conventional `<origin>/sitemap.xml`, `<origin>/sitemap_index.xml`, and
+`<origin>/wp-sitemap.xml` locations (plain HTTP). The first source with usable
+candidates for the section replaces the listing-page crawl for that run; when
+every source is absent, broken, or section-empty, the unchanged listing crawl
+runs.
 
 ```sh
 # Add a site (new domain) — the app auto-discovers its layout:
@@ -208,6 +214,14 @@ it consumes the channel's official Atom feed, not scraped pages. Runtime
 scraping, the fetch cascade, and feed discovery never consult robots.txt —
 this check exists solely to keep `rssify add` from registering a site that has
 asked crawlers not to touch it.
+
+The same robots.txt response also carries the site's advertised sitemap
+locations: every `Sitemap:` directive the check reads (across the whole
+redirect chain) is captured, and `add` persists the valid URLs under the site
+config's `discovery.sitemaps`. Sitemap-first discovery consumes them before
+the conventional probe locations, and later runs read the persisted list —
+robots.txt itself is never fetched at crawl time. A denied add with `--force`
+keeps the captured hints too.
 
 ## Admin dashboard (`/admin`)
 

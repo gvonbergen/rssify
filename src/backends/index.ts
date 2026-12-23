@@ -22,6 +22,7 @@ export function buildBackends(config: AppConfig, logger?: FirecrawlLogger): Back
     },
     firecrawl: {
       scrape: (url, opts) => firecrawl.scrape(url, opts),
+      map: (url, opts) => firecrawl.map(url, opts),
     },
     plain: {
       fetch: (url, opts) => plain.fetch(url, opts),
