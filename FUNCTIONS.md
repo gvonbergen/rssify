@@ -117,7 +117,7 @@ Server built by `createApp(db, config, opts)` (`src/server.ts`), bound by `rssif
 | `GET /admin/sites/<site>`, `POST /admin/sites/<site>` | Per-feed controls/config/activity page / JSON `{patch}` save |
 | `POST /admin/sites/<site>/scrape` | Manual "Scrape now": body must be a JSON object (`{}`); launches `runSiteScrape` in the background (manual runs always scrape — no due-time gate) and answers the launch state immediately: `{ok, status: 'started'}`, `{ok, status: 'already-running'}` (the scrape service's in-flight set rejected a duplicate), 400 for a non-JSON/non-object body, or 404 for an unknown site. Never blocks on the scrape outcome |
 | `POST /admin/sites/<site>/articles/<hash>/delete` | Delete exactly one stored article + its artifacts — the `deleteStoredArticle` path `rssify delete-article` runs; the item must belong to `<site>` (a hash stored under another feed answers 404 and deletes nothing anywhere). The body must be a JSON object carrying `{"confirm": "<hash>"}` — the explicit confirmation bound to the article; a missing or mismatched confirm is a cancel (400, nothing deleted). Answers 200 `{ok, deleted}`, 400 (unconfirmed / invalid hash or body), or 404 (unknown site / article not in this feed) |
-| `POST /admin/add` | Dashboard "Add feed" registration: body `{url, name?, force?}` JSON (url required, http(s)); launches the SAME `add()` service as `rssify add` in the background (robots.txt gate with the explicit `force` override, auto-discovery, dry run, commit — no forked discovery) and answers the launch state: `{ok, status: 'started'}`, `{ok, status: 'already-running', url}` (`url` is the active job's URL; the single-active registry rejected any submission while an add runs), or 400 with `{error, fields}` for a malformed body/URL. Never blocks on the registration outcome |
+| `POST /admin/add` | Dashboard "Add feed" registration: body `{url, name?, force?}` JSON (url required, http(s)); launches the SAME `add()` service as `rssify add` in the background (robots.txt gate with the explicit `force` override, auto-discovery, dry run, commit — no forked discovery) and answers the launch state: `{ok, status: 'started'}`, `{ok, status: 'already-running', url}` (`url` is the active job's URL; the single-active registry rejected any submission while an add runs), 400 with `{error}` for a non-JSON/non-object body, or 400 with `{error, fields}` for an invalid/missing URL. Never blocks on the registration outcome |
 | `GET /admin/add/status` | The add job for `?url=<submitted URL>`: `{ok, job: {state: 'running'\|'done'\|'failed', url, log, result, error, startedAt, finishedAt}}` — progress lines, the committed feed identity, or the failure report; 404 for an URL never submitted in this process |
 | `GET /public/admin/*` | Admin dashboard CSS/JS assets (public, non-secret, allow-listed filenames) |
 | any other | 404 (the former `/item/<hash>/llm` route was removed with the unused LLM sidecar subsystem) |
@@ -962,12 +962,13 @@ channel feed.
 
 ## 20. `src/add.ts` — site registration
 
-`rssify add <url>` flow:
+`rssify add <url>` / dashboard "Add a feed" flow:
 
 0. **robots.txt gate (add-time only)**: fetch `<origin>/robots.txt` with the
    actual crawler user agent, evaluate the URL's path+query, and follow its
    redirect chain checking every origin/target — a `denied` result at any hop
-   refuses the add unless `--force` was passed; `no-file`/`unavailable`/`allowed`
+   refuses the add unless the force override was passed (`rssify add --force`
+   or the dashboard's override checkbox); `no-file`/`unavailable`/`allowed`
    proceed (each logged distinctly). The same response's `Sitemap:` directives
    are harvested into `advertisedSitemaps` (valid URLs, redirect-chain origins
    included) and persisted with the site config (`discovery.sitemaps`) for
@@ -1022,9 +1023,10 @@ Internal: `buildAddSnapshot`, `extractTitle`, `prettyHost`, `liveLog`,
 
 ## 20b. `src/robots.ts` — add-time robots.txt gate
 
-`rssify add` checks the target's robots.txt BEFORE any discovery or
-registration side effect (no discovery fetch, no module write, no DB row; the
-redirect-chain probe sends only manual-redirect requests to the added URL). The
+`rssify add` (and the dashboard "Add a feed" form) checks the target's
+robots.txt BEFORE any discovery or registration side effect (no discovery
+fetch, no module write, no DB row; the redirect-chain probe sends only
+manual-redirect requests to the added URL). The
 explicit `youtube-channel` source is exempt (official Atom feed, not scraped
 pages); runtime scraping, the fetch cascade, and feed discovery never consult
 robots.txt. The SAME add-time robots.txt response also carries the site's
