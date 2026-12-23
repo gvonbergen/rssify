@@ -372,6 +372,8 @@ export interface TranscriptResult {
   status: TranscriptStatus;
   text: string;
   language: string;
+  /** A scheduled/airing broadcast keeps waiting; other pending outcomes are budgeted. */
+  indefinite?: boolean;
 }
 
 /**
@@ -452,6 +454,12 @@ export async function fetchTranscriptResult(
   deps?: FetchTranscriptDeps,
 ): Promise<TranscriptResult> {
   const pending: TranscriptResult = { status: 'pending', text: '', language: '' };
+  const waiting: TranscriptResult = {
+    status: 'pending',
+    text: '',
+    language: '',
+    indefinite: true,
+  };
   const unavailable: TranscriptResult = { status: 'unavailable', text: '', language: '' };
   let pageHtml: string;
   try {
@@ -472,7 +480,7 @@ export async function fetchTranscriptResult(
   const availability = videoAvailability(json);
   // A scheduled or currently-airing broadcast has no complete captions yet,
   // even when a partial track is announced: wait for it to finish.
-  if (availability === 'upcoming' || availability === 'live') return pending;
+  if (availability === 'upcoming' || availability === 'live') return waiting;
   const rawTracks = json.captions?.playerCaptionsTracklistRenderer?.captionTracks;
   const allTracks = Array.isArray(rawTracks) ? rawTracks : [];
   const tracks = allTracks.filter((t): t is CaptionTrack => !!t?.baseUrl);

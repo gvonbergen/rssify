@@ -169,12 +169,17 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   nothing for, and records the video in the module-owned deferral queue
   (`ctx.kv`, `DEFER_KV_KEY`, doubling delay capped at 12 h); discover()
   re-checks queued videos once due EVEN AFTER they age out of the 15-entry
-  feed. An item already published prematurely is refreshed IN PLACE by the
+  feed. Scheduled/airing broadcasts wait indefinitely; a video that never
+  becomes ready is marked `exhausted` after `DEFER_MAX_ATTEMPTS` and is then
+  skipped by discover() even while the feed still lists it — never published
+  without context. An item already published prematurely is refreshed IN PLACE by the
   optional `refreshStoredItems` module hook (run after every scrape and by
   `rssify reprocess` for a youtube site) — same hash/content file, no
   duplicate, never removed. Automatic refresh repairs only items carrying the
   durable `PREMATURE_MARKER` (an item published without its context); unmarked
-  legacy items are left for an explicit `rssify reprocess`. A marked item runs
+  legacy items are left for an explicit `rssify reprocess`, which repairs only
+  those whose stored body is genuinely description-only (healthy summaries are
+  untouched). A marked item runs
   the same parse path — so a changed description or a later-configured LLM can
   heal it — without touching the ingest deferral queue, then marks terminal
   only a positively verified current/refreshed body or an ordinary video's

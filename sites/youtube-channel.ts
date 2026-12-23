@@ -100,6 +100,9 @@ export const DEFER_RETRY_MIN_MS = 30 * 60 * 1000;
 /** … doubling per failed attempt up to this cap. */
 export const DEFER_RETRY_MAX_MS = 12 * 60 * 60 * 1000;
 
+/** Bounded re-checks for a video that never becomes ready (scheduled/airing broadcasts wait indefinitely). */
+export const DEFER_MAX_ATTEMPTS = 24;
+
 /** kv key of the deferral queue (plugin-owned, per site). */
 export const DEFER_KV_KEY = 'youtube.pending_videos';
 
@@ -129,6 +132,10 @@ export interface DeferredVideo {
   nextAttemptAt: number;
   /** Last reason the video was deferred (diagnostics). */
   reason: string;
+  /** A scheduled/airing broadcast: keep waiting, never exhaust the budget. */
+  waiting?: boolean;
+  /** Budget exhausted: stop re-checking and never publish it without context. */
+  exhausted?: boolean;
 }
 
 /** The delay before the next re-check: doubling from the band minimum. */
@@ -247,20 +254,29 @@ async function recordDeferred(
   ctx: ScraperContext,
   video: Partial<ChannelFeedVideo>,
   reason: string,
+  opts: { exhaustible?: boolean } = {},
 ): Promise<void> {
   const videoId = video.videoId ?? '';
   if (!videoId) return;
   let logged: DeferredVideo | undefined;
   await mutateQueue(ctx.kv, (queue) => {
     const known = queue.get(videoId);
+    const indefinite = opts.exhaustible === false;
+    const attempts = indefinite
+      ? known?.attempts ?? 0
+      : (known?.waiting ? 0 : known?.attempts ?? 0) + 1;
     const merged: DeferredVideo = {
       ...(known ? toDeferred({ ...known, videoId }, reason) : toDeferred({ ...video, videoId }, reason)),
       ...pickNonEmpty(video),
-      attempts: (known?.attempts ?? 0) + 1,
+      attempts,
       nextAttemptAt: 0,
       reason,
+      waiting: indefinite,
+      exhausted: !indefinite && attempts >= DEFER_MAX_ATTEMPTS,
     };
-    merged.nextAttemptAt = Date.now() + deferDelayMs(merged.attempts);
+    merged.nextAttemptAt = merged.exhausted
+      ? Number.MAX_SAFE_INTEGER
+      : Date.now() + deferDelayMs(merged.attempts);
     queue.set(videoId, merged);
     logged = merged;
     return true;
@@ -312,21 +328,27 @@ export async function discover(
   // parse() reads each video's watch page for authoritative availability
   // evidence and defers an upcoming/not-yet-transcribed video (recording it in
   // the queue below) instead of returning body content the app would index.
+  const exhausted = new Set(
+    [...queue.values()].filter((v) => v.exhausted).map((v) => v.videoId),
+  );
   const discovered = new Set<string>(videos.map((v) => v.videoId));
 
-  const items: DiscoveredItem[] = videos.map((video) => ({
-    url: video.url,
-    hintTitle: video.title,
-    hintDate: video.published,
-    // Feed-entry fields the watch page alone does not provide (full
-    // description = the fallback body; thumbnail = hero image).
-    payload: video,
-  }));
+  const items: DiscoveredItem[] = videos
+    .filter((video) => !exhausted.has(video.videoId))
+    .map((video) => ({
+      url: video.url,
+      hintTitle: video.title,
+      hintDate: video.published,
+      // Feed-entry fields the watch page alone does not provide (full
+      // description = the fallback body; thumbnail = hero image).
+      payload: video,
+    }));
 
   // Deferred videos stay eligible for a later scrape even after they age out
   // of the feed: re-check them once their retry delay has elapsed.
   let due = 0;
   for (const v of queue.values()) {
+    if (v.exhausted) continue;
     if (discovered.has(v.videoId)) continue;
     if (v.nextAttemptAt > now) continue;
     due++;
@@ -433,7 +455,10 @@ async function parseVideo(
         await recordDeferred(
           ctx,
           { ...video, videoId },
-          'video not playable yet / transcript pending',
+          transcript.indefinite
+            ? 'scheduled or airing broadcast — waiting for it to finish'
+            : 'video not playable yet / transcript pending',
+          { exhaustible: transcript.indefinite !== true },
         );
       }
       return {
@@ -618,7 +643,8 @@ export async function refreshStoredArticle(
     return { status: 'skipped', reason: 'content file missing' };
   }
   const storedBody = storedBodyHtml(stored);
-  if (!hasPrematureMarker(storedBody) && !opts.explicit) {
+  const marked = hasPrematureMarker(storedBody);
+  if (!marked && !opts.explicit) {
     return { status: 'skipped', reason: 'no positive premature evidence' };
   }
   const description = await peekDescription(ctx.kv, row.url);
@@ -630,6 +656,9 @@ export async function refreshStoredArticle(
           backends.plain.fetch(url, { headers: { accept: 'application/json, */*' } }),
         )
       : '');
+  if (!marked && !looksIncompleteItem(storedBody, currentDescription)) {
+    return { status: 'current', terminal: true };
+  }
   const parsed = await parseVideo(ctx, backends, {
     url: row.url,
     hintTitle: row.title,

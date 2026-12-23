@@ -22,6 +22,7 @@ import { normalizeUrl, sha1 } from '../src/util.ts';
 import { fetchTranscriptResult } from '../src/youtube.ts';
 import {
   DEFER_KV_KEY,
+  DEFER_MAX_ATTEMPTS,
   DEFER_RETRY_MIN_MS,
   PREMATURE_MARKER,
   deferDelayMs,
@@ -457,7 +458,8 @@ test('e2e: a scheduled stream is not indexed; after aging out of the feed it is 
     const queued = deferredQueue(db);
     assert.equal(queued.length, 1);
     assert.equal(queued[0].videoId, VIDEO);
-    assert.equal(queued[0].attempts, 1);
+    assert.equal(queued[0].attempts, 0);
+    assert.equal(queued[0].waiting, true);
     assert.ok(queued[0].nextAttemptAt > Date.now(), 'the retry is delayed, not immediate');
     assert.ok(!(await rssXml(db, config)).includes('<item>'), 'no early RSS entry');
 
@@ -479,13 +481,13 @@ test('e2e: a scheduled stream is not indexed; after aging out of the feed it is 
     assert.equal(world.llmCalls, 0);
     const queued3 = deferredQueue(db);
     assert.equal(queued3.length, 1);
-    // Runs 1..3 each ended still-pending (run 2 saw the video in the feed).
-    assert.equal(queued3[0].attempts, 3, 'the retry count advances');
-    // The next re-check is a full band-doubled delay away (rounded down by the
-    // few ms the run itself took).
+    // The broadcast wait does not consume the bounded budget; the first
+    // bounded pending attempt starts it.
+    assert.equal(queued3[0].attempts, 1);
+    assert.equal(queued3[0].waiting, false);
     assert.ok(
-      queued3[0].nextAttemptAt - Date.now() > deferDelayMs(2),
-      'the retry delay keeps doubling (backoff)',
+      queued3[0].nextAttemptAt - Date.now() > deferDelayMs(0),
+      'the bounded retry delay advances',
     );
     assert.ok(!(await rssXml(db, config)).includes('<item>'));
 
@@ -661,12 +663,7 @@ test('e2e: a fresh complete insert is not re-summarized by the post-scrape refre
 
 test('e2e: explicit reprocess can still repair an unmarked legacy premature item', async () => {
   await withSite(async ({ db, config }) => {
-    const legacy = await seedPrematureItem(
-      db,
-      config,
-      'Announcement text from before the broadcast.',
-      false,
-    );
+    const legacy = await seedPrematureItem(db, config, DESCRIPTION, false);
     world.page = () => READY_PAGE;
     world.feed = EMPTY_FEED;
 
@@ -685,7 +682,19 @@ test('e2e: explicit reprocess can still repair an unmarked legacy premature item
     assert.equal(refreshed.refreshed, 1);
     const body = storedBodyHtml(await readFile(legacy.path, 'utf8'));
     assert.ok(body.includes(SUMMARY));
-    assert.ok(!body.includes('Announcement text from before the broadcast.'));
+    assert.ok(!body.includes(DESCRIPTION));
+
+    const content = await readFile(legacy.path, 'utf8');
+    const llmCalls = world.llmCalls;
+    const again = await refreshStoredItems(ctx, buildBackends(config, log), {
+      db,
+      site: SITE,
+      log,
+      explicit: true,
+    });
+    assert.equal(again.refreshed, 0, 'a healthy stored summary is not rewritten');
+    assert.equal(world.llmCalls, llmCalls, 'a healthy stored summary is not re-summarized');
+    assert.equal(await readFile(legacy.path, 'utf8'), content);
   });
 });
 
@@ -705,19 +714,20 @@ test('e2e: a changed description does not strand a premature item as current', a
   });
 });
 
-test('e2e: an item published without an LLM is upgraded once an endpoint is configured', async () => {
+test('e2e: a real marker produced at publish time is later upgraded once an endpoint is configured', async () => {
   await withSite(async ({ db, config }) => {
-    const premature = await seedPrematureItem(db, config);
     world.page = () => READY_PAGE;
-    world.feed = EMPTY_FEED;
     const llm = config.backends.llm;
     config.backends.llm = [];
 
     const first = await runSiteScrape(db, config, SITE);
     assert.equal(first?.status, 'ok');
+    assert.equal(first?.newItems, 1);
+    const before = itemRows(db);
+    assert.equal(before.length, 1);
     assert.ok(
-      storedBodyHtml(await readFile(premature.path, 'utf8')).includes(DESCRIPTION),
-      'without an endpoint the description fallback is stored',
+      storedBodyHtml(await readContent(before[0])).includes(DESCRIPTION),
+      'without an endpoint the description fallback is stored by parse',
     );
 
     config.backends.llm = llm;
@@ -725,9 +735,37 @@ test('e2e: an item published without an LLM is upgraded once an endpoint is conf
       runSiteScrape(db, config, SITE),
     );
     assert.equal(again?.status, 'ok');
-    const body = storedBodyHtml(await readFile(premature.path, 'utf8'));
+    assert.equal(again?.newItems, 0);
+    const after = itemRows(db);
+    assert.equal(after.length, 1, 'no duplicate is created');
+    assert.equal(after[0].hash, before[0].hash);
+    const body = storedBodyHtml(await readContent(after[0]));
     assert.ok(body.includes(SUMMARY), 'the later-configured endpoint upgrades the item in place');
     assert.ok(!body.includes(DESCRIPTION));
+  });
+});
+
+test('e2e: a video that never becomes ready exhausts its bounded deferrals and stays unpublished', async () => {
+  await withSite(async ({ db, config }) => {
+    world.page = () => BOT_GATED_PAGE;
+
+    for (let i = 0; i < DEFER_MAX_ATTEMPTS; i++) {
+      const res = await runSiteScrape(db, config, SITE);
+      assert.equal(res?.status, 'ok');
+      assert.equal(res?.newItems, 0);
+      const entry = deferredQueue(db).find((v) => v.videoId === VIDEO);
+      if (entry && !entry.exhausted) forceDue(db, VIDEO);
+    }
+    const exhausted = deferredQueue(db).find((v) => v.videoId === VIDEO);
+    assert.equal(exhausted?.exhausted, true);
+    assert.deepEqual(itemRows(db), [], 'a never-ready video is never published without context');
+    assert.equal((await rssXml(db, config)).includes('<item>'), false);
+
+    const requests = videoWatchRequests();
+    const again = await runSiteScrape(db, config, SITE);
+    assert.equal(again?.newItems, 0);
+    assert.equal(videoWatchRequests(), requests, 'discover must not resurrect an exhausted video');
+    assert.deepEqual(itemRows(db), []);
   });
 });
 
