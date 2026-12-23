@@ -26,6 +26,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | Understand junk/gate-body detection | [§10b `src/quality.ts`](#10b-srcqualityts--junk-body-classification) |
 | Skip blacklisted or non-article source URLs | [§10b-2 `src/skip.ts`](#10b-2-srcskipts--source-url-blacklist--non-article-skip-patterns), defaults `url_blacklist` / `skip_url_patterns` |
 | Understand discovery (anchors / embedded JSON / JSON-LD) | [§8 `src/extract/discover.ts`](#8-srcextractdiscoverts--discovery-engine) |
+| Understand sitemap-first discovery (`/sitemap.xml`) | [§8b `src/extract/sitemap.ts`](#8b-srcextractsitemapts--sitemap-first-discovery) |
 | See feed/HTML routes | [HTTP routes](#3-http-routes) |
 | Query the DB | [§12 `src/db.ts`](#12-database-schema-srcdbts) + [schema](#12-database-schema-srcdbts) |
 | Change global config | [§13 `src/config.ts`](#13-global-config-configyaml-env) + [`config.yaml`](#13-global-config-configyaml-env) |
@@ -44,6 +45,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | `src/clean.ts` | Readability cleaning, ad-block stripping, metadata extraction, image stripping |
 | `src/extract/generic.ts` | Generic scraper used by the generic `sites/<site>.ts` modules |
 | `src/extract/discover.ts` | Layout-agnostic candidate discovery + follow-link crawling |
+| `src/extract/sitemap.ts` | Sitemap-first discovery: `/sitemap.xml` + sitemap indexes, shared article filter |
 | `src/extract/profile.ts` | Auto-adaptive site profile generation + re-probe |
 | `src/llm.ts` | OpenAI-compatible LLM endpoint resolution (`backends.llm` / `defaults.llm`) + `llmChat` |
 | `src/youtube.ts` | YouTube channel Atom feed / transcript / prompt helpers |
@@ -230,7 +232,12 @@ Rules (from `piPrompt` in `src/add.ts`):
 | `createGenericScraper` | `(site: string) → SiteScraper` | The default scraper used by every site module |
 | `statusFromError` | `(msg: string) → number \| null` | Pulls HTTP status out of error text (`-> 404`) |
 
-`createGenericScraper().discover`: BFS over index + follow pages (bounded by
+`createGenericScraper().discover`: **sitemap-first** — probes `<origin>/sitemap.xml`
+via plain HTTP (`discoverFromSitemap`, §8b) and discovers from it when a usable
+sitemap yields candidates (the listing crawl is then skipped entirely). When the
+sitemap is absent (404/410), unavailable (fetch error, unparseable/soft-404
+response, zero usable URLs), the unchanged listing crawl runs: BFS over index +
+follow pages (bounded by
 `extract.max`, `followDepth` ≤ 8, safety ≤ 40 pages), merges candidates from
 `discoverCandidates`, follows category-scoped listing links via `findFollowLinks`.
 Honors `followUntil404` (stops at HTTP 404; uses `camofox.fetchWithStatus`).
@@ -250,13 +257,40 @@ firecrawl path passes through `metadata` and marks `cleaned: true`.
 | `DiscoverHints` | interface | `{ mode?; max? }` |
 | `FollowLink` | interface | `{ url; label }` |
 | `findFollowLinks` | `(html, sectionUrl, max = 6) → FollowLink[]` | Finds "See All News"/pagination links **within the same category subtree**, sequential-next-page only, never article pages |
+| `isArticleCandidateUrl` | `(u: URL) → boolean` | The shared article-URL shape filter (binary assets, non-article path shapes, single-segment nav roots); used by `discoverCandidates` AND sitemap discovery (§8b) so every discovery surface applies the same filter |
 | `discoverCandidates` | `(html, indexUrl, hints?) → Candidate[]` | Collects anchors + embedded JSON + JSON-LD, scores by article-likeness (year-in-path, headline text, date presence, source bonus), dedupes, sorts best-first, caps at `max` |
 | `detectMode` | `(cands) → DiscoveryMode` | Picks the dominant source ("page personality") for the site profile |
 
-Internal helpers (not exported): `collectAnchors`, `collectJson`, `usable`,
+Internal helpers (not exported): `collectAnchors`, `collectJson`,
 `isArticleLike`, `isListingLike`, `FOLLOW_TEXT`, `pageNumber`, `pathScore`,
 `textScore`, `sourceBonus`, `leadingDate`, `trailingDate`, `dateFromPath`,
 `pick`, `walk`, `URL_KEYS`, `TITLE_KEYS`, `DATE_KEYS`, `NON_ARTICLE_PATH`, `BINARY`.
+
+---
+
+## 8b. `src/extract/sitemap.ts` — sitemap-first discovery
+
+| Export | Signature | Notes |
+|---|---|---|
+| `SITEMAP_MAX_INDEX_CHILDREN` | const `20` | Max child-sitemap fetches per sitemap tree (nested indexes count against the same budget) |
+| `SITEMAP_MAX_ENTRIES` | const `20000` | Hard cap on merged raw entries from one sitemap tree |
+| `sitemapUrlFor` | `(indexUrl) → string \| null` | The conventional `<origin>/sitemap.xml` location (robots.txt `Sitemap:` directives are a separate deliverable, deliberately not consulted) |
+| `parseSitemapXml` | `(xml) → SitemapDoc \| null` | Parses `<urlset>`/`<sitemapindex>` (namespace prefixes tolerated, entities decoded); null for non-sitemap responses (e.g. soft-404 HTML) |
+| `fetchSitemap` | `(indexUrl, backends) → Promise<SitemapFetchResult>` | Plain-HTTP fetch + parse; classifies `ok` / `absent` (404/410) / `unavailable` (fetch error, non-2xx, unparseable); never throws |
+| `discoverFromSitemap` | `(ctx, backends, section, max) → Promise<DiscoveredItem[] \| null>` | The discovery seam used by `createGenericScraper().discover`: index children fetched newest-first, entries filtered with `isArticleCandidateUrl` + same-origin + section-index exclusion, `normalizeUrl` dedupe, newest-`<lastmod>`-first (document order without lastmod), capped at `max`; `<lastmod>` rides as `hintDate` (the page's own structured date still wins via `choosePublishedDate`). Returns **null** on every fallback case (absent/unavailable/zero usable URLs) so the caller keeps its listing crawl |
+
+Types: `SitemapEntry` (`{ url; lastmod? }`), `SitemapDoc` (`{ kind: 'urlset' | 'index'; entries }`),
+`SitemapStatus` (`'ok' | 'absent' | 'unavailable'`), `SitemapFetchResult`.
+
+Internal helpers (not exported): `localName`, `elementChildren`, `nodeText`,
+`directChildText`, `lastmodMs`, `sortByLastmodDesc` (dated-first total order —
+the rank-first shape matters: comparing dates only when both sides have one
+is an inconsistent order TimSort may expose), `plausibleLastmod`,
+`collectIndexEntries`, `filterSitemapEntries`, `statusFromError`.
+
+Regression tests: `test/sitemap-discovery.test.ts` (parsing, absent-vs-broken
+classification, filtering/dedupe/ordering/bounds, index + nested index, and
+generic-scraper preference/fallback end-to-end with route-table fake backends).
 
 ---
 

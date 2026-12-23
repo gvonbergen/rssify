@@ -145,7 +145,13 @@ function collectJson(html: string, baseUrl: string): Raw[] {
   return out;
 }
 
-function usable(u: URL): boolean {
+/**
+ * Article-URL shape filter: rejects binary assets, known non-article path
+ * shapes (categories, tags, archives, feeds, …) and single-segment nav roots.
+ * Shared by anchor/JSON discovery and sitemap discovery so every discovery
+ * surface applies the SAME article filter.
+ */
+export function isArticleCandidateUrl(u: URL): boolean {
   if (BINARY.test(u.pathname)) return false;
   if (NON_ARTICLE_PATH.test(u.pathname)) return false;
   // Single-segment paths are category/nav roots (e.g. /kyc-kyb-and-digital-identity),
@@ -431,7 +437,7 @@ export function discoverCandidates(
     } catch {
       continue;
     }
-    if (u.origin !== origin || !usable(u) || isListing(u)) continue;
+    if (u.origin !== origin || !isArticleCandidateUrl(u) || isListing(u)) continue;
     if (mode === 'embedded-json' && r.source === 'anchor') continue;
     if (mode === 'anchors' && r.source !== 'anchor' && !r.date) continue;
 
