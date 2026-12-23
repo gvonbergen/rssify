@@ -2,10 +2,11 @@
  * Admin routes — mounted at /admin on the public Hono app (before the
  * public catch-all, so it wins; public routes are untouched).
  *
- * Page routes return server-rendered HTML (src/admin/views.ts); save routes
- * accept JSON {patch} and return JSON. All settings mutations go through
- * the same primitives the tests pin (src/admin/{globalSettings,siteSettings}.ts)
- * — the same code paths as the CLI writers, no forked logic.
+ * Page routes return server-rendered HTML (src/admin/views.ts); mutation
+ * routes accept JSON bodies (saves {patch}; scrape {}) and return JSON. All
+ * settings mutations go through the same primitives the tests pin
+ * (src/admin/{globalSettings,siteSettings}.ts) — the same code paths as the
+ * CLI writers, no forked logic.
  *
  * Effect labels (rendered in the views, truthful for v1):
  *   global settings      → applies after server restart
