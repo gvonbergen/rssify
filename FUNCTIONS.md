@@ -185,7 +185,7 @@ adapters — network access only via the injected `backends`.
 | `Logger` | interface | pino-shaped logger (`info/warn/error/debug`, optional `child`) |
 | `SectionRef` | interface | `{ section: string; indexUrl: string }` |
 | `DiscoveredItem` | interface | `{ url; hintTitle?; hintDate?; payload? }` — `payload` carries source-specific data (e.g. the full Atom feed entry) into `parse` |
-| `Article` | interface | `{ url; title; html; cleaned?; metadata?; publishedAt?; author?; bylineImage? }` — `cleaned: true` = firecrawl path (html already main-content), unset = raw page for readability |
+| `Article` | interface | `{ url; title; html; cleaned?; metadata?; publishedAt?; author?; bylineImage?; skip? }` — `cleaned: true` = firecrawl path (html already main-content), unset = raw page for readability; `skip` = a module-declared transient deferral (the candidate is not indexed now and the module retries it later — `html` may be empty) |
 | `ScraperKV` | interface | per-site kv: `get/set/del` (backed by `scratch_kv` table) |
 | `ScraperContext` | interface | `{ logger, config, kv, engine, discoverMax, follow, followDepth, followUntil404, waitMs, llm? }` — `llm` is the app-resolved `{ endpoints, language, fetch? }` for summarization |
 | `FirecrawlResult` | interface | `{ html; metadata }` |
@@ -413,8 +413,10 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
 | `withRateLimit` | `(backends, band, site, log) → Backends` | Wraps every fetch with a random sleep + latency/status logging; warns on throttling (403/429/503/529, rate-limit text) |
 | `looksBotGated` | `(html) → boolean` | True when HTML carries a bot-protection marker (`BOT_GATE_MARKERS`: Cloudflare `cf-chl`/`challenge-platform`/etc., DataDome `captcha-delivery`/`datadome`). Only consulted when cleaning fails on the legacy single-engine path — with a cascade the fetch advances to the next engine instead |
 | `looksLikePictureItem` | `(content, text) → boolean` | Picture-item gate: ≥1 `<img>` AND text < 500 chars AND paragraphs ≥80 chars / total < 0.7 |
-| `summarizeParseResults` | `(results, quality) → { newItems; paywalled; pictures }` | Aggregates per-candidate `ParseOutcome`s into the quality tallies; duplicates, paywalls and picture items never count |
-| `ParseOutcome` | interface | `{ ok; inserted; bodyGood; dateGood; paywalled; picture }` |
+| `summarizeParseResults` | `(results, quality) → { newItems; paywalled; pictures; deferred }` | Aggregates per-candidate `ParseOutcome`s into the quality tallies; duplicates, paywalls, picture items and module-declared deferrals never count |
+| `ParseOutcome` | interface | `{ ok; inserted; bodyGood; dateGood; paywalled; picture; deferred? }` — `deferred` marks an `Article.skip` candidate (nothing stored) |
+| `StoredItemRefresher` | type | The optional module hook `refreshStoredItems(ctx, backends, { db; site; config; log }) → { refreshed; checked }`, run after every scrape when the module implements it; a hook failure is logged, never fails the run |
+| `makeContext` | `(db, site, config, section, engine?) → ScraperContext` | The context the app hands a module (exported so CLI paths build the same one) |
 | `runSiteScrape` | `(db, config, site, section?) → Promise<ScrapeResult \| null>` | One full scrape run; serialized per site via `inflight` |
 | `persistArticle` | see below | Exported as a backend-injected test seam; identical to the internal call path |
 
@@ -716,6 +718,10 @@ description fallback, so a BotGuard outage can never break ingestion.
 | `ChannelFeed` | interface | `{ feedTitle; authorName; videos: ChannelFeedVideo[] }` (feed order, newest first) |
 | `parseChannelFeed` | `(xml) → ChannelFeed` | XML-tolerant (works without the `yt:` namespace); `media:description`/`media:thumbnail` |
 | `extractYtInitialJson` | `(html, name) → string \| null` | Balanced-brace scanner (survives braces/escapes inside string values) |
+| `videoAvailabilityFromPlayerJson` | `(jsonText) → VideoAvailability` | Reads the watch page's own availability: `upcoming` (`videoDetails.isUpcoming`, `LIVE_STREAM_OFFLINE`/`PREMIERE_OFFLINE`/`UPCOMING` playability, or a `liveBroadcastDetails.startTimestamp` still in the future), `processing` (`isPostLiveDvr`), else `available`. Missing/unparseable JSON is `available` — an unreadable page is never evidence of unavailability |
+| `VideoAvailability` | type | `'available' \| 'upcoming' \| 'processing'` |
+| `fetchTranscriptResult` | `(videoId, get, deps?) → Promise<TranscriptResult>` | `fetchTranscript` plus the reason it ended: `ok`, `pending` (not yet playable, still processing, an announced track serving an empty payload, an unreadable page or a caption-endpoint failure — transient) or `unavailable` (a playable video with no caption tracks — permanent). Never throws |
+| `TranscriptResult` / `TranscriptStatus` | interface / type | `{ status; text; language }` with status `'ok' \| 'pending' \| 'unavailable'` |
 | `fetchTranscript` | `(videoId, get, deps?) → Promise<{ text; language } \| null>` | Never throws (returns `null`); uses the best available transcript text, preferring a track in the video's default audio language; `language` is that spoken/default language when known, else the chosen track's code; returns the FULL transcript. `deps.mintPotToken` (optional) is called only when the plain timedtext response is empty (the gated `exp=xpe` endpoint) to mint the BotGuard WebPO `pot` token; the retry reuses the same signed URL + the fingerprint query + `&pot=…&potc=1` (cookies not required) |
 | `FetchTranscriptDeps` | interface | `{ mintPotToken?: (videoId) → Promise<string \| null> }` — optional; the site module passes the real `mintWebPoToken` |
 | `joinJson3Events` | `(payload) → string` | Joins `timedtext` json3 segment `utf8` text; `''` for empty / non-JSON / segment-less payloads (the gated-response shape) |
@@ -726,6 +732,19 @@ description fallback, so a BotGuard outage can never break ingestion.
 | `chunkSummaryPrompt` | `(chunk, language, index, total) → { system; user }` | Per-chunk summary prompt (same language, part index/total) |
 | `synthesizePrompt` | `(summaries, language) → { system; user }` | Combines consecutive chunk summaries into one complete video summary |
 | `textToHtml` | `(text) → string` | Plain text → escaped `<p>` paragraphs (blank-line split) |
+
+`sites/youtube-channel.ts` export table (the deferral/refresh contract):
+
+| Export | Signature | Notes |
+|---|---|---|
+| `DEFER_KV_KEY` | const `'youtube.pending_videos'` | `ctx.kv` key of the module-owned deferral queue (`{ videos: DeferredVideo[] }`) |
+| `DeferredVideo` | interface | `{ videoId; url; title; published; description; thumbnail; channelName; attempts; nextAttemptAt; reason }` |
+| `DEFER_RETRY_MIN_MS` / `DEFER_RETRY_MAX_MS` | const `30 min` / `12 h` | Retry band: the first re-check, and the doubling cap |
+| `deferDelayMs` | `(attempts) → number` | `min(MIN * 2^attempts, MAX)` — the backoff before the next re-check |
+| `NO_CONTENT_PLACEHOLDER` | const | Body text of a video with no description at all (recognized by the refresh path) |
+| `looksIncompleteItem` | `(storedBodyHtml, description) → boolean` | `true` for a placeholder or a description-only body — i.e. an item published without its video context |
+| `refreshStoredArticle` | `(db, site, row, scraper, ctx, backends, log) → Promise<RefreshResult>` | Rewrites the SAME content file with the item's transcript summary and updates `content_hash`; never inserts, never deletes. `RefreshResult.status` is `current`/`refreshed`/`skipped` |
+| `refreshStoredItems` | `(ctx, backends, { db, site, log }) → Promise<{ refreshed; checked }>` | The app's optional post-scrape module hook (and `rssify reprocess` for a youtube site): runs `refreshStoredArticle` over the site's stored video items |
 
 `src/youtube-pot.ts` (BotGuard WebPO minting, `bgutils-js` + one jsdom window):
 
@@ -746,8 +765,14 @@ that fits one request is a single call; a
 longer one is chunked and its chunk summaries synthesized, so every section is
 covered. Any chunk/endpoint failure or the chunk bound falls back to the video
 description (or a “no transcript” note), never a prefix summary. That
-description fallback is the item body for good — it is not automatically
-regenerated later. LLM output and the description are untrusted plain text,
+description fallback is the item body only for a PERMANENT absence (a playable
+video with no caption tracks). An `upcoming`/`pending` video is deferred instead
+of published: `parse` records it in the `ctx.kv` deferral queue and returns
+`{ skip: 'deferred' }` (the app's `Article.skip`, which `persistArticle` turns
+into a deliberate skip — nothing stored, not an error), and `discover` re-checks
+queued videos once their backoff has elapsed even after they age out of the
+15-entry feed. An item already published prematurely is refreshed in place by
+`refreshStoredItems` (see its export table above). LLM output and the description are untrusted plain text,
 escaped via `textToHtml`. It returns `Article` with `cleaned: true`, pre-built
 summary/description HTML, the thumbnail as `metadata.image`, and the Atom
 `<published>` as `publishedAt` (clamped to the one-day discovery window). The

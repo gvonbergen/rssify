@@ -152,17 +152,34 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   transcript that fits one request is a single LLM call; a
   longer one is chunked and its chunk summaries synthesized so all sections are
   covered — any chunk failure is a description fallback, never a silent prefix
-  summary. The description fallback is stored as the item body and is not
-  regenerated later. All LLM config is resolved centrally by
+  summary. The description fallback is stored as the item body only when the
+  video's captions are PERMANENTLY absent (a playable video with no caption
+  tracks); otherwise the item is deferred and the fallback is never published.
+  Availability is gated on the watch page's own `ytInitialPlayerResponse`,
+  never on the Atom `<published>` (a scheduled stream's feed date is its
+  ANNOUNCEMENT date, days before the broadcast) and never on missing captions
+  alone: `videoAvailability`/`fetchTranscriptResult` (src/youtube.ts)
+  distinguish `upcoming` (isUpcoming / LIVE_STREAM_OFFLINE / PREMIERE_OFFLINE),
+  `pending` (transient: still processing, announced track serving nothing, an
+  unreadable page) from `unavailable` (permanent). parse() returns
+  `{ skip: 'deferred' }` for upcoming/pending, which `persistArticle` stores
+  nothing for, and records the video in the module-owned deferral queue
+  (`ctx.kv`, `DEFER_KV_KEY`, doubling delay capped at 12 h); discover()
+  re-checks queued videos once due EVEN AFTER they age out of the 15-entry
+  feed. An item already published prematurely is refreshed IN PLACE by the
+  optional `refreshStoredItems` module hook (run after every scrape and by
+  `rssify reprocess` for a youtube site) — same hash/content file, no
+  duplicate, never removed. All LLM config is resolved centrally by
   `resolveLlmEndpoints` (src/llm.ts): `backends.llm` defines named endpoints,
   `defaults.llm.priority`/`language` order/default them, and per-feed
   `config_json.llm` overrides. Configured endpoints are never silently disabled:
   a default priority list naming unconfigured endpoints falls back to config
   order. `llmChat` throws so the caller advances to the next endpoint;
   `backends.llm: []` disables summarization (description only).
-  The generic `reprofile`/`reprocess` commands skip `template: youtube-channel`
-  sites: they must never rewrite the channel config or replace stored
-  summaries. `rssify add <channel>` resolves `/@handle` pages with plain HTTP
+  The generic `reprofile` command skips `template: youtube-channel` sites, and
+  `reprocess` skips re-cleaning them too: neither may rewrite the channel
+  config or replace stored summaries (reprocess only runs the in-place
+  premature-item refresh above). `rssify add <channel>` resolves `/@handle` pages with plain HTTP
   (cleaned engines drop the canonical/embedded channel metadata), reuses an
   existing registration by the resolved canonical
   `config_json.youtube.channelId`, and rejects unsupported YouTube URL shapes

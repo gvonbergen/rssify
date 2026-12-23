@@ -420,6 +420,9 @@ function dryRunContext(
   };
 }
 
+/** Every dry-run candidate was deferred by the source itself (not an error). */
+export class DryRunDeferredError extends Error {}
+
 /**
  * Side-effect-free dry run: load module, discover on the initial section, then
  * parse ONE candidate. No DB writes, no content files; an LLM-consuming
@@ -469,9 +472,18 @@ async function parseFirstValid(
   logBuf: string[],
 ): Promise<Article> {
   let lastErr: unknown = null;
+  let deferred = 0;
   for (const cand of candidates.slice(0, 3)) {
     try {
       const article = await scraper.parse(ctx, backends, cand);
+      if (article?.skip) {
+        // A module-declared deferral (e.g. a scheduled YouTube premiere): the
+        // candidate is deliberately not indexed yet — try the next one.
+        deferred++;
+        lastErr = new Error(`parse deferred ${cand.url} (${article.skip})`);
+        logBuf.push(`dry-run parse deferred ${cand.url}: ${article.skip}`);
+        continue;
+      }
       if (article && article.url && article.title && typeof article.html === 'string' && article.html) {
         return article;
       }
@@ -480,6 +492,11 @@ async function parseFirstValid(
       lastErr = e;
       logBuf.push(`dry-run parse of ${cand.url} failed: ${String(e).slice(0, 160)}`);
     }
+  }
+  if (deferred > 0) {
+    // Every inspected candidate is deferred by the source itself — not a
+    // configuration error, so the caller must not report a failure.
+    throw new DryRunDeferredError(`parse deferred the first candidates: ${String(lastErr)}`);
   }
   throw new Error(`parse failed for the first candidates: ${String(lastErr)}`);
 }
@@ -940,7 +957,13 @@ async function youtubeChannelAdd(
     });
     log.push(`dry run: parsed "${dry.article.title}" (${dry.article.html.length} chars)`);
   } catch (e) {
-    log.push(`dry run warning: ${String(e)}`);
+    if (e instanceof DryRunDeferredError) {
+      // The channel's newest videos are deferred (upcoming premieres/streams):
+      // a registered source is fine — it indexes them once they are playable.
+      log.push(`dry run: ${String(e)} — the new video(s) will be indexed once they are playable`);
+    } else {
+      log.push(`dry run warning: ${String(e)}`);
+    }
   }
 
   return { site: ident, section: 'videos', newDomain: true, log };

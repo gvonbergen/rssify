@@ -237,5 +237,5 @@ test('summarizeParseResults excludes picture items, duplicates, and paywalls fro
     quality,
   );
   assert.deepEqual(quality, { parsed: 2, bodyGood: 2, dateGood: 1 });
-  assert.deepEqual(summary, { newItems: 3, paywalled: 1, pictures: 1 });
+  assert.deepEqual(summary, { newItems: 3, paywalled: 1, pictures: 1, deferred: 0 });
 });

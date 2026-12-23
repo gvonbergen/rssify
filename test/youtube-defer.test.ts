@@ -1,0 +1,554 @@
+/**
+ * YouTube availability gate: a video that is not playable yet, or whose
+ * transcript is still pending once it IS playable, must NOT be indexed — it is
+ * deferred and re-checked on a later scrape, even after it ages out of the
+ * channel Atom feed. An item already published prematurely is refreshed IN
+ * PLACE (no duplicate, never removed).
+ *
+ * Everything here is synthetic (a fake watch page served through a stubbed
+ * global fetch) but drives the REAL shared module sites/youtube-channel.ts
+ * through the REAL runSiteScrape path and the REAL RSS output.
+ */
+import assert from 'node:assert/strict';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
+import { test } from 'node:test';
+import { insertItem, insertSection, insertSite, type Db } from '../src/db.ts';
+import type { AppConfig } from '../src/config.ts';
+import type { LlmEndpointConfig } from '../src/llm.ts';
+import { runSiteScrape } from '../src/scraper.ts';
+import { createApp, storedBodyHtml } from '../src/server.ts';
+import { normalizeUrl, sha1 } from '../src/util.ts';
+import { extractYtInitialJson, fetchTranscriptResult, videoAvailabilityFromPlayerJson } from '../src/youtube.ts';
+import {
+  DEFER_KV_KEY,
+  DEFER_RETRY_MIN_MS,
+  deferDelayMs,
+  looksIncompleteItem,
+  type DeferredVideo,
+} from '../sites/youtube-channel.ts';
+import {
+  makeTempDir,
+  openTempDb,
+  removeTempDir,
+  sectionRow,
+  siteRow,
+} from './helpers.ts';
+
+const SITE = 'yt';
+const CHANNEL = 'UCKGgp4Wk-OpTqH-2SQzR5_Q';
+const VIDEO = 'iNPET7DQHLk';
+const OTHER_VIDEO = 'xELkpEwxP1M';
+const WATCH_URL = `https://www.youtube.com/watch?v=${VIDEO}`;
+const FEED_URL = `https://www.youtube.com/feeds/videos.xml?channel_id=${CHANNEL}`;
+/** The announcement date: 9 days BEFORE the actual broadcast. */
+const ANNOUNCED = '2026-12-15T22:13:33+00:00';
+const DESCRIPTION = 'Day 24 of the advent of tech talks is live with Matt Corallo.';
+const SUMMARY = 'Matt Corallo explains the economics of a cryptographically relevant quantum computer.';
+const TITLE = 'bitcoin++ Advent 2026: The Economics of a CRQC -- Matt Corallo';
+
+const LLM: LlmEndpointConfig = {
+  name: 'stub',
+  base_url: 'http://127.0.0.1:9/v1',
+  model: 'stub-model',
+};
+
+// --- synthetic watch pages (the shapes read from the real youtube.com) ---
+
+function watchPage(opts: {
+  upcoming?: boolean;
+  playabilityStatus?: string;
+  captions?: boolean;
+}): string {
+  const json = {
+    playabilityStatus: { status: opts.playabilityStatus ?? 'OK' },
+    videoDetails: {
+      videoId: VIDEO,
+      title: TITLE,
+      defaultAudioLanguage: 'en',
+      ...(opts.upcoming ? { isUpcoming: true } : {}),
+      isLiveContent: true,
+    },
+    ...(opts.upcoming
+      ? {
+          microformat: {
+            playerMicroformatRenderer: {
+              liveBroadcastDetails: {
+                isLiveNow: false,
+                startTimestamp: '2026-12-24T18:00:00+00:00',
+              },
+            },
+          },
+        }
+      : {}),
+    ...(opts.captions
+      ? {
+          captions: {
+            playerCaptionsTracklistRenderer: {
+              captionTracks: [
+                {
+                  baseUrl: 'https://www.youtube.com/api/timedtext?v=ID&lang=en&kind=asr',
+                  kind: 'asr',
+                  languageCode: 'en',
+                },
+              ],
+            },
+          },
+        }
+      : {}),
+  };
+  return `<html><head><title>watch</title></head><body><script>var ytInitialPlayerResponse = ${JSON.stringify(
+    json,
+  )};</script></body></html>`;
+}
+
+/** The scheduled-stream page: what youtube.com serves before the broadcast. */
+const UPCOMING_PAGE = watchPage({
+  upcoming: true,
+  playabilityStatus: 'LIVE_STREAM_OFFLINE',
+  captions: false,
+});
+/** Playable, captions ANNOUNCED but not generated yet (the post-premiere window). */
+const PENDING_PAGE = watchPage({ captions: true });
+/** Playable with genuinely no captions at all: a PERMANENT absence. */
+const UNCAPTIONED_PAGE = watchPage({ captions: false });
+/** Playable AND captioned. */
+const READY_PAGE = watchPage({ captions: true });
+
+/** Any video other than the one under test: playable, uncaptioned. */
+const OTHER_PAGE = UNCAPTIONED_PAGE.replaceAll(`"videoId":"${VIDEO}"`, `"videoId":"${OTHER_VIDEO}"`);
+
+const TRANSCRIPT = JSON.stringify({
+  events: [{ t: 0, d: 1, segs: [{ utf8: 'A quantum computer that breaks bitcoin would cost a fortune.' }] }],
+});
+
+const availability = (page: string) =>
+  videoAvailabilityFromPlayerJson(extractYtInitialJson(page, 'ytInitialPlayerResponse'));
+
+type World = {
+  page: () => string;
+  transcript: () => string;
+  feed: () => string;
+  requests: string[];
+  llmCalls: number;
+};
+
+function feedXml(videos: Array<{ id: string; title: string; published: string }>): string {
+  const entries = videos
+    .map(
+      (v) => `<entry>
+  <id>yt:video:${v.id}</id>
+  <yt:videoId>${v.id}</yt:videoId>
+  <title>${v.title}</title>
+  <link rel="alternate" href="https://www.youtube.com/watch?v=${v.id}"/>
+  <published>${v.published}</published>
+  <media:group>
+    <media:thumbnail url="https://i.ytimg.com/vi/${v.id}/hqdefault.jpg"/>
+    <media:description>${DESCRIPTION}</media:description>
+  </media:group>
+</entry>`,
+    )
+    .join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/" xmlns:yt="http://www.youtube.com/xml/schemas/2015">
+  <title>bitcoin++</title>
+  <author><name>bitcoin++</name></author>
+${entries}
+</feed>`;
+}
+
+const FEED_WITH_VIDEO = () => feedXml([{ id: VIDEO, title: TITLE, published: ANNOUNCED }]);
+/** The video has aged out of the channel's 15-entry window (no other video). */
+const FEED_WITHOUT_VIDEO = () =>
+  feedXml([{ id: OTHER_VIDEO, title: 'bitcoin++ Advent 2026: PIPEs v2', published: ANNOUNCED }]);
+/**
+ * A feed that still lists the video but whose own entry already carries the
+ * transcript-ready state (so it is parsed normally, not from the queue).
+ */
+const EMPTY_FEED = () => feedXml([]);
+
+let world: World;
+let restoreFetch: () => void = () => {};
+
+/** Stub every network call the youtube source makes (feed, page, captions, LLM). */
+function installWorld(overrides: Partial<World> = {}): World {
+  world = {
+    requests: [],
+    llmCalls: 0,
+    page: () => UPCOMING_PAGE,
+    transcript: () => TRANSCRIPT,
+    feed: FEED_WITH_VIDEO,
+    ...overrides,
+  };
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    world.requests.push(url);
+    if (url.includes('/feeds/videos.xml')) {
+      return new Response(world.feed(), { status: 200 });
+    }
+    if (url.includes('/chat/completions')) {
+      world.llmCalls++;
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: SUMMARY } }] }),
+        { status: 200 },
+      );
+    }
+    if (url.includes('/watch?v=')) {
+      const id = /[?&]v=([A-Za-z0-9_-]{11})/.exec(url)?.[1] ?? '';
+      const page = id === VIDEO ? world.page() : OTHER_PAGE;
+      return new Response(page, { status: 200 });
+    }
+    if (url.includes('fmt=json3')) {
+      // The announced track serves nothing while captions are generated, and
+      // the pot-carrying retry (gated endpoint) gets the same answer.
+      return new Response(world.transcript(), { status: 200 });
+    }
+    // BotGuard attestation (pot minting) is never exercised: a gated retry
+    // answers with the transcript above, so minting is only attempted when the
+    // track is announced and serves nothing — stub it as unavailable.
+    if (url.includes('google.internal.waa') || url.includes('/api/jnn/')) {
+      throw new Error('botguard stubbed');
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  }) as typeof fetch;
+  restoreFetch = () => {
+    globalThis.fetch = original;
+  };
+  return world;
+}
+
+function seedYoutubeSite(db: Db, config: AppConfig): void {
+  insertSite(db, {
+    ...siteRow(SITE),
+    url: `https://www.youtube.com/channel/${CHANNEL}`,
+    title: 'bitcoin++',
+    module_path: 'sites/youtube-channel.ts',
+    config_json: JSON.stringify({
+      template: 'youtube-channel',
+      youtube: { channelId: CHANNEL, handle: '@btcplusplus', name: 'bitcoin++' },
+      extract: { urlBlacklist: [], skipUrlPatterns: [], enginePriority: ['plain'] },
+      llm: { priority: ['stub'], language: 'auto' },
+    }),
+  });
+  insertSection(db, { ...sectionRow(SITE, 'videos'), index_url: FEED_URL });
+  config.backends.llm = [{ ...LLM }];
+  config.defaults.scrape_delay = { lower_sec: 0, upper_sec: 0 } as AppConfig['defaults']['scrape_delay'];
+}
+
+async function withSite(
+  fn: (env: { db: Db; config: AppConfig }) => Promise<void>,
+  overrides: Partial<World> = {},
+): Promise<void> {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  installWorld(overrides);
+  try {
+    seedYoutubeSite(db, config);
+    await fn({ db, config });
+  } finally {
+    restoreFetch();
+    restoreFetch = () => {};
+    db.close();
+    await removeTempDir(dir);
+  }
+}
+
+function itemRows(db: Db) {
+  return db.prepare('SELECT * FROM items WHERE site=? ORDER BY first_seen').all(SITE) as Array<{
+    hash: string;
+    url: string;
+    title: string;
+    published_at: number | null;
+    content_path: string;
+    content_hash: string | null;
+  }>;
+}
+
+function kvValue(db: Db): string | null {
+  const row = db
+    .prepare('SELECT value FROM scratch_kv WHERE site=? AND key=?')
+    .get(SITE, DEFER_KV_KEY) as { value: string } | undefined;
+  return row?.value ?? null;
+}
+
+function deferredQueue(db: Db): DeferredVideo[] {
+  const raw = kvValue(db);
+  return raw ? (JSON.parse(raw) as { videos: DeferredVideo[] }).videos : [];
+}
+
+/** Make a queued video due immediately (its retry delay elapsed). */
+function forceDue(db: Db, videoId: string): void {
+  const queue = JSON.parse(kvValue(db) as string) as { videos: DeferredVideo[] };
+  for (const v of queue.videos) if (v.videoId === videoId) v.nextAttemptAt = 0;
+  db.prepare('UPDATE scratch_kv SET value=? WHERE site=? AND key=?').run(
+    JSON.stringify(queue),
+    SITE,
+    DEFER_KV_KEY,
+  );
+}
+
+function seedQueueEntry(db: Db, description: string, nextAttemptAt = Date.now() + 60 * 60 * 1000): void {
+  const entry: DeferredVideo = {
+    videoId: VIDEO,
+    url: WATCH_URL,
+    title: TITLE,
+    published: ANNOUNCED,
+    description,
+    thumbnail: '',
+    channelName: 'bitcoin++',
+    attempts: 1,
+    nextAttemptAt,
+    reason: 'video not playable yet / transcript pending',
+  };
+  db.prepare('INSERT OR REPLACE INTO scratch_kv (site,key,value) VALUES (?,?,?)').run(
+    SITE,
+    DEFER_KV_KEY,
+    JSON.stringify({ videos: [entry] }),
+  );
+}
+
+async function readContent(row: { content_path: string }): Promise<string> {
+  const path = isAbsolute(row.content_path) ? row.content_path : join(process.cwd(), row.content_path);
+  return readFile(path, 'utf8');
+}
+
+async function rssXml(db: Db, config: AppConfig): Promise<string> {
+  const app = createApp(db, config);
+  const res = await app.request(`http://internal.test/${SITE}`);
+  assert.equal(res.status, 200);
+  return res.text();
+}
+
+/** Pre-publish an item prematurely: its stored body is the feed description. */
+async function seedPrematureItem(
+  db: Db,
+  config: AppConfig,
+): Promise<{ hash: string; path: string; doc: string }> {
+  const hash = sha1(normalizeUrl(WATCH_URL));
+  const dir = join(config.storage.data_dir, SITE);
+  await mkdir(dir, { recursive: true });
+  const path = join(dir, `${hash}.html`);
+  const doc = `<html><head><title>t</title></head><body><article><p>${DESCRIPTION}</p></article></body></html>`;
+  await writeFile(path, doc, 'utf8');
+  insertItem(db, {
+    site: SITE,
+    hash,
+    url: normalizeUrl(WATCH_URL),
+    title: TITLE,
+    published_at: Date.parse(ANNOUNCED),
+    first_seen: Date.now() - 60_000,
+    content_path: path,
+    content_hash: sha1(doc),
+    raw_path: null,
+  });
+  return { hash, path, doc };
+}
+
+// ---------------------------------------------------------------------------
+// Unit: availability / transcript classification and the retry band
+// ---------------------------------------------------------------------------
+
+test('availability: a scheduled stream page is upcoming; a playable one is available; unreadable is never evidence', () => {
+  assert.equal(availability(UPCOMING_PAGE), 'upcoming');
+  assert.equal(availability(PENDING_PAGE), 'available');
+  assert.equal(videoAvailabilityFromPlayerJson(null), 'available');
+  assert.equal(videoAvailabilityFromPlayerJson('not json'), 'available');
+});
+
+test('transcript: upcoming/pending/empty-payload are pending; a playable uncaptioned video is permanently unavailable', async () => {
+  const get =
+    (opts: { page: string; payload?: string }) =>
+    async (url: string): Promise<string> =>
+      url.includes('fmt=json3') ? (opts.payload ?? '') : opts.page;
+
+  assert.equal((await fetchTranscriptResult(VIDEO, get({ page: UPCOMING_PAGE }))).status, 'pending');
+  assert.equal((await fetchTranscriptResult(VIDEO, get({ page: UNCAPTIONED_PAGE }))).status, 'unavailable');
+  assert.equal((await fetchTranscriptResult(VIDEO, get({ page: '<html>no player</html>' }))).status, 'pending');
+  // An announced track that serves nothing (gated endpoint / captions being
+  // generated): pending, never the permanent "no captions".
+  assert.equal((await fetchTranscriptResult(VIDEO, get({ page: READY_PAGE, payload: '' }))).status, 'pending');
+  assert.equal(
+    (await fetchTranscriptResult(VIDEO, get({ page: READY_PAGE, payload: '{"events":[]}' }))).status,
+    'pending',
+  );
+  // A failing caption endpoint: pending.
+  assert.equal(
+    (
+      await fetchTranscriptResult(VIDEO, async (url) => {
+        if (url.includes('fmt=json3')) throw new Error('502');
+        return READY_PAGE;
+      })
+    ).status,
+    'pending',
+  );
+  assert.equal((await fetchTranscriptResult(VIDEO, get({ page: READY_PAGE, payload: TRANSCRIPT }))).status, 'ok');
+});
+
+test('retry band: doubling from the minimum, capped at the maximum', () => {
+  assert.equal(deferDelayMs(0), DEFER_RETRY_MIN_MS);
+  assert.equal(deferDelayMs(1), DEFER_RETRY_MIN_MS * 2);
+  assert.equal(deferDelayMs(2), DEFER_RETRY_MIN_MS * 4);
+  assert.equal(deferDelayMs(50), 12 * 60 * 60 * 1000);
+  assert.ok(Number.isFinite(deferDelayMs(10_000)));
+});
+
+test('looksIncompleteItem: description-only and placeholder bodies are incomplete; a real summary is not', () => {
+  assert.equal(looksIncompleteItem('', DESCRIPTION), true);
+  assert.equal(looksIncompleteItem('<p>No transcript available for this video.</p>', DESCRIPTION), true);
+  assert.equal(looksIncompleteItem(`<p>${DESCRIPTION}</p>`, DESCRIPTION), true);
+  assert.equal(looksIncompleteItem(`<p>${SUMMARY}</p>`, DESCRIPTION), false);
+  // Without a known description only the exact placeholder counts.
+  assert.equal(looksIncompleteItem(`<p>${DESCRIPTION}</p>`, ''), false);
+});
+
+// ---------------------------------------------------------------------------
+// End to end: scheduled → playable with a pending transcript → ready
+// ---------------------------------------------------------------------------
+
+test('e2e: a scheduled stream is not indexed; after aging out of the feed it is indexed ONCE, once playable and captioned', async () => {
+  await withSite(async ({ db, config }) => {
+    // --- run 1: the stream is still upcoming (announced 9 days earlier) ---
+    const r1 = await runSiteScrape(db, config, SITE);
+    assert.equal(r1?.status, 'ok');
+    assert.equal(r1?.newItems, 0);
+    assert.deepEqual(itemRows(db), [], 'a scheduled stream must not be indexed');
+    assert.equal(world.llmCalls, 0, 'no summary without a transcript');
+    const queued = deferredQueue(db);
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0].videoId, VIDEO);
+    assert.equal(queued[0].attempts, 1);
+    assert.ok(queued[0].nextAttemptAt > Date.now(), 'the retry is delayed, not immediate');
+    assert.ok(!(await rssXml(db, config)).includes('<item>'), 'no early RSS entry');
+
+    // --- run 2, right after: still upcoming, and still nothing published ---
+    const r2 = await runSiteScrape(db, config, SITE);
+    assert.equal(r2?.newItems, 0);
+    assert.deepEqual(itemRows(db), []);
+    assert.equal(deferredQueue(db).length, 1);
+    assert.ok(!(await rssXml(db, config)).includes('<item>'));
+
+    // --- run 3: the broadcast started (playable), transcript still pending ---
+    forceDue(db, VIDEO);
+    world.page = () => PENDING_PAGE;
+    world.transcript = () => '';
+    const r3 = await runSiteScrape(db, config, SITE);
+    assert.equal(r3?.status, 'ok');
+    assert.equal(r3?.newItems, 0);
+    assert.deepEqual(itemRows(db), [], 'no contextless description-only entry is published');
+    assert.equal(world.llmCalls, 0);
+    const queued3 = deferredQueue(db);
+    assert.equal(queued3.length, 1);
+    // Runs 1..3 each ended still-pending (run 2 saw the video in the feed).
+    assert.equal(queued3[0].attempts, 3, 'the retry count advances');
+    // The next re-check is a full band-doubled delay away (rounded down by the
+    // few ms the run itself took).
+    assert.ok(
+      queued3[0].nextAttemptAt - Date.now() > deferDelayMs(2),
+      'the retry delay keeps doubling (backoff)',
+    );
+    assert.ok(!(await rssXml(db, config)).includes('<item>'));
+
+    // --- run 4: ready, and the video has aged OUT of the Atom feed ---
+    forceDue(db, VIDEO);
+    world.page = () => READY_PAGE;
+    world.transcript = () => TRANSCRIPT;
+    world.feed = EMPTY_FEED;
+    const r4 = await runSiteScrape(db, config, SITE);
+    assert.equal(r4?.status, 'ok');
+    assert.equal(r4?.newItems, 1, 'exactly one item is created');
+
+    const items = itemRows(db);
+    assert.equal(items.length, 1, 'exactly one stored entry — no duplicate');
+    const body = storedBodyHtml(await readContent(items[0]));
+    assert.ok(body.includes(SUMMARY), 'the entry carries the transcript summary');
+    assert.ok(!body.includes(DESCRIPTION), 'no description-only body');
+    assert.equal(kvValue(db), null, 'the deferral queue is empty once the video is indexed');
+
+    const xml = await rssXml(db, config);
+    assert.equal((xml.match(/<item>/g) ?? []).length, 1, 'exactly one RSS entry');
+    assert.ok(xml.includes(SUMMARY));
+    assert.ok(!xml.includes(DESCRIPTION));
+    // The feed date is the Atom <published>, unchanged by the deferral.
+    const pubDate = /<pubDate>([^<]+)<\/pubDate>/.exec(xml)?.[1];
+    assert.equal(pubDate, new Date(ANNOUNCED).toUTCString());
+  });
+});
+
+test('e2e: a premature item already in the feed is refreshed IN PLACE — no duplicate, never removed', async () => {
+  await withSite(async ({ db, config }) => {
+    const premature = await seedPrematureItem(db, config);
+    // Now ready, and no longer listed by the channel feed.
+    world.page = () => READY_PAGE;
+    world.feed = EMPTY_FEED;
+    seedQueueEntry(db, DESCRIPTION);
+
+    const res = await runSiteScrape(db, config, SITE);
+    assert.equal(res?.status, 'ok');
+    assert.equal(res?.newItems, 0, 'no duplicate item is created');
+
+    const items = itemRows(db);
+    assert.equal(items.length, 1, 'exactly one entry — the already-published one');
+    assert.equal(items[0].hash, premature.hash);
+    const content = await readFile(premature.path, 'utf8');
+    const body = storedBodyHtml(content);
+    assert.ok(body.includes(SUMMARY), 'the stored item now carries the transcript summary');
+    assert.ok(!body.includes(DESCRIPTION));
+    assert.equal(items[0].content_hash, sha1(content), 'the content hash matches the refreshed file');
+
+    const xml = await rssXml(db, config);
+    assert.equal((xml.match(/<item>/g) ?? []).length, 1, 'still exactly one RSS entry');
+    assert.ok(xml.includes(SUMMARY));
+
+    // A further run is idempotent.
+    const again = await runSiteScrape(db, config, SITE);
+    assert.equal(again?.newItems, 0);
+    assert.equal(itemRows(db).length, 1);
+    assert.equal(await readFile(premature.path, 'utf8'), content);
+  });
+});
+
+test('e2e: a published item whose video is STILL pending is neither removed nor duplicated', async () => {
+  await withSite(async ({ db, config }) => {
+    const premature = await seedPrematureItem(db, config);
+    world.page = () => PENDING_PAGE;
+    world.transcript = () => '';
+    world.feed = EMPTY_FEED;
+    seedQueueEntry(db, DESCRIPTION, 0);
+
+    const res = await runSiteScrape(db, config, SITE);
+    assert.equal(res?.status, 'ok');
+    assert.equal(itemRows(db).length, 1, 'the published item is never removed');
+    assert.equal(await readFile(premature.path, 'utf8'), premature.doc, 'its content is untouched');
+    assert.equal(deferredQueue(db).length, 1, 'it stays queued for a later retry');
+    assert.equal((await rssXml(db, config)).includes('<item>'), true);
+  });
+});
+
+test('e2e: a playable video with genuinely no captions is published immediately (permanent, not deferred)', async () => {
+  await withSite(async ({ db, config }) => {
+    world.page = () => UNCAPTIONED_PAGE;
+    const res = await runSiteScrape(db, config, SITE);
+    assert.equal(res?.status, 'ok');
+    assert.equal(res?.newItems, 1);
+    const items = itemRows(db);
+    assert.equal(items.length, 1);
+    assert.ok(storedBodyHtml(await readContent(items[0])).includes(DESCRIPTION));
+    assert.equal(kvValue(db), null, 'a permanent absence is never queued');
+  });
+});
+
+test('summarizeParseResults: a module-declared deferral is a skip, not an error or a weak article', async () => {
+  const { summarizeParseResults } = await import('../src/scraper.ts');
+  const quality = { parsed: 0, bodyGood: 0, dateGood: 0 };
+  const out = summarizeParseResults(
+    [
+      { ok: true, inserted: 0, bodyGood: false, dateGood: false, paywalled: false, picture: false, deferred: true },
+      { ok: true, inserted: 1, bodyGood: true, dateGood: true, paywalled: false, picture: false },
+    ],
+    quality,
+  );
+  assert.deepEqual(out, { newItems: 1, paywalled: 0, pictures: 0, deferred: 1 });
+  // The deferred candidate never drags the extraction-quality rates down.
+  assert.deepEqual(quality, { parsed: 1, bodyGood: 1, dateGood: 1 });
+});

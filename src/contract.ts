@@ -61,6 +61,16 @@ export interface Article {
   publishedAt?: string; // ISO 8601 if discoverable
   author?: string;
   bylineImage?: string;
+  /**
+   * Set when parse() decided NOT to index this candidate right now, instead of
+   * throwing (a transient condition the module retries on a later run — e.g. a
+   * YouTube video that is not playable or whose transcript is still pending).
+   * The value is a short machine-readable reason stored on the item; the run
+   * counts it as a deliberate skip, never as an error or a new item. The module
+   * owns the retry bookkeeping (it can re-discover the candidate later).
+   * `html` may be empty when set.
+   */
+  skip?: string;
 }
 
 /** Per-site key/value persistence scoped to the module's own site. */

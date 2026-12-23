@@ -17,6 +17,7 @@ import {
   updateSiteLastScrape,
   type Db,
   type ScrapeQuality,
+  type SiteRow,
 } from './db.ts';
 import type { AppConfig } from './config.ts';
 import { resolveBoilerplateMarkers } from './config.ts';
@@ -58,7 +59,7 @@ async function loadScraper(site: string, modulePath: string): Promise<SiteScrape
   return scraper;
 }
 
-function makeContext(
+export function makeContext(
   db: Db,
   site: string,
   config: AppConfig,
@@ -515,11 +516,13 @@ export async function runSiteScrape(
               ? 'parse: blacklisted/non-article canonical URL — skipped'
               : res.paywalled
                 ? 'parse: paywall — skipped'
-                : res.inserted
+                : res.skipped
+                  ? 'parse: deferred by the module — skipped (retried on a later run)'
+                  : res.inserted
                   ? 'parse: ok — new item'
                   : 'parse: duplicate — skipped',
           );
-          return { cand: cand.url, ok: true, inserted: res.inserted, bodyGood: res.bodyGood, dateGood: res.dateGood, paywalled: !!res.paywalled, picture: !!res.pictureItem } as const;
+          return { cand: cand.url, ok: true, inserted: res.inserted, bodyGood: res.bodyGood, dateGood: res.dateGood, paywalled: !!res.paywalled, picture: !!res.pictureItem, deferred: !!res.skipped } as const;
         } catch (e) {
           secLog.error(
             { idx: i + 1, total, url: cand.url, err: String(e), ms: Date.now() - t0 },
@@ -530,7 +533,7 @@ export async function runSiteScrape(
         }
       });
       // Sum inserted counts + extraction-quality stats after all workers finish.
-      const { newItems: secNewItems, paywalled, pictures } = summarizeParseResults(results, quality);
+      const { newItems: secNewItems, paywalled, pictures, deferred } = summarizeParseResults(results, quality);
       newItems += secNewItems;
 
       const failed = results.filter((r) => !r.ok).length;
@@ -540,10 +543,18 @@ export async function runSiteScrape(
       // Only when there WERE parse attempts: all of them failed (results is
       // empty when every candidate was skipped as already-known).
       if (results.length > 0 && failed === results.length) status = 'partial';
-      secLog.info({ candidates: candidates.length, failed, paywalled, pictures }, 'section scrape complete');
+      secLog.info({ candidates: candidates.length, failed, paywalled, pictures, deferred }, 'section scrape complete');
     }
 
     if (errors.length > 0 && status === 'ok') status = 'partial';
+
+    // --- in-place refresh of items a source published without their content
+    // (the youtube-channel premature-item fix). Runs only when the module
+    // implements the hook; a module that does not is unchanged. Deliberate
+    // skips of already-published items are never errors.
+    if (typeof scraper.refreshStoredItems === 'function') {
+      await runStoredItemRefresh(db, config, site, scraper, row, log);
+    }
 
     // --- Extraction-quality summary + self-correction (generic sites only) ---
     if (quality.parsed > 0) {
@@ -673,8 +684,14 @@ export async function persistArticle(
   cascade?: FetchCascade,
   /** Index into cascade.engines of the engine that produced `article`. */
   usedEngineIndex?: number,
-): Promise<{ inserted: number; bodyGood: boolean; dateGood: boolean; paywalled?: boolean; pictureItem?: boolean; blacklisted?: boolean }> {
+): Promise<{ inserted: number; bodyGood: boolean; dateGood: boolean; paywalled?: boolean; pictureItem?: boolean; blacklisted?: boolean; skipped?: boolean }> {
   if (!article || typeof article.html !== 'string' || !article.html) {
+    // A module-declared transient skip carries no article: it is a deliberate
+    // "not now", not a failure (the module retries the candidate itself).
+    if (article?.skip) {
+      log.info({ url: article.url || cand.url, skip: article.skip }, 'parse: skipped (module deferred the candidate)');
+      return { inserted: 0, bodyGood: false, dateGood: false, skipped: true };
+    }
     throw new Error('parse returned empty article (no html)');
   }
   if (!article.url) article.url = cand.url;
@@ -1046,6 +1063,51 @@ function otherMeta(
 
 const inflight = new Set<string>();
 
+/**
+ * Optional module hook: refresh already-published items that lack their
+ * content, in place.
+ */
+export type StoredItemRefresher = (
+  ctx: ScraperContext,
+  backends: Backends,
+  opts: { db: Db; site: string; config: AppConfig; log: Logger },
+) => Promise<{ refreshed: number; checked: number }>;
+
+/**
+ * Execute a module's `refreshStoredItems` hook after its scrape. A hook failure
+ * is logged and never fails the run: the freshly scraped items are already
+ * stored, and the refresh retries on the next run.
+ */
+async function runStoredItemRefresh(
+  db: Db,
+  config: AppConfig,
+  site: string,
+  scraper: SiteScraper,
+  row: SiteRow,
+  log: Logger,
+): Promise<void> {
+  let siteCfg: Record<string, unknown> = {};
+  try {
+    siteCfg = JSON.parse(row.config_json ?? '{}');
+  } catch {
+    siteCfg = {};
+  }
+  const band = delayBandMs(siteCfg, config.defaults.scrape_delay);
+  const backends = withRateLimit(buildBackends(config, log), band, site, log);
+  try {
+    const res = await (scraper.refreshStoredItems as StoredItemRefresher)(
+      makeContext(db, site, config, 'refresh'),
+      backends,
+      { db, site, config, log },
+    );
+    if (res.checked > 0 || res.refreshed > 0) {
+      log.info(res, 'stored-item refresh complete');
+    }
+  } catch (e) {
+    log.warn({ err: String(e) }, 'stored-item refresh failed — retried on the next run');
+  }
+}
+
 /** Per-candidate outcome fed into the extraction-quality summary. */
 export interface ParseOutcome {
   ok: boolean;
@@ -1055,6 +1117,8 @@ export interface ParseOutcome {
   paywalled: boolean;
   /** Picture item: stored normally, but excluded from the quality rates. */
   picture: boolean;
+  /** Module-declared transient skip (deferred candidate, nothing stored). */
+  deferred?: boolean;
 }
 
 /**
@@ -1068,21 +1132,28 @@ export interface ParseOutcome {
 export function summarizeParseResults(
   results: readonly ParseOutcome[],
   quality: ScrapeQuality,
-): { newItems: number; paywalled: number; pictures: number } {
+): { newItems: number; paywalled: number; pictures: number; deferred: number } {
   let newItems = 0;
   let paywalled = 0;
   let pictures = 0;
+  let deferred = 0;
   for (const r of results) {
     newItems += r.inserted;
     if (r.paywalled) paywalled += 1;
     if (r.picture) pictures += 1;
+    // A module-declared deferral stored nothing and says nothing about
+    // extraction quality — it is counted as its own deliberate skip.
+    if (r.deferred) {
+      deferred += 1;
+      continue;
+    }
     if (r.ok && r.inserted > 0 && !r.picture) {
       quality.parsed += 1;
       if (r.bodyGood) quality.bodyGood += 1;
       if (r.dateGood) quality.dateGood += 1;
     }
   }
-  return { newItems, paywalled, pictures };
+  return { newItems, paywalled, pictures, deferred };
 }
 
 /**

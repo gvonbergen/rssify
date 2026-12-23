@@ -3,6 +3,7 @@
 import './loader.ts';
 import { readFileSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { Command } from 'commander';
 import { serve } from '@hono/node-server';
 import { ensureConfig, loadConfig, configSet, resolveBoilerplateMarkers } from './config.ts';
@@ -27,7 +28,7 @@ import {
   type Db,
 } from './db.ts';
 import { add, RESERVED } from './add.ts';
-import { runSiteScrape, withRateLimit, buildBackends, delayBandMs } from './scraper.ts';
+import { runSiteScrape, withRateLimit, buildBackends, delayBandMs, makeContext, type StoredItemRefresher } from './scraper.ts';
 import { reprofileSite, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
 import { createApp } from './server.ts';
 import { Scheduler } from './scheduler.ts';
@@ -597,6 +598,26 @@ program
         console.log(
           `reprocess: skipping '${site}' — explicit youtube-channel source (its stored transcript/LLM summaries are not re-cleaned from HTML)`,
         );
+        // The one thing reprocess DOES do for a video source: refresh an item
+        // published before its video/transcript existed, in place. Its transcript
+        // summary is NOT re-cleaned from HTML — the module rebuilds it from the
+        // video's transcript exactly as the live scrape path does (same shared
+        // helper), so no duplicate appears and nothing is removed.
+        const mod = (await import(pathToFileURL(resolve(ROOT, siteRow.module_path)).href)) as {
+          default?: { refreshStoredItems?: StoredItemRefresher };
+          refreshStoredItems?: StoredItemRefresher;
+        };
+        const refresh = mod.refreshStoredItems ?? mod.default?.refreshStoredItems;
+        if (typeof refresh === 'function') {
+          const log: Logger = siteLogger(site);
+          const band = delayBandMs(siteCfg, config.defaults.scrape_delay);
+          const backends = withRateLimit(buildBackends(config, log), band, site, log);
+          const ctx = makeContext(db, site, config, 'refresh');
+          const res = await refresh(ctx, backends, { db, site, config, log });
+          console.log(
+            `reprocess: ${site} — refreshed ${res.refreshed} premature video item(s) in place (${res.checked} checked)`,
+          );
+        }
         return;
       }
       // Without --refetch, only items saved with raw HTML can be reprocessed

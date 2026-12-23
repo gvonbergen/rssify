@@ -218,7 +218,18 @@ interface AudioTrack {
 }
 
 interface PlayerResponse {
-  videoDetails?: { defaultAudioLanguage?: string };
+  videoDetails?: {
+    defaultAudioLanguage?: string;
+    isUpcoming?: boolean;
+    isLive?: boolean;
+    isPostLiveDvr?: boolean;
+  };
+  microformat?: {
+    playerMicroformatRenderer?: {
+      liveBroadcastDetails?: { isLiveNow?: boolean; startTimestamp?: string; endTimestamp?: string };
+    };
+  };
+  playabilityStatus?: { status?: string };
   captions?: {
     playerCaptionsTracklistRenderer?: {
       captionTracks?: CaptionTrack[];
@@ -257,6 +268,73 @@ function pickCaptionTrack(candidates: CaptionTrack[]): CaptionTrack | undefined 
     candidates.find((t) => t && t.kind === 'asr') ??
     candidates[0]
   );
+}
+
+/**
+ * A video's availability as declared by the watch page's own player response.
+ *
+ * `upcoming` — a scheduled premiere/stream (`videoDetails.isUpcoming`, or the
+ * LIVE_STREAM_OFFLINE / PREMIERE_OFFLINE playability states): it has no video
+ * and no transcript yet, and its feed date is the ANNOUNCEMENT date, sometimes
+ * days before the actual broadcast. `processing` — a stream that ended and
+ * whose recording is still being processed (`isPostLiveDvr`); its transcript
+ * follows later. `available` — everything else, including an ordinary video
+ * with no captions at all (a permanent condition, never a reason to wait).
+ *
+ * This is the ONLY availability evidence RSSify gates on: never the Atom
+ * `<published>` timestamp, never the mere absence of caption tracks.
+ */
+export type VideoAvailability = 'available' | 'upcoming' | 'processing';
+
+/** Playability statuses meaning "the video itself does not exist yet". */
+const UPCOMING_PLAYABILITY_STATUSES = new Set([
+  'LIVE_STREAM_OFFLINE', // a scheduled stream, before it starts
+  'PREMIERE_OFFLINE', // a scheduled premiere that has not run yet
+  'UPCOMING',
+]);
+
+/** Read the availability declared by a `ytInitialPlayerResponse` JSON text. */
+export function videoAvailabilityFromPlayerJson(jsonText: string | null): VideoAvailability {
+  if (!jsonText) return 'available';
+  let json: PlayerResponse;
+  try {
+    json = JSON.parse(jsonText) as PlayerResponse;
+  } catch {
+    return 'available';
+  }
+  return videoAvailability(json);
+}
+
+function videoAvailability(json: PlayerResponse): VideoAvailability {
+  const details = json.videoDetails ?? {};
+  if (details.isUpcoming === true) return 'upcoming';
+  if (details.isPostLiveDvr === true) return 'processing';
+  const status = (json.playabilityStatus?.status ?? '').toUpperCase();
+  if (UPCOMING_PLAYABILITY_STATUSES.has(status)) return 'upcoming';
+  // Defense in depth: a broadcast whose declared start is still in the future
+  // has not played yet, even if neither flag above says so.
+  const live = json.microformat?.playerMicroformatRenderer?.liveBroadcastDetails;
+  if (live && live.isLiveNow !== true && live.startTimestamp) {
+    const start = Date.parse(live.startTimestamp);
+    if (Number.isFinite(start) && start > Date.now()) return 'upcoming';
+  }
+  return 'available';
+}
+
+/**
+ * How a transcript fetch ended (see {@link fetchTranscriptResult}):
+ *  - `ok`          — the transcript text is present;
+ *  - `pending`     — not playable yet, still being processed, or the caption
+ *                    endpoint served nothing this time. Transient: retry on a
+ *                    later scrape;
+ *  - `unavailable` — a fully playable video has no captions. Permanent.
+ */
+export type TranscriptStatus = 'ok' | 'pending' | 'unavailable';
+
+export interface TranscriptResult {
+  status: TranscriptStatus;
+  text: string;
+  language: string;
 }
 
 /**
@@ -320,37 +398,61 @@ export async function fetchTranscript(
   get: (url: string) => Promise<string>,
   deps?: FetchTranscriptDeps,
 ): Promise<{ text: string; language: string } | null> {
+  const r = await fetchTranscriptResult(videoId, get, deps);
+  return r.status === 'ok' ? { text: r.text, language: r.language } : null;
+}
+
+/**
+ * {@link fetchTranscript} that also reports WHY there is no transcript — the
+ * distinction the caller needs: `pending` (a scheduled premiere/stream, a
+ * stream still being processed, or a caption endpoint that served nothing
+ * now) is transient, while `unavailable` (a playable video genuinely without
+ * captions) is permanent. Never throws.
+ */
+export async function fetchTranscriptResult(
+  videoId: string,
+  get: (url: string) => Promise<string>,
+  deps?: FetchTranscriptDeps,
+): Promise<TranscriptResult> {
+  const pending: TranscriptResult = { status: 'pending', text: '', language: '' };
+  const unavailable: TranscriptResult = { status: 'unavailable', text: '', language: '' };
   let pageHtml: string;
   try {
     pageHtml = await get(`https://www.youtube.com/watch?v=${videoId}`);
   } catch {
-    return null;
+    return pending;
   }
   const jsonText = extractYtInitialJson(pageHtml, 'ytInitialPlayerResponse');
-  if (!jsonText) return null;
+  // No player response at all: the page could not be parsed (blocked or
+  // partially rendered), which proves nothing about the video — retry later.
+  if (!jsonText) return pending;
   let json: PlayerResponse;
   try {
     json = JSON.parse(jsonText);
   } catch {
-    return null;
+    return pending;
   }
+  // A scheduled premiere/stream is not playable: no captions exist yet, so the
+  // absence below is NOT the permanent "this video has no captions".
+  if (videoAvailability(json) !== 'available') return pending;
   const rawTracks = json.captions?.playerCaptionsTracklistRenderer?.captionTracks;
-  if (!Array.isArray(rawTracks)) return null;
+  if (!Array.isArray(rawTracks)) return unavailable;
   const preferred = preferredAudioLanguage(json, rawTracks);
   const tracks = rawTracks.filter((t): t is CaptionTrack => !!t?.baseUrl);
-  if (tracks.length === 0) return null;
+  if (tracks.length === 0) return unavailable;
   const matching = preferred
     ? tracks.filter((t) => sameLanguage(normalizedLanguage(t.languageCode), preferred))
     : [];
   const track = pickCaptionTrack(matching.length > 0 ? matching : tracks);
-  if (!track?.baseUrl) return null;
+  if (!track?.baseUrl) return unavailable;
 
   const timedtextUrl = `${track.baseUrl}${track.baseUrl.includes('?') ? '&' : '?'}fmt=json3`;
   let payload: string;
   try {
     payload = await get(timedtextUrl);
   } catch {
-    return null;
+    // The caption endpoint failed on this attempt (gated or transient).
+    return pending;
   }
   // The gated endpoint answers an unauthenticated plain request with an
   // empty body (HTTP 200, 0 bytes). Retry with the client-computed pot token
@@ -374,9 +476,30 @@ export async function fetchTranscript(
     }
   }
   const text = joinJson3Events(payload);
-  if (!text) return null;
+  // A track was announced but served no text: the gated endpoint also answers
+  // an empty body right after a premiere ends, while captions are generated.
+  // Pending, never a permanent "no captions".
+  if (!text) return pending;
   const language = preferred || normalizedLanguage(track.languageCode) || 'en';
-  return { text, language };
+  return { status: 'ok', text, language };
+}
+
+/**
+ * Read a video's watch page for availability evidence only (no transcript
+ * request). Returns 'available' when the page cannot be fetched or parsed: an
+ * unreadable page is no evidence of unavailability.
+ */
+export async function fetchVideoAvailability(
+  videoId: string,
+  get: (url: string) => Promise<string>,
+): Promise<VideoAvailability> {
+  let pageHtml: string;
+  try {
+    pageHtml = await get(`https://www.youtube.com/watch?v=${videoId}`);
+  } catch {
+    return 'available';
+  }
+  return videoAvailabilityFromPlayerJson(extractYtInitialJson(pageHtml, 'ytInitialPlayerResponse'));
 }
 
 /** Max characters sent in one transcript request. */
