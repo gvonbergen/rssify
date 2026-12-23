@@ -106,6 +106,9 @@ export const REFRESH_KV_KEY = 'youtube.refresh_checked';
 /** How many of the newest stored videos one refresh scan considers. */
 export const REFRESH_SCAN_LIMIT = 100;
 
+/** Bounded automatic repair: attempts before an ambiguous legacy item is given up. */
+export const REFRESH_MAX_ATTEMPTS = 24;
+
 /** One deferred video plus its retry bookkeeping. */
 export interface DeferredVideo {
   videoId: string;
@@ -378,12 +381,9 @@ async function summarizeWithFailover(
   throw lastError ?? new Error('no usable llm endpoint');
 }
 
-type SummaryFailure = 'none' | 'unconfigured' | 'chunk-limit' | 'transient';
-
 interface VideoParseResult {
   article: Article;
   transcriptStatus: TranscriptStatus | '';
-  summaryFailure: SummaryFailure;
 }
 
 export async function parse(
@@ -404,7 +404,6 @@ async function parseVideo(
   const videoId = extractVideoId(item.url) ?? video.videoId ?? '';
 
   let summary = '';
-  let summaryFailure: SummaryFailure = 'none';
   let transcriptStatus: TranscriptStatus | '' = '';
   if (videoId) {
     let transcript: Awaited<ReturnType<typeof fetchTranscriptResult>>;
@@ -434,19 +433,11 @@ async function parseVideo(
       return {
         article: { skip: 'deferred', url: item.url, title: '', html: '' },
         transcriptStatus,
-        summaryFailure,
       };
     }
 
     if (transcript.status === 'ok') {
-      const summarized = await summarizeTranscript(
-        ctx,
-        videoId,
-        transcript.text,
-        transcript.language,
-      );
-      summary = summarized.text;
-      summaryFailure = summarized.failure;
+      summary = await summarizeTranscript(ctx, videoId, transcript.text, transcript.language);
     }
   }
 
@@ -490,26 +481,24 @@ async function parseVideo(
       publishedAt,
     },
     transcriptStatus,
-    summaryFailure,
   };
 }
 
 /**
  * Summarize a transcript with the app-resolved LLM endpoints. Returns '' when
  * no endpoint is configured or every endpoint failed — the caller then uses the
- * video's own description (the pre-existing fallback). `failure` tells the
- * refresh path whether the absence is deterministic or a transient outage.
+ * video's own description (the pre-existing fallback).
  */
 async function summarizeTranscript(
   ctx: ScraperContext,
   videoId: string,
   transcript: string,
   transcriptLanguage: string,
-): Promise<{ text: string; failure: SummaryFailure }> {
+): Promise<string> {
   const llm = ctx.llm;
   if (!llm || llm.endpoints.length === 0) {
     ctx.logger.info({ videoId }, 'no llm endpoint configured — falling back to the video description');
-    return { text: '', failure: 'unconfigured' };
+    return '';
   }
   // 'auto' → the video's spoken/default audio language when known, else the
   // transcript track's language; an explicit code (per-feed override or global
@@ -527,14 +516,11 @@ async function summarizeTranscript(
         },
         'transcript exceeds the chunk limit — falling back to the video description (a prefix summary is never emitted)',
       );
-      return { text: '', failure: 'chunk-limit' };
+      return '';
     }
     if (chunks.length === 1) {
       const { system, user } = summarizePrompt(chunks[0], language);
-      return {
-        text: await summarizeWithFailover(ctx, llm, system, user),
-        failure: 'none',
-      };
+      return await summarizeWithFailover(ctx, llm, system, user);
     }
     const chunkSummaries: string[] = [];
     for (let i = 0; i < chunks.length; i++) {
@@ -542,16 +528,13 @@ async function summarizeTranscript(
       chunkSummaries.push(await summarizeWithFailover(ctx, llm, system, user));
     }
     const { system, user } = synthesizePrompt(chunkSummaries, language);
-    return {
-      text: await summarizeWithFailover(ctx, llm, system, user),
-      failure: 'none',
-    };
+    return await summarizeWithFailover(ctx, llm, system, user);
   } catch (e) {
     ctx.logger.warn(
       { videoId, err: String(e) },
       'full transcript summarization failed — falling back to the video description (a prefix summary is never emitted)',
     );
-    return { text: '', failure: 'transient' };
+    return '';
   }
 }
 
@@ -630,11 +613,6 @@ export async function refreshStoredArticle(
           backends.plain.fetch(url, { headers: { accept: 'application/json, */*' } }),
         )
       : '');
-  const storedBody = storedBodyHtml(stored);
-  if (!looksIncompleteItem(storedBody, currentDescription)) {
-    return { status: 'current', terminal: currentDescription !== '' };
-  }
-
   const parsed = await parseVideo(ctx, backends, {
     url: row.url,
     hintTitle: row.title,
@@ -650,13 +628,14 @@ export async function refreshStoredArticle(
   if (article.skip) return { status: 'skipped', reason: article.skip };
   const body = storedBodyHtml(article.html);
   if (looksIncompleteItem(body, currentDescription)) {
-    const terminal =
-      parsed.transcriptStatus === 'unavailable' ||
-      parsed.summaryFailure === 'unconfigured' ||
-      parsed.summaryFailure === 'chunk-limit';
-    return { status: 'skipped', reason: 'video still has no transcript', terminal };
+    return {
+      status: 'skipped',
+      reason: 'video still has no transcript',
+      terminal: parsed.transcriptStatus === 'unavailable',
+    };
   }
   const rewritten = withBody(stored, body);
+  if (rewritten === stored) return { status: 'current', terminal: true };
   await writeFile(contentPath, rewritten, 'utf8');
   const contentHash = sha1(rewritten);
   if (contentHash !== row.content_hash) {
@@ -751,12 +730,20 @@ export async function refreshStoredItems(
     const attempts = previous?.attempts ?? 0;
     if (!failed && result?.terminal) {
       nextChecks.set(videoId, { attempts: 0, nextAttemptAt: Number.MAX_SAFE_INTEGER });
-    } else {
+    } else if (!failed && result?.status === 'skipped' && result.reason === 'deferred') {
       const nextAttempts = attempts + 1;
       nextChecks.set(videoId, {
         attempts: nextAttempts,
         nextAttemptAt: now + deferDelayMs(nextAttempts),
       });
+    } else {
+      const nextAttempts = attempts + 1;
+      nextChecks.set(
+        videoId,
+        nextAttempts >= REFRESH_MAX_ATTEMPTS
+          ? { attempts: nextAttempts, nextAttemptAt: Number.MAX_SAFE_INTEGER }
+          : { attempts: nextAttempts, nextAttemptAt: now + deferDelayMs(nextAttempts) },
+      );
     }
     if (!result) continue;
     if (result.status === 'refreshed') refreshed++;

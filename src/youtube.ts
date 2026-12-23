@@ -276,17 +276,19 @@ function pickCaptionTrack(candidates: CaptionTrack[]): CaptionTrack | undefined 
  * `upcoming` — a scheduled premiere/stream (`videoDetails.isUpcoming`, or the
  * LIVE_STREAM_OFFLINE / PREMIERE_OFFLINE playability states): it has no video
  * and no transcript yet, and its feed date is the ANNOUNCEMENT date, sometimes
- * days before the actual broadcast. `pending` — the video may play but the
- * response proves nothing about its captions (a stream still processing per
- * `isPostLiveDvr`, a non-OK/unrecognized playability status such as a bot or
- * consent gate, or no `videoDetails` at all); retry later. `available` — an
- * OK player response with video details, including an ordinary video with no
- * captions at all (a permanent condition, never a reason to wait).
+ * days before the actual broadcast. `live` — a broadcast that is currently
+ * airing: its captions (when present) are only partial, so it waits for the
+ * broadcast to end. `pending` — the video may play but the response proves
+ * nothing about its captions (a stream still processing per `isPostLiveDvr`,
+ * a non-OK/unrecognized playability status such as a bot or consent gate, or
+ * no `videoDetails` at all); retry later. `available` — an OK player response
+ * with video details, including an ordinary video with no captions at all (a
+ * permanent condition, never a reason to wait).
  *
  * This is the ONLY availability evidence RSSify gates on: never the Atom
  * `<published>` timestamp, never the mere absence of caption tracks.
  */
-export type VideoAvailability = 'available' | 'upcoming' | 'pending';
+type VideoAvailability = 'available' | 'upcoming' | 'live' | 'pending';
 
 /** Playability statuses meaning "the video itself does not exist yet". */
 const UPCOMING_PLAYABILITY_STATUSES = new Set([
@@ -295,15 +297,28 @@ const UPCOMING_PLAYABILITY_STATUSES = new Set([
   'UPCOMING',
 ]);
 
+function liveBroadcast(json: PlayerResponse) {
+  return json.microformat?.playerMicroformatRenderer?.liveBroadcastDetails;
+}
+
+/** A live broadcast (airing now or already aired), not an ordinary upload. */
+function isBroadcast(json: PlayerResponse): boolean {
+  const live = liveBroadcast(json);
+  return !!live && (live.isLiveNow === true || !!live.startTimestamp || !!live.endTimestamp);
+}
+
 function videoAvailability(json: PlayerResponse): VideoAvailability {
   const details = json.videoDetails;
   if (details?.isUpcoming === true) return 'upcoming';
   const status = (json.playabilityStatus?.status ?? '').toUpperCase();
   if (UPCOMING_PLAYABILITY_STATUSES.has(status)) return 'upcoming';
+  const live = liveBroadcast(json);
+  // A broadcast that is airing right now has only partial captions (or none
+  // until it ends): it must wait, even when caption tracks are announced.
+  if (live?.isLiveNow === true) return 'live';
   // Defense in depth: a broadcast whose declared start is still in the future
   // has not played yet, even if neither flag above says so.
-  const live = json.microformat?.playerMicroformatRenderer?.liveBroadcastDetails;
-  if (live && live.isLiveNow !== true && live.startTimestamp) {
+  if (live && live.startTimestamp) {
     const start = Date.parse(live.startTimestamp);
     if (Number.isFinite(start) && start > Date.now()) return 'upcoming';
   }
@@ -454,15 +469,19 @@ export async function fetchTranscriptResult(
   } catch {
     return pending;
   }
+  const availability = videoAvailability(json);
+  // A scheduled or currently-airing broadcast has no complete captions yet,
+  // even when a partial track is announced: wait for it to finish.
+  if (availability === 'upcoming' || availability === 'live') return pending;
   const rawTracks = json.captions?.playerCaptionsTracklistRenderer?.captionTracks;
   const allTracks = Array.isArray(rawTracks) ? rawTracks : [];
   const tracks = allTracks.filter((t): t is CaptionTrack => !!t?.baseUrl);
   // Announcement caption tracks are positive evidence: use them even when the
-  // availability flags still call the video processing. Only their absence is
-  // decided by availability — a scheduled/processing/gated video is NOT the
-  // permanent "this playable video has no captions".
+  // availability flags still call the video processing. Their absence is only
+  // the permanent "no captions" for an ordinary (non-broadcast) video: a
+  // broadcast can gain its captions after it ends.
   if (tracks.length === 0) {
-    return videoAvailability(json) === 'available' ? unavailable : pending;
+    return availability === 'available' && !isBroadcast(json) ? unavailable : pending;
   }
   const preferred = preferredAudioLanguage(json, allTracks);
   const matching = preferred

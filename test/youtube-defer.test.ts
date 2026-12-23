@@ -60,6 +60,8 @@ function watchPage(opts: {
   playabilityStatus?: string;
   captions?: boolean;
   postLiveDvr?: boolean;
+  liveNow?: boolean;
+  endedBroadcast?: boolean;
   noVideoDetails?: boolean;
   shortDescription?: string;
 }): string {
@@ -78,13 +80,15 @@ function watchPage(opts: {
             isLiveContent: true,
           },
         }),
-    ...(opts.upcoming
+    ...(opts.upcoming || opts.liveNow || opts.endedBroadcast
       ? {
           microformat: {
             playerMicroformatRenderer: {
               liveBroadcastDetails: {
-                isLiveNow: false,
-                startTimestamp: '2026-12-24T18:00:00+00:00',
+                isLiveNow: opts.liveNow === true,
+                startTimestamp: opts.endedBroadcast
+                  ? '2026-12-15T18:00:00+00:00'
+                  : '2026-12-24T18:00:00+00:00',
               },
             },
           },
@@ -131,6 +135,10 @@ const BOT_GATED_PAGE = watchPage({
 });
 /** An archived stream still flagged post-live-DVR, but its captions are ready. */
 const POST_LIVE_CAPTIONED_PAGE = watchPage({ postLiveDvr: true, captions: true });
+/** A broadcast airing right now: even an announced caption track is partial. */
+const LIVE_PAGE = watchPage({ liveNow: true, captions: true });
+/** A finished broadcast whose captions have not appeared yet. */
+const ENDED_BROADCAST_PAGE = watchPage({ endedBroadcast: true, captions: false });
 
 /** Any video other than the one under test: playable, uncaptioned. */
 const OTHER_PAGE = UNCAPTIONED_PAGE.replaceAll(`"videoId":"${VIDEO}"`, `"videoId":"${OTHER_VIDEO}"`);
@@ -339,6 +347,7 @@ async function rssXml(db: Db, config: AppConfig): Promise<string> {
 async function seedPrematureItem(
   db: Db,
   config: AppConfig,
+  storedDescription = DESCRIPTION,
 ): Promise<{ hash: string; path: string; doc: string }> {
   const hash = sha1(normalizeUrl(WATCH_URL));
   const dir = join(config.storage.data_dir, SITE);
@@ -346,7 +355,7 @@ async function seedPrematureItem(
   const path = join(dir, `${hash}.html`);
   const doc =
     `<figure><img src="https://i.ytimg.com/vi/${VIDEO}/hqdefault.jpg"></figure>\n` +
-    `<p>${DESCRIPTION}</p>`;
+    `<p>${storedDescription}</p>`;
   await writeFile(path, doc, 'utf8');
   insertItem(db, {
     site: SITE,
@@ -380,6 +389,16 @@ test('transcript: upcoming/pending/empty-payload are pending; a playable uncapti
   assert.equal(
     (await fetchTranscriptResult(VIDEO, get({ page: POST_LIVE_CAPTIONED_PAGE, payload: TRANSCRIPT }))).status,
     'ok',
+  );
+  // A broadcast airing now is deferred even when a partial caption track is
+  // announced; a finished broadcast waits until its captions appear.
+  assert.equal(
+    (await fetchTranscriptResult(VIDEO, get({ page: LIVE_PAGE, payload: TRANSCRIPT }))).status,
+    'pending',
+  );
+  assert.equal(
+    (await fetchTranscriptResult(VIDEO, get({ page: ENDED_BROADCAST_PAGE }))).status,
+    'pending',
   );
   assert.equal((await fetchTranscriptResult(VIDEO, get({ page: '<html>no player</html>' }))).status, 'pending');
   // An announced track that serves nothing (gated endpoint / captions being
@@ -597,6 +616,70 @@ test('e2e: a transient LLM failure is NOT terminal — it is retried after the c
       'a transient failure must be retried, never recorded as permanent',
     );
     assert.ok(world.llmCalls > llmCallsAfterFirst);
+  });
+});
+
+test('e2e: a changed description does not strand a premature item as current', async () => {
+  await withSite(async ({ db, config }) => {
+    const oldDescription = 'Announcement text from before the broadcast.';
+    const premature = await seedPrematureItem(db, config, oldDescription);
+    world.page = () => READY_PAGE;
+    world.feed = EMPTY_FEED;
+
+    const res = await runSiteScrape(db, config, SITE);
+    assert.equal(res?.status, 'ok');
+    assert.equal(res?.newItems, 0);
+    const body = storedBodyHtml(await readFile(premature.path, 'utf8'));
+    assert.ok(body.includes(SUMMARY), 'the transcript summary replaces the stale description');
+    assert.ok(!body.includes(oldDescription));
+  });
+});
+
+test('e2e: an item published without an LLM is upgraded once an endpoint is configured', async () => {
+  await withSite(async ({ db, config }) => {
+    const premature = await seedPrematureItem(db, config);
+    world.page = () => READY_PAGE;
+    world.feed = EMPTY_FEED;
+    const llm = config.backends.llm;
+    config.backends.llm = [];
+
+    const first = await runSiteScrape(db, config, SITE);
+    assert.equal(first?.status, 'ok');
+    assert.ok(
+      storedBodyHtml(await readFile(premature.path, 'utf8')).includes(DESCRIPTION),
+      'without an endpoint the description fallback is stored',
+    );
+
+    config.backends.llm = llm;
+    const again = await withAdvancedNow(61 * 60 * 1000, () =>
+      runSiteScrape(db, config, SITE),
+    );
+    assert.equal(again?.status, 'ok');
+    const body = storedBodyHtml(await readFile(premature.path, 'utf8'));
+    assert.ok(body.includes(SUMMARY), 'the later-configured endpoint upgrades the item in place');
+    assert.ok(!body.includes(DESCRIPTION));
+  });
+});
+
+test('e2e: an active broadcast is deferred and indexed once it ends with captions', async () => {
+  await withSite(async ({ db, config }) => {
+    world.page = () => LIVE_PAGE;
+
+    const live = await runSiteScrape(db, config, SITE);
+    assert.equal(live?.status, 'ok');
+    assert.equal(live?.newItems, 0, 'a broadcast airing now is not indexed');
+    assert.deepEqual(itemRows(db), []);
+    assert.equal(deferredQueue(db).length, 1);
+
+    forceDue(db, VIDEO);
+    world.page = () => READY_PAGE;
+    world.feed = EMPTY_FEED;
+    const ready = await runSiteScrape(db, config, SITE);
+    assert.equal(ready?.status, 'ok');
+    assert.equal(ready?.newItems, 1);
+    const items = itemRows(db);
+    assert.equal(items.length, 1);
+    assert.ok(storedBodyHtml(await readContent(items[0])).includes(SUMMARY));
   });
 });
 
