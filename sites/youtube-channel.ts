@@ -195,6 +195,8 @@ async function mutateQueue(
 interface RefreshCheck {
   attempts: number;
   nextAttemptAt: number;
+  /** A scheduled/airing broadcast: keep waiting without consuming the budget. */
+  waiting?: boolean;
 }
 
 async function loadRefreshChecks(kv: ScraperKV): Promise<Map<string, RefreshCheck>> {
@@ -409,6 +411,7 @@ async function summarizeWithFailover(
 interface VideoParseResult {
   article: Article;
   transcriptStatus: TranscriptStatus | '';
+  indefinite?: boolean;
 }
 
 export async function parse(
@@ -464,6 +467,7 @@ async function parseVideo(
       return {
         article: { skip: 'deferred', url: item.url, title: '', html: '' },
         transcriptStatus,
+        indefinite: transcript.indefinite === true,
       };
     }
 
@@ -604,12 +608,41 @@ function hasPrematureMarker(html: string): boolean {
   return new RegExp(`<[^>]*\\b${PREMATURE_MARKER}\\s*=`, 'i').test(html);
 }
 
+/** A legacy description that has drifted (links/chapters appended) is still premature evidence. */
+function looksLikeDriftedDescription(storedBody: string, description: string): boolean {
+  const stored = plainText(storedBody).toLowerCase();
+  const current = plainText(description).toLowerCase();
+  if (!stored || !current) return false;
+  if (
+    stored.length > 20 &&
+    current.length > 20 &&
+    (stored.includes(current) || current.includes(stored))
+  ) {
+    return true;
+  }
+  const words = (text: string) =>
+    new Set(
+      text
+        .split(/\s+/)
+        .map((w) => w.replace(/[^\p{L}\p{N}]+/gu, ''))
+        .filter((w) => w.length > 3),
+    );
+  const a = words(stored);
+  const b = words(current);
+  if (a.size === 0 || b.size === 0) return false;
+  let common = 0;
+  for (const w of a) if (b.has(w)) common++;
+  return common / (a.size + b.size - common) >= 0.5;
+}
+
 /** What refreshStoredArticle() did. */
 export interface RefreshResult {
   status: 'skipped' | 'current' | 'refreshed';
   reason?: string;
   /** Positively verified complete or permanently non-improvable: stop re-checking it. */
   terminal?: boolean;
+  /** Deferred but a scheduled/airing broadcast: keep eligible without exhausting the budget. */
+  indefinite?: boolean;
 }
 
 /**
@@ -656,7 +689,11 @@ export async function refreshStoredArticle(
           backends.plain.fetch(url, { headers: { accept: 'application/json, */*' } }),
         )
       : '');
-  if (!marked && !looksIncompleteItem(storedBody, currentDescription)) {
+  if (
+    !marked &&
+    !looksIncompleteItem(storedBody, currentDescription) &&
+    !looksLikeDriftedDescription(storedBody, currentDescription)
+  ) {
     return { status: 'current', terminal: true };
   }
   const parsed = await parseVideo(ctx, backends, {
@@ -671,7 +708,9 @@ export async function refreshStoredArticle(
     },
   }, { defer: false });
   const article = parsed.article;
-  if (article.skip) return { status: 'skipped', reason: article.skip };
+  if (article.skip) {
+    return { status: 'skipped', reason: article.skip, indefinite: parsed.indefinite === true };
+  }
   const body = storedBodyHtml(article.html);
   if (looksIncompleteItem(body, currentDescription)) {
     return {
@@ -779,15 +818,22 @@ export async function refreshStoredItems(
       failed = true;
       opts.log.warn({ url: row.url, err: String(e) }, 'premature-item refresh failed');
     }
-    const attempts = previous?.attempts ?? 0;
+    const attempts = previous?.waiting ? 0 : previous?.attempts ?? 0;
     if (!failed && result?.terminal) {
       nextChecks.set(videoId, { attempts: 0, nextAttemptAt: Number.MAX_SAFE_INTEGER });
     } else if (!failed && result?.status === 'skipped' && result.reason === 'deferred') {
       const nextAttempts = attempts + 1;
-      nextChecks.set(videoId, {
-        attempts: nextAttempts,
-        nextAttemptAt: now + deferDelayMs(nextAttempts),
-      });
+      const exhausted = !result.indefinite && nextAttempts >= REFRESH_MAX_ATTEMPTS;
+      nextChecks.set(
+        videoId,
+        exhausted
+          ? { attempts: nextAttempts, nextAttemptAt: Number.MAX_SAFE_INTEGER }
+          : {
+              attempts: nextAttempts,
+              nextAttemptAt: now + deferDelayMs(nextAttempts),
+              waiting: result.indefinite === true,
+            },
+      );
     } else {
       const nextAttempts = attempts + 1;
       nextChecks.set(

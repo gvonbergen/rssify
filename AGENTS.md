@@ -183,7 +183,8 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   the same parse path — so a changed description or a later-configured LLM can
   heal it — without touching the ingest deferral queue, then marks terminal
   only a positively verified current/refreshed body or an ordinary video's
-  permanent no-captions state. Deferred videos stay eligible; other ambiguous
+  permanent no-captions state. Scheduled/airing broadcast deferrals stay
+  eligible without consuming the budget; finite pending and other ambiguous
   retries use the doubling cooldown up to `REFRESH_MAX_ATTEMPTS`. A
   deferral-queue or refresh-state READ failure aborts the mutation/refresh
   instead of rewriting it as an empty state. All LLM config is resolved centrally by

@@ -25,6 +25,7 @@ import {
   DEFER_MAX_ATTEMPTS,
   DEFER_RETRY_MIN_MS,
   PREMATURE_MARKER,
+  REFRESH_MAX_ATTEMPTS,
   deferDelayMs,
   looksIncompleteItem,
   refreshStoredItems,
@@ -668,7 +669,8 @@ test('e2e: a fresh complete insert is not re-summarized by the post-scrape refre
 
 test('e2e: explicit reprocess can still repair an unmarked legacy premature item', async () => {
   await withSite(async ({ db, config }) => {
-    const legacy = await seedPrematureItem(db, config, DESCRIPTION, false);
+    const oldDescription = `${DESCRIPTION} Links: https://example.com/old`;
+    const legacy = await seedPrematureItem(db, config, oldDescription, false);
     world.page = () => READY_PAGE;
     world.feed = EMPTY_FEED;
 
@@ -687,7 +689,7 @@ test('e2e: explicit reprocess can still repair an unmarked legacy premature item
     assert.equal(refreshed.refreshed, 1);
     const body = storedBodyHtml(await readFile(legacy.path, 'utf8'));
     assert.ok(body.includes(SUMMARY));
-    assert.ok(!body.includes(DESCRIPTION));
+    assert.ok(!body.includes(oldDescription));
 
     const content = await readFile(legacy.path, 'utf8');
     const llmCalls = world.llmCalls;
@@ -714,6 +716,52 @@ test('e2e: dollar sequences in a refreshed summary are inserted literally', asyn
     assert.equal(res?.status, 'ok');
     const body = storedBodyHtml(await readFile(premature.path, 'utf8'));
     assert.ok(body.includes('The attack costs $1 billion and $&amp; more.'));
+  });
+});
+
+test('e2e: a permanently-pending marked item exhausts its refresh budget', async () => {
+  await withSite(async ({ db, config }) => {
+    await seedPrematureItem(db, config);
+    world.page = () => PENDING_PAGE;
+    world.transcript = () => '';
+    world.feed = EMPTY_FEED;
+
+    for (let i = 0; i < REFRESH_MAX_ATTEMPTS; i++) {
+      await withAdvancedNow((i + 1) * 13 * 60 * 60 * 1000, () =>
+        runSiteScrape(db, config, SITE),
+      );
+    }
+    const requests = videoWatchRequests();
+    const after = await withAdvancedNow(
+      (REFRESH_MAX_ATTEMPTS + 1) * 13 * 60 * 60 * 1000,
+      () => runSiteScrape(db, config, SITE),
+    );
+    assert.equal(after?.status, 'ok');
+    assert.equal(videoWatchRequests(), requests, 'a finite pending refresh stops after the budget');
+  });
+});
+
+test('e2e: a scheduled broadcast stays eligible past the refresh budget', async () => {
+  await withSite(async ({ db, config }) => {
+    const premature = await seedPrematureItem(db, config);
+    world.page = () => LIVE_PAGE;
+    world.feed = EMPTY_FEED;
+
+    for (let i = 0; i < REFRESH_MAX_ATTEMPTS + 1; i++) {
+      await withAdvancedNow((i + 1) * 13 * 60 * 60 * 1000, () =>
+        runSiteScrape(db, config, SITE),
+      );
+    }
+
+    world.page = () => READY_PAGE;
+    world.transcript = () => TRANSCRIPT;
+    const ready = await withAdvancedNow(
+      (REFRESH_MAX_ATTEMPTS + 2) * 13 * 60 * 60 * 1000,
+      () => runSiteScrape(db, config, SITE),
+    );
+    assert.equal(ready?.status, 'ok');
+    const body = storedBodyHtml(await readFile(premature.path, 'utf8'));
+    assert.ok(body.includes(SUMMARY), 'a waiting broadcast remains eligible for later repair');
   });
 });
 
