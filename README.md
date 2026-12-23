@@ -222,6 +222,11 @@ network or a reverse proxy that provides rate limiting.
 The feeds overview shows each feed's last known status plus a one-line run
 summary (for example `partial: 4 out of 5 successfully retrieved or parsed`);
 individual article URLs and parse errors stay on that feed's Activity tab.
+Every feed row on the dashboard and the Activity tab has a **Scrape now**
+button that launches that feed's scrape in the background without waiting for
+its schedule; a launch while the same feed is already being scraped reports
+that it is already running, and the started run appears in the Activity tab's
+runs table after a Refresh.
 
 It edits non-secret global settings (applied after a server restart) and
 per-feed settings (applied at the next scrape; schedules re-arm on restart).

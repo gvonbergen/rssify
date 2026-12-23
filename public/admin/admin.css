@@ -724,6 +724,44 @@
   border-color: var(--adm-err-ink);
 }
 
+/* Per-feed "Scrape now" launch (dashboard row actions + Activity tab). A
+   small pill action, quieter than .save-btn; the in-flight state is
+   aria-disabled (the button stays focusable) and dims here. */
+.scrape-now-btn {
+  font-size: 0.85em;
+  font-weight: 600;
+  color: var(--adm-accent-ink);
+  background: transparent;
+  border: 1px solid var(--adm-border-strong);
+  border-radius: 999px;
+  padding: 4px 14px;
+  cursor: pointer;
+}
+
+.scrape-now-btn:hover {
+  color: var(--adm-accent-deep);
+  border-color: var(--adm-accent-ink);
+}
+
+.scrape-now-btn[aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* Keeps the row-action button clear of its neighbouring links (target-size
+   separation) inside the feeds table. */
+.row-actions .scrape-now-btn {
+  margin-left: 0.5em;
+}
+
+.activity-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 0 0 6px;
+}
+
 .admin-nav-right button,
 .admin-nav button {
   font-size: 0.9rem;
