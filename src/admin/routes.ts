@@ -164,9 +164,10 @@ export function createAdminApp(
   // launches are prevented by the scrape service's own in-flight set (the
   // same one the scheduler and CLI consult); it is checked here for an
   // honest "already-running" answer and re-checked inside runSiteScrape.
-  app.post('/sites/:site/scrape', (c) => {
+  app.post('/sites/:site/scrape', async (c) => {
     const site = c.req.param('site') ?? '';
     if (!getSite(db, site)) return c.json({ error: `no such site: ${site}` }, 404);
+    if (!(await readJson(c))) return c.json({ error: 'Invalid request body: expected JSON object' }, 400);
     if (isScrapeInFlight(site)) return c.json({ ok: true, status: 'already-running' });
     // Fire-and-forget: runSiteScrape records every outcome (run row, site
     // last-scrape, log lines). A rejection here is only an unexpected escape

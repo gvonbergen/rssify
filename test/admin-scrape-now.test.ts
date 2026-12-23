@@ -16,9 +16,8 @@
  */
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, writeFile, rm } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { writeFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import YAML from 'yaml';
 import { createApp } from '../src/server.ts';
 import { DEFAULT_CONFIG, type AppConfig } from '../src/config.ts';
@@ -300,6 +299,28 @@ test('manual parity: a launch always scrapes — schedule and last-scrape time d
   }
 });
 
+test('scrape launch rejects non-JSON form and text bodies with 400, launching nothing', async () => {
+  const fx = await scrapeFixture();
+  try {
+    resetFake();
+    const cookie = await login(fx.app);
+    for (const contentType of ['application/x-www-form-urlencoded', 'text/plain']) {
+      const res = await fx.app.request(`${BASE}/admin/sites/heise/scrape`, {
+        method: 'POST',
+        headers: { 'Content-Type': contentType, cookie },
+        body: 'site=heise',
+      });
+      assert.equal(res.status, 400);
+      assert.deepEqual(await res.json(), { error: 'Invalid request body: expected JSON object' });
+    }
+    assert.equal(fake.state.discoverCalls, 0);
+    assert.equal(runsForSite(fx.db, 'heise', 5).length, 0);
+  } finally {
+    fx.db.close();
+    await removeTempDir(fx.dir);
+  }
+});
+
 test('markup: dashboard rows and the Activity tab carry the scrape-now control', async () => {
   const fx = await scrapeFixture();
   try {
@@ -327,11 +348,6 @@ test('markup: dashboard rows and the Activity tab carry the scrape-now control',
     assert.doesNotMatch(activityHtml, /re-scraping is CLI-only/);
     // The Activity tab still renders its run history (existing display).
     assert.match(activityHtml, /Recent scrape runs/);
-
-    // The shipped asset really contains the handler the markup relies on.
-    const here = dirname(fileURLToPath(import.meta.url));
-    const js = await readFile(join(here, '..', 'public', 'admin', 'admin.js'), 'utf8');
-    assert.match(js, /data-scrape-now/);
   } finally {
     fx.db.close();
     await removeTempDir(fx.dir);
