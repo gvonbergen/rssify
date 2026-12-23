@@ -905,10 +905,16 @@ channel feed.
    add** (`tryGenericAdd`: write generic module + profile, dry-run, commit).
    When generic discovery can't cover the site (< 3 candidates / dry-run fail)
    the generated module/sidecar are removed again and the add fails with an
-   actionable error that states the sitemap situation (no sitemap.xml vs.
-   present-but-no-usable-candidates) — there is no escalation path.
-2. **Mode B (existing domain)**: derive section id, dry-run the module, commit
-   section only.
+   actionable error whose sitemap verdict names the actual decisive source
+   (firecrawl map, advertised hint, or a conventional location — absent vs.
+   unusable vs. present-but-no-usable-candidates per probe's own logged
+   outcome) — there is no escalation path.
+2. **Mode B (existing domain)**: derive section id, deep-merge the sidecar
+   profile with the stored `config_json` (stored values win over stale sidecar
+   keys; nested objects merge) so the dry run validates the same config the
+   runtime uses, overlay this add's advertised sitemap hints (an empty capture
+   preserves the stored `discovery.sitemaps`), dry-run the module, then commit
+   the section and refresh the site's `config_json` with that merged config.
 
 | Export | Signature | Notes |
 |---|---|---|
@@ -924,9 +930,10 @@ channel feed.
 | `isYouTubeVideoUrl` | `(url) → boolean` | True for a single watch/shorts/embed/live video URL (rejected by `add`) |
 
 Internal: `buildAddSnapshot`, `extractTitle`, `prettyHost`, `liveLog`,
-`sidecarConfig`, `loadScraperFor`, `dryRunContext`, `parseFirstValid`,
-`tryGenericAdd`, `discoveryFailureDetail`, `deriveBaseIdent`, `findSiteForUrl`,
-`prettify`, `youtubeChannelAdd`
+`sidecarConfig`, `isPlainObject`, `mergeConfigDefaults`, `loadScraperFor`,
+`dryRunContext`, `formatLogArg`, `parseFirstValid`, `tryGenericAdd`,
+`classifySitemapLogLine`, `discoveryFailureDetail`, `deriveBaseIdent`,
+`findSiteForUrl`, `prettify`, `youtubeChannelAdd`
 (YouTube channel registration; see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)).
 
 ---
