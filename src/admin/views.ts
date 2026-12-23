@@ -36,6 +36,13 @@
  *   rendered for every per-feed field that currently holds an explicit
  *   site-level value (lists included: an explicit [] IS an override)
  * - logout: button[data-admin-logout]
+ * - password change: form[data-admin-form][data-admin-password] — its OWN
+ *   form (never part of the settings {patch} form), posting a flat
+ *   {currentPassword, newPassword, confirmPassword} body to its action
+ *   (/admin/password). Success clears the fields and announces in the
+ *   status slot (no reload); 400 fills .field-error spans + the alert; a
+ *   401-HTML answer swaps in the login page; the submit button is
+ *   aria-disabled while the request is in flight (double-submit guard).
  * - scrape launch: button[data-scrape-now] with data-scrape-url (the
  *   percent-encoded POST target) and data-scrape-site (the key used in the
  *   status message); admin.js POSTs it, reports started / already-running /
@@ -333,7 +340,7 @@ ${rows || '<tr><td colspan="5" class="muted">No feeds yet.</td></tr>'}
   return shell({ title: 'Feeds', h1: 'Feeds', current: 'dashboard', content });
 }
 
-export function settingsPage(view: GlobalSettings): string {
+export function settingsPage(view: GlobalSettings, passwordSet: boolean): string {
   const groups = [
     group(
       'Schedule & storage',
@@ -455,8 +462,49 @@ export function settingsPage(view: GlobalSettings): string {
 <form class="admin-form" method="post" action="/admin/settings" data-admin-form>
 ${groups}
 <button type="submit" class="save-btn">Save settings</button>
-</form>`;
+</form>
+${passwordGroup(passwordSet)}`;
   return shell({ title: 'Settings', h1: 'Global settings', current: 'settings', content });
+}
+
+/**
+ * The admin password change form (parity audit §5.1-3): a SEPARATE form —
+ * never part of the settings {patch} form — posting flat credentials to
+ * /admin/password (admin.js hook data-admin-password). The current password
+ * is never rendered: only the set/not-set indicator, like the other secrets.
+ * autocomplete current-password/new-password lets password managers fill
+ * the fields; `required` gives native pre-submit validation (the browser
+ * focuses the first empty field); the server validation stays authoritative.
+ * The page now carries two forms, so this one gets an accessible name via
+ * aria-labelledby → its legend.
+ */
+function passwordGroup(passwordSet: boolean): string {
+  const state = passwordSet ? 'set (in .env)' : 'not set';
+  return `<form class="admin-form" method="post" action="/admin/password" data-admin-form data-admin-password aria-labelledby="admin-password-legend">
+<fieldset class="admin-group">
+<legend id="admin-password-legend">Admin password ${effectChip('applies immediately')}</legend>
+<div class="admin-field">
+<label for="p-current">Current password <span class="key-state">${state}</span></label>
+<input id="p-current" name="currentPassword" type="password" value="" autocomplete="current-password" aria-describedby="p-current-help" required>
+<p class="field-help" id="p-current-help">The password you signed in with. Required to change it.</p>
+<p class="field-error" data-error-for="currentPassword" hidden></p>
+</div>
+<div class="admin-field">
+<label for="p-new">New password</label>
+<input id="p-new" name="newPassword" type="password" value="" autocomplete="new-password" aria-describedby="p-new-help" required>
+<p class="field-help" id="p-new-help">Stored in .env (ADMIN_PASSWORD) and read fresh on every sign-in — the new password works immediately, no restart. Never displayed or logged.</p>
+<p class="field-error" data-error-for="newPassword" hidden></p>
+</div>
+<div class="admin-field">
+<label for="p-confirm">Confirm new password</label>
+<input id="p-confirm" name="confirmPassword" type="password" value="" autocomplete="new-password" aria-describedby="p-confirm-help" required>
+<p class="field-help" id="p-confirm-help">Repeat the new password.</p>
+<p class="field-error" data-error-for="confirmPassword" hidden></p>
+</div>
+<p class="muted">Changing the password here signs out every other browser; this sign-in stays active. The first password is set from the CLI: <code>rssify config set admin.password &lt;password&gt;</code>.</p>
+</fieldset>
+<button type="submit" class="save-btn">Change password</button>
+</form>`;
 }
 
 /**

@@ -42,6 +42,15 @@
  * Login: the form with a name="password" field posts {password}; a JSON
  * answer fills the slots.
  *
+ * Password change: form[data-admin-password] (its own form, never a
+ * {patch} post) posts the flat {currentPassword, newPassword,
+ * confirmPassword} body to its action (/admin/password). Success clears
+ * the fields (the typed secrets must not stay in the DOM) and announces in
+ * the status slot — no reload, so the confirmation survives; 400 {error,
+ * fields} fills the .field-error spans + the alert; a 401-HTML answer
+ * swaps in the login page. The submit button is aria-disabled while the
+ * request is in flight, so a double submit sends nothing the second time.
+ *
  * A 401 text/html answer (login or save) is the server-rendered login page
  * and is swapped into the document.
  */
@@ -374,6 +383,55 @@
       qsa('.chip-list[data-field] .chip-input', form).filter((el) => el.value.trim() !== '');
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
+
+      if (form.hasAttribute('data-admin-password')) {
+        // Password change: a flat credential body (never a {patch}).
+        // aria-disabled keeps the button focusable while the request is in
+        // flight (activation guarded here, like the scrape launch).
+        const btn = qs('button[type="submit"]', form);
+        if (btn && btn.getAttribute('aria-disabled') === 'true') return;
+        clearFieldErrors(form);
+        showAlert('');
+        if (btn) btn.setAttribute('aria-disabled', 'true');
+        const val = (name) => {
+          const el = qs('input[name="' + name + '"]', form);
+          return el ? el.value : '';
+        };
+        setStatus('Changing password…');
+        let res;
+        try {
+          res = await postJson(form.action, {
+            currentPassword: val('currentPassword'),
+            newPassword: val('newPassword'),
+            confirmPassword: val('confirmPassword'),
+          });
+        } catch (err) {
+          if (btn) btn.removeAttribute('aria-disabled');
+          setStatus('');
+          showAlert('Network error: ' + (err && err.message ? err.message : String(err)));
+          return;
+        }
+        if (btn) btn.removeAttribute('aria-disabled');
+        setStatus('');
+        if (res.ok && isJson(res)) {
+          // The server-rendered values are empty — reset() must not keep the
+          // typed secrets in the DOM after a successful change.
+          form.reset();
+          setStatus('Password changed.');
+          return;
+        }
+        if (isJson(res)) {
+          const data = await res.json().catch(() => ({}));
+          showErrors(
+            typeof data.error === 'string' ? data.error : 'Password change failed (HTTP ' + res.status + ').',
+            data.fields,
+          );
+          return;
+        }
+        if (await swapLoginPage(res)) return;
+        showAlert('Password change failed (HTTP ' + res.status + ').');
+        return;
+      }
 
       const pw = qs('input[name="password"]', form);
       if (pw) {

@@ -263,8 +263,13 @@ test('global settings form: every field name is a flat patch key (no dotted name
     // object the pinned admin.js produces back to an array).
     const llmEndpoint = /^llmEndpoints\.\d+\.(baseUrl|model|apiKey|requestTimeoutMs)$/;
 
-    // Only form controls: drop <meta> tags and data-name= attributes.
-    const markup = html.replace(/<meta[^>]*>/g, '');
+    // Only form controls: drop <meta> tags and data-name= attributes. The
+    // password-change form (its own contract: flat credentials to
+    // /admin/password, pinned in admin-password.test.ts) is stripped so this
+    // test keeps pinning the settings form alone.
+    const markup = html
+      .replace(/<meta[^>]*>/g, '')
+      .replace(/<form[^>]*data-admin-password[\s\S]*?<\/form>/g, '');
     const names = [...markup.matchAll(/(?<!data-)name="([^"]+)"/g)].map((m) => m[1]);
     assert.ok(names.length > 10, 'expected a full settings form');
     const bad = names.filter((n) =>

@@ -37,6 +37,12 @@
  *    a span are listed in the alert); success {ok} reloads
  *  - [data-reset-field] posts {patch:{field:null}}, unless the form has other
  *    unsaved edits: then nothing is sent and the edits stay
+ *  - password change (form[data-admin-password]): posts the flat
+ *    {currentPassword, newPassword, confirmPassword} body (never a {patch});
+ *    success clears the fields and announces in the status slot without a
+ *    reload; 400 {error, fields} fills the field-error spans; a 401-HTML
+ *    answer swaps in the login page; while the request is in flight the
+ *    submit button is aria-disabled and a second submit sends nothing
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -873,4 +879,134 @@ test('scrape now: dashboard rows POST their own feed URL', async () => {
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, '/admin/sites/cnbc/scrape');
   assert.equal(calls[0].init?.method, 'POST');
+});
+
+/* ---------- password change ---------- */
+
+const SETTINGS_URL = 'http://localhost/admin/settings';
+const PW_URL = 'http://localhost/admin/password';
+function passwordForm(win: any): any {
+  return win.document.querySelector('form[data-admin-password]');
+}
+function fillPasswords(win: any, current: string, next: string, confirm: string): any {
+  const form = passwordForm(win);
+  form.querySelector('[name="currentPassword"]').value = current;
+  form.querySelector('[name="newPassword"]').value = next;
+  form.querySelector('[name="confirmPassword"]').value = confirm;
+  return form;
+}
+
+test('password change posts the flat credential body and announces without a reload', async () => {
+  const { win, calls, navs } = loadAdmin('password-form.html', SETTINGS_URL, {
+    fetch: async () => fakeRes(200, { json: { ok: true } }),
+  });
+  const form = fillPasswords(win, 'old-synth', 'new-synth', 'new-synth');
+  submit(win, form);
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, PW_URL);
+  assert.equal(calls[0].init?.method, 'POST');
+  // A flat credential body — never the settings {patch} shape.
+  assert.deepEqual(sent(calls), {
+    currentPassword: 'old-synth',
+    newPassword: 'new-synth',
+    confirmPassword: 'new-synth',
+  });
+  // Success: announced in the status slot, typed secrets cleared from the
+  // DOM, no reload (the confirmation must survive).
+  assert.equal(win.document.querySelector('.admin-status')!.textContent, 'Password changed.');
+  assert.equal(form.querySelector('[name="newPassword"]').value, '');
+  assert.equal(form.querySelector('[name="confirmPassword"]').value, '');
+  assert.equal(navs.length, 0);
+});
+
+test('password change: 400 field errors fill the spans and the alert', async () => {
+  const { win, calls } = loadAdmin('password-form.html', SETTINGS_URL, {
+    fetch: async () =>
+      fakeRes(400, {
+        json: {
+          error: 'Invalid password change',
+          fields: { currentPassword: 'The current password is incorrect.' },
+        },
+      }),
+  });
+  const form = fillPasswords(win, 'wrong-synth', 'new-synth', 'new-synth');
+  submit(win, form);
+  await tick();
+  assert.equal(calls.length, 1);
+  const span = form.querySelector('.field-error[data-error-for="currentPassword"]')!;
+  assert.equal(span.hidden, false);
+  assert.equal(span.textContent, 'The current password is incorrect.');
+  const alert = win.document.querySelector('.admin-alert')!;
+  assert.equal(alert.hidden, false);
+  assert.match(alert.textContent ?? '', /Invalid password change/);
+  // The typed values stay for correction; no reload.
+  assert.equal(form.querySelector('[name="currentPassword"]').value, 'wrong-synth');
+});
+
+test('password change: an expired session swaps in the 401 login page', async () => {
+  const { win } = loadAdmin('password-form.html', SETTINGS_URL, {
+    fetch: async () => fakeRes(401, { html: '<!doctype html><html><body><h1>Sign in</h1></body></html>' }),
+  });
+  submit(win, fillPasswords(win, 'a-synth', 'b-synth', 'b-synth'));
+  await tick();
+  assert.equal(win.document.querySelector('h1')!.textContent, 'Sign in');
+  assert.equal(win.document.querySelector('form'), null);
+});
+
+test('password change: a network error fills the alert, re-enables the button, keeps the form', async () => {
+  const { win, navs } = loadAdmin('password-form.html', SETTINGS_URL, {
+    fetch: async () => {
+      throw new Error('boom');
+    },
+  });
+  const form = fillPasswords(win, 'a-synth', 'b-synth', 'b-synth');
+  submit(win, form);
+  await tick();
+  const btn = form.querySelector('button[type="submit"]')!;
+  assert.equal(btn.getAttribute('aria-disabled'), null);
+  const alert = win.document.querySelector('.admin-alert')!;
+  assert.match(alert.textContent ?? '', /Network error: boom/);
+  assert.equal(win.document.querySelector('.admin-status')!.textContent, '');
+  assert.equal(form.querySelector('[name="newPassword"]').value, 'b-synth');
+  assert.equal(navs.length, 0);
+});
+
+test('password change: in flight the button is aria-disabled and a second submit sends nothing', async () => {
+  let resolveFetch!: (r: unknown) => void;
+  const { win, calls } = loadAdmin('password-form.html', SETTINGS_URL, {
+    fetch: () =>
+      new Promise((resolve) => {
+        resolveFetch = resolve;
+      }),
+  });
+  const form = fillPasswords(win, 'a-synth', 'b-synth', 'b-synth');
+  submit(win, form);
+  await tick(1);
+  assert.equal(calls.length, 1);
+  const btn = form.querySelector('button[type="submit"]')!;
+  assert.equal(btn.getAttribute('aria-disabled'), 'true');
+  // Second submit while the change is in flight: guarded, nothing posted.
+  submit(win, form);
+  await tick(1);
+  assert.equal(calls.length, 1);
+  resolveFetch(fakeRes(200, { json: { ok: true } }));
+  await tick();
+  assert.equal(btn.getAttribute('aria-disabled'), null);
+  assert.equal(win.document.querySelector('.admin-status')!.textContent, 'Password changed.');
+});
+
+test('password change: a non-JSON failure keeps the form and reports the status', async () => {
+  const { win, navs } = loadAdmin('password-form.html', SETTINGS_URL, {
+    fetch: async () => fakeRes(500, { html: 'Internal Server Error' }),
+  });
+  const form = fillPasswords(win, 'a-synth', 'b-synth', 'b-synth');
+  submit(win, form);
+  await tick();
+  assert.equal(form.isConnected, true);
+  assert.equal(
+    win.document.querySelector('.admin-alert')!.textContent,
+    'Password change failed (HTTP 500).',
+  );
+  assert.equal(navs.length, 0);
 });

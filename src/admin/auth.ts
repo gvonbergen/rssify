@@ -29,6 +29,13 @@ export interface AdminAuth {
   authenticate(c: Context): boolean;
   /** Drop the request's session and clear the cookie. */
   signOut(c: Context): void;
+  /**
+   * Drop every session EXCEPT the request's own. Used after a password
+   * change: the rotating operator (who proved the current password) stays
+   * signed in, but a stolen cookie from another browser must not survive
+   * the rotation.
+   */
+  revokeOtherSessions(c: Context): void;
 }
 
 function sessionToken(c: Context): string | undefined {
@@ -101,6 +108,13 @@ export function createAdminAuth(paths: ConfigPaths = {}, publicUrl?: string): Ad
       const token = sessionToken(c);
       if (token) sessions.delete(token);
       sendCookie(c, '', 0);
+    },
+    revokeOtherSessions(c) {
+      const keep = sessionToken(c);
+      if (!keep) return; // no session on this request — nothing identifiable to keep
+      for (const token of sessions.keys()) {
+        if (token !== keep) sessions.delete(token);
+      }
     },
   };
 }

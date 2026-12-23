@@ -14,6 +14,9 @@
  *   per-feed schedule    → stored; scheduler timers re-arm on server restart
  *   scrape now (POST)    → launches a background run immediately; the
  *                          response reports the launch state, not the outcome
+ *   admin password       → applies immediately (.env is read on every
+ *   (POST /admin/password)  sign-in); the caller's session stays, all other
+ *                          sessions are revoked
  */
 import { Hono, type Context } from 'hono';
 import { createAdminAuth, requireAdmin, type AdminAuth } from './auth.ts';
@@ -27,10 +30,10 @@ import {
   readSiteSettings,
   type SiteSettingsPatch,
 } from './siteSettings.ts';
-import { loadConfig, type AppConfig, type ConfigPaths } from '../config.ts';
+import { loadConfig, configSet, type AppConfig, type ConfigPaths } from '../config.ts';
 import { getSite, type Db } from '../db.ts';
 import { isScrapeInFlight, runSiteScrape } from '../scraper.ts';
-import { siteLogger } from '../logger.ts';
+import { logger, siteLogger } from '../logger.ts';
 import {
   loginPage,
   notFoundPage,
@@ -74,6 +77,9 @@ async function readPatch(c: Context): Promise<Record<string, unknown> | null> {
 }
 
 const BAD_BODY = { error: 'Invalid request body: expected JSON {"patch": {…}}' };
+const BAD_PASSWORD_BODY = {
+  error: 'Invalid request body: expected currentPassword, newPassword, confirmPassword',
+};
 
 const TABS: Tab[] = ['controls', 'config', 'activity'];
 
@@ -124,12 +130,85 @@ export function createAdminApp(
     return c.redirect('/admin/login');
   });
 
+  // ---- admin password change (signed-in operator) ------------------------
+  // POST /admin/password — rotate the .env ADMIN_PASSWORD. The current
+  // password is required (constant-time check through the same auth
+  // primitive as login) and the new password must be confirmed; the write
+  // reuses the CLI's secret writer (configSet → ADMIN_PASSWORD in .env),
+  // so the value takes effect on the next sign-in with no restart. The
+  // password is never rendered, echoed in a response, or logged. A failed
+  // storage write (read-only .env) reports the failure — never a success.
+  // On success the caller's session stays live (the middleware re-slid it)
+  // and every OTHER session is revoked.
+  //
+  // Body shapes mirror the login route: JSON from admin.js, urlencoded from
+  // a native form post (the no-JS fallback). CSRF posture is the project's
+  // existing one: SameSite=Lax cookie + POST-only route + this middleware.
+  app.post('/password', async (c) => {
+    const isForm = /^application\/x-www-form-urlencoded/i.test(c.req.header('content-type') ?? '');
+    const body: Record<string, unknown> | null = isForm ? await c.req.parseBody() : await readJson(c);
+    if (!body) return c.json(BAD_PASSWORD_BODY, 400);
+    const field = (name: string): string =>
+      typeof body[name] === 'string' ? (body[name] as string) : '';
+    const current = field('currentPassword');
+    const next = field('newPassword');
+    const confirm = field('confirmPassword');
+
+    // All-or-nothing field errors (the settings-route contract): the UI
+    // fills .field-error spans from `fields` and the alert from `error`.
+    const fields: Record<string, string> = {};
+    const currentOk = auth.hasPassword() && current !== '' && auth.checkPassword(current);
+    if (!auth.hasPassword()) {
+      fields['currentPassword'] =
+        'No admin password is configured — set the first one with rssify config set admin.password <password>.';
+    } else if (current === '') {
+      fields['currentPassword'] = 'Enter your current password.';
+    } else if (!currentOk) {
+      fields['currentPassword'] = 'The current password is incorrect.';
+    }
+    if (next === '') {
+      fields['newPassword'] = 'Enter a new password.';
+    } else if (currentOk && next === current) {
+      fields['newPassword'] = 'The new password must differ from the current one.';
+    }
+    if (confirm === '') {
+      fields['confirmPassword'] = 'Repeat the new password.';
+    } else if (next !== '' && confirm !== next) {
+      fields['confirmPassword'] = 'The confirmation does not match the new password.';
+    }
+    if (Object.keys(fields).length > 0) {
+      return c.json({ error: 'Invalid password change', fields }, 400);
+    }
+
+    try {
+      configSet('admin.password', next, opts.paths);
+    } catch (e) {
+      // Read-only or unwritable secret storage: report the failure
+      // honestly — never a success. The fs error carries the path, never
+      // the password value; nothing secret is logged either.
+      const code = (e as NodeJS.ErrnoException).code;
+      const why =
+        code === 'EROFS' || code === 'EACCES' || code === 'EPERM'
+          ? 'the secret storage (.env) is read-only or not writable'
+          : e instanceof Error
+            ? e.message
+            : String(e);
+      logger.error({ err: String(e) }, 'admin password change: .env write failed');
+      return c.json({ error: `Could not save the new password: ${why}` }, 500);
+    }
+    auth.revokeOtherSessions(c);
+    logger.info('admin password changed from the admin dashboard');
+    return c.json({ ok: true });
+  });
+
   // NOTE: the dashboard route itself (/admin and /admin/) is registered on
   // the MAIN app in server.ts — a sub-app root route ('/') does not match a
   // mounted base + trailing slash in this Hono version (verified by repro);
   // everything else below works normally under /admin/*.
 
-  app.get('/settings', (c) => c.html(settingsPage(readGlobalSettings(opts.paths))));
+  app.get('/settings', (c) =>
+    c.html(settingsPage(readGlobalSettings(opts.paths), auth.hasPassword())),
+  );
   app.post('/settings', async (c) => {
     const patch = await readPatch(c);
     if (!patch) return c.json(BAD_BODY, 400);
