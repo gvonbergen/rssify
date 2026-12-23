@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { ROOT } from './logger.ts';
 import type { AppConfig } from './config.ts';
 import { buildBackends, type EngineName } from './backends/index.ts';
-import { getSection, getSite, insertSection, insertSite, type Db } from './db.ts';
+import { getSection, getSite, insertSection, insertSite, updateSiteConfig, type Db } from './db.ts';
 import { extractMetadata } from './clean.ts';
 import {
   genericModuleSource,
@@ -18,6 +18,7 @@ import {
 } from './extract/profile.ts';
 import { isValidIdentifier, nowMs, slugify } from './util.ts';
 import { checkAddRobots, crawlerUserAgent, enforceAddRobots } from './robots.ts';
+import { withAdvertisedSitemaps } from './extract/sitemap.ts';
 import { resolveLlmEndpoints, type LlmEndpointConfig } from './llm.ts';
 import {
   extractChannelHandle,
@@ -375,11 +376,22 @@ export async function add(
   // --force was explicitly passed. The explicit youtube-channel source above
   // is exempt (it consumes the channel's official Atom feed, not scraped
   // pages); runtime scraping/discovery never consult robots.txt.
-  enforceAddRobots(await checkAddRobots({ url, userAgent: crawlerUserAgent(config) }), {
+  const robots = await checkAddRobots({ url, userAgent: crawlerUserAgent(config) });
+  enforceAddRobots(robots, {
     url,
     force: opts.force,
     log,
   });
+  // The same robots.txt response also carries the site's advertised sitemap
+  // locations (`Sitemap:` directives). They feed registration-time discovery
+  // and are persisted with the site config for later runs — runtime
+  // discovery reads the persisted list and never re-fetches robots.txt.
+  const advertisedSitemaps = robots.sitemaps;
+  if (advertisedSitemaps.length) {
+    log.push(
+      `robots: ${advertisedSitemaps.length} advertised sitemap URL(s) captured for discovery: ${advertisedSitemaps.join(', ')}`,
+    );
+  }
   const backends = buildBackends(config);
   const engine = config.defaults.engine;
 
@@ -401,6 +413,9 @@ export async function add(
     }
     const sidecar = sidecarConfig('sites', existingSite.site);
     if (sidecar) configInputs = sidecar.config;
+    // This add's robots.txt capture feeds the registration-time dry run;
+    // the persisted site config is refreshed alongside the section commit.
+    configInputs = withAdvertisedSitemaps(configInputs, advertisedSitemaps);
     const indexUrl = optionalIndexUrl(url, section);
     const title = prettify(section);
     const sectionRef: SectionRef = { section, indexUrl };
@@ -425,6 +440,19 @@ export async function add(
       description: '',
       created_at: nowMs(),
     });
+    if (advertisedSitemaps.length) {
+      let stored: Record<string, unknown> = {};
+      try {
+        stored = JSON.parse(existingSite.config_json);
+      } catch {
+        /* ignore */
+      }
+      updateSiteConfig(
+        db,
+        existingSite.site,
+        JSON.stringify(withAdvertisedSitemaps(stored, advertisedSitemaps)),
+      );
+    }
     log.push(`Registered section '${section}' on existing site '${existingSite.site}' (index: ${indexUrl})`);
     return { site: existingSite.site, section, newDomain: false, log };
   }
@@ -436,7 +464,7 @@ export async function add(
   //      site the add fails with an actionable error and nothing is registered.
   const siteName = name as string;
   const snapshot = await buildAddSnapshot(backends, engine, url, log);
-  const auto = await tryGenericAdd(db, config, url, engine, snapshot, siteName, log);
+  const auto = await tryGenericAdd(db, config, url, engine, snapshot, siteName, advertisedSitemaps, log);
   if (auto.ok) return auto.result;
   throw new Error(auto.detail);
 }
@@ -457,6 +485,7 @@ async function tryGenericAdd(
   engine: EngineName,
   snapshot: AddSnapshot,
   name: string,
+  advertisedSitemaps: string[],
   log: string[],
 ): Promise<GenericAddOutcome> {
   const backends = buildBackends(config);
@@ -487,6 +516,11 @@ async function tryGenericAdd(
   const configFile = join(ROOT, 'sites', `${ident}.config.json`);
   writeFileSync(configFile, JSON.stringify(sidecar, null, 2), 'utf8');
 
+  // The sidecar FILE stays authoring-owned (profile knobs only); the
+  // robots-advertised sitemap URLs are app-persisted config, merged into
+  // the dry-run inputs and the stored config_json here.
+  const configJson = withAdvertisedSitemaps(sidecar, advertisedSitemaps);
+
   const sectionRef: SectionRef = { section, indexUrl };
   let dry: { candidates: DiscoveredItem[]; article: Article };
   try {
@@ -494,7 +528,7 @@ async function tryGenericAdd(
       site: ident,
       modulePath,
       section: sectionRef,
-      configInputs: sidecar,
+      configInputs: configJson,
       backends,
       logBuf: log,
       engine,
@@ -531,7 +565,7 @@ async function tryGenericAdd(
     title,
     description: (sidecar.description as string) || '',
     schedule: config.defaults.schedule,
-    config_json: JSON.stringify(sidecar),
+    config_json: JSON.stringify(configJson),
     module_path: modulePath,
     private: 0,
     created_at: nowMs(),

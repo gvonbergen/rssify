@@ -44,11 +44,14 @@ test('generic scraper dispatches only through injected backend mocks', async () 
   const found = await scraper.discover(context, backends, { section: 'news', indexUrl: 'https://example.test/news' });
   assert.equal(found.length, 1);
   assert.equal(found[0].url, 'https://example.test/2026/08/05/article');
-  // Sitemap-first probes <origin>/sitemap.xml before the listing crawl; this
-  // mock answers with plain HTML (not a sitemap), so discovery falls back to
-  // the unchanged listing-page crawl.
+  // Sitemap-first probes the conventional locations (<origin>/sitemap.xml,
+  // then <origin>/sitemap_index.xml, then <origin>/wp-sitemap.xml) before
+  // the listing crawl; this mock answers all with plain HTML (not
+  // sitemaps), so discovery falls back to the unchanged listing-page crawl.
   assert.deepEqual(calls, [
     'plain:https://example.test/sitemap.xml',
+    'plain:https://example.test/sitemap_index.xml',
+    'plain:https://example.test/wp-sitemap.xml',
     'plain:https://example.test/news',
   ]);
 
@@ -57,6 +60,8 @@ test('generic scraper dispatches only through injected backend mocks', async () 
   assert.equal(parsed.publishedAt, '2026-08-05');
   assert.deepEqual(calls, [
     'plain:https://example.test/sitemap.xml',
+    'plain:https://example.test/sitemap_index.xml',
+    'plain:https://example.test/wp-sitemap.xml',
     'plain:https://example.test/news',
     'plain:https://example.test/2026/08/05/article',
   ]);
@@ -75,4 +80,37 @@ test('withRateLimit is a no-op when both delay bounds are zero', () => {
     withRateLimit(backends, { lowerMs: 0, upperMs: 0 }, 'test', noopLogger as unknown as Parameters<typeof withRateLimit>[3]),
     backends,
   );
+});
+
+test('withRateLimit wraps the optional firecrawl map endpoint when present', async () => {
+  const withMap = {
+    plain: { fetch: async () => 'x' },
+    camofox: { fetch: async () => 'x' },
+    firecrawl: {
+      scrape: async () => ({ html: 'x', metadata: {} }),
+      map: async () => ['https://example.test/a'],
+    },
+  } as unknown as Backends;
+  const wrapped = withRateLimit(
+    withMap,
+    { lowerMs: 1, upperMs: 2 },
+    'test',
+    noopLogger as unknown as Parameters<typeof withRateLimit>[3],
+  );
+  assert.equal(typeof wrapped.firecrawl.map, 'function');
+  const res = await wrapped.firecrawl.map!('https://example.test', { sitemap: 'only' });
+  assert.deepEqual(res, ['https://example.test/a']);
+  // A backend without the optional map stays map-less through the wrapper.
+  const withoutMap = {
+    plain: { fetch: async () => 'x' },
+    camofox: { fetch: async () => 'x' },
+    firecrawl: { scrape: async () => ({ html: 'x', metadata: {} }) },
+  } as unknown as Backends;
+  const wrapped2 = withRateLimit(
+    withoutMap,
+    { lowerMs: 1, upperMs: 2 },
+    'test',
+    noopLogger as unknown as Parameters<typeof withRateLimit>[3],
+  );
+  assert.equal(wrapped2.firecrawl.map, undefined);
 });

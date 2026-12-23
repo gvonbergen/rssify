@@ -34,10 +34,16 @@
  * cascade, and feed discovery never consult robots.txt (see README →
  * "robots.txt at add time"). The explicit `youtube-channel` source type is
  * exempt: it consumes the channel's official Atom feed, not scraped pages.
+ *
+ * The same add-time fetch also harvests the file's `Sitemap:` directives
+ * (`parseSitemapDirectives` → `checkAddRobots().sitemaps`): `add` persists
+ * them under the site config's `discovery.sitemaps` and discovery consumes
+ * them — robots.txt itself is never re-fetched at crawl time.
  */
 
 import type { AppConfig } from './config.ts';
 import { DEFAULT_PLAIN_USER_AGENT } from './backends/plain.ts';
+import { normalizeUrl } from './util.ts';
 
 /** Bounded budget for the robots.txt fetch — a tiny file, so the politeness
  *  check never inherits the 60 s page-fetch timeout of the plain engine. */
@@ -68,6 +74,19 @@ export type RobotsCheckResult =
   | { status: 'denied'; robotsUrl: string; rule: RobotsRule }
   | { status: 'no-file'; robotsUrl: string }
   | { status: 'unavailable'; robotsUrl: string; reason: string };
+
+/**
+ * The add-time robots check result PLUS the sitemap URLs every robots.txt
+ * fetched during the check advertised (`Sitemap:` directives). `add`
+ * persists them for discovery; runtime discovery reads the persisted list
+ * and never re-fetches robots.txt.
+ */
+export type RobotsCheckWithSitemaps = RobotsCheckResult & {
+  /** Valid http(s) `Sitemap:` URLs from every robots.txt fetched along the
+   *  check (redirect-chain origins included), deduped, in document order.
+   *  Empty when no file was readable or none advertised a sitemap. */
+  sitemaps: string[];
+};
 
 export interface CheckAddRobotsOptions {
   /** The URL being added — its origin hosts robots.txt, its path+query
@@ -229,6 +248,8 @@ interface OriginRobots {
   status: 'rules' | 'no-file' | 'unavailable';
   robotsUrl: string;
   groups?: RobotsRuleGroup[];
+  /** Valid `Sitemap:` URLs this file advertises (rules status only). */
+  sitemaps?: string[];
   reason?: string;
 }
 
@@ -301,7 +322,46 @@ async function loadOriginRobots(
   } catch (e) {
     return { status: 'unavailable', robotsUrl, reason: `body read failed: ${errorMessage(e)}` };
   }
-  return { status: 'rules', robotsUrl, groups: parseRobotsTxt(text) };
+  return { status: 'rules', robotsUrl, groups: parseRobotsTxt(text), sitemaps: parseSitemapDirectives(text) };
+}
+
+/**
+ * Extract the `Sitemap:` directives of a robots.txt as valid absolute
+ * http(s) URLs (normalized, deduped, document order). The field is
+ * case-insensitive and a value may list several URLs comma-separated;
+ * comment-stripped invalid URLs and non-http schemes are dropped — only
+ * usable sitemap locations remain. The allow/deny evaluation itself ignores
+ * these lines entirely (RFC 9309 gives `Sitemap:` no rule semantics).
+ */
+export function parseSitemapDirectives(text: string): string[] {
+  const body = text.startsWith('\uFEFF') ? text.slice(1) : text;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of body.split(/\r?\n/)) {
+    const line = stripComment(rawLine).trim();
+    if (!line) continue;
+    const colon = line.indexOf(':');
+    if (colon === -1) continue;
+    const field = line.slice(0, colon).trim().toLowerCase();
+    if (field !== 'sitemap') continue;
+    const value = line.slice(colon + 1);
+    for (const part of value.split(',')) {
+      const candidate = part.trim();
+      if (!candidate) continue;
+      let u: URL;
+      try {
+        u = new URL(candidate);
+      } catch {
+        continue; // not an absolute URL — unusable as a sitemap location
+      }
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
+      const norm = normalizeUrl(u.href);
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      out.push(norm);
+    }
+  }
+  return out;
 }
 
 /**
@@ -310,21 +370,39 @@ async function loadOriginRobots(
  * added URL's redirect chain (manual redirects, bounded) and checks the
  * robots.txt of every origin/target the crawler would land on. The fetch
  * is a bounded, add-time-only HTTP request; it never goes through the
- * scraping engine cascade.
+ * scraping engine cascade. Every readable robots.txt on the way also
+ * contributes its `Sitemap:` directives to the result.
  */
-export async function checkAddRobots(opts: CheckAddRobotsOptions): Promise<RobotsCheckResult> {
+export async function checkAddRobots(
+  opts: CheckAddRobotsOptions,
+): Promise<RobotsCheckWithSitemaps> {
   const fetchFn = opts.fetchImpl ?? globalThis.fetch;
+  const sitemaps: string[] = [];
+  const seenSitemaps = new Set<string>();
+  const collectSitemaps = (list: string[] | undefined): void => {
+    for (const s of list ?? []) {
+      if (seenSitemaps.has(s)) continue;
+      seenSitemaps.add(s);
+      sitemaps.push(s);
+    }
+  };
   let parsed: URL;
   try {
     parsed = new URL(opts.url);
   } catch {
-    return { status: 'unavailable', robotsUrl: opts.url, reason: 'the URL could not be parsed' };
+    return {
+      status: 'unavailable',
+      robotsUrl: opts.url,
+      reason: 'the URL could not be parsed',
+      sitemaps: [],
+    };
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return {
       status: 'unavailable',
       robotsUrl: `${parsed.origin}/robots.txt`,
       reason: 'only http(s) URLs are checked',
+      sitemaps: [],
     };
   }
 
@@ -341,11 +419,12 @@ export async function checkAddRobots(opts: CheckAddRobotsOptions): Promise<Robot
       originRobots = await loadOriginRobots(current.origin, opts, fetchFn);
       originCache.set(current.origin, originRobots);
     }
+    collectSitemaps(originRobots.sitemaps);
     const target = `${current.pathname || '/'}${current.search}`;
     if (originRobots.status === 'rules') {
       const decision = decideRobots(originRobots.groups ?? [], opts.userAgent, target);
       if (!decision.allowed) {
-        return { status: 'denied', robotsUrl: originRobots.robotsUrl, rule: decision.rule! };
+        return { status: 'denied', robotsUrl: originRobots.robotsUrl, rule: decision.rule!, sitemaps: [...sitemaps] };
       }
       results.push({ status: 'allowed', robotsUrl: originRobots.robotsUrl, rule: decision.rule });
     } else if (originRobots.status === 'no-file') {
@@ -391,11 +470,14 @@ export async function checkAddRobots(opts: CheckAddRobotsOptions): Promise<Robot
   }
 
   const unavailable = results.find((r) => r.status === 'unavailable');
-  if (unavailable) return unavailable;
+  if (unavailable) return { ...unavailable, sitemaps: [...sitemaps] };
   const noFile = results.find((r) => r.status === 'no-file');
-  if (noFile) return noFile;
+  if (noFile) return { ...noFile, sitemaps: [...sitemaps] };
   const allowed = [...results].reverse().find((r) => r.status === 'allowed');
-  return allowed ?? { status: 'allowed', robotsUrl: `${parsed.origin}/robots.txt`, rule: null };
+  return {
+    ...(allowed ?? { status: 'allowed' as const, robotsUrl: `${parsed.origin}/robots.txt`, rule: null }),
+    sitemaps: [...sitemaps],
+  };
 }
 
 export interface AddRobotsGateOptions {

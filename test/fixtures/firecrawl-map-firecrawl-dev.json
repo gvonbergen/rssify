@@ -1,0 +1,29 @@
+{
+  "success": true,
+  "links": [
+    {
+      "url": "https://firecrawl.dev/blog/what-is-firecrawl",
+      "title": "What is Firecrawl?"
+    },
+    {
+      "url": "https://firecrawl.dev/docs/api-reference",
+      "title": "API reference"
+    },
+    {
+      "url": "https://firecrawl.dev/blog/scraping-with-ai",
+      "title": "Scraping with AI"
+    },
+    {
+      "url": "https://firecrawl.dev/pricing",
+      "title": "Pricing"
+    },
+    {
+      "url": "https://firecrawl.dev/changelog/map-endpoint",
+      "title": "The map endpoint"
+    },
+    {
+      "url": "https://firecrawl.dev/blog/what-is-firecrawl?utm_source=news",
+      "title": "What is Firecrawl?"
+    }
+  ]
+}

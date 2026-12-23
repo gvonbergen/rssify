@@ -1,15 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { add } from '../src/add.ts';
 import { ROOT } from '../src/logger.ts';
 import { DEFAULT_PLAIN_USER_AGENT } from '../src/backends/plain.ts';
+import { buildBackends } from '../src/backends/index.ts';
+import { createGenericScraper } from '../src/extract/generic.ts';
+import { advertisedSitemapUrls } from '../src/extract/sitemap.ts';
+import { getSection, getSite } from '../src/db.ts';
 import {
   checkAddRobots,
   decideRobots,
   enforceAddRobots,
   parseRobotsTxt,
+  parseSitemapDirectives,
   patternMatchesPath,
   type RobotsCheckResult,
 } from '../src/robots.ts';
@@ -473,5 +478,238 @@ test('add proceeds when robots.txt is missing (404) or unreachable (500)', async
     stubB.restore();
     dbB.close();
     await removeTempDir(dirB);
+  }
+});
+// ---------------------------------------------------------------------------
+// Sitemap: directives — add-time capture, persistence, crawl-time consumption
+// ---------------------------------------------------------------------------
+
+test('parseSitemapDirectives extracts valid Sitemap URLs and drops everything else', () => {
+  const text = [
+    'User-agent: *',
+    'Disallow: /admin/',
+    '# Sitemap: https://commented.test/nope.txt', // comment-stripped → ignored
+    'Sitemap: https://a.test/sitemap.xml',
+    'sitemap:https://b.test/other.xml', // case-insensitive field, no space
+    'Sitemap: https://c.test/x.xml, https://c.test/y.xml', // comma-separated values
+    'Sitemap: ftp://d.test/sitemap.xml', // non-http scheme dropped
+    'Sitemap: not-a-url', // unparseable dropped
+    'Sitemap: https://a.test/sitemap.xml', // duplicate dropped
+    'Sitemap: https://a.test/sitemap.xml?utm_source=x', // normalizes to the duplicate → dropped
+    'Crawl-delay: 10',
+  ].join('\n');
+  assert.deepEqual(parseSitemapDirectives(text), [
+    'https://a.test/sitemap.xml',
+    'https://b.test/other.xml',
+    'https://c.test/x.xml',
+    'https://c.test/y.xml',
+  ]);
+  // The allow-most fixture advertises exactly its one sitemap.
+  assert.deepEqual(parseSitemapDirectives(fixture('allow-most.txt')), [
+    'https://allow-most.test/sitemap.xml',
+  ]);
+});
+
+test('checkAddRobots aggregates Sitemap directives across the redirect chain', async () => {
+  const fetchImpl = (async (input: Parameters<typeof fetch>[0]) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+    if (url === 'https://origin-a.test/robots.txt') {
+      return new Response('User-agent: *\nDisallow:\nSitemap: https://origin-a.test/sitemap.xml\n', {
+        status: 200,
+      });
+    }
+    if (url === 'https://origin-a.test/news') {
+      return new Response('', { status: 301, headers: { location: 'https://origin-b.test/news' } });
+    }
+    if (url === 'https://origin-b.test/robots.txt') {
+      return new Response('User-agent: *\nSitemap: https://origin-b.test/sitemap-index.xml\n', {
+        status: 200,
+      });
+    }
+    if (url === 'https://origin-b.test/news') {
+      return new Response('', { status: 200 });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  }) as typeof fetch;
+  const result = await checkAddRobots({
+    url: 'https://origin-a.test/news',
+    userAgent: 'rssify-crawler/1.0',
+    fetchImpl,
+  });
+  assert.equal(result.status, 'allowed');
+  // Both origins' directives, in fetch order, deduped.
+  assert.deepEqual(result.sitemaps, [
+    'https://origin-a.test/sitemap.xml',
+    'https://origin-b.test/sitemap-index.xml',
+  ]);
+});
+
+test('a denied check still carries the sitemaps it saw (--force proceeds with them)', async () => {
+  const fetchImpl = (async (input: Parameters<typeof fetch>[0]) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+    if (url === 'https://denied.test/robots.txt') {
+      return new Response('User-agent: *\nDisallow: /\nSitemap: https://denied.test/sitemap.xml\n', {
+        status: 200,
+      });
+    }
+    return new Response('', { status: 200 });
+  }) as typeof fetch;
+  const result = await checkAddRobots({
+    url: 'https://denied.test/news',
+    userAgent: 'rssify-crawler/1.0',
+    fetchImpl,
+  });
+  assert.equal(result.status, 'denied');
+  assert.deepEqual(result.sitemaps, ['https://denied.test/sitemap.xml']);
+});
+
+test('checkAddRobots returns no sitemaps when no robots.txt was readable', async () => {
+  const fetchImpl = (async () => new Response('', { status: 404 })) as typeof fetch;
+  const result = await checkAddRobots({
+    url: 'https://nofile.test/news',
+    userAgent: 'rssify-crawler/1.0',
+    fetchImpl,
+  });
+  assert.equal(result.status, 'no-file');
+  assert.deepEqual(result.sitemaps, []);
+});
+
+const hintsUrlset =
+  '<?xml version="1.0" encoding="UTF-8"?>' +
+  '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' +
+  '<url><loc>https://hints.test/news/2026/08/01/alpha</loc><lastmod>2026-08-01</lastmod></url>' +
+  '<url><loc>https://hints.test/news/2026/08/02/beta</loc><lastmod>2026-08-02</lastmod></url>' +
+  '<url><loc>https://hints.test/news/2026/08/03/gamma</loc><lastmod>2026-08-03</lastmod></url>' +
+  '</urlset>';
+
+test('add captures advertised sitemaps, persists them, and later discovery runs without a robots fetch', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain' });
+  const robotsText =
+    'User-agent: *\nDisallow:\nSitemap: https://hints.test/custom-sitemap.xml\n';
+  const indexHtml =
+    '<html><head><title>Hints</title></head><body><p>Latest news</p>' +
+    '<a href="/news/2026/08/03/gamma">Gamma headline for the listing page</a>' +
+    '</body></html>';
+  const articleHtml =
+    '<html><head><title>Gamma</title></head><body><article><p>Gamma body text for the parse validation run.</p></article></body></html>';
+  const stub = stubFetch((url) => {
+    if (url === 'https://hints.test/robots.txt') {
+      return new Response(robotsText, { status: 200, headers: { 'content-type': 'text/plain' } });
+    }
+    if (url === 'https://hints.test/news') {
+      // Serves BOTH the gate's redirect probe and the add snapshot.
+      return new Response(indexHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (url === 'https://hints.test/custom-sitemap.xml') {
+      return new Response(hintsUrlset, { status: 200, headers: { 'content-type': 'application/xml' } });
+    }
+    if (url === 'https://hints.test/news/2026/08/03/gamma') {
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  let siteId = '';
+  try {
+    const result = await add(db, config, 'https://hints.test/news', 'Hints');
+    siteId = result.site;
+    // The add-time log records the captured directives.
+    assert.ok(
+      result.log.some((l) => /advertised sitemap URL\(s\) captured/.test(l) && /custom-sitemap\.xml/.test(l)),
+    );
+    // Registration-time discovery went through the advertised sitemap
+    // (early success — no conventional probes, no second robots fetch):
+    assert.deepEqual(stub.fetched, [
+      'https://hints.test/robots.txt', // add-time gate
+      'https://hints.test/news', // the gate's redirect probe
+      'https://hints.test/news', // the add snapshot
+      'https://hints.test/custom-sitemap.xml', // dry-run discovery via the hint
+      'https://hints.test/news/2026/08/03/gamma', // dry-run parse validation
+    ]);
+    // The site is registered with the hints persisted in config_json.
+    const row = getSite(db, siteId);
+    assert.ok(row);
+    assert.deepEqual(advertisedSitemapUrls(JSON.parse(row.config_json)), [
+      'https://hints.test/custom-sitemap.xml',
+    ]);
+    stub.restore(); // hand the global fetch back before the second recorder
+
+    // LATER (runtime-shaped) discovery: the persisted config drives the
+    // hint — robots.txt is NEVER re-fetched at crawl time.
+    const sec = getSection(db, siteId, 'news');
+    assert.ok(sec);
+    const stub2 = stubFetch((url) => {
+      if (url === 'https://hints.test/custom-sitemap.xml') {
+        return new Response(hintsUrlset, { status: 200, headers: { 'content-type': 'application/xml' } });
+      }
+      throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+    });
+    try {
+      const scraper = createGenericScraper(siteId);
+      const items = await scraper.discover(
+        {
+          logger: { info() {}, warn() {}, error() {}, debug() {} },
+          config: JSON.parse(row.config_json) as Record<string, unknown>,
+          kv: { async get() { return null; }, async set() {}, async del() {} },
+          engine: 'plain',
+          discoverMax: 100,
+          follow: true,
+          followDepth: 3,
+          followUntil404: false,
+          waitMs: 0,
+        },
+        buildBackends(config),
+        { section: sec.section, indexUrl: sec.index_url },
+      );
+      assert.deepEqual(
+        items.map((i) => i.url),
+        [
+          'https://hints.test/news/2026/08/03/gamma', // newest lastmod first
+          'https://hints.test/news/2026/08/02/beta',
+          'https://hints.test/news/2026/08/01/alpha',
+        ],
+      );
+      assert.deepEqual(stub2.fetched, ['https://hints.test/custom-sitemap.xml']);
+    } finally {
+      stub2.restore();
+    }
+  } finally {
+    stub.restore();
+    // Clean up the module + sidecar files add() wrote into the (git-ignored)
+    // sites/ tree.
+    if (siteId) {
+      rmSync(join(ROOT, 'sites', `${siteId}.ts`), { force: true });
+      rmSync(join(ROOT, 'sites', `${siteId}.config.json`), { force: true });
+    }
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('add with no Sitemap directives registers the site without advertised-hint config', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain' });
+  const stub = stubFetch((url) => {
+    if (url === 'https://plainhints.test/robots.txt') {
+      return new Response('User-agent: *\nDisallow:\n', { status: 200 });
+    }
+    // Abort at the snapshot fetch: the gate passed and no hint was captured.
+    throw new Error(`SENTINEL_INDEX_FETCH ${url}`);
+  });
+  try {
+    await assert.rejects(
+      add(db, config, 'https://plainhints.test/news', 'Plain'),
+      /SENTINEL_INDEX_FETCH/,
+    );
+    assert.deepEqual(stub.fetched, [
+      'https://plainhints.test/robots.txt',
+      'https://plainhints.test/news',
+      'https://plainhints.test/news',
+    ]);
+    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
   }
 });
