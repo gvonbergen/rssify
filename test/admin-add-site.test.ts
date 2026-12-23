@@ -100,6 +100,9 @@ async function addFixture(): Promise<Fixture> {
   // The synthetic fixtures are served through stubbed plain fetches (the
   // add-auto-discovery pattern): no browser/firecrawl backend in the loop.
   config.defaults.engine = 'plain';
+  // Tests never wait on the production delay band (testConfig defaults it to
+  // zero): add-time pacing adds a multi-second sleep per probe otherwise.
+  config.defaults.scrape_delay = { lower_sec: 0, upper_sec: 0 };
   const paths = { configPath: join(dir, 'config.yaml'), envPath: join(dir, '.env') };
   await writeFile(paths.configPath, YAML.stringify(config), 'utf8');
   await writeFile(paths.envPath, 'ADMIN_PASSWORD=adminpw\n', 'utf8');
