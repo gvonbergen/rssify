@@ -426,11 +426,12 @@ export function joinJson3Events(payload: string): string {
  *    `&pot=<minted token>&potc=1` appended — the form a real browser's
  *    request takes.
  *
- * Returns null on any failure mode (unfetchable page, no caption tracks,
- * empty text, empty gated retry) — the caller falls back to the video's
- * description, or chunks the full transcript for long videos. `language` is
- * the spoken/default audio language when the page exposes it, else the chosen
- * track's language code.
+ * Returns null on any non-ok outcome (unfetchable page, no caption tracks,
+ * empty text, empty gated retry). A caller that must tell a permanent absence
+ * from a transient pending state uses {@link fetchTranscriptResult} instead —
+ * the channel module defers pending videos rather than publishing the
+ * description fallback. `language` is the spoken/default audio language when
+ * the page exposes it, else the chosen track's language code.
  */
 export async function fetchTranscript(
   videoId: string,

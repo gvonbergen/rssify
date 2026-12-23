@@ -78,7 +78,7 @@ All commands open the DB via `withDb()` (creates config if missing). Invoke:
 | `follow <site> [action]` | View/set pagination-follow: `on \| off \| until404 \| <depth 0-8> \| none`. | |
 | `images <site> [action]` | View/set picture stripping: `on \| off \| none`. Applied at serve time. | |
 | `reprofile <site>` | Re-fetch index, re-detect extraction mode, update saved profile. Skips explicit `youtube-channel` sources (never rewrites their channel config). | |
-| `reprocess <site>` | Re-clean **stored items from saved raw HTML** (no re-scrape). Updates content hash, title; page date only when plausible (`<= first_seen + 1 day`), and an implausible future `published_at` is reset to `first_seen`. Skips explicit `youtube-channel` sources (never replaces their stored summaries). | `--refetch` (re-fetch pages instead of using raw) |
+| `reprocess <site>` | Re-clean **stored items from saved raw HTML** (no re-scrape). Updates content hash, title; page date only when plausible (`<= first_seen + 1 day`), and an implausible future `published_at` is reset to `first_seen`. For an explicit `youtube-channel` source it never re-cleans stored summaries but instead runs that module's in-place premature-item refresh (`refreshStoredItems` with `explicit: true`, §18c). | `--refetch` (re-fetch pages instead of using raw) |
 | `scrape <site> [section]` | Manual scrape; `<site>` may be `<site>/<section>`. | `--force` |
 | `serve` | Start HTTP server + scheduler. | `--port`, `--host`, `--all`, `--limit <n>` |
 | `remove <site> [section]` | Unregister site (deletes `sites/<site>.ts` + `.config.json` only when the site owns that module path; keeps `data/` unless `--purge`) or one section. | `--purge` |
@@ -705,9 +705,13 @@ empty body — a real browser's request additionally carries a client-computed
 `pot` token (BotGuard WebPO attestation, content-bound to the video id; minted
 without a browser by `src/youtube-pot.ts` via `bgutils-js`) plus a static web
 client fingerprint query. `fetchTranscript` detects the empty (gated)
-response and retries the SAME signed URL with the minted pot; any failure
-mode (no captions, no mint, empty retry) yields `null` → the video
-description fallback, so a BotGuard outage can never break ingestion.
+response and retries the SAME signed URL with the minted pot. `fetchTranscript`
+returns only `{ text, language } | null`; the site module uses
+`fetchTranscriptResult`, which also reports WHY there is none: a playable video
+without caption tracks is `unavailable` → the description fallback, while a
+not-yet-playable/processing video, an empty (possibly gated) payload or an
+unreadable page is `pending` → deferred, never published description-only. So a
+BotGuard outage can never break ingestion — at worst the video waits.
 
 | Export | Signature | Notes |
 |---|---|---|
@@ -770,8 +774,9 @@ that fits one request is a single call; a
 longer one is chunked and its chunk summaries synthesized, so every section is
 covered. Any chunk/endpoint failure or the chunk bound falls back to the video
 description (or a “no transcript” note), never a prefix summary; that fallback
-is also the item body for a PERMANENT absence (a playable video with no caption
-tracks), marked `PREMATURE_MARKER` for later in-place repair. An
+is stored with `PREMATURE_MARKER` (later in-place repair) both when
+summarization is unavailable/failed and for a PERMANENT absence (a playable
+video with no caption tracks). An
 `upcoming`/`live`/`pending` video is deferred instead of published: `parse`
 records it in the `ctx.kv` deferral queue and returns
 `{ skip: 'deferred' }` (the app's `Article.skip`, which `persistArticle` turns
@@ -829,7 +834,8 @@ channel feed.
 | `deriveSectionId` | `(url) → string` | Last path segment slugified, fallback `index` |
 | `AddSnapshot` | interface | `{ url; title; text; links; html; htmlPath }` |
 | `piPrompt` | `(opts) → string` | Prompt handed to `pi` (contract + snapshot + rules) |
-| `dryRun` | `(opts) → Promise<{ candidates; article }>` | Discovers + parses the first valid candidate (up to 3 tries) without DB/file writes; for `youtube-channel` it resolves transcript + LLM calls (the add-time best-effort check), so AI calls (but no DB/file writes) may occur |
+| `dryRun` | `(opts) → Promise<{ candidates; article }>` | Discovers + parses the first valid candidate (up to 3 tries) without DB/file writes; a module-declared deferral (`Article.skip`) moves on to the next candidate and is never counted as a parse failure — when every inspected candidate was deferred it throws `DryRunDeferredError` (registration still succeeds, logged as "indexed once playable"); for `youtube-channel` it resolves transcript + LLM calls (the add-time best-effort check), so AI calls (but no DB/file writes) may occur |
+| `DryRunDeferredError` | class | Thrown by `parseFirstValid` when the source itself deferred every inspected dry-run candidate (an upcoming premiere/stream) — not a configuration error, so `youtubeChannelAdd` reports it without a failure warning |
 | `AddResult` | interface | `{ site; section; newDomain; log }` |
 | `add` | `(db, config, url, name?) → Promise<AddResult>` | Main registration entry |
 | `YOUTUBE_CHANNEL_MODULE` | const | `'sites/youtube-channel.ts'` — module for every channel site |
