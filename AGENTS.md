@@ -152,9 +152,12 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   transcript that fits one request is a single LLM call; a
   longer one is chunked and its chunk summaries synthesized so all sections are
   covered — any chunk failure is a description fallback, never a silent prefix
-  summary. The description fallback is stored as the item body only when the
-  video's captions are PERMANENTLY absent (a playable video with no caption
-  tracks); otherwise the item is deferred and the fallback is never published.
+  summary. The description fallback is stored (marked `PREMATURE_MARKER` for
+  later in-place repair) whenever the transcript is ok but summarization is
+  unavailable/failed, or the video permanently has no caption tracks.
+  Pending/upcoming/live candidates are deferred instead; a video that never
+  becomes ready after the bounded retries is kept out of the feed entirely,
+  never published description-only.
   Availability is gated on the watch page's own `ytInitialPlayerResponse`,
   never on the Atom `<published>` (a scheduled stream's feed date is its
   ANNOUNCEMENT date, days before the broadcast) and never on missing captions

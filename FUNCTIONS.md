@@ -769,10 +769,11 @@ an explicit code wins; the pot-gated transcript retry is wired in here via
 that fits one request is a single call; a
 longer one is chunked and its chunk summaries synthesized, so every section is
 covered. Any chunk/endpoint failure or the chunk bound falls back to the video
-description (or a “no transcript” note), never a prefix summary. That
-description fallback is the item body only for a PERMANENT absence (a playable
-video with no caption tracks). An `upcoming`/`pending` video is deferred instead
-of published: `parse` records it in the `ctx.kv` deferral queue and returns
+description (or a “no transcript” note), never a prefix summary; that fallback
+is also the item body for a PERMANENT absence (a playable video with no caption
+tracks), marked `PREMATURE_MARKER` for later in-place repair. An
+`upcoming`/`live`/`pending` video is deferred instead of published: `parse`
+records it in the `ctx.kv` deferral queue and returns
 `{ skip: 'deferred' }` (the app's `Article.skip`, which `persistArticle` turns
 into a deliberate skip — nothing stored, not an error), and `discover` re-checks
 queued videos once their backoff has elapsed even after they age out of the
