@@ -295,18 +295,6 @@ const UPCOMING_PLAYABILITY_STATUSES = new Set([
   'UPCOMING',
 ]);
 
-/** Read the availability declared by a `ytInitialPlayerResponse` JSON text. */
-export function videoAvailabilityFromPlayerJson(jsonText: string | null): VideoAvailability {
-  if (!jsonText) return 'available';
-  let json: PlayerResponse;
-  try {
-    json = JSON.parse(jsonText) as PlayerResponse;
-  } catch {
-    return 'available';
-  }
-  return videoAvailability(json);
-}
-
 function videoAvailability(json: PlayerResponse): VideoAvailability {
   const details = json.videoDetails;
   if (details?.isUpcoming === true) return 'upcoming';

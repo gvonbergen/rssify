@@ -598,6 +598,31 @@ test('youtube-channel discover: the Atom feed via plain fetch → items with the
   assert.equal(payload.thumbnail, `https://i.ytimg.com/vi/${VIDEO}/hqdefault.jpg`);
 });
 
+test('youtube-channel parse: a queue read failure aborts instead of overwriting the deferrals', async () => {
+  const mod = await import('../sites/youtube-channel.ts');
+  const ctx = moduleCtx();
+  const writes: string[] = [];
+  ctx.kv = {
+    get: async () => {
+      throw new Error('SQLITE_BUSY');
+    },
+    set: async (key) => {
+      writes.push(key);
+    },
+    del: async () => {},
+  };
+  const upcoming = {
+    playabilityStatus: { status: 'LIVE_STREAM_OFFLINE' },
+    videoDetails: { videoId: VIDEO, title: 'Upcoming', isUpcoming: true },
+  };
+  const page = `<html><body><script>var ytInitialPlayerResponse = ${JSON.stringify(upcoming)};</script></body></html>`;
+  await assert.rejects(
+    mod.parse(ctx, stubBackends(transcriptStub(page, JSON3)), ITEM_WITH_PAYLOAD),
+    /SQLITE_BUSY/,
+  );
+  assert.deepEqual(writes, [], 'an unreadable queue must never be replaced by a partial write');
+});
+
 test('youtube-channel parse: transcript → LLM summary, failover to the second endpoint (local first), language auto-detected from the transcript', async () => {
   const mod = await import('../sites/youtube-channel.ts');
   const llmCalls: string[] = [];

@@ -19,7 +19,7 @@ import type { LlmEndpointConfig } from '../src/llm.ts';
 import { runSiteScrape } from '../src/scraper.ts';
 import { createApp, storedBodyHtml } from '../src/server.ts';
 import { normalizeUrl, sha1 } from '../src/util.ts';
-import { extractYtInitialJson, fetchTranscriptResult, videoAvailabilityFromPlayerJson } from '../src/youtube.ts';
+import { fetchTranscriptResult } from '../src/youtube.ts';
 import {
   DEFER_KV_KEY,
   DEFER_RETRY_MIN_MS,
@@ -139,9 +139,6 @@ const TRANSCRIPT = JSON.stringify({
   events: [{ t: 0, d: 1, segs: [{ utf8: 'A quantum computer that breaks bitcoin would cost a fortune.' }] }],
 });
 
-const availability = (page: string) =>
-  videoAvailabilityFromPlayerJson(extractYtInitialJson(page, 'ytInitialPlayerResponse'));
-
 type World = {
   page: () => string;
   otherPage?: () => string;
@@ -149,6 +146,7 @@ type World = {
   feed: () => string;
   requests: string[];
   llmCalls: number;
+  llmStatus?: number;
 };
 
 function feedXml(videos: Array<{ id: string; title: string; published: string }>): string {
@@ -207,6 +205,9 @@ function installWorld(overrides: Partial<World> = {}): World {
     }
     if (url.includes('/chat/completions')) {
       world.llmCalls++;
+      if (world.llmStatus && world.llmStatus >= 400) {
+        return new Response('llm down', { status: world.llmStatus });
+      }
       return new Response(
         JSON.stringify({ choices: [{ message: { content: SUMMARY } }] }),
         { status: 200 },
@@ -311,6 +312,22 @@ async function readContent(row: { content_path: string }): Promise<string> {
   return readFile(path, 'utf8');
 }
 
+function videoWatchRequests(): number {
+  return world.requests.filter((u) => u.includes(`/watch?v=${VIDEO}`)).length;
+}
+
+/** Run a function with Date.now advanced (refresh cooldowns are wall-clock based). */
+async function withAdvancedNow<T>(ms: number, fn: () => Promise<T>): Promise<T> {
+  const realNow = Date.now;
+  const future = realNow() + ms;
+  Date.now = () => future;
+  try {
+    return await fn();
+  } finally {
+    Date.now = realNow;
+  }
+}
+
 async function rssXml(db: Db, config: AppConfig): Promise<string> {
   const app = createApp(db, config);
   const res = await app.request(`http://internal.test/${SITE}`);
@@ -348,17 +365,6 @@ async function seedPrematureItem(
 // ---------------------------------------------------------------------------
 // Unit: availability / transcript classification and the retry band
 // ---------------------------------------------------------------------------
-
-test('availability: a scheduled stream page is upcoming; a playable one is available; unreadable is never evidence', () => {
-  assert.equal(availability(UPCOMING_PAGE), 'upcoming');
-  assert.equal(availability(PENDING_PAGE), 'available');
-  // A bot/consent gate and a still-processing archived stream prove nothing
-  // about the video's captions: pending, never available/unavailable.
-  assert.equal(availability(BOT_GATED_PAGE), 'pending');
-  assert.equal(availability(POST_LIVE_CAPTIONED_PAGE), 'pending');
-  assert.equal(videoAvailabilityFromPlayerJson(null), 'available');
-  assert.equal(videoAvailabilityFromPlayerJson('not json'), 'available');
-});
 
 test('transcript: upcoming/pending/empty-payload are pending; a playable uncaptioned video is permanently unavailable', async () => {
   const get =
@@ -516,14 +522,81 @@ test('e2e: a premature item already in the feed is refreshed IN PLACE — no dup
 
     // A further run is idempotent (and does not re-fetch the refreshed item on
     // every scrape).
-    const watchRequests = () =>
-      world.requests.filter((u) => u.includes(`/watch?v=${VIDEO}`)).length;
-    const requestsBefore = watchRequests();
+    const requestsBefore = videoWatchRequests();
     const again = await runSiteScrape(db, config, SITE);
     assert.equal(again?.newItems, 0);
     assert.equal(itemRows(db).length, 1);
     assert.equal(await readFile(premature.path, 'utf8'), content);
-    assert.equal(watchRequests(), requestsBefore, 'the refreshed item is not re-checked every scrape');
+    assert.equal(videoWatchRequests(), requestsBefore, 'the refreshed item is not re-checked every scrape');
+  });
+});
+
+test('e2e: a positively verified current item is terminal — it is never re-fetched after the cooldown', async () => {
+  await withSite(async ({ db, config }) => {
+    await seedPrematureItem(db, config);
+    world.page = () => READY_PAGE;
+    world.feed = EMPTY_FEED;
+
+    const first = await runSiteScrape(db, config, SITE);
+    assert.equal(first?.status, 'ok');
+    const requestsAfterRefresh = videoWatchRequests();
+
+    const again = await withAdvancedNow(13 * 60 * 60 * 1000, () =>
+      runSiteScrape(db, config, SITE),
+    );
+    assert.equal(again?.status, 'ok');
+    assert.equal(
+      videoWatchRequests(),
+      requestsAfterRefresh,
+      'a current item has no possible improvement and must not be re-verified',
+    );
+  });
+});
+
+test('e2e: a permanently uncaptioned item is terminal — no endless refresh re-parsing', async () => {
+  await withSite(async ({ db, config }) => {
+    const premature = await seedPrematureItem(db, config);
+    world.page = () => UNCAPTIONED_PAGE;
+    world.feed = EMPTY_FEED;
+
+    const first = await runSiteScrape(db, config, SITE);
+    assert.equal(first?.status, 'ok');
+    assert.equal(await readFile(premature.path, 'utf8'), premature.doc);
+    const requestsAfterFirst = videoWatchRequests();
+
+    const again = await withAdvancedNow(13 * 60 * 60 * 1000, () =>
+      runSiteScrape(db, config, SITE),
+    );
+    assert.equal(again?.status, 'ok');
+    assert.equal(
+      videoWatchRequests(),
+      requestsAfterFirst,
+      'a video that can never produce a transcript must not be re-checked',
+    );
+  });
+});
+
+test('e2e: a transient LLM failure is NOT terminal — it is retried after the cooldown', async () => {
+  await withSite(async ({ db, config }) => {
+    await seedPrematureItem(db, config);
+    world.page = () => READY_PAGE;
+    world.feed = EMPTY_FEED;
+    world.llmStatus = 503;
+
+    const first = await runSiteScrape(db, config, SITE);
+    assert.equal(first?.status, 'ok');
+    const requestsAfterFirst = videoWatchRequests();
+    const llmCallsAfterFirst = world.llmCalls;
+
+    const again = await withAdvancedNow(61 * 60 * 1000, () =>
+      runSiteScrape(db, config, SITE),
+    );
+    assert.equal(again?.status, 'ok');
+    assert.ok(
+      videoWatchRequests() > requestsAfterFirst,
+      'a transient failure must be retried, never recorded as permanent',
+    );
+    assert.ok(world.llmCalls > llmCallsAfterFirst);
   });
 });
 

@@ -19,6 +19,7 @@ import {
   synthesizePrompt,
   textToHtml,
   type ChannelFeedVideo,
+  type TranscriptStatus,
 } from '../src/youtube.ts';
 import { mintWebPoToken } from '../src/youtube-pot.ts';
 import { llmChat } from '../src/llm.ts';
@@ -132,12 +133,7 @@ export function deferDelayMs(attempts: number): number {
 
 async function loadQueue(kv: ScraperKV): Promise<Map<string, DeferredVideo>> {
   const out = new Map<string, DeferredVideo>();
-  let raw: string | null = null;
-  try {
-    raw = await kv.get(DEFER_KV_KEY);
-  } catch {
-    return out;
-  }
+  const raw = await kv.get(DEFER_KV_KEY);
   if (!raw) return out;
   try {
     const parsed = JSON.parse(raw) as { videos?: unknown };
@@ -190,12 +186,7 @@ interface RefreshCheck {
 
 async function loadRefreshChecks(kv: ScraperKV): Promise<Map<string, RefreshCheck>> {
   const out = new Map<string, RefreshCheck>();
-  let raw: string | null = null;
-  try {
-    raw = await kv.get(REFRESH_KV_KEY);
-  } catch {
-    return out;
-  }
+  const raw = await kv.get(REFRESH_KV_KEY);
   if (!raw) return out;
   try {
     const parsed = JSON.parse(raw) as { videos?: Record<string, RefreshCheck> };
@@ -304,7 +295,13 @@ export async function discover(
   });
   const { videos } = parseChannelFeed(xml);
   const now = Date.now();
-  const queue = await loadQueue(ctx.kv);
+  let queue: Map<string, DeferredVideo>;
+  try {
+    queue = await loadQueue(ctx.kv);
+  } catch (e) {
+    ctx.logger.warn({ err: String(e) }, 'deferral queue unreadable — skipping its re-checks this run');
+    queue = new Map();
+  }
 
   // parse() reads each video's watch page for authoritative availability
   // evidence and defers an upcoming/not-yet-transcribed video (recording it in
@@ -381,16 +378,34 @@ async function summarizeWithFailover(
   throw lastError ?? new Error('no usable llm endpoint');
 }
 
+type SummaryFailure = 'none' | 'unconfigured' | 'chunk-limit' | 'transient';
+
+interface VideoParseResult {
+  article: Article;
+  transcriptStatus: TranscriptStatus | '';
+  summaryFailure: SummaryFailure;
+}
+
 export async function parse(
   ctx: ScraperContext,
   backends: Backends,
   item: DiscoveredItem,
 ): Promise<Article> {
+  return (await parseVideo(ctx, backends, item)).article;
+}
+
+async function parseVideo(
+  ctx: ScraperContext,
+  backends: Backends,
+  item: DiscoveredItem,
+): Promise<VideoParseResult> {
   const video = (item.payload ?? {}) as Partial<ChannelFeedVideo>;
   const description = (video.description ?? '').trim();
   const videoId = extractVideoId(item.url) ?? video.videoId ?? '';
 
   let summary = '';
+  let summaryFailure: SummaryFailure = 'none';
+  let transcriptStatus: TranscriptStatus | '' = '';
   if (videoId) {
     let transcript: Awaited<ReturnType<typeof fetchTranscriptResult>>;
     try {
@@ -406,6 +421,7 @@ export async function parse(
       transcript = { status: 'pending', text: '', language: '' };
     }
 
+    transcriptStatus = transcript.status;
     if (transcript.status === 'pending') {
       // No video content available yet (scheduled premiere/stream, a stream
       // being processed, captions not generated). The video must NOT be
@@ -415,11 +431,22 @@ export async function parse(
         { ...video, videoId },
         'video not playable yet / transcript pending',
       );
-      return { skip: 'deferred', url: item.url, title: '', html: '' };
+      return {
+        article: { skip: 'deferred', url: item.url, title: '', html: '' },
+        transcriptStatus,
+        summaryFailure,
+      };
     }
 
     if (transcript.status === 'ok') {
-      summary = await summarizeTranscript(ctx, videoId, transcript.text, transcript.language);
+      const summarized = await summarizeTranscript(
+        ctx,
+        videoId,
+        transcript.text,
+        transcript.language,
+      );
+      summary = summarized.text;
+      summaryFailure = summarized.failure;
     }
   }
 
@@ -450,34 +477,39 @@ export async function parse(
   }
 
   return {
-    url: item.url,
-    title: item.hintTitle || video.title || 'Untitled',
-    html: body,
-    cleaned: true,
-    // The thumbnail feeds the og:image hero recovery in persistArticle
-    // (withHeroImage) — the stored article view shows the video's thumbnail.
-    metadata: video.thumbnail ? { image: video.thumbnail } : undefined,
-    // The Atom <published> is the authoritative feed date, clamped by the
-    // same one-day discovery window as the generic scrape path.
-    publishedAt,
+    article: {
+      url: item.url,
+      title: item.hintTitle || video.title || 'Untitled',
+      html: body,
+      cleaned: true,
+      // The thumbnail feeds the og:image hero recovery in persistArticle
+      // (withHeroImage) — the stored article view shows the video's thumbnail.
+      metadata: video.thumbnail ? { image: video.thumbnail } : undefined,
+      // The Atom <published> is the authoritative feed date, clamped by the
+      // same one-day discovery window as the generic scrape path.
+      publishedAt,
+    },
+    transcriptStatus,
+    summaryFailure,
   };
 }
 
 /**
  * Summarize a transcript with the app-resolved LLM endpoints. Returns '' when
  * no endpoint is configured or every endpoint failed — the caller then uses the
- * video's own description (the pre-existing fallback).
+ * video's own description (the pre-existing fallback). `failure` tells the
+ * refresh path whether the absence is deterministic or a transient outage.
  */
 async function summarizeTranscript(
   ctx: ScraperContext,
   videoId: string,
   transcript: string,
   transcriptLanguage: string,
-): Promise<string> {
+): Promise<{ text: string; failure: SummaryFailure }> {
   const llm = ctx.llm;
   if (!llm || llm.endpoints.length === 0) {
     ctx.logger.info({ videoId }, 'no llm endpoint configured — falling back to the video description');
-    return '';
+    return { text: '', failure: 'unconfigured' };
   }
   // 'auto' → the video's spoken/default audio language when known, else the
   // transcript track's language; an explicit code (per-feed override or global
@@ -495,11 +527,14 @@ async function summarizeTranscript(
         },
         'transcript exceeds the chunk limit — falling back to the video description (a prefix summary is never emitted)',
       );
-      return '';
+      return { text: '', failure: 'chunk-limit' };
     }
     if (chunks.length === 1) {
       const { system, user } = summarizePrompt(chunks[0], language);
-      return await summarizeWithFailover(ctx, llm, system, user);
+      return {
+        text: await summarizeWithFailover(ctx, llm, system, user),
+        failure: 'none',
+      };
     }
     const chunkSummaries: string[] = [];
     for (let i = 0; i < chunks.length; i++) {
@@ -507,13 +542,16 @@ async function summarizeTranscript(
       chunkSummaries.push(await summarizeWithFailover(ctx, llm, system, user));
     }
     const { system, user } = synthesizePrompt(chunkSummaries, language);
-    return await summarizeWithFailover(ctx, llm, system, user);
+    return {
+      text: await summarizeWithFailover(ctx, llm, system, user),
+      failure: 'none',
+    };
   } catch (e) {
     ctx.logger.warn(
       { videoId, err: String(e) },
       'full transcript summarization failed — falling back to the video description (a prefix summary is never emitted)',
     );
-    return '';
+    return { text: '', failure: 'transient' };
   }
 }
 
@@ -550,6 +588,8 @@ export function looksIncompleteItem(storedBodyHtml: string, description: string)
 export interface RefreshResult {
   status: 'skipped' | 'current' | 'refreshed';
   reason?: string;
+  /** The item can never improve under the current configuration: stop re-checking it. */
+  terminal?: boolean;
 }
 
 /**
@@ -568,9 +608,6 @@ export async function refreshStoredArticle(
   db: Db,
   site: string,
   row: ItemRow,
-  scraper: {
-    parse: (ctx: ScraperContext, backends: Backends, item: DiscoveredItem) => Promise<Article>;
-  },
   ctx: ScraperContext,
   backends: Backends,
   log: Logger,
@@ -594,9 +631,11 @@ export async function refreshStoredArticle(
         )
       : '');
   const storedBody = storedBodyHtml(stored);
-  if (!looksIncompleteItem(storedBody, currentDescription)) return { status: 'current' };
+  if (!looksIncompleteItem(storedBody, currentDescription)) {
+    return { status: 'current', terminal: currentDescription !== '' };
+  }
 
-  const article = await scraper.parse(ctx, backends, {
+  const parsed = await parseVideo(ctx, backends, {
     url: row.url,
     hintTitle: row.title,
     hintDate: row.published_at ? new Date(row.published_at).toISOString() : undefined,
@@ -607,10 +646,15 @@ export async function refreshStoredArticle(
       description: currentDescription,
     },
   });
+  const article = parsed.article;
   if (article.skip) return { status: 'skipped', reason: article.skip };
   const body = storedBodyHtml(article.html);
   if (looksIncompleteItem(body, currentDescription)) {
-    return { status: 'skipped', reason: 'video still has no transcript' };
+    const terminal =
+      parsed.transcriptStatus === 'unavailable' ||
+      parsed.summaryFailure === 'unconfigured' ||
+      parsed.summaryFailure === 'chunk-limit';
+    return { status: 'skipped', reason: 'video still has no transcript', terminal };
   }
   const rewritten = withBody(stored, body);
   await writeFile(contentPath, rewritten, 'utf8');
@@ -623,7 +667,7 @@ export async function refreshStoredArticle(
     );
   }
   log.info({ url: row.url, hash: row.hash }, 'premature video item refreshed in place with its transcript summary');
-  return { status: 'refreshed' };
+  return { status: 'refreshed', terminal: true };
 }
 
 /** The `<body>` inner HTML of a stored document (the body itself if not wrapped). */
@@ -650,8 +694,12 @@ function withBody(stored: string, body: string): string {
 async function peekDescription(kv: ScraperKV, url: string): Promise<string> {
   const videoId = extractVideoId(url);
   if (!videoId) return '';
-  const queue = await loadQueue(kv);
-  return queue.get(videoId)?.description ?? '';
+  try {
+    const queue = await loadQueue(kv);
+    return queue.get(videoId)?.description ?? '';
+  } catch {
+    return '';
+  }
 }
 
 export default { site, discover, parse, refreshStoredItems };
@@ -674,7 +722,13 @@ export async function refreshStoredItems(
     .prepare('SELECT * FROM items WHERE site=? ORDER BY first_seen DESC')
     .all(opts.site) as ItemRow[];
   const videos = rows.filter((r) => extractVideoId(r.url)).slice(0, REFRESH_SCAN_LIMIT);
-  const checks = await loadRefreshChecks(ctx.kv);
+  let checks: Map<string, RefreshCheck>;
+  try {
+    checks = await loadRefreshChecks(ctx.kv);
+  } catch (e) {
+    opts.log.warn({ err: String(e) }, 'refresh state unreadable — skipping this refresh run');
+    return { refreshed: 0, checked: 0 };
+  }
   const nextChecks = new Map<string, RefreshCheck>();
   const now = Date.now();
   let refreshed = 0;
@@ -689,14 +743,14 @@ export async function refreshStoredItems(
     let result: RefreshResult | undefined;
     let failed = false;
     try {
-      result = await refreshStoredArticle(opts.db, opts.site, row, { parse }, ctx, backends, opts.log);
+      result = await refreshStoredArticle(opts.db, opts.site, row, ctx, backends, opts.log);
     } catch (e) {
       failed = true;
       opts.log.warn({ url: row.url, err: String(e) }, 'premature-item refresh failed');
     }
     const attempts = previous?.attempts ?? 0;
-    if (!failed && (result?.status === 'current' || result?.status === 'refreshed')) {
-      nextChecks.set(videoId, { attempts: 0, nextAttemptAt: now + DEFER_RETRY_MAX_MS });
+    if (!failed && result?.terminal) {
+      nextChecks.set(videoId, { attempts: 0, nextAttemptAt: Number.MAX_SAFE_INTEGER });
     } else {
       const nextAttempts = attempts + 1;
       nextChecks.set(videoId, {

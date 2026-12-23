@@ -170,7 +170,11 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   feed. An item already published prematurely is refreshed IN PLACE by the
   optional `refreshStoredItems` module hook (run after every scrape and by
   `rssify reprocess` for a youtube site) — same hash/content file, no
-  duplicate, never removed. All LLM config is resolved centrally by
+  duplicate, never removed. Refresh state is terminal for an item positively
+  verified current or one that can never improve (permanent no-captions, no
+  LLM configured, transcript over the chunk bound); ambiguous retries use the
+  doubling cooldown. A deferral-queue or refresh-state READ failure aborts the
+  mutation/refresh instead of rewriting it as an empty state. All LLM config is resolved centrally by
   `resolveLlmEndpoints` (src/llm.ts): `backends.llm` defines named endpoints,
   `defaults.llm.priority`/`language` order/default them, and per-feed
   `config_json.llm` overrides. Configured endpoints are never silently disabled:
