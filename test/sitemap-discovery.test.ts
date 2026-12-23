@@ -211,17 +211,61 @@ test('discoverFromSitemap drops future lastmod dates from hints', async () => {
   assert.equal(items[1].hintDate, undefined);
 });
 
-test('discoverFromSitemap enforces the raw-entry cap before filtering and sorting', async () => {
+test('discoverFromSitemap falls back when section entries exceed the raw entry cap', async () => {
   const total = SITEMAP_MAX_ENTRIES + 5;
   const entries = Array.from({ length: total }, (_, i) => ({
     loc: `https://example.test/news/2026/08/story-${i}`,
   }));
   const { backends } = fakeBackends({ 'https://example.test/sitemap.xml': urlset(entries) });
   const items = await discoverFromSitemap(ctx(), backends, section, total);
-  assert.ok(items);
-  assert.equal(items.length, SITEMAP_MAX_ENTRIES);
-  assert.equal(items[0].url, 'https://example.test/news/2026/08/story-0');
-  assert.equal(items.at(-1)?.url, `https://example.test/news/2026/08/story-${SITEMAP_MAX_ENTRIES - 1}`);
+  assert.equal(items, null);
+});
+
+test('discoverFromSitemap finds a section after more than the raw cap of other sections', async () => {
+  const other = Array.from({ length: SITEMAP_MAX_ENTRIES + 10 }, (_, i) => ({
+    loc: `https://example.test/crypto/2026/08/crypto-${i}`,
+  }));
+  const xml = urlset([
+    ...other,
+    { loc: 'https://example.test/payments/2026/08/p1' },
+    { loc: 'https://example.test/payments/2026/08/p2' },
+  ]);
+  const { backends } = fakeBackends({ 'https://example.test/sitemap.xml': xml });
+  const items = await discoverFromSitemap(
+    ctx(),
+    backends,
+    { section: 'payments', indexUrl: 'https://example.test/payments' },
+    10,
+  );
+  assert.deepEqual(items?.map((i) => i.url), [
+    'https://example.test/payments/2026/08/p1',
+    'https://example.test/payments/2026/08/p2',
+  ]);
+});
+
+test('discoverFromSitemap finds a section after the raw cap inside an index child', async () => {
+  const index =
+    '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' +
+    '<sitemap><loc>https://example.test/sitemap-all.xml</loc></sitemap>' +
+    '</sitemapindex>';
+  const other = Array.from({ length: SITEMAP_MAX_ENTRIES + 10 }, (_, i) => ({
+    loc: `https://example.test/crypto/2026/08/crypto-${i}`,
+  }));
+  const xml = urlset([
+    ...other,
+    { loc: 'https://example.test/payments/2026/08/child-p1' },
+  ]);
+  const { backends } = fakeBackends({
+    'https://example.test/sitemap.xml': index,
+    'https://example.test/sitemap-all.xml': xml,
+  });
+  const items = await discoverFromSitemap(
+    ctx(),
+    backends,
+    { section: 'payments', indexUrl: 'https://example.test/payments' },
+    10,
+  );
+  assert.deepEqual(items?.map((i) => i.url), ['https://example.test/payments/2026/08/child-p1']);
 });
 
 test('discoverFromSitemap orders newest-lastmod first and validates lastmod plausibility', async () => {

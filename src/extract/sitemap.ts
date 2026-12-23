@@ -60,6 +60,13 @@ export interface SitemapDoc {
   kind: 'urlset' | 'index';
   /** `<url>` entries of a urlset, or `<sitemap>` entries of an index. */
   entries: SitemapEntry[];
+  /** True when the document had more accepted entries than the entry cap. */
+  truncated?: boolean;
+}
+
+interface SitemapParseOptions {
+  accept?: (entry: SitemapEntry) => boolean;
+  limit?: number;
 }
 
 /** Structural view of a parsed XML node (cheerio/domhandler nodes satisfy
@@ -105,7 +112,7 @@ function directChildText(el: XmlNode, name: string): string | undefined {
  * HTTP 200). Namespace prefixes are tolerated; `<loc>` entities are decoded
  * by the XML parser.
  */
-export function parseSitemapXml(xml: string): SitemapDoc | null {
+function parseSitemapXmlWith(xml: string, opts: SitemapParseOptions): SitemapDoc | null {
   if (!xml || !xml.trim()) return null;
   let elements: XmlNode[];
   try {
@@ -124,18 +131,31 @@ export function parseSitemapXml(xml: string): SitemapDoc | null {
   if (!root) return null;
   const kind: SitemapDoc['kind'] = localName(root) === 'urlset' ? 'urlset' : 'index';
   const want = kind === 'urlset' ? 'url' : 'sitemap';
+  const limit = kind === 'urlset' ? (opts.limit ?? SITEMAP_MAX_ENTRIES) : SITEMAP_MAX_ENTRIES;
+  const accept = kind === 'urlset' ? opts.accept : undefined;
   const entries: SitemapEntry[] = [];
+  let truncated = false;
   for (const el of elements) {
-    if (entries.length >= SITEMAP_MAX_ENTRIES) break;
     if (localName(el) !== want) continue;
     const loc = directChildText(el, 'loc');
     if (!loc) continue;
     const entry: SitemapEntry = { url: loc };
     const lastmod = directChildText(el, 'lastmod');
     if (lastmod) entry.lastmod = lastmod;
+    if (accept && !accept(entry)) continue;
+    if (entries.length >= limit) {
+      truncated = true;
+      break;
+    }
     entries.push(entry);
   }
-  return { kind, entries };
+  const doc: SitemapDoc = { kind, entries };
+  if (truncated) doc.truncated = true;
+  return doc;
+}
+
+export function parseSitemapXml(xml: string): SitemapDoc | null {
+  return parseSitemapXmlWith(xml, {});
 }
 
 export type SitemapStatus = 'ok' | 'absent' | 'unavailable';
@@ -165,6 +185,7 @@ function statusFromError(msg: string): number | null {
 export async function fetchSitemap(
   indexUrl: string,
   backends: Backends,
+  options?: SitemapParseOptions,
 ): Promise<SitemapFetchResult> {
   const url = sitemapUrlFor(indexUrl);
   if (!url) {
@@ -182,7 +203,7 @@ export async function fetchSitemap(
     }
     return { status: 'unavailable', url, doc: null, reason: msg };
   }
-  const doc = parseSitemapXml(xml);
+  const doc = parseSitemapXmlWith(xml, options ?? {});
   if (!doc) {
     return {
       status: 'unavailable',
@@ -236,13 +257,14 @@ async function collectIndexEntries(
   backends: Backends,
   rootUrl: string,
   indexEntries: SitemapEntry[],
-): Promise<SitemapEntry[]> {
+  accept: (entry: SitemapEntry) => boolean,
+): Promise<SitemapEntry[] | null> {
   const queue = sortByLastmodDesc(indexEntries);
   const rootOrigin = new URL(rootUrl).origin;
   const fetched = new Set<string>([rootUrl]);
   const out: SitemapEntry[] = [];
   let budget = SITEMAP_MAX_INDEX_CHILDREN;
-  while (queue.length > 0 && budget > 0 && out.length < SITEMAP_MAX_ENTRIES) {
+  while (queue.length > 0 && budget > 0) {
     const child = queue.shift()!;
     let resolved: URL;
     try {
@@ -265,20 +287,21 @@ async function collectIndexEntries(
       );
       continue;
     }
-    const doc = parseSitemapXml(xml);
+    const doc = parseSitemapXmlWith(xml, {
+      accept,
+      limit: SITEMAP_MAX_ENTRIES - out.length,
+    });
     if (!doc) {
       ctx.logger.warn({ url: norm }, 'sitemap: child is not a recognizable sitemap — skipping');
       continue;
     }
+    if (doc.truncated) return null;
     if (doc.kind === 'index') {
       // Nested index (rare): its children join the queue under the same budget.
       queue.push(...sortByLastmodDesc(doc.entries));
       continue;
     }
-    for (const entry of doc.entries) {
-      if (out.length >= SITEMAP_MAX_ENTRIES) break;
-      out.push(entry);
-    }
+    for (const entry of doc.entries) out.push(entry);
   }
   return out;
 }
@@ -291,6 +314,53 @@ function plausibleLastmod(s: string): boolean {
   const y = new Date(t).getUTCFullYear();
   if (y < 1970) return false;
   return t <= Date.now() + 24 * 60 * 60 * 1000;
+}
+
+interface SectionScope {
+  indexUrl: string;
+  origin: string;
+  indexPath: string;
+  sectionPrefix: string;
+}
+
+function sectionScope(section: SectionRef): SectionScope | null {
+  try {
+    const base = new URL(section.indexUrl);
+    const indexPath = base.pathname.replace(/\/+$/, '') || '/';
+    return {
+      indexUrl: section.indexUrl,
+      origin: base.origin,
+      indexPath,
+      sectionPrefix: indexPath === '/' ? '' : indexPath + '/',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function matchSectionEntry(e: SitemapEntry, scope: SectionScope): SitemapEntry | null {
+  let u: URL;
+  try {
+    u = new URL(e.url, scope.indexUrl);
+  } catch {
+    return null;
+  }
+  if (!/^https?:$/i.test(u.protocol)) return null;
+  if (u.origin !== scope.origin) return null;
+  if (!isArticleCandidateUrl(u)) return null;
+  const norm = normalizeUrl(u.href);
+  let nu: URL;
+  try {
+    nu = new URL(norm);
+  } catch {
+    return null;
+  }
+  const path = nu.pathname.replace(/\/+$/, '') || '/';
+  if (path === scope.indexPath) return null; // the section index itself is a listing page
+  if (scope.sectionPrefix && !nu.pathname.startsWith(scope.sectionPrefix)) return null;
+  const entry: SitemapEntry = { url: norm };
+  if (e.lastmod && plausibleLastmod(e.lastmod)) entry.lastmod = e.lastmod;
+  return entry;
 }
 
 /**
@@ -312,41 +382,13 @@ function filterSitemapEntries(
   section: SectionRef,
   max: number,
 ): SitemapEntry[] {
-  let origin: string;
-  let indexPath: string;
-  try {
-    const base = new URL(section.indexUrl);
-    origin = base.origin;
-    indexPath = base.pathname.replace(/\/+$/, '') || '/';
-  } catch {
-    return [];
-  }
-  const sectionPrefix = indexPath === '/' ? '' : indexPath + '/';
+  const scope = sectionScope(section);
+  if (!scope) return [];
   const byUrl = new Map<string, SitemapEntry>();
   for (const e of entries) {
-    let u: URL;
-    try {
-      u = new URL(e.url, section.indexUrl);
-    } catch {
-      continue;
-    }
-    if (!/^https?:$/i.test(u.protocol)) continue;
-    if (u.origin !== origin) continue;
-    if (!isArticleCandidateUrl(u)) continue;
-    const norm = normalizeUrl(u.href);
-    let nu: URL;
-    try {
-      nu = new URL(norm);
-    } catch {
-      continue;
-    }
-    const path = nu.pathname.replace(/\/+$/, '') || '/';
-    if (path === indexPath) continue; // the section index itself is a listing page
-    if (sectionPrefix && !nu.pathname.startsWith(sectionPrefix)) continue;
-    if (byUrl.has(norm)) continue; // first spelling wins
-    const entry: SitemapEntry = { url: norm };
-    if (e.lastmod && plausibleLastmod(e.lastmod)) entry.lastmod = e.lastmod;
-    byUrl.set(norm, entry);
+    const entry = matchSectionEntry(e, scope);
+    if (!entry || byUrl.has(entry.url)) continue;
+    byUrl.set(entry.url, entry);
   }
   return sortByLastmodDesc([...byUrl.values()]).slice(0, max);
 }
@@ -368,7 +410,10 @@ export async function discoverFromSitemap(
   section: SectionRef,
   max: number,
 ): Promise<DiscoveredItem[] | null> {
-  const result = await fetchSitemap(section.indexUrl, backends);
+  const scope = sectionScope(section);
+  if (!scope) return null;
+  const accept = (entry: SitemapEntry): boolean => matchSectionEntry(entry, scope) !== null;
+  const result = await fetchSitemap(section.indexUrl, backends, { accept });
   if (result.status !== 'ok' || !result.doc) {
     if (result.status === 'absent') {
       ctx.logger.info(
@@ -383,9 +428,24 @@ export async function discoverFromSitemap(
     }
     return null;
   }
-  let entries = result.doc.entries.slice(0, SITEMAP_MAX_ENTRIES);
+  if (result.doc.truncated) {
+    ctx.logger.warn(
+      { url: result.url, kind: result.doc.kind, cap: SITEMAP_MAX_ENTRIES },
+      'sitemap: section entries exceed the entry cap — falling back to listing discovery',
+    );
+    return null;
+  }
+  let entries = result.doc.entries;
   if (result.doc.kind === 'index') {
-    entries = await collectIndexEntries(ctx, backends, result.url, entries);
+    const collected = await collectIndexEntries(ctx, backends, result.url, entries, accept);
+    if (!collected) {
+      ctx.logger.warn(
+        { url: result.url, kind: result.doc.kind, cap: SITEMAP_MAX_ENTRIES },
+        'sitemap: section entries exceed the entry cap — falling back to listing discovery',
+      );
+      return null;
+    }
+    entries = collected;
   }
   const kept = filterSitemapEntries(entries, section, max);
   if (kept.length === 0) {
