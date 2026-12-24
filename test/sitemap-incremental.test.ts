@@ -420,6 +420,7 @@ test('add-time verification samples both index ends and gates selection on credi
   const host = 'https://inc.test';
   const indexUrl = `${host}/sitemap.xml`;
   const nodate = `${host}/nodate.xml`;
+  const lastmodOnly = `${host}/lastmod-only.xml`;
   const fr = `${host}/fr-sitemap.xml`;
   const empty = `${host}/empty.xml`;
   const shard = (n: number): string =>
@@ -438,6 +439,13 @@ test('add-time verification samples both index ends and gates selection on credi
       { loc: `${host}/news/evergreen-one` },
       { loc: `${host}/news/evergreen-two` },
     ]),
+    // Article-shaped entries whose ONLY date signal is a plausible
+    // <lastmod>: an update stamp is not a publication date, so this source
+    // must stay unchecked even though every entry is "dated".
+    [lastmodOnly]: urlset([
+      { loc: `${host}/news/evergreen-lm-one`, lastmod: '2026-10-01' },
+      { loc: `${host}/news/evergreen-lm-two`, lastmod: '2026-10-01' },
+    ]),
     // Dated, but the wrong language.
     [fr]: urlset([{ loc: `${host}/fr/news/2026/10/01/x`, lastmod: '2026-10-01' }]),
     // An empty urlset: nothing to qualify.
@@ -450,7 +458,7 @@ test('add-time verification samples both index ends and gates selection on credi
     ctx: ctxFor(store, { sitemapProbeCache: new Map() }),
     backends,
     section,
-    config: { discovery: { sitemaps: [indexUrl, nodate, fr, empty] } },
+    config: { discovery: { sitemaps: [indexUrl, nodate, lastmodOnly, fr, empty] } },
     store,
     languages: ['en', 'de'],
     autoSelect: true,
@@ -489,6 +497,13 @@ test('add-time verification samples both index ends and gates selection on credi
   assert.equal(byUrl.get(nodate)?.state, 'verified');
   assert.equal(byUrl.get(nodate)?.content, 'article');
   assert.equal(byUrl.get(nodate)?.selected, false);
+
+  // DATED-ONLY-BY-LASTMOD: every entry carries a plausible <lastmod>, but
+  // no URL date — <lastmod> alone (or in aggregate) never qualifies, so the
+  // source stays an unchecked candidate.
+  assert.equal(byUrl.get(lastmodOnly)?.state, 'verified');
+  assert.equal(byUrl.get(lastmodOnly)?.content, 'article');
+  assert.equal(byUrl.get(lastmodOnly)?.selected, false);
 
   // Wrong language → not selected.
   assert.equal(byUrl.get(fr)?.selected, false);

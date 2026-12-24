@@ -309,17 +309,15 @@ export function sitemapDateEvidence(doc: SitemapDoc | null): SitemapDateEvidence
 }
 
 /**
- * Credible article-date evidence for automatic selection. A URL-embedded
- * date is direct evidence that the source lists DATED articles (one entry
- * qualifies). `<lastmod>` alone is an update stamp, not a publication date —
- * it qualifies only in aggregate, when at least half of the sampled entries
- * carry one. An empty sample never qualifies. Filename hints and unknown
- * type/language signals are never evidence by themselves.
+ * Credible article-date evidence for automatic selection: the entry URLs
+ * themselves must carry dates — one URL-embedded date in the sample
+ * qualifies. `<lastmod>` NEVER qualifies, alone or in aggregate: an update
+ * stamp is not a publication date, and qualification must never be inferred
+ * from `<lastmod>`. Filename hints and unknown type/language signals are
+ * never evidence by themselves.
  */
 export function hasCredibleArticleDates(ev: SitemapDateEvidence): boolean {
-  if (ev.sampled === 0) return false;
-  if (ev.urlDated >= 1) return true;
-  return ev.lastmodDated * 2 >= ev.sampled;
+  return ev.urlDated >= 1;
 }
 
 /** A child is current when a reliable lastmod or URL date is recent. Missing
@@ -1472,9 +1470,9 @@ export interface SitemapInventoryOptions {
  * inventory row — unprobed children stay honest unverified candidates. It
  * classifies language/content and persists verification state. It never
  * crawls article pages. Automatic selection (new rows only, `autoSelect`
- * runs) requires credible article-date evidence: dated article URLs, or
- * `<lastmod>` in aggregate — never a filename hint, an unknown type,
- * `<lastmod>` alone, or an unknown language. Existing selections are
+ * runs) requires credible article-date evidence: a date in the entry URLs
+ * themselves — never `<lastmod>` (alone or in aggregate), a filename hint,
+ * an unknown type, or an unknown language. Existing selections are
  * preserved; an index is never re-selected or deselected by a later run.
  */
 export async function discoverSitemapInventory(
@@ -1656,8 +1654,9 @@ export async function discoverSitemapInventory(
   }
   // Recompute automatic selection for NEW rows only (an index may have become
   // suitable after its children were classified). Automatic selection demands
-  // credible article-date evidence — never a filename hint, an unknown
-  // type, or `<lastmod>` alone. An index is suitable when at least one child
+  // credible article-date evidence — a date in the entry URLs themselves,
+  // never a filename hint, an unknown type, or `<lastmod>` (alone or in
+  // aggregate). An index is suitable when at least one child
   // carries that evidence — a mixed-language index still reaches its
   // English/German children, while the children themselves are filtered
   // individually at runtime.
