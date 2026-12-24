@@ -571,19 +571,6 @@ export function replaceSitemapSources(db: Db, site: string, records: SitemapSour
   pruneSitemapKvToInventory(db, site);
 }
 
-/** Explicit operator selection; never called by automatic discovery. */
-export function setSitemapSourceSelection(
-  db: Db,
-  site: string,
-  url: string,
-  selected: boolean,
-  selectionSource: SitemapSelectionSource = 'user',
-): void {
-  db.prepare(
-    'UPDATE sitemap_sources SET selected=?, selection_source=? WHERE site=? AND url=?',
-  ).run(selected ? 1 : 0, selectionSource, site, url);
-}
-
 /**
  * App-wired SitemapStore over the sitemap_sources table plus per-site
  * scratch_kv scan/entry caches. Scan keys are hashed so arbitrary sitemap

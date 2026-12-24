@@ -226,20 +226,7 @@ export function classifySitemapSource(
   }
   if (languages.size === 0) {
     const urlLang = languageFromUrl(url);
-    if (urlLang) {
-      languages.add(urlLang);
-    } else if (xml) {
-      const re = /hreflang\s*=\s*["']([a-zA-Z0-9_-]+)["']/g;
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(xml)) !== null) {
-        const raw = m[1].toLowerCase();
-        if (raw === 'x-default') continue;
-        if (!/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/.test(raw)) continue;
-        const code = raw.split('-')[0];
-        if (code === 'und' || code === 'mul' || code === 'mis' || code === 'zxx') continue;
-        languages.add(code);
-      }
-    }
+    if (urlLang) languages.add(urlLang);
   }
   const videoEntries = sample.filter((e) => {
     let p: string;
@@ -1698,7 +1685,9 @@ async function collectSelectedSource(
           kind === 'urlset' &&
           source.selectionSource === 'auto' &&
           source.selected &&
-          (classified.content === 'static' || classified.content === 'video');
+          (classified.content === 'static' ||
+            classified.content === 'video' ||
+            (Boolean(source.parentUrl) && !languagesSuitable(classified.languages, preferred)));
         if (autoDeselect) excluded = true;
         const nextSource: SitemapSourceRecord = {
           ...source,
@@ -1794,6 +1783,17 @@ async function collectSelectedSource(
       rec.selected = childAutoSelected(rec, preferred);
       childRecords.push(rec);
     }
+    const advertisedChildUrls = new Set(childRecords.map((r) => r.url));
+    const removedChildren = [...existing.values()].filter(
+      (r) =>
+        r.parentUrl === source.url &&
+        r.selectionSource === 'auto' &&
+        r.selected &&
+        !advertisedChildUrls.has(r.url),
+    );
+    if (removedChildren.length) {
+      await store.upsertSources(removedChildren.map((r) => ({ ...r, selected: false })));
+    }
     if (childRecords.length) await store.upsertSources(childRecords);
 
     const plans: Array<{
@@ -1885,7 +1885,13 @@ async function discoverFromSelectedSources(
 ): Promise<DiscoveredItem[] | null> {
   const now = Date.now();
   const preferred = ctx.sitemapLanguages ?? ['en', 'de'];
-  const selected = (await store.listSources()).filter((s) => s.selected);
+  const selected = (await store.listSources())
+    .filter((s) => s.selected)
+    .sort(
+      (a, b) =>
+        Number(Boolean(a.parentUrl)) - Number(Boolean(b.parentUrl)) ||
+        Number(b.kind === 'index') - Number(a.kind === 'index'),
+    );
   if (selected.length === 0) {
     ctx.logger.info(
       { url: section.indexUrl },

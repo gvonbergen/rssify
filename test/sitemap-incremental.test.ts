@@ -429,6 +429,162 @@ test('new children of a selected index follow the language rules; unselected chi
   assert.ok(!requested.includes(fr), 'an unselected child must not be fetched');
 });
 
+test('language-neutral entry URLs with hreflang alternates are still auto-selected', async () => {
+  const sm = 'https://inc.test/sitemap-articles.xml';
+  const xml =
+    '<?xml version="1.0" encoding="UTF-8"?>' +
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">' +
+    '<url><loc>https://inc.test/news/2026/10/01/story-a</loc>' +
+    '<xhtml:link rel="alternate" hreflang="en" href="https://inc.test/news/2026/10/01/story-a"/>' +
+    '<xhtml:link rel="alternate" hreflang="de" href="https://inc.test/de/news/2026/10/01/story-a"/>' +
+    '<xhtml:link rel="alternate" hreflang="fr" href="https://inc.test/fr/news/2026/10/01/story-a"/>' +
+    '</url></urlset>';
+  const store = createMemorySitemapStore([], 'setup');
+  const { backends } = fakeBackends({ xml: { [sm]: xml } });
+  const inventory = await discoverSitemapInventory({
+    ctx: ctxFor(store, { sitemapProbeCache: new Map() }),
+    backends,
+    section,
+    config: { discovery: { sitemaps: [sm] } },
+    store,
+    languages: ['en', 'de'],
+    autoSelect: true,
+    now: BASE,
+  });
+  const rec = inventory.find((r) => r.url === sm);
+  assert.equal(rec?.state, 'verified');
+  assert.equal(rec?.content, 'article');
+  assert.deepEqual(rec?.languages, []);
+  assert.equal(rec?.selected, true);
+});
+
+test('an auto-selected child classified as an unsupported language is deselected and not refetched', async () => {
+  mock.timers.enable({ apis: ['Date'] });
+  mock.timers.setTime(BASE);
+  try {
+    const indexUrl = 'https://inc.test/sitemap.xml';
+    const child = 'https://inc.test/sitemap-articles.xml';
+    const childXml = urlset([{ loc: 'https://inc.test/news/fr/2026/10/01/fr-story' }]);
+    const store = createMemorySitemapStore(
+      [
+        source(indexUrl, {
+          kind: 'index',
+          content: 'unknown',
+          languages: [],
+          selectionSource: 'user',
+        }),
+      ],
+      'runtime',
+    );
+    const first = fakeBackends({
+      xml: { [indexUrl]: index([{ loc: child }]), [child]: childXml },
+    });
+    const items = await discoverFromSitemap(ctxFor(store), first.backends, section, 100);
+    assert.equal(items, null);
+    assert.ok(first.requested.includes(child));
+    const rec = (await store.listSources()).find((r) => r.url === child);
+    assert.equal(rec?.selected, false);
+    assert.equal(rec?.languages.includes('fr'), true);
+
+    mock.timers.setTime(BASE + 25 * 60 * 60 * 1000);
+    const second = fakeBackends({
+      xml: { [indexUrl]: index([{ loc: child }]), [child]: childXml },
+    });
+    await discoverFromSitemap(ctxFor(store), second.backends, section, 100);
+    assert.ok(second.requested.includes(indexUrl));
+    assert.ok(!second.requested.includes(child));
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('an auto-selected child dropped from its index is deselected and not refetched', async () => {
+  mock.timers.enable({ apis: ['Date'] });
+  mock.timers.setTime(BASE);
+  try {
+    const indexUrl = 'https://inc.test/sitemap.xml';
+    const child = 'https://inc.test/sitemap-a.xml';
+    const childXml = urlset([{ loc: 'https://inc.test/news/en/2026/10/01/a' }]);
+    const store = createMemorySitemapStore(
+      [
+        source(indexUrl, {
+          kind: 'index',
+          content: 'unknown',
+          languages: [],
+          selectionSource: 'user',
+        }),
+      ],
+      'runtime',
+    );
+    const first = fakeBackends({
+      xml: { [indexUrl]: index([{ loc: child }]), [child]: childXml },
+    });
+    const firstItems = await discoverFromSitemap(ctxFor(store), first.backends, section, 100);
+    assert.deepEqual(firstItems?.map((i) => i.url), ['https://inc.test/news/en/2026/10/01/a']);
+    const before = (await store.listSources()).find((r) => r.url === child);
+    assert.equal(before?.selected, true);
+    assert.equal(before?.selectionSource, 'auto');
+
+    mock.timers.setTime(BASE + 25 * 60 * 60 * 1000);
+    const second = fakeBackends({
+      xml: { [indexUrl]: index([]), [child]: childXml },
+    });
+    const secondItems = await discoverFromSitemap(ctxFor(store), second.backends, section, 100);
+    assert.equal(secondItems, null);
+    assert.deepEqual(second.requested, [indexUrl]);
+    const after = (await store.listSources()).find((r) => r.url === child);
+    assert.equal(after?.selected, false);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('an explicit user-selected child survives language classification and index removal', async () => {
+  mock.timers.enable({ apis: ['Date'] });
+  mock.timers.setTime(BASE);
+  try {
+    const indexUrl = 'https://inc.test/sitemap.xml';
+    const child = 'https://inc.test/sitemap-user.xml';
+    const childXml = urlset([{ loc: 'https://inc.test/news/fr/2026/10/01/user-story' }]);
+    const store = createMemorySitemapStore(
+      [
+        source(indexUrl, {
+          kind: 'index',
+          content: 'unknown',
+          languages: [],
+          selectionSource: 'user',
+        }),
+        source(child, {
+          origin: 'index',
+          parentUrl: indexUrl,
+          kind: 'unknown',
+          content: 'unknown',
+          languages: [],
+          selected: true,
+          selectionSource: 'user',
+        }),
+      ],
+      'runtime',
+    );
+    const first = fakeBackends({
+      xml: { [indexUrl]: index([{ loc: child }]), [child]: childXml },
+    });
+    const firstItems = await discoverFromSitemap(ctxFor(store), first.backends, section, 100);
+    assert.ok(firstItems?.some((i) => i.url.includes('/news/fr/2026/10/01/user-story')));
+    assert.equal((await store.listSources()).find((r) => r.url === child)?.selected, true);
+
+    mock.timers.setTime(BASE + 25 * 60 * 60 * 1000);
+    const second = fakeBackends({
+      xml: { [indexUrl]: index([]), [child]: childXml },
+    });
+    const secondItems = await discoverFromSitemap(ctxFor(store), second.backends, section, 100);
+    assert.ok(secondItems?.some((i) => i.url.includes('/news/fr/2026/10/01/user-story')));
+    assert.equal((await store.listSources()).find((r) => r.url === child)?.selected, true);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Listing fallback + cooldown
 // ---------------------------------------------------------------------------
