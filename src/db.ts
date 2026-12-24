@@ -2,8 +2,19 @@ import { mkdirSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import Database from 'better-sqlite3';
 import { ROOT } from './logger.ts';
+import { sha1 } from './util.ts';
 import type { AppConfig } from './config.ts';
-import type { SitemapBackoffStore } from './contract.ts';
+import type {
+  SitemapBackoffStore,
+  SitemapContentKind,
+  SitemapEntryRecord,
+  SitemapScanRecord,
+  SitemapSelectionSource,
+  SitemapSourceKind,
+  SitemapSourceRecord,
+  SitemapSourceState,
+  SitemapStore,
+} from './contract.ts';
 
 export type Db = Database.Database;
 
@@ -127,6 +138,27 @@ CREATE TABLE IF NOT EXISTS sitemap_backoff (
   host TEXT PRIMARY KEY,
   not_before INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sitemap_sources (
+  site TEXT NOT NULL REFERENCES sites(site) ON DELETE CASCADE,
+  url TEXT NOT NULL,
+  origin TEXT NOT NULL,
+  parent_url TEXT,
+  state TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  languages TEXT NOT NULL DEFAULT '[]',
+  content TEXT NOT NULL,
+  selected INTEGER NOT NULL DEFAULT 0,
+  selection_source TEXT NOT NULL DEFAULT 'auto',
+  entry_count INTEGER NOT NULL DEFAULT 0,
+  sample_count INTEGER NOT NULL DEFAULT 0,
+  last_verified_at INTEGER,
+  lastmod TEXT,
+  note TEXT,
+  first_seen_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  PRIMARY KEY (site, url)
+);
+CREATE INDEX IF NOT EXISTS sitemap_sources_site_selected ON sitemap_sources(site, selected);
 `;
 
 /** Open (creating if needed) the SQLite database and apply idempotent schema. */
@@ -393,6 +425,223 @@ export function sitemapBackoffStore(db: Db): SitemapBackoffStore {
     },
     async setNotBefore(host, notBeforeMs) {
       sitemapBackoffSet(db, host, notBeforeMs);
+    },
+  };
+}
+
+// ---- sitemap_sources (per-feed sitemap inventory + selection) ----
+
+interface SitemapSourceRow {
+  site: string;
+  url: string;
+  origin: string;
+  parent_url: string | null;
+  state: string;
+  kind: string;
+  languages: string;
+  content: string;
+  selected: number;
+  selection_source: string;
+  entry_count: number;
+  sample_count: number;
+  last_verified_at: number | null;
+  lastmod: string | null;
+  note: string | null;
+  first_seen_at: number;
+  last_seen_at: number;
+}
+
+function rowToSitemapSource(r: SitemapSourceRow): SitemapSourceRecord {
+  let languages: string[] = [];
+  try {
+    const parsed = JSON.parse(r.languages);
+    if (Array.isArray(parsed)) languages = parsed.map(String);
+  } catch {
+    /* malformed languages JSON — treat as no signal */
+  }
+  const rec: SitemapSourceRecord = {
+    url: r.url,
+    origin: r.origin as SitemapSourceRecord['origin'],
+    state: r.state as SitemapSourceState,
+    kind: r.kind as SitemapSourceKind,
+    languages,
+    content: r.content as SitemapContentKind,
+    selected: r.selected !== 0,
+    selectionSource: r.selection_source as SitemapSelectionSource,
+    entryCount: r.entry_count,
+    sampleCount: r.sample_count,
+    lastVerifiedAt: r.last_verified_at,
+    firstSeenAt: r.first_seen_at,
+    lastSeenAt: r.last_seen_at,
+  };
+  if (r.parent_url) rec.parentUrl = r.parent_url;
+  if (r.lastmod) rec.lastmod = r.lastmod;
+  if (r.note) rec.note = r.note;
+  return rec;
+}
+
+/** All sitemap inventory rows for a site, selected first then URL order. */
+export function listSitemapSources(db: Db, site: string): SitemapSourceRecord[] {
+  const rows = db
+    .prepare('SELECT * FROM sitemap_sources WHERE site=? ORDER BY selected DESC, url')
+    .all(site) as SitemapSourceRow[];
+  return rows.map(rowToSitemapSource);
+}
+
+/**
+ * Insert or refresh inventory rows WITHOUT changing an existing selection.
+ * New rows keep the caller's selected/selectionSource values; existing rows
+ * keep their saved selection and first_seen_at. Bounded by the caller.
+ */
+export function upsertSitemapSources(db: Db, site: string, records: SitemapSourceRecord[]): void {
+  const stmt = db.prepare(
+    `INSERT INTO sitemap_sources (site,url,origin,parent_url,state,kind,languages,content,selected,selection_source,entry_count,sample_count,last_verified_at,lastmod,note,first_seen_at,last_seen_at)
+     VALUES (@site,@url,@origin,@parent_url,@state,@kind,@languages,@content,@selected,@selection_source,@entry_count,@sample_count,@last_verified_at,@lastmod,@note,@first_seen_at,@last_seen_at)
+     ON CONFLICT(site,url) DO UPDATE SET
+       origin=excluded.origin,
+       parent_url=excluded.parent_url,
+       state=excluded.state,
+       kind=excluded.kind,
+       languages=excluded.languages,
+       content=excluded.content,
+       selected=CASE WHEN sitemap_sources.selection_source='user' THEN sitemap_sources.selected ELSE excluded.selected END,
+       selection_source=CASE WHEN sitemap_sources.selection_source='user' THEN sitemap_sources.selection_source ELSE excluded.selection_source END,
+       entry_count=excluded.entry_count,
+       sample_count=excluded.sample_count,
+       last_verified_at=excluded.last_verified_at,
+       lastmod=excluded.lastmod,
+       note=excluded.note,
+       last_seen_at=excluded.last_seen_at`,
+  );
+  const tx = db.transaction((rows: SitemapSourceRecord[]) => {
+    for (const r of rows) {
+      stmt.run({
+        site,
+        url: r.url,
+        origin: r.origin,
+        parent_url: r.parentUrl ?? null,
+        state: r.state,
+        kind: r.kind,
+        languages: JSON.stringify(r.languages ?? []),
+        content: r.content,
+        selected: r.selected ? 1 : 0,
+        selection_source: r.selectionSource,
+        entry_count: r.entryCount,
+        sample_count: r.sampleCount,
+        last_verified_at: r.lastVerifiedAt,
+        lastmod: r.lastmod ?? null,
+        note: r.note ?? null,
+        first_seen_at: r.firstSeenAt,
+        last_seen_at: r.lastSeenAt,
+      });
+    }
+  });
+  tx(records);
+  // Bound unselected inventory rows; explicit user selections are never
+  // dropped by the bound.
+  db.prepare(
+    `DELETE FROM sitemap_sources
+     WHERE site=? AND selected=0 AND url NOT IN (
+       SELECT url FROM sitemap_sources WHERE site=? AND selected=0
+       ORDER BY last_seen_at DESC LIMIT 100
+     )`,
+  ).run(site, site);
+}
+
+/** Drop scan/entry cache rows whose source is no longer in the inventory. */
+function pruneSitemapKvToInventory(db: Db, site: string): void {
+  const keep = new Set<string>();
+  for (const rec of listSitemapSources(db, site)) {
+    keep.add(`sitemap_scan:${sha1(rec.url)}`);
+    keep.add(`sitemap_entries:${sha1(rec.url)}`);
+  }
+  const rows = db
+    .prepare(
+      "SELECT key FROM scratch_kv WHERE site=? AND (key LIKE 'sitemap_scan:%' OR key LIKE 'sitemap_entries:%')",
+    )
+    .all(site) as { key: string }[];
+  const del = db.prepare('DELETE FROM scratch_kv WHERE site=? AND key=?');
+  for (const row of rows) if (!keep.has(row.key)) del.run(site, row.key);
+}
+
+/** Replace the whole inventory for a site (used by add/setup saves). */
+export function replaceSitemapSources(db: Db, site: string, records: SitemapSourceRecord[]): void {
+  db.prepare('DELETE FROM sitemap_sources WHERE site=?').run(site);
+  if (records.length) upsertSitemapSources(db, site, records);
+  pruneSitemapKvToInventory(db, site);
+}
+
+/** Explicit operator selection; never called by automatic discovery. */
+export function setSitemapSourceSelection(
+  db: Db,
+  site: string,
+  url: string,
+  selected: boolean,
+  selectionSource: SitemapSelectionSource = 'user',
+): void {
+  db.prepare(
+    'UPDATE sitemap_sources SET selected=?, selection_source=? WHERE site=? AND url=?',
+  ).run(selected ? 1 : 0, selectionSource, site, url);
+}
+
+/**
+ * App-wired SitemapStore over the sitemap_sources table plus per-site
+ * scratch_kv scan/entry caches. Scan keys are hashed so arbitrary sitemap
+ * URLs never become unbounded key text.
+ */
+export function sitemapStore(db: Db, site: string, mode: 'runtime' | 'setup' = 'runtime'): SitemapStore {
+  const scanKey = (url: string) => `sitemap_scan:${sha1(url)}`;
+  const entriesKey = (url: string) => `sitemap_entries:${sha1(url)}`;
+  return {
+    mode,
+    async listSources() {
+      return listSitemapSources(db, site);
+    },
+    async upsertSources(records) {
+      // Bound the inventory: selected + most recently seen rows win.
+      const bounded = [...records]
+        .sort((a, b) => Number(b.selected) - Number(a.selected) || b.lastSeenAt - a.lastSeenAt)
+        .slice(0, 100);
+      upsertSitemapSources(db, site, bounded);
+      pruneSitemapKvToInventory(db, site);
+    },
+    async getScan(url) {
+      const raw = kvGet(db, site, scanKey(url));
+      if (!raw) return null;
+      try {
+        return JSON.parse(raw) as SitemapScanRecord;
+      } catch {
+        return null;
+      }
+    },
+    async setScan(url, scan) {
+      kvSet(db, site, scanKey(url), JSON.stringify(scan));
+    },
+    async getEntries(url) {
+      const raw = kvGet(db, site, entriesKey(url));
+      if (!raw) return [];
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? (parsed as SitemapEntryRecord[]) : [];
+      } catch {
+        return [];
+      }
+    },
+    async replaceEntries(url, entries) {
+      kvSet(db, site, entriesKey(url), JSON.stringify(entries));
+    },
+    async markEmitted(sourceUrl, urls, at) {
+      if (!urls.length) return;
+      const entries = await this.getEntries(sourceUrl);
+      const wanted = new Set(urls);
+      let changed = false;
+      for (const e of entries) {
+        if (wanted.has(e.url)) {
+          e.lastEmittedAt = at;
+          changed = true;
+        }
+      }
+      if (changed) await this.replaceEntries(sourceUrl, entries);
     },
   };
 }

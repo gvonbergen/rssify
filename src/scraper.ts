@@ -15,13 +15,14 @@ import {
   listSections,
   parseSiteConfig,
   sitemapBackoffStore,
+  sitemapStore,
   updateSiteLastScrape,
   type Db,
   type ScrapeQuality,
   type SiteRow,
 } from './db.ts';
 import type { AppConfig } from './config.ts';
-import { resolveBoilerplateMarkers } from './config.ts';
+import { resolveBoilerplateMarkers, resolveSitemapLanguages } from './config.ts';
 import { buildBackends } from './backends/index.ts';
 export { buildBackends };
 import { absolutize, extractMetadata, stripAdBlocks, stripBoilerplateBlocks, textFromHtml, withHeroImage } from './clean.ts';
@@ -75,6 +76,28 @@ export function makeContext(
     configInputs = {};
   }
   const log: Logger = siteLogger(site).child({ section });
+  // Lazy per-context known-URL set: sitemap discovery uses it to rotate past
+  // already-stored entries so capped/undated unseen URLs are not starved.
+  let knownUrls: Promise<Set<string>> | null = null;
+  const loadKnownUrls = (): Promise<Set<string>> => {
+    if (!knownUrls) {
+      knownUrls = Promise.resolve().then(() => {
+        const rows = db.prepare('SELECT url FROM items WHERE site=?').all(site) as { url: string }[];
+        const set = new Set<string>();
+        for (const row of rows) {
+          try {
+            const norm = normalizeUrl(row.url).replace(/\/+$/, '');
+            set.add(norm);
+            set.add(norm + '/');
+          } catch {
+            /* ignore malformed stored URLs */
+          }
+        }
+        return set;
+      });
+    }
+    return knownUrls;
+  };
   return {
     logger: log,
     config: configInputs,
@@ -84,6 +107,17 @@ export function makeContext(
       del: async (key) => kvDel(db, site, key),
     },
     sitemapBackoff: sitemapBackoffStore(db),
+    sitemapStore: sitemapStore(db, site),
+    sitemapLanguages: resolveSitemapLanguages(config),
+    isKnownUrl: async (url: string) => {
+      const set = await loadKnownUrls();
+      try {
+        const norm = normalizeUrl(url).replace(/\/+$/, '');
+        return set.has(norm) || set.has(norm + '/');
+      } catch {
+        return false;
+      }
+    },
     engine: engine ?? config.defaults.engine,
     discoverMax: config.defaults.discover_max,
     follow: config.defaults.follow,

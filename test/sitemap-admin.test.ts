@@ -1,0 +1,171 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import YAML from 'yaml';
+import { createApp } from '../src/server.ts';
+import { DEFAULT_CONFIG, type AppConfig } from '../src/config.ts';
+import {
+  getSite,
+  insertSite,
+  listSitemapSources,
+  openDb,
+  parseSiteConfig,
+  updateSiteConfig,
+  upsertSitemapSources,
+  type Db,
+} from '../src/db.ts';
+import { applyGlobalSettings, readGlobalSettings } from '../src/admin/globalSettings.ts';
+import { applySiteSettings, readSiteSettings } from '../src/admin/siteSettings.ts';
+import type { SitemapSourceRecord } from '../src/contract.ts';
+import { makeTempDir, openTempDb, removeTempDir, siteRow } from './helpers.ts';
+
+function src(url: string, over: Partial<SitemapSourceRecord> = {}): SitemapSourceRecord {
+  return {
+    url,
+    origin: 'advertised',
+    state: 'verified',
+    kind: 'urlset',
+    languages: ['en'],
+    content: 'article',
+    selected: false,
+    selectionSource: 'auto',
+    entryCount: 3,
+    sampleCount: 3,
+    lastVerifiedAt: 1_700_000_000_000,
+    firstSeenAt: 1_700_000_000_000,
+    lastSeenAt: 1_700_000_000_000,
+    ...over,
+  };
+}
+
+async function isolatedConfig() {
+  const dir = await makeTempDir();
+  const configPath = join(dir, 'config.yaml');
+  const envPath = join(dir, '.env');
+  const config = structuredClone(DEFAULT_CONFIG);
+  config.storage.db_path = join(dir, 'state.sqlite');
+  await writeFile(configPath, YAML.stringify(config), 'utf8');
+  await writeFile(envPath, 'ADMIN_PASSWORD=adminpw\n', 'utf8');
+  return { dir, paths: { configPath, envPath }, config };
+}
+
+test('global sitemap languages default to en/de and are writable', async () => {
+  const { dir, paths } = await isolatedConfig();
+  try {
+    assert.deepEqual(readGlobalSettings(paths).sitemapLanguages, ['en', 'de']);
+    applyGlobalSettings({ sitemapLanguages: ['en', 'de', 'fr'] }, paths);
+    assert.deepEqual(readGlobalSettings(paths).sitemapLanguages, ['en', 'de', 'fr']);
+    assert.throws(
+      () => applyGlobalSettings({ sitemapLanguages: ['english'] }, paths),
+      /sitemapLanguages/,
+    );
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
+test('per-feed sitemap selection is explicit, persisted, and clearable', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    insertSite(db, {
+      ...siteRow('generic'),
+      config_json: JSON.stringify({
+        template: 'generic',
+        discovery: { sitemaps: ['https://generic.test/custom.xml'] },
+      }),
+      module_path: 'sites/generic.ts',
+    });
+    upsertSitemapSources(db, 'generic', [
+      src('https://generic.test/custom.xml', { selected: true, selectionSource: 'user' }),
+      src('https://generic.test/other.xml', { selected: false }),
+    ]);
+    const view = readSiteSettings(db, 'generic', config);
+    const byUrl = new Map(view.sitemapSources.map((s) => [s.url, s]));
+    assert.equal(byUrl.get('https://generic.test/custom.xml')?.selected, true);
+    assert.equal(byUrl.get('https://generic.test/other.xml')?.selected, false);
+    // Advertised + conventional sources are all visible, including ones not
+    // yet stored (unverified/unselected).
+    assert.ok(byUrl.has('https://generic.test/sitemap.xml'));
+
+    applySiteSettings(db, 'generic', { sitemapSelected: ['https://generic.test/other.xml'] }, config);
+    let stored = listSitemapSources(db, 'generic');
+    assert.deepEqual(
+      stored.filter((s) => s.selected).map((s) => s.url),
+      ['https://generic.test/other.xml'],
+    );
+    assert.equal(stored.find((s) => s.url === 'https://generic.test/other.xml')?.selectionSource, 'user');
+
+    // Unknown URLs are rejected before any other mutation.
+    assert.throws(
+      () =>
+        applySiteSettings(
+          db,
+          'generic',
+          { title: 'should not stick', sitemapSelected: ['https://generic.test/nope.xml'] },
+          config,
+        ),
+      /sitemapSelected/,
+    );
+    assert.equal(getSite(db, 'generic')?.title, 'generic feed');
+
+    applySiteSettings(db, 'generic', { sitemapSelected: null }, config);
+    stored = listSitemapSources(db, 'generic');
+    assert.equal(stored.some((s) => s.selected), false);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('admin renders sitemap sources with verification state and saved selection', async () => {
+  const dir = await makeTempDir();
+  const config: AppConfig = structuredClone(DEFAULT_CONFIG);
+  config.storage.db_path = join(dir, 'state.sqlite');
+  const paths = { configPath: join(dir, 'config.yaml'), envPath: join(dir, '.env') };
+  await writeFile(paths.configPath, YAML.stringify(config), 'utf8');
+  await writeFile(paths.envPath, 'ADMIN_PASSWORD=adminpw\n', 'utf8');
+  const db: Db = openDb(config);
+  try {
+    insertSite(db, {
+      ...siteRow('heise'),
+      config_json: JSON.stringify({ template: 'generic' }),
+      module_path: 'sites/heise.ts',
+    });
+    upsertSitemapSources(db, 'heise', [
+      src('https://heise.test/sitemap-en.xml', { selected: true, selectionSource: 'user' }),
+      src('https://heise.test/sitemap-fr.xml', { languages: ['fr'], selected: false }),
+    ]);
+    const app = createApp(db, config, { admin: { paths } });
+    const login = await app.request('http://internal.test/admin/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'adminpw' }),
+    });
+    assert.equal(login.status, 302);
+    const cookie = (login.headers.get('set-cookie') ?? '').split(';')[0];
+    const res = await app.request('http://internal.test/admin/sites/heise?tab=config', {
+      headers: { cookie },
+    });
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.match(html, /data-sitemap-sources/);
+    assert.match(html, /name="sitemapSelected"/);
+    assert.match(html, /sitemap-en\.xml/);
+    assert.match(html, /sitemap-fr\.xml/);
+    assert.match(html, /verified/);
+    // The saved selection is rendered as a checked checkbox.
+    const enTag = html.match(/<input[^>]*value="https:\/\/heise\.test\/sitemap-en\.xml"[^>]*>/)?.[0];
+    assert.ok(enTag && /checked/.test(enTag));
+    const frTag = html.match(/<input[^>]*value="https:\/\/heise\.test\/sitemap-fr\.xml"[^>]*>/)?.[0];
+    assert.ok(frTag && !/checked/.test(frTag));
+
+    const settings = await app.request('http://internal.test/admin/settings', { headers: { cookie } });
+    assert.equal(settings.status, 200);
+    assert.match(await settings.text(), /name="sitemapLanguages"/);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});

@@ -399,6 +399,18 @@ export function settingsPage(view: GlobalSettings, passwordSet: boolean): string
       ].join('\n'),
     ),
     group(
+      'Sitemaps',
+      'applies after server restart',
+      [
+        chipList(
+          'sitemapLanguages',
+          'Preferred sitemap languages',
+          view.sitemapLanguages,
+          'Languages preselected for newly discovered sitemap sources (and new children of selected indexes). Changing this affects future recommendations only — saved per-feed selections are never rewritten.',
+        ),
+      ].join('\n'),
+    ),
+    group(
       'URL rules & markers',
       'applies after server restart',
       [
@@ -713,6 +725,46 @@ ${fields}
 </form>`;
 }
 
+function sitemapSourcePicker(view: SiteSettings): string {
+  if (view.sitemapSources.length === 0) {
+    return `<div class="admin-field">
+<label>Sitemap sources</label>
+<p class="muted">This feed does not use sitemap discovery.</p>
+</div>`;
+  }
+  const selected = view.sitemapSources.filter((s) => s.selected).map((s) => s.url);
+  const rows = view.sitemapSources
+    .map((s, i) => {
+      const id = `s-sitemap-${i}`;
+      const languages = s.languages.length ? s.languages.join(', ') : 'unknown';
+      const verified = s.lastVerifiedAt ? fmtTime(s.lastVerifiedAt) : '—';
+      return `<tr>
+<td><input type="checkbox" id="${id}" data-sitemap-source value="${esc(s.url)}"${s.selected ? ' checked' : ''} aria-describedby="sitemap-sources-help"> <label for="${id}">${esc(s.url)}</label></td>
+<td>${esc(s.state)}</td>
+<td>${esc(s.kind)}</td>
+<td>${esc(languages)}</td>
+<td>${esc(s.content)}</td>
+<td>${esc(verified)}</td>
+</tr>`;
+    })
+    .join('\n');
+  return `<div class="admin-field" data-sitemap-sources>
+<label>Sitemap sources</label>
+<p class="field-help" id="sitemap-sources-help">Only selected sources are scraped. If none is usable, the registered listing page is the fallback. Verification and language/type are shown for every advertised or discovered source; changing the global languages never rewrites these saved selections.</p>
+<input type="hidden" name="sitemapSelected" data-json-list value='${esc(JSON.stringify(selected))}'>
+<div class="admin-table-wrap" tabindex="0" role="region" aria-label="Sitemap sources">
+<table class="admin-table">
+<thead><tr><th scope="col">Selected source</th><th scope="col">State</th><th scope="col">Kind</th><th scope="col">Language</th><th scope="col">Type</th><th scope="col">Verified</th></tr></thead>
+<tbody>
+${rows}
+</tbody>
+</table>
+</div>
+<p><button type="button" data-sitemap-discover data-sitemap-url="/admin/sites/${encodeURIComponent(view.site)}/sitemaps/discover">Discover / verify sources</button> <span class="muted">bounded inventory refresh; never changes saved selections</span></p>
+<p class="field-error" data-error-for="sitemapSelected" hidden></p>
+</div>`;
+}
+
 function siteConfig(view: SiteSettings): string {
   // Replacement lists (urlBlacklist/skipUrlPatterns/boilerplateMarkers): an
   // explicit override shows exactly the stored value; the inherited state
@@ -723,6 +775,7 @@ function siteConfig(view: SiteSettings): string {
   const inheritedList = (s: SiteSetting<string[]>): string[] =>
     s.source === 'site' ? s.value : s.effective;
   const fields = [
+    sitemapSourcePicker(view),
     reorderList(
       'llmPriority',
       'LLM endpoint order (per-feed)',

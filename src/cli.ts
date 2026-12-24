@@ -72,6 +72,17 @@ program
         console.log(`  merged feed:     http://127.0.0.1:3000/${result.site}`);
         console.log(`  section feed:    http://127.0.0.1:3000/${result.site}/${result.section}`);
         console.log(`  status:          http://127.0.0.1:3000/${result.site}/status\n`);
+        const selected = (result.sitemapSources ?? []).filter((s) => s.selected);
+        if (selected.length) {
+          console.log('Sitemap sources selected (scrape only these):');
+          for (const s of selected) console.log(`  ${s.url}`);
+          console.log('  review/adjust per feed: Admin → feed → Extraction config.\n');
+        } else if (result.sitemapSources?.length) {
+          console.log(
+            'No sitemap source was preselected — scrapes use the registered listing page.',
+          );
+          console.log('  review the discovered sources: Admin → feed → Extraction config.\n');
+        }
         console.log('Next: run `rssify scrape ' + result.site + '` for a manual scrape, or `rssify serve`.');
       } catch (e) {
         console.error(`\nadd failed: ${(e as Error).message}\n`);

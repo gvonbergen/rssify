@@ -29,13 +29,20 @@ import { llmEndpointOrder, stringList, type FieldError, type LlmOrder } from './
 import { ENGINE_NAMES, resolveEnginePriority, type EngineName } from '../engines.ts';
 import {
   getSite,
+  listSitemapSources,
   parseSiteConfig,
+  replaceSitemapSources,
   updateSiteConfig,
   updateSiteSchedule,
   updateSiteTitle,
   type Db,
   type SiteRow,
 } from '../db.ts';
+import {
+  classifySitemapSource,
+  SITEMAP_PROBE_PATHS,
+} from '../extract/sitemap.ts';
+import type { SitemapSourceRecord } from '../contract.ts';
 
 export type FollowMode = 'on' | 'off' | 'until404' | 'depth' | number;
 
@@ -68,6 +75,9 @@ export interface SiteSettings {
   llmPriority: SiteSetting<string[]>;
   llmOrder: LlmOrder;
   llmLanguage: SiteSetting<string>;
+  /** All advertised/discovered sitemap sources with verification state and
+   *  the saved per-feed selection. */
+  sitemapSources: SitemapSourceRecord[];
 }
 
 /**
@@ -96,6 +106,9 @@ export interface SiteSettingsPatch {
   skipUrlPatterns?: string[] | null;
   llmPriority?: string[] | null;
   llmLanguage?: string | null;
+  /** Selected sitemap source URLs. `null` clears every selection (explicit
+   *  listing-page fallback); omitted leaves the saved selection untouched. */
+  sitemapSelected?: string[] | null;
 }
 
 function isInt(v: unknown): v is number {
@@ -201,6 +214,11 @@ export function validateSitePatch(
     (typeof p.llmLanguage !== 'string' || p.llmLanguage.trim() === '' || p.llmLanguage.length > 16)
   )
     errors.push({ field: 'llmLanguage', message: 'must be a non-empty language code (e.g. "auto", "de")' });
+  if (p.sitemapSelected !== null && p.sitemapSelected !== undefined) {
+    if (!Array.isArray(p.sitemapSelected) || p.sitemapSelected.some((u) => typeof u !== 'string' || u.trim() === '')) {
+      errors.push({ field: 'sitemapSelected', message: 'must be a list of sitemap source URLs (or null to clear)' });
+    }
+  }
   return errors;
 }
 
@@ -214,20 +232,82 @@ function stringArrayField(v: unknown): string[] | undefined {
   return Array.isArray(v) ? (v as unknown[]).map(String).filter((s) => s.trim() !== '') : undefined;
 }
 
+/**
+ * Admin inventory: persisted rows plus any advertised/conventional sources
+ * that are not yet stored (shown as unverified/unselected, never silently
+ * approved). This is how existing feeds without a saved selection are
+ * covered explicitly.
+ */
+function sitemapInventoryForAdmin(
+  db: Db | undefined,
+  row: SiteSettingsRow,
+  config: AppConfig,
+): SitemapSourceRecord[] {
+  const rows = db ? listSitemapSources(db, row.site) : [];
+  const byUrl = new Map(rows.map((r) => [r.url, r]));
+  const now = Date.now();
+  const add = (url: string, origin: SitemapSourceRecord['origin']): void => {
+    if (byUrl.has(url)) return;
+    const hints = classifySitemapSource(url, null);
+    byUrl.set(url, {
+      url,
+      origin,
+      state: 'unverified',
+      kind: 'unknown',
+      languages: hints.languages,
+      content: hints.content,
+      selected: false,
+      selectionSource: 'auto',
+      entryCount: 0,
+      sampleCount: 0,
+      lastVerifiedAt: null,
+      firstSeenAt: now,
+      lastSeenAt: now,
+    });
+  };
+  let cfg: Record<string, unknown> = {};
+  try {
+    cfg = JSON.parse(row.config_json || '{}') as Record<string, unknown>;
+  } catch {
+    /* malformed config: no advertised hints */
+  }
+  const discovery = cfg['discovery'];
+  const advertised =
+    discovery && typeof discovery === 'object' && !Array.isArray(discovery)
+      ? (discovery as Record<string, unknown>)['sitemaps']
+      : undefined;
+  if (Array.isArray(advertised)) {
+    for (const u of advertised) if (typeof u === 'string') add(u, 'advertised');
+  }
+  try {
+    const origin = new URL(row.url).origin;
+    for (const path of SITEMAP_PROBE_PATHS) add(origin + path, 'conventional');
+  } catch {
+    /* invalid site URL: no conventional candidates */
+  }
+  return [...byUrl.values()].sort(
+    (a, b) => Number(b.selected) - Number(a.selected) || a.url.localeCompare(b.url),
+  );
+}
+
 /** Read one site's settings with full inheritance information. */
 export function readSiteSettings(db: Db, site: string, config: AppConfig): SiteSettings {
   const row = getSite(db, site);
   if (!row) throw new Error(`no such site: ${site}`);
-  return siteSettingsFromRow(row, config);
+  return siteSettingsFromRow(row, config, db);
 }
 
 /** The row fields the view needs — insertSite-shaped rows work as-is. */
 export type SiteSettingsRow = Pick<
   SiteRow,
-  'site' | 'url' | 'title' | 'description' | 'schedule' | 'config_json'
+  'site' | 'url' | 'title' | 'description' | 'schedule' | 'config_json' | 'module_path'
 >;
 
-export function siteSettingsFromRow(row: SiteSettingsRow, config: AppConfig): SiteSettings {
+export function siteSettingsFromRow(
+  row: SiteSettingsRow,
+  config: AppConfig,
+  db?: Db,
+): SiteSettings {
   const cfg = parseSiteConfig(row);
   const ext = (cfg['extract'] ?? {}) as Record<string, unknown>;
   const llm = (cfg['llm'] ?? {}) as Record<string, unknown>;
@@ -320,6 +400,12 @@ export function siteSettingsFromRow(row: SiteSettingsRow, config: AppConfig): Si
     },
     llmOrder,
     llmLanguage: pick(perLlmLang, config.defaults.llm.language),
+    sitemapSources:
+      cfg['template'] === 'youtube-channel' ||
+      row.module_path === 'sites/youtube-channel.ts' ||
+      row.module_path === 'sites/googlenews.ts'
+        ? []
+        : sitemapInventoryForAdmin(db, row, config),
   };
 }
 
@@ -343,8 +429,23 @@ export function applySiteSettings(
   if (!row) throw new Error(`no such site: ${site}`);
   const normalized: SiteSettingsPatch = { ...patch };
   if ((normalized.discoverMax as unknown) === '') delete normalized.discoverMax;
-  const current = siteSettingsFromRow(row, config);
+  const current = siteSettingsFromRow(row, config, db);
   const errors = validateSitePatch(normalized, config);
+  // Validate sitemap selections BEFORE any mutation so the save stays
+  // all-or-nothing (title/schedule writes below must not leak on a bad URL).
+  let sitemapInventory: SitemapSourceRecord[] | null = null;
+  if (normalized.sitemapSelected !== undefined) {
+    sitemapInventory = sitemapInventoryForAdmin(db, row, config);
+    const known = new Set(sitemapInventory.map((r) => r.url));
+    const selected = normalized.sitemapSelected === null ? [] : [...new Set(normalized.sitemapSelected)];
+    const unknown = selected.filter((u) => !known.has(u));
+    if (unknown.length) {
+      errors.push({
+        field: 'sitemapSelected',
+        message: `unknown sitemap source(s): ${unknown.join(', ')} — discover them first`,
+      });
+    }
+  }
   if (errors.length > 0) {
     throw new Error(`Invalid settings: ${errors.map((e) => `${e.field}: ${e.message}`).join('; ')}`);
   }
@@ -527,6 +628,16 @@ export function applySiteSettings(
     }
     if (Object.keys(llm).length > 0) cfg['llm'] = llm;
     else delete cfg['llm'];
+  }
+  if (patch.sitemapSelected !== undefined && sitemapInventory) {
+    const selected = patch.sitemapSelected === null ? [] : [...new Set(patch.sitemapSelected)];
+    const wanted = new Set(selected);
+    for (const rec of sitemapInventory) {
+      rec.selected = wanted.has(rec.url);
+      rec.selectionSource = 'user';
+    }
+    replaceSitemapSources(db, site, sitemapInventory);
+    changed.push('sitemapSelected');
   }
   if (changed.length > 0) updateSiteConfig(db, site, JSON.stringify(cfg));
   return { changed };

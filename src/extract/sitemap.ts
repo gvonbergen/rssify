@@ -1,7 +1,31 @@
 import { load } from 'cheerio';
-import type { Backends, DiscoveredItem, ScraperContext, SectionRef } from '../contract.ts';
-import { normalizeUrl } from '../util.ts';
+import type {
+  Backends,
+  DiscoveredItem,
+  ScraperContext,
+  SectionRef,
+  SitemapContentKind,
+  SitemapDoc,
+  SitemapEntry,
+  SitemapEntryRecord,
+  SitemapProbeRecord,
+  SitemapScanRecord,
+  SitemapSourceRecord,
+  SitemapStore,
+} from '../contract.ts';
+import { normalizeUrl, sha1 } from '../util.ts';
 import { isArticleCandidateUrl } from './discover.ts';
+
+export type {
+  SitemapContentKind,
+  SitemapDoc,
+  SitemapEntry,
+  SitemapEntryRecord,
+  SitemapProbeRecord,
+  SitemapScanRecord,
+  SitemapSourceRecord,
+  SitemapStore,
+} from '../contract.ts';
 
 /**
  * Sitemap-first discovery.
@@ -95,6 +119,151 @@ export const SITEMAP_MAX_ADVERTISED = 20;
  *  the same scheduling window, short enough that a later run retries soon. */
 export const SITEMAP_BACKOFF_DEFAULT_MS = 60 * 60 * 1000; // 1 h
 
+/** Bounded inventory size per feed (selected rows are kept first). */
+export const SITEMAP_MAX_SOURCES = 100;
+/** Add-time inventory probes are bounded: roots + a sample of index children. */
+export const SITEMAP_INVENTORY_MAX_PROBES = 40;
+export const SITEMAP_INVENTORY_MAX_CHILDREN = 8;
+/** Entries sampled per source to classify language/content. */
+export const SITEMAP_INVENTORY_SAMPLE = 25;
+
+/** Scheduling: indexes are revisited regularly, current children often,
+ *  older children less often. Every interval is finite — an old/missing
+ *  lastmod never removes a child from the rotation. */
+export const SITEMAP_INDEX_RECHECK_MS = 6 * 60 * 60 * 1000;
+export const SITEMAP_CURRENT_CHILD_RECHECK_MS = 6 * 60 * 60 * 1000;
+export const SITEMAP_OLD_CHILD_RECHECK_MS = 7 * 24 * 60 * 60 * 1000;
+/** Backends without conditional-request support get a bounded refresh. */
+export const SITEMAP_NO_VALIDATOR_RECHECK_MS = 24 * 60 * 60 * 1000;
+/** A child is "current" when its reliable lastmod/URL date is this recent. */
+export const SITEMAP_CURRENT_WINDOW_MS = 45 * 24 * 60 * 60 * 1000;
+/** Re-emit an attempted-but-unstored URL only after this long. */
+export const SITEMAP_EMIT_RETRY_MS = 24 * 60 * 60 * 1000;
+
+/** Language tokens recognized in sitemap/child URLs (en/de + common names). */
+const LANGUAGE_TOKEN = String.raw`(?:en|de|fr|es|it|pt|nl|pl|ru|ja|zh|ko|ar|hi|tr|sv|da|fi|no|cs|el|he|uk|english|german|deutsch|french|spanish)`;
+const LANGUAGE_SPLIT = new RegExp(`(?:^|[/_.?&=-])(${LANGUAGE_TOKEN})(?=$|[/_.?&=_-])`, 'i');
+
+/** Detect a language code from a URL path/host token, or null. */
+export function languageFromUrl(rawUrl: string): string | null {
+  let u: URL;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  const hay = `${u.hostname}${u.pathname}${u.search}`;
+  const m = LANGUAGE_SPLIT.exec(hay);
+  if (!m) return null;
+  const token = m[1].toLowerCase();
+  if (token === 'english') return 'en';
+  if (token === 'german' || token === 'deutsch') return 'de';
+  if (token === 'french') return 'fr';
+  if (token === 'spanish') return 'es';
+  return token;
+}
+
+/** True when every detected language is one of the preferred languages.
+ *  No language signal is treated as compatible (benefit of the doubt);
+ *  an explicit other-language signal excludes automatic selection. */
+export function languagesSuitable(languages: string[], preferred: string[]): boolean {
+  const want = new Set(preferred.map((l) => l.toLowerCase().split('-')[0]));
+  const seen = languages.map((l) => l.toLowerCase().split('-')[0]).filter(Boolean);
+  if (seen.length === 0) return true;
+  return seen.every((l) => want.has(l));
+}
+
+/** URL-shape hints for non-article sitemap sources. */
+function sourceUrlHints(url: string): { static: boolean; video: boolean } {
+  let path: string;
+  try {
+    path = new URL(url).pathname.toLowerCase();
+  } catch {
+    path = url.toLowerCase();
+  }
+  const video = /(?:^|[/_.=-])(video|videos|youtube|watch|media|mp4)(?:[/_.?=&-]|$)/.test(path);
+  const staticPage =
+    /(?:^|[/_.=-])(page-sitemap|sitemap-page|pages?|static|categor(?:y|ies)|tags?|authors?|taxonom(?:y|ies))(?:[/_.?=&-]|$)/.test(
+      path,
+    );
+  return { static: staticPage, video };
+}
+
+/** Classify a source from its URL and a sample of entries/XML. */
+export function classifySitemapSource(
+  url: string,
+  doc: SitemapDoc | null,
+  xml?: string,
+): { languages: string[]; content: SitemapContentKind } {
+  const hints = sourceUrlHints(url);
+  const entries = doc?.entries ?? [];
+  const sample = entries.slice(0, SITEMAP_INVENTORY_SAMPLE);
+  const languages = new Set<string>();
+  const urlLang = languageFromUrl(url);
+  if (urlLang) languages.add(urlLang);
+  // hreflang alternates are the strongest per-entry language signal.
+  if (xml) {
+    const re = /hreflang\s*=\s*["']([a-zA-Z-]+)["']/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(xml)) !== null) {
+      const code = m[1].toLowerCase().split('-')[0];
+      if (code) languages.add(code);
+    }
+  }
+  for (const e of sample) {
+    const l = languageFromUrl(e.url);
+    if (l) languages.add(l);
+  }
+  const videoEntries = sample.filter((e) => {
+    let p: string;
+    try {
+      p = new URL(e.url).pathname.toLowerCase();
+    } catch {
+      p = e.url.toLowerCase();
+    }
+    return /(?:^|\/)(?:video|videos|watch|media)(?:\/|$)|\.(?:mp4|m3u8)(?:$|\?)/.test(p);
+  }).length;
+  const hasVideoNamespace = !!xml && /<video(?::|\s|>)/i.test(xml);
+  let content: SitemapContentKind = 'unknown';
+  if (hints.video || (sample.length > 0 && videoEntries === sample.length) || hasVideoNamespace) {
+    content = 'video';
+  } else if (hints.static) {
+    content = 'static';
+  } else if (sample.some((e) => isArticleCandidateUrl(safeUrl(e.url)))) {
+    content = 'article';
+  } else if (sample.length > 0) {
+    content = 'static';
+  }
+  return { languages: [...languages].sort(), content };
+}
+
+function safeUrl(raw: string): URL {
+  try {
+    return new URL(raw);
+  } catch {
+    return new URL('https://invalid.example/');
+  }
+}
+
+/** A child is current when a reliable lastmod or URL date is recent. Missing
+ *  or implausible dates are treated as current (never discarded). */
+export function sitemapChildIsCurrent(
+  url: string,
+  lastmod: string | undefined,
+  now: number,
+): boolean {
+  const fromLastmod = lastmod ? Date.parse(lastmod) : Number.NaN;
+  if (Number.isFinite(fromLastmod) && fromLastmod >= 0 && fromLastmod <= now + 86_400_000) {
+    return now - fromLastmod <= SITEMAP_CURRENT_WINDOW_MS;
+  }
+  const m = url.match(/\/(\d{4})[/-](\d{2})(?:[/-](\d{2}))?/);
+  if (m) {
+    const t = Date.parse(`${m[1]}-${m[2]}-${m[3] ?? '01'}T00:00:00Z`);
+    if (Number.isFinite(t)) return now - t <= SITEMAP_CURRENT_WINDOW_MS;
+  }
+  return true;
+}
+
 /** The conventional sitemap location for an index URL, or null if invalid. */
 export function sitemapUrlFor(indexUrl: string): string | null {
   try {
@@ -154,21 +323,6 @@ export function withAdvertisedSitemaps(
       ? (existing as Record<string, unknown>)
       : {};
   return { ...inputs, discovery: { ...base, sitemaps: [...sitemaps] } };
-}
-
-export interface SitemapEntry {
-  /** `<loc>` text, resolved to an absolute URL by the caller's filters. */
-  url: string;
-  /** `<lastmod>` text, verbatim (validated before use as a date hint). */
-  lastmod?: string;
-}
-
-export interface SitemapDoc {
-  kind: 'urlset' | 'index';
-  /** `<url>` entries of a urlset, or `<sitemap>` entries of an index. */
-  entries: SitemapEntry[];
-  /** True when the document had more accepted entries than the entry cap. */
-  truncated?: boolean;
 }
 
 interface SitemapParseOptions {
@@ -271,10 +425,33 @@ export interface SitemapFetchResult {
   status: SitemapStatus;
   /** The probed sitemap URL (or the unparseable index URL when invalid). */
   url: string;
-  /** Parsed root document; non-null only when status === 'ok'. */
+  /** Parsed root document; non-null only when status === 'ok' and the body
+   *  was downloaded/parsed (null on a 304 revalidation). */
   doc: SitemapDoc | null;
   /** Why the sitemap could not be used (absent/unavailable only). */
   reason?: string;
+  /** True when the server answered 304 Not Modified — use cached entries. */
+  notModified?: boolean;
+  /** True when a 200 body was byte-identical to the stored content hash. */
+  unchanged?: boolean;
+  etag?: string;
+  lastModified?: string;
+  /** Hash of the downloaded XML (skip reparse when unchanged). */
+  contentHash?: string;
+  /** Raw XML, for add-time language/content classification. */
+  xml?: string;
+}
+
+export interface SitemapFetchOptions extends SitemapParseOptions {
+  /** Stored validators for a conditional request. */
+  validators?: { etag?: string; lastModified?: string };
+  /** Allow a conditional request when the backend supports it. */
+  conditional?: boolean;
+  /** Add-time probe cache shared with the inventory pass. */
+  cache?: Map<string, SitemapProbeRecord>;
+  /** Stored hash of the last downloaded XML; an identical 200 body is not
+   *  reparsed (the caller reuses its cached entries). */
+  knownContentHash?: string;
 }
 
 /** Structured HTTP status attached by the fetch layer, when present. */
@@ -377,33 +554,130 @@ export async function fetchSitemap(
 export async function fetchSitemapAtUrl(
   url: string,
   backends: Backends,
-  options?: SitemapParseOptions,
+  options?: SitemapFetchOptions,
   engine?: string,
 ): Promise<SitemapFetchResult> {
+  const cache = options?.cache;
+  const cached = cache?.get(url);
+  if (cached) {
+    if (cached.status === 'throttled') {
+      throw new SitemapThrottledError(url, hostnameOf(url), cached.retryAfterMs);
+    }
+    if (cached.status === 'ok') {
+      // Reparse the raw XML with the CURRENT options: the cached doc may
+      // have been filtered by a different section's `accept` predicate
+      // during the add-time dry run.
+      const doc = cached.xml
+        ? (parseSitemapXmlWith(cached.xml, options ?? {}) ?? cached.doc ?? null)
+        : (cached.doc ?? null);
+      return {
+        status: 'ok',
+        url,
+        doc,
+        ...(cached.xml ? { xml: cached.xml, contentHash: sha1(cached.xml) } : {}),
+      };
+    }
+    return {
+      status: cached.status,
+      url,
+      doc: null,
+      ...(cached.reason ? { reason: cached.reason } : {}),
+    };
+  }
+
+  const remember = (rec: SitemapProbeRecord): void => {
+    if (cache) cache.set(url, rec);
+  };
+
   let xml: string;
+  let etag: string | undefined;
+  let lastModified: string | undefined;
+  let contentHash: string | undefined;
+  const conditional =
+    options?.conditional === true &&
+    engine !== 'firecrawl' &&
+    typeof backends.plain.fetchConditional === 'function';
   try {
-    xml = await fetchSitemapXml(url, backends, engine);
+    if (conditional) {
+      const res = await backends.plain.fetchConditional!(url, {
+        ...(options?.validators?.etag ? { etag: options.validators.etag } : {}),
+        ...(options?.validators?.lastModified
+          ? { lastModified: options.validators.lastModified }
+          : {}),
+      });
+      etag = res.etag;
+      lastModified = res.lastModified;
+      if (res.status === 304) {
+        return {
+          status: 'ok',
+          url,
+          doc: null,
+          notModified: true,
+          ...(etag ? { etag } : {}),
+          ...(lastModified ? { lastModified } : {}),
+        };
+      }
+      xml = res.body;
+    } else {
+      xml = await fetchSitemapXml(url, backends, engine);
+    }
+    contentHash = sha1(xml);
+    if (options?.knownContentHash && contentHash === options.knownContentHash) {
+      return {
+        status: 'ok',
+        url,
+        doc: null,
+        unchanged: true,
+        ...(etag ? { etag } : {}),
+        ...(lastModified ? { lastModified } : {}),
+        contentHash,
+      };
+    }
   } catch (e) {
     const throttle = throttleSignalFrom(e, url);
-    if (throttle) throw throttle;
+    if (throttle) {
+      remember({
+        url,
+        status: 'throttled',
+        reason: throttle.message,
+        ...(throttle.retryAfterMs !== undefined ? { retryAfterMs: throttle.retryAfterMs } : {}),
+        fetchedAt: Date.now(),
+      });
+      throw throttle;
+    }
     const msg = String((e as Error)?.message ?? e);
     const st = errorStatus(e);
     if (st === 404 || st === 410) {
       // Genuinely no sitemap — NOT a broken one.
+      remember({ url, status: 'absent', reason: `HTTP ${st}`, fetchedAt: Date.now() });
       return { status: 'absent', url, doc: null, reason: `HTTP ${st}` };
     }
+    remember({ url, status: 'unavailable', reason: msg, fetchedAt: Date.now() });
     return { status: 'unavailable', url, doc: null, reason: msg };
   }
   const doc = parseSitemapXmlWith(xml, options ?? {});
   if (!doc) {
+    const reason = 'response is not a recognizable sitemap (urlset or sitemapindex)';
+    remember({ url, status: 'unavailable', xml, reason, fetchedAt: Date.now() });
     return {
       status: 'unavailable',
       url,
       doc: null,
-      reason: 'response is not a recognizable sitemap (urlset or sitemapindex)',
+      reason,
+      xml,
+      ...(contentHash ? { contentHash } : {}),
     };
   }
-  return { status: 'ok', url, doc };
+  remember({ url, status: 'ok', xml, doc, fetchedAt: Date.now() });
+  return {
+    status: 'ok',
+    url,
+    doc,
+    xml,
+    ...(etag ? { etag } : {}),
+    ...(lastModified ? { lastModified } : {}),
+    ...(contentHash ? { contentHash } : {}),
+  };
 }
 
 function lastmodMs(e: SitemapEntry): number {
@@ -468,10 +742,20 @@ async function collectIndexEntries(
     if (fetched.has(norm)) continue;
     fetched.add(norm);
     budget -= 1;
-    let xml: string;
+    let result: SitemapFetchResult;
     try {
-      xml = await fetchSitemapXml(norm, backends, ctx.engine);
+      result = await fetchSitemapAtUrl(
+        norm,
+        backends,
+        {
+          accept,
+          limit: SITEMAP_MAX_ENTRIES - out.length,
+          ...(ctx.sitemapProbeCache ? { cache: ctx.sitemapProbeCache } : {}),
+        },
+        ctx.engine,
+      );
     } catch (e) {
+      if (e instanceof SitemapThrottledError) throw e;
       const throttle = throttleSignalFrom(e, norm);
       if (throttle) throw throttle;
       ctx.logger.warn(
@@ -480,12 +764,12 @@ async function collectIndexEntries(
       );
       continue;
     }
-    const doc = parseSitemapXmlWith(xml, {
-      accept,
-      limit: SITEMAP_MAX_ENTRIES - out.length,
-    });
-    if (!doc) {
-      ctx.logger.warn({ url: norm }, 'sitemap: child is not a recognizable sitemap — skipping');
+    const doc = result.doc;
+    if (result.status !== 'ok' || !doc) {
+      ctx.logger.warn(
+        { url: norm, reason: result.reason },
+        'sitemap: child is not a recognizable sitemap — skipping',
+      );
       continue;
     }
     if (doc.truncated) return null;
@@ -602,7 +886,12 @@ async function discoverFromSitemapLocation(
   max: number,
 ): Promise<DiscoveredItem[] | null> {
   const accept = (entry: SitemapEntry): boolean => matchSectionEntry(entry, scope) !== null;
-  const result = await fetchSitemapAtUrl(url, backends, { accept }, ctx.engine);
+  const result = await fetchSitemapAtUrl(
+    url,
+    backends,
+    { accept, ...(ctx.sitemapProbeCache ? { cache: ctx.sitemapProbeCache } : {}) },
+    ctx.engine,
+  );
   if (result.status !== 'ok' || !result.doc) {
     if (result.status === 'absent') {
       ctx.logger.info(
@@ -648,11 +937,9 @@ async function discoverFromSitemapLocation(
     { url: result.url, kind: result.doc.kind, entries: entries.length, candidates: kept.length },
     'sitemap: discovered candidates',
   );
-  return kept.map((e) => {
-    const item: DiscoveredItem = { url: e.url };
-    if (e.lastmod) item.hintDate = e.lastmod;
-    return item;
-  });
+  // `<lastmod>` is a prioritization/scheduling hint only — it is NOT a
+  // publication date. The article page's own metadata is authoritative.
+  return kept.map((e) => ({ url: e.url }));
 }
 
 /**
@@ -755,6 +1042,774 @@ async function rememberGoodSitemap(
  * own structured date still wins downstream (`choosePublishedDate`), and the
  * hint only fills the gap for pages that expose no date at all.
  */
+/**
+ * In-memory SitemapStore for add-time setup and tests. Selection merging
+ * mirrors the DB store: an explicit user choice is sticky; automatic
+ * selections may be refreshed by a later classification.
+ */
+export function createMemorySitemapStore(
+  initial: SitemapSourceRecord[] = [],
+  mode: 'runtime' | 'setup' = 'setup',
+): SitemapStore {
+  const sources = new Map<string, SitemapSourceRecord>();
+  const scans = new Map<string, SitemapScanRecord>();
+  const entries = new Map<string, SitemapEntryRecord[]>();
+  for (const r of initial) sources.set(r.url, { ...r });
+  const bound = (): void => {
+    if (sources.size <= SITEMAP_MAX_SOURCES) return;
+    const keep = [...sources.values()]
+      .sort((a, b) => Number(b.selected) - Number(a.selected) || b.lastSeenAt - a.lastSeenAt)
+      .slice(0, SITEMAP_MAX_SOURCES);
+    sources.clear();
+    for (const r of keep) sources.set(r.url, r);
+  };
+  return {
+    mode,
+    async listSources() {
+      return [...sources.values()].map((r) => ({ ...r }));
+    },
+    async upsertSources(records) {
+      for (const incoming of records) {
+        const prev = sources.get(incoming.url);
+        if (!prev) {
+          sources.set(incoming.url, { ...incoming });
+          continue;
+        }
+        const userOwned = prev.selectionSource === 'user';
+        sources.set(incoming.url, {
+          ...prev,
+          ...incoming,
+          selected: userOwned ? prev.selected : incoming.selected,
+          selectionSource: userOwned ? prev.selectionSource : incoming.selectionSource,
+          firstSeenAt: prev.firstSeenAt,
+        });
+      }
+      bound();
+    },
+    async getScan(url) {
+      const scan = scans.get(url);
+      return scan ? { ...scan } : null;
+    },
+    async setScan(url, scan) {
+      scans.set(url, { ...scan });
+    },
+    async getEntries(url) {
+      return (entries.get(url) ?? []).map((e) => ({ ...e }));
+    },
+    async replaceEntries(url, next) {
+      const prev = new Map((entries.get(url) ?? []).map((e) => [e.url, e]));
+      entries.set(
+        url,
+        next.map((e) => {
+          const before = prev.get(e.url);
+          return before?.lastEmittedAt ? { ...e, lastEmittedAt: before.lastEmittedAt } : { ...e };
+        }),
+      );
+    },
+    async markEmitted(sourceUrl, urls, at) {
+      const wanted = new Set(urls);
+      const list = entries.get(sourceUrl);
+      if (!list) return;
+      for (const e of list) if (wanted.has(e.url)) e.lastEmittedAt = at;
+    },
+  };
+}
+
+function sourceFromProbe(
+  url: string,
+  origin: SitemapSourceRecord['origin'],
+  probe: SitemapProbeRecord | undefined,
+  now: number,
+  extra: { parentUrl?: string; lastmod?: string } = {},
+): SitemapSourceRecord {
+  const base: SitemapSourceRecord = {
+    url,
+    origin,
+    state: 'unverified',
+    kind: 'unknown',
+    languages: [],
+    content: 'unknown',
+    selected: false,
+    selectionSource: 'auto',
+    entryCount: 0,
+    sampleCount: 0,
+    lastVerifiedAt: null,
+    firstSeenAt: now,
+    lastSeenAt: now,
+    ...(extra.parentUrl ? { parentUrl: extra.parentUrl } : {}),
+    ...(extra.lastmod ? { lastmod: extra.lastmod } : {}),
+  };
+  const hints = classifySitemapSource(url, null);
+  base.languages = hints.languages;
+  base.content = hints.content;
+  if (!probe) return base;
+  base.lastVerifiedAt = probe.fetchedAt;
+  if (probe.status === 'throttled') {
+    base.state = 'throttled';
+    base.note = probe.reason ?? 'HTTP 429';
+    return base;
+  }
+  if (probe.status === 'absent') {
+    base.state = 'failed';
+    base.note = probe.reason ?? 'not found';
+    return base;
+  }
+  if (probe.status === 'unavailable') {
+    base.state = 'failed';
+    base.note = probe.reason ?? 'unavailable';
+    return base;
+  }
+  const doc = probe.doc ?? (probe.xml ? parseSitemapXml(probe.xml) : null);
+  if (!doc) {
+    base.state = 'failed';
+    base.note = 'response is not a recognizable sitemap';
+    return base;
+  }
+  const classified = classifySitemapSource(url, doc, probe.xml);
+  base.kind = doc.kind;
+  base.languages = classified.languages;
+  base.content = classified.content;
+  base.entryCount = doc.entries.length;
+  base.sampleCount = Math.min(doc.entries.length, SITEMAP_INVENTORY_SAMPLE);
+  base.state = doc.entries.length === 0 ? 'empty' : 'verified';
+  return base;
+}
+
+function autoSelectable(rec: SitemapSourceRecord, preferred: string[]): boolean {
+  return (
+    rec.state === 'verified' &&
+    rec.content === 'article' &&
+    languagesSuitable(rec.languages, preferred)
+  );
+}
+
+function mergeInventoryRecord(
+  existing: SitemapSourceRecord | undefined,
+  incoming: SitemapSourceRecord,
+  autoSelect: boolean,
+  preferred: string[],
+): SitemapSourceRecord {
+  if (existing) {
+    // Saved selections are sticky: global language changes affect future
+    // recommendations only, never an already saved per-feed selection.
+    return {
+      ...existing,
+      ...incoming,
+      selected: existing.selected,
+      selectionSource: existing.selectionSource,
+      firstSeenAt: existing.firstSeenAt,
+    };
+  }
+  return {
+    ...incoming,
+    selected: autoSelect && autoSelectable(incoming, preferred),
+    selectionSource: 'auto',
+  };
+}
+
+export interface SitemapInventoryOptions {
+  ctx: ScraperContext;
+  backends: Backends;
+  section: SectionRef;
+  config: Record<string, unknown> | undefined;
+  store: SitemapStore;
+  /** Preferred languages for NEW automatic selections. */
+  languages: string[];
+  /** New site: auto-select suitable sources. Existing legacy feed: false. */
+  autoSelect: boolean;
+  now?: number;
+}
+
+/**
+ * Bounded add-time sitemap inventory. Lists advertised + conventional
+ * sources, probes a bounded number of them (roots plus a sample of index
+ * children), classifies language/content, and persists verification state.
+ * It never crawls article pages. Existing selections are preserved;
+ * `autoSelect` controls only newly discovered rows.
+ */
+export async function discoverSitemapInventory(
+  opts: SitemapInventoryOptions,
+): Promise<SitemapSourceRecord[]> {
+  const now = opts.now ?? Date.now();
+  const scope = sectionScope(opts.section);
+  if (!scope) return [];
+  const existing = new Map((await opts.store.listSources()).map((r) => [r.url, r]));
+  const candidates = new Map<
+    string,
+    { origin: SitemapSourceRecord['origin']; parentUrl?: string; lastmod?: string }
+  >();
+  const add = (
+    url: string,
+    origin: SitemapSourceRecord['origin'],
+    extra: { parentUrl?: string; lastmod?: string } = {},
+  ): void => {
+    if (!candidates.has(url)) candidates.set(url, { origin, ...extra });
+  };
+  for (const url of advertisedSitemapUrls(opts.config).slice(0, SITEMAP_MAX_ADVERTISED)) {
+    add(url, 'advertised');
+  }
+  for (const path of SITEMAP_PROBE_PATHS) add(scope.origin + path, 'conventional');
+  for (const rec of existing.values()) add(rec.url, rec.origin, { parentUrl: rec.parentUrl, lastmod: rec.lastmod });
+  const good = await rememberedSitemapUrl(opts.ctx, opts.section);
+  if (good) add(good, 'last-good');
+
+  const records = new Map<string, SitemapSourceRecord>();
+  const queue = [...candidates.entries()];
+  let probes = 0;
+  for (let i = 0; i < queue.length && probes < SITEMAP_INVENTORY_MAX_PROBES; i++) {
+    const [url, meta] = queue[i];
+    let probe = opts.ctx.sitemapProbeCache?.get(url);
+    if (!probe) {
+      try {
+        const res = await fetchSitemapAtUrl(
+          url,
+          opts.backends,
+          { ...(opts.ctx.sitemapProbeCache ? { cache: opts.ctx.sitemapProbeCache } : {}) },
+          opts.ctx.engine,
+        );
+        probe = opts.ctx.sitemapProbeCache?.get(url) ?? {
+          url,
+          status: res.status,
+          ...(res.xml ? { xml: res.xml } : {}),
+          ...(res.doc ? { doc: res.doc } : {}),
+          ...(res.reason ? { reason: res.reason } : {}),
+          fetchedAt: now,
+        };
+      } catch (e) {
+        if (e instanceof SitemapThrottledError) throw e;
+        probe = {
+          url,
+          status: 'unavailable',
+          reason: String((e as Error)?.message ?? e),
+          fetchedAt: now,
+        };
+      }
+    }
+    probes += 1;
+    const incoming = sourceFromProbe(url, meta.origin, probe, now, meta);
+    records.set(url, mergeInventoryRecord(existing.get(url), incoming, opts.autoSelect, opts.languages));
+    if (incoming.kind !== 'index' || !probe?.doc) continue;
+    const children = sortByLastmodDesc(probe.doc.entries).slice(0, SITEMAP_INVENTORY_MAX_CHILDREN);
+    for (const child of children) {
+      let resolved: URL;
+      try {
+        resolved = new URL(child.url, url);
+      } catch {
+        continue;
+      }
+      if (!/^https?:$/i.test(resolved.protocol) || resolved.origin !== scope.origin) continue;
+      const childUrl = normalizeUrl(resolved.href);
+      if (!candidates.has(childUrl)) {
+        const childMeta = { origin: 'index' as const, parentUrl: url, ...(child.lastmod ? { lastmod: child.lastmod } : {}) };
+        candidates.set(childUrl, childMeta);
+        queue.push([childUrl, childMeta]);
+      }
+      if (!records.has(childUrl)) {
+        const childIncoming = sourceFromProbe(childUrl, 'index', undefined, now, {
+          parentUrl: url,
+          ...(child.lastmod ? { lastmod: child.lastmod } : {}),
+        });
+        records.set(
+          childUrl,
+          mergeInventoryRecord(existing.get(childUrl), childIncoming, opts.autoSelect, opts.languages),
+        );
+      }
+    }
+  }
+  // Candidates beyond the probe budget are still shown, honestly unverified.
+  for (const [url, meta] of candidates) {
+    if (records.has(url)) continue;
+    const incoming = sourceFromProbe(url, meta.origin, undefined, now, meta);
+    records.set(url, mergeInventoryRecord(existing.get(url), incoming, opts.autoSelect, opts.languages));
+  }
+  // Refine an index's suitability from its sampled children.
+  for (const rec of records.values()) {
+    if (rec.kind !== 'index') continue;
+    const children = [...records.values()].filter((r) => r.parentUrl === rec.url);
+    if (children.some((c) => c.content === 'article')) rec.content = 'article';
+    const langs = new Set(rec.languages);
+    for (const c of children) for (const l of c.languages) langs.add(l);
+    rec.languages = [...langs].sort();
+  }
+  // Recompute automatic selection for NEW rows only (an index may have become
+  // suitable after its children were classified). An index is suitable when
+  // at least one sampled child is a suitable article source — a mixed-language
+  // index still reaches its English/German children, while the children
+  // themselves are filtered individually at runtime.
+  for (const rec of records.values()) {
+    if (existing.has(rec.url)) continue;
+    if (rec.kind === 'index') {
+      const children = [...records.values()].filter((r) => r.parentUrl === rec.url);
+      rec.selected =
+        opts.autoSelect &&
+        children.some(
+          (c) =>
+            c.state === 'verified' &&
+            c.content === 'article' &&
+            languagesSuitable(c.languages, opts.languages),
+        );
+    } else {
+      rec.selected = opts.autoSelect && autoSelectable(rec, opts.languages);
+    }
+    rec.selectionSource = 'auto';
+  }
+  const bounded = [...records.values()]
+    .sort((a, b) => Number(b.selected) - Number(a.selected) || b.lastSeenAt - a.lastSeenAt)
+    .slice(0, SITEMAP_MAX_SOURCES);
+  await opts.store.upsertSources(bounded);
+  return bounded;
+}
+
+/** Legacy/all-source discovery: used when no SitemapStore is wired (unit
+ *  tests) and by add-time setup, where candidates must be found before a
+ *  selection exists. Runtime scraping never uses this path. */
+async function discoverFromAllSources(
+  ctx: ScraperContext,
+  backends: Backends,
+  section: SectionRef,
+  scope: SectionScope,
+  max: number,
+): Promise<DiscoveredItem[] | null> {
+  const hints = advertisedSitemapUrls(ctx.config).slice(0, SITEMAP_MAX_ADVERTISED);
+  const good = await rememberedSitemapUrl(ctx, section);
+  const sources: Array<{ url: string; persisted: boolean }> = [];
+  const push = (url: string, persisted: boolean): void => {
+    if (!sources.some((s) => s.url === url)) sources.push({ url, persisted });
+  };
+  if (good) push(good, true);
+  for (const hint of hints) push(hint, true);
+  for (const path of SITEMAP_PROBE_PATHS) push(scope.origin + path, false);
+
+  for (const source of sources) {
+    const via = source.persisted
+      ? await discoverFromPersistedSitemap(ctx, backends, section, scope, source.url, max)
+      : await discoverFromSitemapLocation(ctx, backends, section, scope, source.url, max);
+    if (via) {
+      await rememberGoodSitemap(ctx, section, source.url);
+      return via;
+    }
+  }
+  return null;
+}
+
+interface CandidateEntry {
+  url: string;
+  lastmod?: string;
+  sourceUrl: string;
+  position: number;
+  lastEmittedAt?: number;
+}
+
+function nextScanAt(
+  kind: SitemapSourceRecord['kind'],
+  url: string,
+  lastmod: string | undefined,
+  now: number,
+  validatorsAvailable: boolean,
+): number {
+  let interval: number;
+  if (kind === 'index') interval = SITEMAP_INDEX_RECHECK_MS;
+  else if (sitemapChildIsCurrent(url, lastmod, now)) interval = SITEMAP_CURRENT_CHILD_RECHECK_MS;
+  else interval = SITEMAP_OLD_CHILD_RECHECK_MS;
+  // A backend that cannot do conditional requests must not be re-downloaded
+  // every run; keep its refresh bounded (and never switch backends silently).
+  if (!validatorsAvailable) interval = Math.max(interval, SITEMAP_NO_VALIDATOR_RECHECK_MS);
+  return now + interval;
+}
+
+function childAutoSelected(rec: SitemapSourceRecord, preferred: string[]): boolean {
+  if (!languagesSuitable(rec.languages, preferred)) return false;
+  return rec.content !== 'static' && rec.content !== 'video';
+}
+
+interface CollectedSource {
+  entries: CandidateEntry[];
+  /** The source yielded section-matching article URLs (even if all known). */
+  usable: boolean;
+}
+
+/**
+ * Load one selected source's entries, using cached scan state when it is not
+ * due. Indexes recurse into their selected children under the same child
+ * budget. A 304/unchanged 200 reuses the cached entries without reparsing.
+ */
+async function collectSelectedSource(
+  ctx: ScraperContext,
+  backends: Backends,
+  section: SectionRef,
+  scope: SectionScope,
+  source: SitemapSourceRecord,
+  store: SitemapStore,
+  preferred: string[],
+  now: number,
+  budget: { remaining: number },
+  seen: Set<string>,
+): Promise<CollectedSource> {
+  if (seen.has(source.url)) return { entries: [], usable: false };
+  seen.add(source.url);
+  const scan = await store.getScan(source.url);
+  const cached = await store.getEntries(source.url);
+  const due = !scan || scan.nextScanAt <= now;
+  let entries = cached;
+  let kind = source.kind;
+  let excluded = false;
+
+  if (due) {
+    const supportsConditional =
+      ctx.engine !== 'firecrawl' && typeof backends.plain.fetchConditional === 'function';
+    const validators =
+      scan && (scan.etag || scan.lastModified)
+        ? { ...(scan.etag ? { etag: scan.etag } : {}), ...(scan.lastModified ? { lastModified: scan.lastModified } : {}) }
+        : undefined;
+    let result: SitemapFetchResult;
+    try {
+      result = await fetchSitemapAtUrl(
+        source.url,
+        backends,
+        {
+          conditional: supportsConditional,
+          ...(validators ? { validators } : {}),
+          ...(scan?.contentHash ? { knownContentHash: scan.contentHash } : {}),
+          ...(ctx.sitemapProbeCache ? { cache: ctx.sitemapProbeCache } : {}),
+        },
+        ctx.engine,
+      );
+    } catch (e) {
+      if (e instanceof SitemapThrottledError) throw e;
+      result = {
+        status: 'unavailable',
+        url: source.url,
+        doc: null,
+        reason: String((e as Error)?.message ?? e),
+      };
+    }
+
+    if (result.status === 'ok' && (result.notModified || result.unchanged)) {
+      const hasValidators = Boolean(result.etag || result.lastModified || validators);
+      await store.setScan(source.url, {
+        url: source.url,
+        ...(result.etag || scan?.etag ? { etag: result.etag ?? scan?.etag } : {}),
+        ...(result.lastModified || scan?.lastModified
+          ? { lastModified: result.lastModified ?? scan?.lastModified }
+          : {}),
+        ...(scan?.contentHash ? { contentHash: scan.contentHash } : {}),
+        lastScanAt: now,
+        nextScanAt: nextScanAt(kind, source.url, source.lastmod, now, hasValidators),
+        lastStatus: 'not-modified',
+        entryCount: scan?.entryCount ?? cached.length,
+        unchangedCount: (scan?.unchangedCount ?? 0) + 1,
+      });
+      ctx.logger.info(
+        { url: source.url, notModified: !!result.notModified, unchanged: !!result.unchanged },
+        'sitemap: unchanged — cached entries reused without reparse',
+      );
+    } else if (result.status === 'ok' && result.doc) {
+      const doc = result.doc;
+      kind = doc.kind;
+      if (doc.truncated) {
+        // Never persist a partial tree as if it were complete: the entry cap
+        // overflowed. Keep the previous cache (if any) and retry later.
+        ctx.logger.warn(
+          { url: source.url, kind, cap: SITEMAP_MAX_ENTRIES },
+          'sitemap: selected source exceeds the entry cap — not using a partial set',
+        );
+        entries = cached;
+        await store.setScan(source.url, {
+          url: source.url,
+          ...(scan?.etag ? { etag: scan.etag } : {}),
+          ...(scan?.lastModified ? { lastModified: scan.lastModified } : {}),
+          ...(scan?.contentHash ? { contentHash: scan.contentHash } : {}),
+          lastScanAt: now,
+          nextScanAt: now + SITEMAP_NO_VALIDATOR_RECHECK_MS,
+          lastStatus: 'unavailable',
+          entryCount: scan?.entryCount ?? cached.length,
+          unchangedCount: scan?.unchangedCount ?? 0,
+        });
+      } else {
+        const rawEntries: SitemapEntryRecord[] = doc.entries.map((e, i) => ({
+          url: e.url,
+          ...(e.lastmod ? { lastmod: e.lastmod } : {}),
+          position: i,
+        }));
+        await store.replaceEntries(source.url, rawEntries);
+        entries = await store.getEntries(source.url);
+        const hasValidators = Boolean(result.etag || result.lastModified);
+        await store.setScan(source.url, {
+          url: source.url,
+          ...(result.etag ? { etag: result.etag } : {}),
+          ...(result.lastModified ? { lastModified: result.lastModified } : {}),
+          ...(result.contentHash ? { contentHash: result.contentHash } : {}),
+          lastScanAt: now,
+          nextScanAt: nextScanAt(kind, source.url, source.lastmod, now, hasValidators),
+          lastStatus: 'ok',
+          entryCount: doc.entries.length,
+          unchangedCount: 0,
+        });
+        const classified = classifySitemapSource(source.url, doc, result.xml);
+        const autoDeselect =
+          kind === 'urlset' &&
+          source.selectionSource === 'auto' &&
+          source.selected &&
+          (classified.content === 'static' ||
+            classified.content === 'video' ||
+            !languagesSuitable(classified.languages, preferred));
+        if (autoDeselect) excluded = true;
+        await store.upsertSources([
+          {
+            ...source,
+            state: doc.entries.length === 0 ? 'empty' : 'verified',
+            kind,
+            languages: classified.languages,
+            content: classified.content,
+            selected: autoDeselect ? false : source.selected,
+            entryCount: doc.entries.length,
+            sampleCount: Math.min(doc.entries.length, SITEMAP_INVENTORY_SAMPLE),
+            lastVerifiedAt: now,
+            lastSeenAt: now,
+          },
+        ]);
+      }
+    } else {
+      // Failed/absent: keep any cached entries (stale-while-error) so unseen
+      // URLs are not lost, and retry after a bounded interval.
+      await store.setScan(source.url, {
+        url: source.url,
+        ...(scan?.etag ? { etag: scan.etag } : {}),
+        ...(scan?.lastModified ? { lastModified: scan.lastModified } : {}),
+        ...(scan?.contentHash ? { contentHash: scan.contentHash } : {}),
+        lastScanAt: now,
+        nextScanAt: now + SITEMAP_NO_VALIDATOR_RECHECK_MS,
+        lastStatus: result.status,
+        entryCount: scan?.entryCount ?? cached.length,
+        unchangedCount: scan?.unchangedCount ?? 0,
+      });
+      await store.upsertSources([
+        {
+          ...source,
+          state: 'failed',
+          note: result.reason ?? result.status,
+          lastSeenAt: now,
+        },
+      ]);
+      ctx.logger.warn(
+        { url: source.url, reason: result.reason ?? result.status },
+        'sitemap: selected source unusable — trying the next selected source',
+      );
+    }
+  }
+
+  if (kind === 'index') {
+    if (excluded) return { entries: [], usable: false };
+    const childEntries = entries;
+    const existing = new Map((await store.listSources()).map((r) => [r.url, r]));
+    const childRecords: SitemapSourceRecord[] = [];
+    for (const child of childEntries) {
+      let resolved: URL;
+      try {
+        resolved = new URL(child.url, source.url);
+      } catch {
+        continue;
+      }
+      if (!/^https?:$/i.test(resolved.protocol) || resolved.origin !== scope.origin) continue;
+      const childUrl = normalizeUrl(resolved.href);
+      const prev = existing.get(childUrl);
+      if (prev) {
+        // A changed index lastmod is a scheduling hint only — but it means
+        // the child may have new content, so make it due now. The periodic
+        // recheck still applies when the lastmod is unchanged or absent.
+        if (child.lastmod !== prev.lastmod) {
+          const childScan = await store.getScan(childUrl);
+          if (childScan) await store.setScan(childUrl, { ...childScan, nextScanAt: 0 });
+        }
+        childRecords.push({
+          ...prev,
+          ...(child.lastmod ? { lastmod: child.lastmod } : {}),
+          lastSeenAt: now,
+        });
+        continue;
+      }
+      const hints = classifySitemapSource(childUrl, null);
+      const rec: SitemapSourceRecord = {
+        url: childUrl,
+        origin: 'index',
+        parentUrl: source.url,
+        state: 'unverified',
+        kind: 'unknown',
+        languages: hints.languages,
+        content: hints.content,
+        selected: false,
+        selectionSource: 'auto',
+        entryCount: 0,
+        sampleCount: 0,
+        lastVerifiedAt: null,
+        ...(child.lastmod ? { lastmod: child.lastmod } : {}),
+        firstSeenAt: now,
+        lastSeenAt: now,
+      };
+      rec.selected = childAutoSelected(rec, preferred);
+      childRecords.push(rec);
+    }
+    if (childRecords.length) await store.upsertSources(childRecords);
+
+    const out: CandidateEntry[] = [];
+    let usable = false;
+    for (const child of childRecords) {
+      if (!child.selected) continue;
+      if (budget.remaining <= 0) break;
+      budget.remaining -= 1;
+      const res = await collectSelectedSource(
+        ctx,
+        backends,
+        section,
+        scope,
+        child,
+        store,
+        preferred,
+        now,
+        budget,
+        seen,
+      );
+      if (res.usable) usable = true;
+      out.push(...res.entries);
+    }
+    return { entries: out, usable };
+  }
+
+  const sectionEntries: CandidateEntry[] = [];
+  for (const e of entries) {
+    const matched = matchSectionEntry(e, scope);
+    if (!matched) continue;
+    sectionEntries.push({
+      url: matched.url,
+      ...(matched.lastmod ? { lastmod: matched.lastmod } : {}),
+      sourceUrl: source.url,
+      position: e.position,
+      ...(e.lastEmittedAt ? { lastEmittedAt: e.lastEmittedAt } : {}),
+    });
+  }
+  if (excluded) return { entries: [], usable: false };
+  return { entries: sectionEntries, usable: sectionEntries.length > 0 };
+}
+
+/** Runtime discovery across SELECTED sources only. */
+async function discoverFromSelectedSources(
+  ctx: ScraperContext,
+  backends: Backends,
+  section: SectionRef,
+  scope: SectionScope,
+  max: number,
+  store: SitemapStore,
+): Promise<DiscoveredItem[] | null> {
+  const now = Date.now();
+  const preferred = ctx.sitemapLanguages ?? ['en', 'de'];
+  const selected = (await store.listSources()).filter((s) => s.selected);
+  if (selected.length === 0) {
+    ctx.logger.info(
+      { url: section.indexUrl },
+      'sitemap: no sitemap sources selected for this feed — using the registered listing page',
+    );
+    return null;
+  }
+  const all: CandidateEntry[] = [];
+  let usable = false;
+  for (const source of selected) {
+    // Same-origin gate for the selected root too (index children already
+    // have it): a tampered/stale inventory row must not become an SSRF or
+    // cross-origin fetch target.
+    let sourceOrigin: string;
+    try {
+      const u = new URL(source.url);
+      if (!/^https?:$/i.test(u.protocol)) throw new Error('protocol');
+      sourceOrigin = u.origin;
+    } catch {
+      ctx.logger.warn({ url: source.url }, 'sitemap: selected source URL is invalid — skipping');
+      continue;
+    }
+    if (sourceOrigin !== scope.origin) {
+      ctx.logger.warn(
+        { url: source.url, origin: sourceOrigin, expected: scope.origin },
+        'sitemap: selected source is not same-origin — skipping',
+      );
+      continue;
+    }
+    const res = await collectSelectedSource(
+      ctx,
+      backends,
+      section,
+      scope,
+      source,
+      store,
+      preferred,
+      now,
+      { remaining: SITEMAP_MAX_INDEX_CHILDREN },
+      new Set(),
+    );
+    if (res.usable) usable = true;
+    all.push(...res.entries);
+  }
+  if (!usable) {
+    ctx.logger.info(
+      { url: section.indexUrl, selected: selected.length },
+      'sitemap: no selected source yielded usable article URLs — falling back to the registered listing page',
+    );
+    return null;
+  }
+
+  // Dedupe across selected sources, drop already-stored URLs when the app
+  // supplied the known-URL check, then rotate never-emitted entries first so
+  // capped/undated URLs are not starved by a stable newest-first prefix.
+  const byUrl = new Map<string, CandidateEntry>();
+  for (const e of all) if (!byUrl.has(e.url)) byUrl.set(e.url, e);
+  const candidates: CandidateEntry[] = [];
+  for (const e of byUrl.values()) {
+    if (ctx.isKnownUrl && (await ctx.isKnownUrl(e.url))) continue;
+    candidates.push(e);
+  }
+  candidates.sort((a, b) => {
+    const aNew = !a.lastEmittedAt;
+    const bNew = !b.lastEmittedAt;
+    if (aNew !== bNew) return aNew ? -1 : 1;
+    if (!aNew && a.lastEmittedAt !== b.lastEmittedAt) {
+      return (a.lastEmittedAt ?? 0) - (b.lastEmittedAt ?? 0);
+    }
+    const am = lastmodMs({ url: a.url, ...(a.lastmod ? { lastmod: a.lastmod } : {}) });
+    const bm = lastmodMs({ url: b.url, ...(b.lastmod ? { lastmod: b.lastmod } : {}) });
+    const aHas = Number.isFinite(am);
+    const bHas = Number.isFinite(bm);
+    if (aHas && bHas && am !== bm) return bm - am;
+    if (aHas !== bHas) return aHas ? -1 : 1;
+    return a.position - b.position;
+  });
+  const kept = candidates.slice(0, max);
+  const bySource = new Map<string, string[]>();
+  for (const e of kept) {
+    const list = bySource.get(e.sourceUrl) ?? [];
+    list.push(e.url);
+    bySource.set(e.sourceUrl, list);
+  }
+  if (store.markEmitted) {
+    for (const [sourceUrl, urls] of bySource) await store.markEmitted(sourceUrl, urls, now);
+  }
+  ctx.logger.info(
+    { selected: selected.length, candidates: kept.length, usable },
+    'sitemap: discovered candidates from selected sources',
+  );
+  return kept.map((e) => ({ url: e.url }));
+}
+
+/**
+ * Sitemap-first discovery for one section.
+ *
+ * Runtime contexts carry a SitemapStore: only explicitly selected sources
+ * are scraped (selected indexes may auto-select suitable newly discovered
+ * children). No selection → the registered listing page is the fallback;
+ * an unusable selected source is never replaced by an unselected one.
+ * Store-less contexts keep the legacy all-source behavior for compatibility.
+ *
+ * Returns null when the caller should use its listing crawl; an empty
+ * (non-null) list means a 429 cooldown is active and the listing crawl must
+ * be skipped too. Never throws.
+ */
 export async function discoverFromSitemap(
   ctx: ScraperContext,
   backends: Backends,
@@ -764,9 +1819,6 @@ export async function discoverFromSitemap(
   const scope = sectionScope(section);
   if (!scope) return null;
 
-  // 0. Per-host throttle backoff from an earlier run: skip EVERY sitemap
-  //    probe — and return an empty (non-null) list so the caller skips the
-  //    listing crawl too. A host that answered 429 must not be hammered.
   const backoff = ctx.sitemapBackoff;
   const host = hostnameOf(scope.origin);
   if (backoff) {
@@ -781,36 +1833,13 @@ export async function discoverFromSitemap(
   }
 
   try {
-    // Sources, in order: the section's last good sitemap (if any), then the
-    // robots-advertised URLs persisted at add time, then the conventional
-    // locations. Persisted URLs (1-2) are re-vetted same-origin before the
-    // fetch; conventional URLs are built from the section origin. Duplicates
-    // are probed once.
-    const hints = advertisedSitemapUrls(ctx.config).slice(0, SITEMAP_MAX_ADVERTISED);
-    const good = await rememberedSitemapUrl(ctx, section);
-    const sources: Array<{ url: string; persisted: boolean }> = [];
-    const push = (url: string, persisted: boolean): void => {
-      if (!sources.some((s) => s.url === url)) sources.push({ url, persisted });
-    };
-    if (good) push(good, true);
-    for (const hint of hints) push(hint, true);
-    for (const path of SITEMAP_PROBE_PATHS) push(scope.origin + path, false);
-
-    for (const source of sources) {
-      const via = source.persisted
-        ? await discoverFromPersistedSitemap(ctx, backends, section, scope, source.url, max)
-        : await discoverFromSitemapLocation(ctx, backends, section, scope, source.url, max);
-      if (via) {
-        await rememberGoodSitemap(ctx, section, source.url);
-        return via;
-      }
+    const store = ctx.sitemapStore;
+    if (store && store.mode === 'runtime') {
+      return await discoverFromSelectedSources(ctx, backends, section, scope, max, store);
     }
+    return await discoverFromAllSources(ctx, backends, section, scope, max);
   } catch (err) {
     if (err instanceof SitemapThrottledError) {
-      // HTTP 429 on a sitemap source: persist the per-host cooldown (server
-      // Retry-After when usable, else the short default), stop further
-      // probes, and return [] — no engine retry, no listing fallback this
-      // run.
       const retryAfterMs = err.retryAfterMs;
       const backoffMs =
         typeof retryAfterMs === 'number' && retryAfterMs > 0
@@ -835,10 +1864,4 @@ export async function discoverFromSitemap(
     );
     return null;
   }
-
-  ctx.logger.info(
-    { url: section.indexUrl },
-    'sitemap: all sitemap sources exhausted — falling back to listing discovery',
-  );
-  return null;
 }

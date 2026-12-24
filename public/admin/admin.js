@@ -102,6 +102,16 @@
   function collectPatch(form) {
     const patch = {};
 
+    // 0) explicit JSON list transports (the sitemap source picker).
+    for (const input of qsa('input[type="hidden"][data-json-list]', form)) {
+      if (input.disabled) continue;
+      try {
+        setKey(patch, input.name, JSON.parse(input.value || '[]'));
+      } catch (e) {
+        setKey(patch, input.name, []);
+      }
+    }
+
     // 1) chip lists: the hidden JSON input is the transport.
     for (const list of qsa('.chip-list[data-field]', form)) {
       const input = qs('input[type="hidden"][name]', list);
@@ -367,6 +377,53 @@
       });
     }
     sync();
+  }
+
+  /* ---------- sitemap source picker ---------- */
+
+  for (const picker of qsa('[data-sitemap-sources]')) {
+    const hidden = qs('input[type="hidden"][data-json-list]', picker);
+    const boxes = qsa('input[type="checkbox"][data-sitemap-source]', picker);
+    if (!hidden || boxes.length === 0) continue;
+    const sync = () => {
+      hidden.value = JSON.stringify(boxes.filter((b) => b.checked).map((b) => b.value));
+    };
+    for (const box of boxes) box.addEventListener('change', sync);
+    sync();
+  }
+
+  /* ---------- sitemap inventory refresh ---------- */
+
+  for (const btn of qsa('button[data-sitemap-discover]')) {
+    btn.addEventListener('click', async () => {
+      if (btn.getAttribute('aria-disabled') === 'true') return;
+      const url = btn.dataset.sitemapUrl;
+      if (!url) return;
+      btn.setAttribute('aria-disabled', 'true');
+      setStatus('Discovering sitemap sources…');
+      showAlert('');
+      try {
+        const res = await postJson(url, {});
+        if (res.ok && isJson(res)) {
+          setStatus('Sitemap sources updated.');
+          location.reload();
+          return;
+        }
+        setStatus('');
+        if (isJson(res)) {
+          const data = await res.json().catch(() => ({}));
+          showErrors(typeof data.error === 'string' ? data.error : 'Sitemap discovery failed.', data.fields);
+          return;
+        }
+        if (await swapLoginPage(res)) return;
+        showAlert('Sitemap discovery failed (HTTP ' + res.status + ').');
+      } catch (e) {
+        setStatus('');
+        showAlert('Network error: ' + (e && e.message ? e.message : String(e)));
+      } finally {
+        btn.removeAttribute('aria-disabled');
+      }
+    });
   }
 
   /* ---------- forms ---------- */

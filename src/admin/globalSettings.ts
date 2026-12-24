@@ -18,7 +18,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import YAML from 'yaml';
-import { configGet, configSet, configWriteValue, loadConfig, loadEnvFile, resolveConfigPaths, setEnvVar, type AppConfig, type ConfigPaths } from '../config.ts';
+import { configGet, configSet, configWriteValue, loadConfig, loadEnvFile, resolveConfigPaths, resolveSitemapLanguages, setEnvVar, type AppConfig, type ConfigPaths } from '../config.ts';
 import { validateCron } from '../cron.ts';
 import { ENGINE_NAMES, type EngineName } from '../engines.ts';
 import { MAX_WEBSITE_ITEM_LIMIT } from '../server.ts';
@@ -46,6 +46,7 @@ export interface GlobalSettings {
   scrapeDelayLowerSec: number;
   scrapeDelayUpperSec: number;
   discoverMax: number;
+  sitemapLanguages: string[];
   follow: boolean;
   followDepth: number;
   followUntil404: boolean;
@@ -100,6 +101,7 @@ export type GlobalSettingsPatch = {
   scrapeDelayLowerSec?: number;
   scrapeDelayUpperSec?: number;
   discoverMax?: number;
+  sitemapLanguages?: string[];
   follow?: boolean;
   followDepth?: number;
   followUntil404?: boolean;
@@ -234,6 +236,18 @@ export function validateGlobalPatch(patch: GlobalSettingsPatch, config: AppConfi
   }
   if (p.discoverMax !== undefined && (!isPositiveInt(p.discoverMax) || p.discoverMax > 100_000))
     errors.push({ field: 'discoverMax', message: 'must be a positive integer (≤ 100000)' });
+  if (p.sitemapLanguages !== undefined) {
+    const langs = stringList(p.sitemapLanguages, 'sitemapLanguages', errors);
+    if (langs) {
+      const bad = langs.filter((l) => !/^[a-z]{2,3}(?:-[a-z0-9]{2,8})?$/i.test(l));
+      if (bad.length) {
+        errors.push({
+          field: 'sitemapLanguages',
+          message: `invalid language code(s): ${bad.join(', ')} (use e.g. en, de, en-US)`,
+        });
+      }
+    }
+  }
   if (p.follow !== undefined && typeof p.follow !== 'boolean') errors.push({ field: 'follow', message: 'must be true or false' });
   if (p.followDepth !== undefined && (!Number.isInteger(p.followDepth) || p.followDepth < 0 || p.followDepth > 8))
     errors.push({ field: 'followDepth', message: 'must be an integer between 0 and 8' });
@@ -408,6 +422,7 @@ export function readGlobalSettings(paths: ConfigPaths = {}): GlobalSettings {
     scrapeDelayLowerSec: cfg.defaults.scrape_delay.lower_sec,
     scrapeDelayUpperSec: cfg.defaults.scrape_delay.upper_sec,
     discoverMax: cfg.defaults.discover_max,
+    sitemapLanguages: resolveSitemapLanguages(cfg),
     follow: cfg.defaults.follow,
     followDepth: cfg.defaults.follow_depth,
     followUntil404: cfg.defaults.follow_until_404,
@@ -508,6 +523,8 @@ export function applyGlobalSettings(
   if (p.scrapeDelayLowerSec !== undefined) w.push(['defaults.scrape_delay.lower_sec', p.scrapeDelayLowerSec]);
   if (p.scrapeDelayUpperSec !== undefined) w.push(['defaults.scrape_delay.upper_sec', p.scrapeDelayUpperSec]);
   if (p.discoverMax !== undefined) w.push(['defaults.discover_max', p.discoverMax]);
+  if (p.sitemapLanguages !== undefined)
+    w.push(['defaults.sitemap_languages', p.sitemapLanguages.map((s) => s.toLowerCase())]);
   if (p.follow !== undefined) w.push(['defaults.follow', p.follow]);
   if (p.followDepth !== undefined) w.push(['defaults.follow_depth', p.followDepth]);
   if (p.followUntil404 !== undefined) w.push(['defaults.follow_until_404', p.followUntil404]);

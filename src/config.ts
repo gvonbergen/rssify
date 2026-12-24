@@ -101,6 +101,10 @@ export interface AppConfig {
     /** Max candidate articles collected per discovery run; per-site override
      *  lives in the site's config_json `extract.max`. */
     discover_max: number;
+    /** Languages preferred when auto-selecting sitemap sources at add time
+     *  (and for newly discovered children of selected indexes). Saved
+     *  per-feed selections are never rewritten when this changes. */
+    sitemap_languages: string[];
     /** Follow category-scoped pagination/listing pages during discovery
      *  (global switch; per-site override: config_json `extract.follow`). */
     follow: boolean;
@@ -188,6 +192,7 @@ export const DEFAULT_CONFIG: AppConfig = {
     scrape_concurrency: 2,
     scrape_delay: { lower_sec: 2, upper_sec: 5 },
     discover_max: 100,
+    sitemap_languages: ['en', 'de'],
     follow: true,
     follow_depth: 3,
     follow_until_404: false,
@@ -202,6 +207,20 @@ export const DEFAULT_CONFIG: AppConfig = {
     keep_content_forever: true,
   },
 };
+
+/** Effective sitemap recommendation languages, defensively normalized. */
+export function resolveSitemapLanguages(config: AppConfig): string[] {
+  const raw = config.defaults?.sitemap_languages;
+  if (!Array.isArray(raw)) return ['en', 'de'];
+  const out: string[] = [];
+  for (const value of raw) {
+    if (typeof value !== 'string') continue;
+    const code = value.trim().toLowerCase();
+    if (!/^[a-z]{2,3}(?:-[a-z0-9]{2,8})?$/.test(code)) continue;
+    if (!out.includes(code)) out.push(code);
+  }
+  return out.length ? out : ['en', 'de'];
+}
 
 /** File locations may be overridden by tests or embedding applications. */
 export interface ConfigPaths {

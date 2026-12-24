@@ -32,9 +32,13 @@
 
 import type { AppConfig } from './config.ts';
 import type { Db, SiteRow } from './db.ts';
-import { getSite, updateSiteConfig } from './db.ts';
+import { getSite, listSitemapSources, updateSiteConfig, upsertSitemapSources } from './db.ts';
 import { crawlerUserAgent, fetchAdvertisedSitemaps } from './robots.ts';
-import { advertisedSitemapUrls, withAdvertisedSitemaps } from './extract/sitemap.ts';
+import {
+  advertisedSitemapUrls,
+  classifySitemapSource,
+  withAdvertisedSitemaps,
+} from './extract/sitemap.ts';
 import { GENERIC_TEMPLATE, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
 import { YOUTUBE_CHANNEL_MODULE } from './add.ts';
 import { normalizeUrl } from './util.ts';
@@ -188,6 +192,37 @@ export interface SitemapRefreshOutcome {
 }
 
 /**
+ * Make advertised URLs visible in the per-feed inventory as UNVERIFIED and
+ * UNSELECTED. Existing rows (and their saved selections) are preserved; an
+ * explicit refresh never approves a source on the operator's behalf.
+ */
+function syncAdvertisedInventory(db: Db, site: string, urls: string[]): void {
+  const existing = new Map(listSitemapSources(db, site).map((r) => [r.url, r]));
+  const now = Date.now();
+  const records = urls.map((url) => {
+    const prev = existing.get(url);
+    if (prev) return prev;
+    const hints = classifySitemapSource(url, null);
+    return {
+      url,
+      origin: 'advertised' as const,
+      state: 'unverified' as const,
+      kind: 'unknown' as const,
+      languages: hints.languages,
+      content: hints.content,
+      selected: false,
+      selectionSource: 'auto' as const,
+      entryCount: 0,
+      sampleCount: 0,
+      lastVerifiedAt: null,
+      firstSeenAt: now,
+      lastSeenAt: now,
+    };
+  });
+  if (records.length) upsertSitemapSources(db, site, records);
+}
+
+/**
  * Refresh one existing feed's sitemap hints. See the module doc for the
  * full contract; throws `no such site: <site>` for an unknown identifier.
  */
@@ -268,6 +303,7 @@ export async function refreshSiteSitemaps(
 
   // An identical set leaves the stored config untouched (no churn write).
   if (sitemaps.length === previous.length && sitemaps.every((u, i) => u === previous[i])) {
+    if (!base.dryRun) syncAdvertisedInventory(db, site, sitemaps);
     return { ...base, status: 'unchanged', sitemaps: previous, robotsUrl };
   }
   if (base.dryRun) {
@@ -277,5 +313,6 @@ export async function refreshSiteSitemaps(
   // every other config key (and the site/section rows, items, and run
   // history) is preserved; module files are never touched.
   updateSiteConfig(db, site, JSON.stringify(withAdvertisedSitemaps(cfg, sitemaps)));
+  syncAdvertisedInventory(db, site, sitemaps);
   return { ...base, status: 'updated', sitemaps, robotsUrl };
 }
