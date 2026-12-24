@@ -122,7 +122,9 @@ export const SITEMAP_BACKOFF_DEFAULT_MS = 60 * 60 * 1000; // 1 h
 
 /** Bounded inventory size per feed (selected rows are kept first). */
 export const SITEMAP_MAX_SOURCES = 100;
-/** Add-time inventory probes are bounded: roots + a sample of index children. */
+/** Add-time inventory probes are bounded: roots + a sample of index children
+ *  (BOTH ends of each index's document order — a later shard such as
+ *  articles-14.xml must not hide behind a head-only slice). */
 export const SITEMAP_INVENTORY_MAX_PROBES = 40;
 export const SITEMAP_INVENTORY_MAX_CHILDREN = 8;
 /** Entries sampled per source to classify language/content. */
@@ -258,6 +260,66 @@ function safeUrl(raw: string): URL {
   } catch {
     return new URL('https://invalid.example/');
   }
+}
+
+/** Date-evidence tally for one probed source's classification sample. */
+export interface SitemapDateEvidence {
+  /** Entries in the classification sample (≤ SITEMAP_INVENTORY_SAMPLE). */
+  sampled: number;
+  /** Sampled entries whose URL path carries a year-month (or fuller) date. */
+  urlDated: number;
+  /** Sampled entries carrying a plausible <lastmod> and no URL date. */
+  lastmodDated: number;
+}
+
+const NO_DATE_EVIDENCE: SitemapDateEvidence = { sampled: 0, urlDated: 0, lastmodDated: 0 };
+
+/** Date evidence inside an entry URL path: a year-month (optionally with
+ *  day) at a path-segment boundary — `/2026/10/01/`, `/2026/10`,
+ *  `/2026-10-01`, `/2026-10` — or a compact `/20261001` (1900–2099).
+ *  A bare year is NOT date evidence: an archive-year page is not a dated
+ *  article. */
+const DATE_IN_PATH =
+  /(?:^|\/)(?:19|20)\d{2}[/-](?:0?[1-9]|1[0-2])(?:[/-](?:0?[1-9]|[12]\d|3[01]))?(?:[/?#]|$)/;
+const COMPACT_DATE_IN_PATH =
+  /(?:^|\/)(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[/?#]|$)/;
+
+function pathHasDate(path: string): boolean {
+  return DATE_IN_PATH.test(path) || COMPACT_DATE_IN_PATH.test(path);
+}
+
+/** Tally the date evidence in a parsed source's classification sample: URL-
+ *  embedded dates vs. plausible `<lastmod>` stamps. */
+export function sitemapDateEvidence(doc: SitemapDoc | null): SitemapDateEvidence {
+  const entries = doc?.entries ?? [];
+  const sample = entries.slice(0, SITEMAP_INVENTORY_SAMPLE);
+  let urlDated = 0;
+  let lastmodDated = 0;
+  for (const e of sample) {
+    let path: string;
+    try {
+      path = new URL(e.url).pathname;
+    } catch {
+      path = e.url;
+    }
+    if (pathHasDate(path)) urlDated += 1;
+    else if (e.lastmod && plausibleLastmod(e.lastmod)) lastmodDated += 1;
+  }
+  return { sampled: sample.length, urlDated, lastmodDated };
+}
+
+/**
+ * Credible article-date evidence for automatic selection. A URL-embedded
+ * date is direct evidence that the source lists DATED articles (one entry
+ * qualifies). `<lastmod>` alone is an update stamp, not a publication date —
+ * it qualifies only in aggregate, when at least half of the sampled entries
+ * carry one. An empty sample never qualifies. Filename hints and unknown
+ * type/language signals are never evidence by themselves.
+ */
+export function hasCredibleArticleDates(ev: SitemapDateEvidence): boolean {
+  if (ev.sampled === 0) return false;
+  if (ev.urlDated >= 1) return true;
+  return ev.lastmodDated * 2 >= ev.sampled;
 }
 
 /** A child is current when a reliable lastmod or URL date is recent. Missing
@@ -1295,12 +1357,45 @@ function sourceFromProbe(
   return base;
 }
 
+/** The state/content/language gate for automatic selection. Callers MUST add
+ *  the date-evidence gate (`hasCredibleArticleDates`) — a verified article-
+ *  shaped source WITHOUT credible article dates is not qualified. */
 function autoSelectable(rec: SitemapSourceRecord, preferred: string[]): boolean {
   return (
     rec.state === 'verified' &&
     rec.content === 'article' &&
     languagesSuitable(rec.languages, preferred)
   );
+}
+
+/** Date evidence of a probe record (ok probes only; anything else carries no
+ *  evidence). Reparses the cached XML when needed — bounded by the inventory
+ *  probe budget. */
+function evidenceFromProbe(probe: SitemapProbeRecord | undefined): SitemapDateEvidence {
+  if (!probe || probe.status !== 'ok') return NO_DATE_EVIDENCE;
+  const doc = probe.xml ? parseSitemapXml(probe.xml) : (probe.doc ?? null);
+  return sitemapDateEvidence(doc);
+}
+
+/** Add-time verification sample of an index's children: the FIRST and LAST
+ *  `SITEMAP_INVENTORY_MAX_CHILDREN` entries in DOCUMENT order (deduped). A
+ *  head-only or newest-`<lastmod>`-first slice hides later shards (e.g.
+ *  articles-14.xml) that may carry the recent articles; both ends must be
+ *  verified. Indexes with ≤ 2× the cap sample every child. */
+function sampleIndexChildren(entries: SitemapEntry[]): SitemapEntry[] {
+  if (entries.length <= SITEMAP_INVENTORY_MAX_CHILDREN * 2) return [...entries];
+  const out: SitemapEntry[] = [];
+  const seen = new Set<string>();
+  const push = (e: SitemapEntry): void => {
+    if (seen.has(e.url)) return;
+    seen.add(e.url);
+    out.push(e);
+  };
+  for (let i = 0; i < SITEMAP_INVENTORY_MAX_CHILDREN; i++) push(entries[i]);
+  for (let i = entries.length - SITEMAP_INVENTORY_MAX_CHILDREN; i < entries.length; i++) {
+    push(entries[i]);
+  }
+  return out;
 }
 
 function mergeInventoryRecord(
@@ -1372,10 +1467,15 @@ export interface SitemapInventoryOptions {
 
 /**
  * Bounded add-time sitemap inventory. Lists advertised + conventional
- * sources, probes a bounded number of them (roots plus a sample of index
- * children), classifies language/content, and persists verification state.
- * It never crawls article pages. Existing selections are preserved;
- * `autoSelect` controls only newly discovered rows.
+ * sources, probes a bounded number of them (roots plus BOTH ends of each
+ * index's document order), and records EVERY child of a probed index as an
+ * inventory row — unprobed children stay honest unverified candidates. It
+ * classifies language/content and persists verification state. It never
+ * crawls article pages. Automatic selection (new rows only, `autoSelect`
+ * runs) requires credible article-date evidence: dated article URLs, or
+ * `<lastmod>` in aggregate — never a filename hint, an unknown type,
+ * `<lastmod>` alone, or an unknown language. Existing selections are
+ * preserved; an index is never re-selected or deselected by a later run.
  */
 export async function discoverSitemapInventory(
   opts: SitemapInventoryOptions,
@@ -1412,6 +1512,7 @@ export async function discoverSitemapInventory(
 
   const records = new Map<string, SitemapSourceRecord>();
   const queue = [...candidates.entries()];
+  const dateEvidence = new Map<string, SitemapDateEvidence>();
   let probes = 0;
   let throttleErr: SitemapThrottledError | null = null;
   let cooldownActive = false;
@@ -1475,10 +1576,16 @@ export async function discoverSitemapInventory(
       url,
       mergeInventoryRecord(existing.get(url), incoming, opts.autoSelect, opts.languages, true),
     );
+    if (probe?.status === 'ok') dateEvidence.set(url, evidenceFromProbe(probe));
     if (throttleErr) break;
     if (incoming.kind !== 'index' || !probe?.doc) continue;
-    const children = sortByLastmodDesc(probe.doc.entries).slice(0, SITEMAP_INVENTORY_MAX_CHILDREN);
-    for (const child of children) {
+    // EVERY child of a probed index becomes an inventory row; only a bounded
+    // sample — BOTH ends of the document order — is probed for verification,
+    // so a later shard (e.g. articles-14.xml) is never hidden behind a
+    // head-only slice. Unprobed children stay honest unverified candidates
+    // (recorded below); reading the index never authorizes its children.
+    const sampled = new Set(sampleIndexChildren(probe.doc.entries).map((c) => c.url));
+    for (const child of probe.doc.entries) {
       let resolved: URL;
       try {
         resolved = new URL(child.url, url);
@@ -1491,7 +1598,7 @@ export async function discoverSitemapInventory(
       if (!existingMeta) {
         const childMeta = { origin: 'index' as const, parentUrl: url, ...(child.lastmod ? { lastmod: child.lastmod } : {}) };
         candidates.set(childUrl, childMeta);
-        queue.push([childUrl, childMeta]);
+        if (sampled.has(child.url)) queue.push([childUrl, childMeta]);
       } else if (!existingMeta.parentUrl) {
         existingMeta.parentUrl = url;
         if (child.lastmod) existingMeta.lastmod = child.lastmod;
@@ -1518,14 +1625,25 @@ export async function discoverSitemapInventory(
       }
     }
   }
-  // Candidates beyond the probe budget are still shown, honestly unverified.
+  // Candidates beyond the probe budget are still shown, honestly unverified —
+  // UNLESS an earlier probe already cached their XML (the add-time dry run's
+  // index walk fetches the children): that evidence is reused here without
+  // any new fetch, so a later shard verified by the dry run still counts.
   for (const [url, meta] of candidates) {
     if (records.has(url)) continue;
-    const incoming = sourceFromProbe(url, meta.origin, undefined, now, meta);
+    const cached = opts.ctx.sitemapProbeCache?.get(url);
+    const incoming = sourceFromProbe(url, meta.origin, cached, now, meta);
     records.set(
       url,
-      mergeInventoryRecord(existing.get(url), incoming, opts.autoSelect, opts.languages, false),
+      mergeInventoryRecord(
+        existing.get(url),
+        incoming,
+        opts.autoSelect,
+        opts.languages,
+        Boolean(cached),
+      ),
     );
+    if (cached?.status === 'ok') dateEvidence.set(url, evidenceFromProbe(cached));
   }
   // Refine an index's suitability from its sampled children.
   for (const rec of records.values()) {
@@ -1537,10 +1655,12 @@ export async function discoverSitemapInventory(
     rec.languages = [...langs].sort();
   }
   // Recompute automatic selection for NEW rows only (an index may have become
-  // suitable after its children were classified). An index is suitable when
-  // at least one sampled child is a suitable article source — a mixed-language
-  // index still reaches its English/German children, while the children
-  // themselves are filtered individually at runtime.
+  // suitable after its children were classified). Automatic selection demands
+  // credible article-date evidence — never a filename hint, an unknown
+  // type, or `<lastmod>` alone. An index is suitable when at least one child
+  // carries that evidence — a mixed-language index still reaches its
+  // English/German children, while the children themselves are filtered
+  // individually at runtime.
   for (const rec of records.values()) {
     if (existing.has(rec.url)) continue;
     if (rec.kind === 'index') {
@@ -1551,10 +1671,14 @@ export async function discoverSitemapInventory(
           (c) =>
             c.state === 'verified' &&
             c.content === 'article' &&
+            hasCredibleArticleDates(dateEvidence.get(c.url) ?? NO_DATE_EVIDENCE) &&
             languagesSuitable(c.languages, opts.languages),
         );
     } else {
-      rec.selected = opts.autoSelect && autoSelectable(rec, opts.languages);
+      rec.selected =
+        opts.autoSelect &&
+        autoSelectable(rec, opts.languages) &&
+        hasCredibleArticleDates(dateEvidence.get(rec.url) ?? NO_DATE_EVIDENCE);
     }
     rec.selectionSource = 'auto';
   }
@@ -1649,11 +1773,6 @@ function nextScanAt(
   return now + interval;
 }
 
-function childAutoSelected(rec: SitemapSourceRecord, preferred: string[]): boolean {
-  if (!languagesSuitable(rec.languages, preferred)) return false;
-  return rec.content !== 'static' && rec.content !== 'video';
-}
-
 interface CollectedSource {
   entries: CandidateEntry[];
   /** The source yielded section-matching article URLs (even if all known). */
@@ -1662,8 +1781,12 @@ interface CollectedSource {
 
 /**
  * Load one selected source's entries, using cached scan state when it is not
- * due. Indexes recurse into their selected children under the same child
- * budget. A 304/unchanged 200 reuses the cached entries without reparsing.
+ * due. Indexes recurse into their SELECTED children under the same child
+ * budget: reading an index is inventory only — a newly discovered child is
+ * recorded as an UNCHECKED candidate and is never fetched or selected by a
+ * runtime read; only the saved selection (add-time verification or an
+ * explicit operator choice) authorizes a child for article discovery. A
+ * 304/unchanged 200 reuses the cached entries without reparsing.
  */
 async function collectSelectedSource(
   ctx: ScraperContext,
@@ -1876,13 +1999,9 @@ async function collectSelectedSource(
         const nextChild: SitemapSourceRecord = { ...prev, lastSeenAt: now };
         if (child.lastmod) nextChild.lastmod = child.lastmod;
         else delete nextChild.lastmod;
-        if (
-          !nextChild.selected &&
-          nextChild.selectionSource === 'auto' &&
-          childAutoSelected(nextChild, preferred)
-        ) {
-          nextChild.selected = true;
-        }
+        // Reading an index is INVENTORY ONLY: a re-listed child never has
+        // its saved selection changed in either direction — only an explicit
+        // operator choice (or add-time verification) may select a child.
         childRecords.push(nextChild);
         continue;
       }
@@ -1904,7 +2023,9 @@ async function collectSelectedSource(
         firstSeenAt: now,
         lastSeenAt: now,
       };
-      rec.selected = childAutoSelected(rec, preferred);
+      // A newly discovered child is an UNCHECKED candidate: reading the
+      // index for inventory never authorizes it for recurring article
+      // discovery, and the saved crawl list is never expanded silently.
       childRecords.push(rec);
     }
     const advertisedChildUrls = new Set(childRecords.map((r) => r.url));
@@ -2134,10 +2255,12 @@ async function discoverFromSelectedSources(
  * Sitemap-first discovery for one section.
  *
  * Runtime contexts carry a SitemapStore: only explicitly selected sources
- * are scraped (selected indexes may auto-select suitable newly discovered
- * children). No selection → the registered listing page is the fallback;
- * an unusable selected source is never replaced by an unselected one.
- * Store-less contexts keep the legacy all-source behavior for compatibility.
+ * are scraped. Reading a selected index is inventory only — newly discovered
+ * children are recorded as UNCHECKED candidates and are never crawled or
+ * auto-selected until an explicit choice approves them. No selection → the
+ * registered listing page is the fallback; an unusable selected source is
+ * never replaced by an unselected one. Store-less contexts keep the legacy
+ * all-source behavior for compatibility.
  *
  * Returns null when the caller should use its listing crawl; an empty
  * (non-null) list means a 429 cooldown is active and the listing crawl must

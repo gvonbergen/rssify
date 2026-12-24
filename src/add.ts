@@ -552,8 +552,10 @@ export async function add(
       sitemapBackoff: sitemapBackoffStore(db),
     });
     // Inventory: an existing feed with saved sources may auto-select newly
-    // discovered suitable ones; a legacy feed with NO saved selection stays
-    // explicitly unselected (never silently approve sources for it).
+    // discovered QUALIFIED ones (verified article sources with credible
+    // article dates in the configured languages); a legacy feed with NO
+    // saved selection stays explicitly unselected (never silently approve
+    // sources for it). Saved selections are never changed.
     const inventoryCtx = dryRunContext(
       configInputs,
       section,
@@ -719,8 +721,11 @@ async function tryGenericAdd(
   }
 
   // Bounded inventory + sample validation (no article crawling): list every
-  // advertised/conventional source, probe a bounded sample, and auto-select
-  // suitable article sources in the configured languages.
+  // advertised/conventional source, probe a bounded sample (roots + BOTH ends
+  // of each index's document order, plus any evidence the dry run already
+  // cached), and auto-select qualified article sources — verified, credible
+  // article dates, configured languages. Unqualified/newly discovered
+  // sources stay unchecked candidates for the operator.
   const inventoryCtx = dryRunContext(
     configJson,
     section,

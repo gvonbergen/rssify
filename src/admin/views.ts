@@ -406,7 +406,7 @@ export function settingsPage(view: GlobalSettings, passwordSet: boolean): string
           'sitemapLanguages',
           'Preferred sitemap languages',
           view.sitemapLanguages,
-          'At least one language is required (defaults to en, de when unset). Languages preselected for newly discovered sitemap sources (and new children of selected indexes). Changing this affects future recommendations only — saved per-feed selections are never rewritten.',
+          'At least one language is required (defaults to en, de when unset). Languages preselected for newly discovered sitemap sources at add time. Changing this affects future recommendations only — saved per-feed selections are never rewritten.',
         ),
       ].join('\n'),
     ),
@@ -750,7 +750,7 @@ function sitemapSourcePicker(view: SiteSettings): string {
     .join('\n');
   return `<div class="admin-field" data-sitemap-sources data-initial='${esc(JSON.stringify(selected))}'>
 <label>Sitemap sources</label>
-<p class="field-help" id="sitemap-sources-help">Only selected sources are scraped. If none is usable, the registered listing page is the fallback. Verification and language/type are shown for every advertised or discovered source; changing the global languages never rewrites these saved selections.</p>
+<p class="field-help" id="sitemap-sources-help">Only checked sources are crawled. Newly discovered sources appear here as unchecked candidates — a scrape never crawls them, and the crawl list is never expanded, until you check them; unchecking a source removes it from future crawls when you save. If no checked source is usable, the registered listing page is the fallback. Changing the global languages never rewrites these saved selections.</p>
 <input type="hidden" name="sitemapSelected" data-json-list value='${esc(JSON.stringify(selected))}' aria-describedby="sitemap-sources-help">
 <div class="admin-table-wrap" tabindex="0" role="region" aria-label="Sitemap sources">
 <table class="admin-table">
@@ -760,7 +760,7 @@ ${rows}
 </tbody>
 </table>
 </div>
-<p><button type="button" data-sitemap-discover data-sitemap-url="/admin/sites/${encodeURIComponent(view.site)}/sitemaps/discover">Discover / verify sources</button> <span class="muted">bounded inventory refresh; never changes saved selections</span></p>
+<p><button type="button" data-sitemap-discover data-sitemap-url="/admin/sites/${encodeURIComponent(view.site)}/sitemaps/discover">Discover / verify sources</button> <span class="muted">bounded inventory refresh; new sources are recorded as unchecked candidates — saved selections never change</span></p>
 <p class="field-error" data-error-for="sitemapSelected" hidden></p>
 </div>`;
 }

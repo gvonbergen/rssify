@@ -319,7 +319,7 @@ ordering, caps.
 | `SITEMAP_MAX_ADVERTISED` | const `20` | Cap on robots-advertised URLs consumed per discovery run |
 | `SITEMAP_BACKOFF_DEFAULT_MS` | const `3600000` | Default per-host sitemap cooldown when a 429 carries no usable Retry-After |
 | `SITEMAP_MAX_SOURCES` | const `100` | Bounded per-feed inventory size (selected rows kept first; user selections never dropped) |
-| `SITEMAP_INVENTORY_MAX_PROBES` / `SITEMAP_INVENTORY_MAX_CHILDREN` / `SITEMAP_INVENTORY_SAMPLE` | const `40` / `8` / `25` | Add-time inventory bounds: root probes, sampled index children, entries sampled per source for classification |
+| `SITEMAP_INVENTORY_MAX_PROBES` / `SITEMAP_INVENTORY_MAX_CHILDREN` / `SITEMAP_INVENTORY_SAMPLE` | const `40` / `8` / `25` | Add-time inventory bounds: root probes, children sampled per index (the FIRST and LAST `SITEMAP_INVENTORY_MAX_CHILDREN` entries in DOCUMENT order — both ends, so later shards are verified), entries sampled per source for classification |
 | `SITEMAP_INDEX_RECHECK_MS` / `SITEMAP_CURRENT_CHILD_RECHECK_MS` / `SITEMAP_OLD_CHILD_RECHECK_MS` | const `6h` / `6h` / `7d` | Bounded refresh schedule: indexes regularly, current children often, older children less often |
 | `SITEMAP_NO_VALIDATOR_RECHECK_MS` | const `24h` | Refresh interval when the backend cannot do conditional requests (never a silent backend switch) |
 | `SITEMAP_CURRENT_WINDOW_MS` / `SITEMAP_EMIT_RETRY_MS` | const `45d` / `24h` | Child "current" window / how long an attempted URL waits before re-emission |
@@ -329,11 +329,13 @@ ordering, caps.
 | `parseSitemapXml` | `(xml) → SitemapDoc \| null` | Parses `<urlset>`/`<sitemapindex>` (namespace prefixes tolerated, entities decoded); null for non-sitemap responses (e.g. soft-404 HTML) |
 | `fetchSitemap` | `(indexUrl, backends, options?, engine?) → Promise<SitemapFetchResult>` | Fetch + parse of the conventional location (optional `{ accept?, limit? }` filter for the root urlset); plain HTTP unless `engine` is `firecrawl` (then the scrape backend); classifies `ok` / `absent` (404/410) / `unavailable` (fetch error, non-2xx, unparseable); throws only the internal 429 throttle signal |
 | `fetchSitemapAtUrl` | `(url, backends, options?, engine?) → Promise<SitemapFetchResult>` | Same fetch+parse+classification for ONE specific URL (the per-source seam); same engine dispatch and 429 throttle exception |
-| `discoverFromSitemap` | `(ctx, backends, section, max) → Promise<DiscoveredItem[] \| null>` | The discovery seam used by `createGenericScraper().discover`. With a runtime `SitemapStore`: scrapes only the SELECTED sources (`discoverFromSelectedSources`) with same-origin gates, incremental 304/hash revalidation, bounded child scheduling, known-URL rotation via `ctx.isKnownUrl`, and the exact listing URL as fallback; `<lastmod>` is a scheduling hint only — never a `hintDate`. Store-less contexts: the legacy source order; index children fetched newest-first (same-origin only), entries filtered with `isArticleCandidateUrl` + same-origin + section path-prefix scoping + section-index exclusion, `normalizeUrl` dedupe, newest-`<lastmod>`-first ordering, section-filtered before the raw entry cap and before the per-section `max` cap. Returns **null** when every source is exhausted or nothing is selected (the caller keeps its listing crawl); an HTTP 429 (or an active per-host cooldown at run start) returns an EMPTY list instead — the caller must skip the listing crawl too |
-| `discoverSitemapInventory` | `(opts: { ctx, backends, section, config, store, languages, autoSelect, now? }) → Promise<SitemapSourceRecord[]>` | Bounded add-time inventory: lists advertised + conventional + remembered sources and a sample of index children (≤ `SITEMAP_INVENTORY_MAX_PROBES` probes), classifies language/content, persists verification state, and auto-selects suitable article sources for `autoSelect` runs ONLY for NEW rows (saved selections are sticky; existing legacy feeds stay explicitly unselected) |
+| `discoverFromSitemap` | `(ctx, backends, section, max) → Promise<DiscoveredItem[] \| null>` | The discovery seam used by `createGenericScraper().discover`. With a runtime `SitemapStore`: scrapes ONLY the SELECTED sources (`discoverFromSelectedSources`) with same-origin gates, incremental 304/hash revalidation, bounded child scheduling, known-URL rotation via `ctx.isKnownUrl`, and the exact listing URL as fallback. Reading a selected index is INVENTORY ONLY: newly discovered children are recorded as UNCHECKED candidates — never crawled, never auto-selected; the saved crawl list is never expanded at runtime. `<lastmod>` is a scheduling hint only — never a `hintDate`. Store-less contexts: the legacy source order; index children fetched newest-first (same-origin only), entries filtered with `isArticleCandidateUrl` + same-origin + section path-prefix scoping + section-index exclusion, `normalizeUrl` dedupe, newest-`<lastmod>`-first ordering, section-filtered before the raw entry cap and before the per-section `max` cap. Returns **null** when every source is exhausted or nothing is selected (the caller keeps its listing crawl); an HTTP 429 (or an active per-host cooldown at run start) returns an EMPTY list instead — the caller must skip the listing crawl too |
+| `discoverSitemapInventory` | `(opts: { ctx, backends, section, config, store, languages, autoSelect, now? }) → Promise<SitemapSourceRecord[]>` | Bounded add-time inventory: lists advertised + conventional + remembered sources, probes a bounded number (≤ `SITEMAP_INVENTORY_MAX_PROBES`; roots + BOTH ends of each index's document order, reusing any XML the dry run already cached), and records EVERY child of a probed index as an inventory row (unprobed children stay honest unverified candidates). Automatic selection (new rows only, `autoSelect` runs) requires credible article-date evidence (`hasCredibleArticleDates`) — never a filename hint, an unknown type, `<lastmod>` alone, or an unknown language. Saved selections are sticky and never changed; existing legacy feeds stay explicitly unselected |
 | `createMemorySitemapStore` | `(initial?, mode?) → SitemapStore` | In-memory store for add-time setup and tests; same selection-stickiness and unselected-auto bound as the DB store |
 | `languageFromUrl` / `languagesSuitable` | URL language-token detection / preferred-language gate | No signal = compatible; explicit other-language signals exclude auto-selection |
 | `classifySitemapSource` | `(url, doc, xml?) → { languages, content }` | URL-derived language signals (entry URLs, else source URL) → language set (`hreflang` alternates are not consulted); content kind `article`/`static`/`video`/`unknown` |
+| `sitemapDateEvidence` | `(doc) → SitemapDateEvidence` | Tallies the classification sample's date signals: `{ sampled, urlDated, lastmodDated }` — URL-path year-month dates vs plausible `<lastmod>` stamps |
+| `hasCredibleArticleDates` | `(ev: SitemapDateEvidence) → boolean` | The automatic-selection date gate: a URL-embedded date is direct evidence (one entry qualifies); `<lastmod>` alone is an update stamp and qualifies only in aggregate (≥ half the sample); an empty sample never qualifies |
 | `sitemapChildIsCurrent` | `(url, lastmod, now) → boolean` | Reliable lastmod/URL date within `SITEMAP_CURRENT_WINDOW_MS`; missing/implausible dates count as current (never discarded) |
 
 Types: `SitemapEntry` (`{ url; lastmod? }`), `SitemapDoc` (`{ kind: 'urlset' | 'index'; entries; truncated? }`),
@@ -343,7 +345,9 @@ Types: `SitemapEntry` (`{ url; lastmod? }`), `SitemapDoc` (`{ kind: 'urlset' | '
 lastmod scheduling hint), `SitemapScanRecord` (validators + scan history +
 `nextScanAt`), `SitemapEntryRecord` (cached entry + `lastEmittedAt` rotation),
 `SitemapStore` (`runtime` scrapes selected sources only; `setup` may probe but
-never changes a selection), `SitemapProbeRecord` (add-time probe cache).
+never changes a selection), `SitemapProbeRecord` (add-time probe cache),
+`SitemapDateEvidence` (`{ sampled, urlDated, lastmodDated }` — the add-time
+date-evidence tally).
 
 Internal helpers (not exported): `localName`, `elementChildren`, `nodeText`,
 `directChildText`, `parseSitemapXmlWith`, `lastmodMs`, `sortByLastmodDesc`
@@ -358,7 +362,11 @@ fetch), `discoverFromSitemapLocation`
 (one XML source through the full pipeline), `discoverFromPersistedSitemap` (one persisted URL —
 advertised hint or promoted last-good — with the same-origin gate),
 `rememberedSitemapUrl` / `rememberGoodSitemap` (the per-section promotion
-memory).
+memory), `sampleIndexChildren` (the add-time both-ends document-order child
+sample), `pathHasDate` + `DATE_IN_PATH` / `COMPACT_DATE_IN_PATH` (URL-path
+date detection — a bare year is never date evidence), `evidenceFromProbe` /
+`NO_DATE_EVIDENCE` (probe-record date evidence; cached dry-run XML is reused
+without a new fetch).
 
 Regression tests: `test/sitemap-discovery.test.ts` (parsing, absent-vs-broken
 classification, filtering/dedupe/ordering/bounds, index + nested index, and
@@ -368,9 +376,16 @@ using the same XML sources with no map call, advertised hints incl.
 custom path / index child / off-origin skip / cap / unusable-hint fallthrough,
 alternate + WordPress-core locations, early success without needless probes,
 exhaustion), `test/sitemap-incremental.test.ts` (selected-sources-only runtime,
+newly discovered children recorded unchecked and never fetched,
 304/content-hash revalidation, no-validator bounded refresh, current/old child
 scheduling, changed-lastmod re-due, cached unseen-URL rotation, inventory
-language preselection, listing fallback + 429 cooldown),
+language preselection, add-time both-ends child sampling + credible
+article-date gate (later shards, undated/wrong-language/unknown candidates),
+listing fallback + 429 cooldown),
+`test/sitemap-selection-authority.test.ts` (add → scrape → Admin agree on one
+durable membership: saved selection is the only crawl set, newly advertised
+children are unchecked candidates, explicit operator selection/deselection is
+honored, the Admin discover route records new candidates unchecked),
 `test/sitemap-add-inventory.test.ts` (add-time inventory + preselection),
 `test/sitemap-admin.test.ts` (global language setting, per-feed selection
 persistence/clearing, rendered verification state),

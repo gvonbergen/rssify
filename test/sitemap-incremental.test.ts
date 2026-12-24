@@ -263,8 +263,22 @@ test('current children are revisited more often than old children; indexes are r
     ]);
     const childXml = (name: string) =>
       urlset([{ loc: `https://inc.test/news/2026/10/01/${name}`, lastmod: '2026-10-01' }]);
+    // The children are part of the SAVED selection (verified at add time);
+    // a runtime index read never selects them itself.
     const store = createMemorySitemapStore(
-      [source(indexUrl, { kind: 'index', content: 'unknown' })],
+      [
+        source(indexUrl, { kind: 'index', content: 'unknown' }),
+        source(currentUrl, {
+          origin: 'index',
+          parentUrl: indexUrl,
+          selectionSource: 'auto',
+        }),
+        source(oldUrl, {
+          origin: 'index',
+          parentUrl: indexUrl,
+          selectionSource: 'auto',
+        }),
+      ],
       'runtime',
     );
     const first = fakeBackends({
@@ -402,7 +416,90 @@ test('inventory preselects English/German article sources and excludes other-lan
   assert.equal(again.find((r) => r.url === de)?.selected, true);
 });
 
-test('new children of a selected index follow the language rules; unselected children are not fetched', async () => {
+test('add-time verification samples both index ends and gates selection on credible article dates', async () => {
+  const host = 'https://inc.test';
+  const indexUrl = `${host}/sitemap.xml`;
+  const nodate = `${host}/nodate.xml`;
+  const fr = `${host}/fr-sitemap.xml`;
+  const empty = `${host}/empty.xml`;
+  const shard = (n: number): string =>
+    `${host}/articles-${String(n).padStart(2, '0')}.xml`;
+  // 20 children in DOCUMENT order (no index lastmod): the head sample is
+  // articles-01..08, the tail sample articles-13..20; the middle
+  // articles-09..12 stay honest unverified candidates.
+  const children = Array.from({ length: 20 }, (_, i) => shard(i + 1));
+  const datedShard = (n: number): string =>
+    urlset([{ loc: `${host}/news/2026/10/14/story-${n}`, lastmod: '2026-10-14' }]);
+  const xml: Record<string, string> = {
+    [indexUrl]: index(children.map((loc) => ({ loc }))),
+    // Verified article-shaped entries WITHOUT any date signal: no URL date,
+    // no lastmod — credible article-date evidence is missing.
+    [nodate]: urlset([
+      { loc: `${host}/news/evergreen-one` },
+      { loc: `${host}/news/evergreen-two` },
+    ]),
+    // Dated, but the wrong language.
+    [fr]: urlset([{ loc: `${host}/fr/news/2026/10/01/x`, lastmod: '2026-10-01' }]),
+    // An empty urlset: nothing to qualify.
+    [empty]: urlset([]),
+  };
+  for (let n = 1; n <= 20; n++) xml[shard(n)] = datedShard(n);
+  const store = createMemorySitemapStore([], 'setup');
+  const { backends } = fakeBackends({ xml });
+  const inventory = await discoverSitemapInventory({
+    ctx: ctxFor(store, { sitemapProbeCache: new Map() }),
+    backends,
+    section,
+    config: { discovery: { sitemaps: [indexUrl, nodate, fr, empty] } },
+    store,
+    languages: ['en', 'de'],
+    autoSelect: true,
+    now: BASE,
+  });
+  const byUrl = new Map(inventory.map((r) => [r.url, r]));
+
+  // The index is verified and selected (it carries qualified children).
+  assert.equal(byUrl.get(indexUrl)?.state, 'verified');
+  assert.equal(byUrl.get(indexUrl)?.kind, 'index');
+  assert.equal(byUrl.get(indexUrl)?.selected, true);
+
+  // A LATER-NUMBERED shard (articles-14) is verified and selected: the tail
+  // of the document order is sampled, so recent articles hiding in later
+  // shards are found — the CoinDesk mismatch.
+  assert.equal(byUrl.get(shard(14))?.state, 'verified');
+  assert.equal(byUrl.get(shard(14))?.content, 'article');
+  assert.equal(byUrl.get(shard(14))?.selected, true);
+  // Head sample and the first tail child qualify too.
+  assert.equal(byUrl.get(shard(1))?.selected, true);
+  assert.equal(byUrl.get(shard(13))?.selected, true);
+  assert.equal(byUrl.get(shard(20))?.selected, true);
+
+  // Middle children beyond the sample are recorded as UNVERIFIED, unchecked
+  // candidates — never inferred from filenames.
+  for (const n of [9, 10, 11, 12]) {
+    const row = byUrl.get(shard(n));
+    assert.ok(row, `candidate row for ${shard(n)}`);
+    assert.equal(row!.state, 'unverified');
+    assert.equal(row!.selected, false);
+    assert.equal(row!.parentUrl, indexUrl);
+  }
+
+  // Article-shaped but UNDATED: verified, content article, but no credible
+  // article-date evidence → not selected.
+  assert.equal(byUrl.get(nodate)?.state, 'verified');
+  assert.equal(byUrl.get(nodate)?.content, 'article');
+  assert.equal(byUrl.get(nodate)?.selected, false);
+
+  // Wrong language → not selected.
+  assert.equal(byUrl.get(fr)?.selected, false);
+  assert.equal(byUrl.get(fr)?.languages.includes('fr'), true);
+
+  // Empty → not selected.
+  assert.equal(byUrl.get(empty)?.state, 'empty');
+  assert.equal(byUrl.get(empty)?.selected, false);
+});
+
+test('newly discovered children of a selected index are recorded unchecked and never fetched', async () => {
   const indexUrl = 'https://inc.test/sitemap.xml';
   const en = 'https://inc.test/sitemap-en.xml';
   const de = 'https://inc.test/sitemap-de.xml';
@@ -420,13 +517,26 @@ test('new children of a selected index follow the language rules; unselected chi
     },
   });
   const items = await discoverFromSitemap(ctxFor(store), backends, section, 100);
-  assert.deepEqual(items?.map((i) => i.url).sort(), [
-    'https://inc.test/news/2026/10/01/de-story',
-    'https://inc.test/news/2026/10/01/en-story',
-  ]);
-  assert.ok(requested.includes(en));
-  assert.ok(requested.includes(de));
-  assert.ok(!requested.includes(fr), 'an unselected child must not be fetched');
+  // Reading the index is INVENTORY ONLY: no usable article URLs were
+  // collected, so the listing page stays the fallback.
+  assert.equal(items, null);
+  assert.deepEqual(requested, [indexUrl]);
+  const rows = new Map((await store.listSources()).map((r) => [r.url, r]));
+  // Every child is recorded as an UNCHECKED candidate — the saved crawl list
+  // is never expanded by a runtime read, whatever the language rules say.
+  for (const child of [en, de, fr]) {
+    const row = rows.get(child);
+    assert.ok(row, `candidate row for ${child}`);
+    assert.equal(row!.selected, false);
+    assert.equal(row!.selectionSource, 'auto');
+    assert.equal(row!.state, 'unverified');
+    assert.equal(row!.parentUrl, indexUrl);
+  }
+  // The candidate rows still carry the honest verification hints (the URL
+  // language signal), so Admin can review them.
+  assert.deepEqual(rows.get(en)?.languages, ['en']);
+  assert.deepEqual(rows.get(de)?.languages, ['de']);
+  assert.deepEqual(rows.get(fr)?.languages, ['fr']);
 });
 
 test('changing preferred languages does not deselect an already-verified saved child', async () => {
@@ -503,7 +613,7 @@ test('language-neutral entry URLs with hreflang alternates are still auto-select
   assert.equal(rec?.selected, true);
 });
 
-test('an auto-selected child classified as an unsupported language is deselected and not refetched', async () => {
+test('a saved auto-selected child first classified as an unsupported language is deselected and not refetched', async () => {
   mock.timers.enable({ apis: ['Date'] });
   mock.timers.setTime(BASE);
   try {
@@ -517,6 +627,19 @@ test('an auto-selected child classified as an unsupported language is deselected
           content: 'unknown',
           languages: [],
           selectionSource: 'user',
+        }),
+        // A saved automatic selection that runtime verifies for the first
+        // time (legacy-style row): the narrowing safety still deselects it
+        // on a first classification that contradicts the language rules.
+        source(child, {
+          origin: 'index',
+          parentUrl: indexUrl,
+          kind: 'urlset',
+          content: 'article',
+          languages: ['en'],
+          state: 'unverified',
+          lastVerifiedAt: null,
+          selectionSource: 'auto',
         }),
       ],
       'runtime',
@@ -543,7 +666,7 @@ test('an auto-selected child classified as an unsupported language is deselected
   }
 });
 
-test('an auto-selected child dropped from its index is deselected and not refetched', async () => {
+test('a saved auto-selected child dropped from its index is deselected and not refetched', async () => {
   mock.timers.enable({ apis: ['Date'] });
   mock.timers.setTime(BASE);
   try {
@@ -557,6 +680,11 @@ test('an auto-selected child dropped from its index is deselected and not refetc
           content: 'unknown',
           languages: [],
           selectionSource: 'user',
+        }),
+        source(child, {
+          origin: 'index',
+          parentUrl: indexUrl,
+          selectionSource: 'auto',
         }),
       ],
       'runtime',
@@ -811,7 +939,7 @@ test('a cold-cache scrape keeps a child still advertised by a later selected ind
   }
 });
 
-test('an auto-selected child removed by topology is re-selected when its index lists it again', async () => {
+test('an auto-deselected child stays deselected when its index lists it again — only an explicit choice restores it', async () => {
   mock.timers.enable({ apis: ['Date'] });
   mock.timers.setTime(BASE);
   try {
@@ -825,6 +953,11 @@ test('an auto-selected child removed by topology is re-selected when its index l
           content: 'unknown',
           languages: [],
           selectionSource: 'user',
+        }),
+        source(child, {
+          origin: 'index',
+          parentUrl: indexUrl,
+          selectionSource: 'auto',
         }),
       ],
       'runtime',
@@ -845,16 +978,33 @@ test('an auto-selected child removed by topology is re-selected when its index l
     await discoverFromSitemap(ctxFor(store), second.backends, section, 100);
     assert.equal((await store.listSources()).find((r) => r.url === child)?.selected, false);
 
+    // The index lists the child again. Reading the index is inventory only:
+    // the re-listed child is NOT silently re-selected or refetched — only an
+    // explicit operator choice may restore it to the crawl list.
     mock.timers.setTime(BASE + 50 * 60 * 60 * 1000);
     const third = fakeBackends({
       xml: { [indexUrl]: index([{ loc: child }]), [child]: childXml },
     });
     const thirdItems = await discoverFromSitemap(ctxFor(store), third.backends, section, 100);
-    assert.deepEqual(thirdItems?.map((i) => i.url), [
+    assert.equal(thirdItems, null);
+    assert.ok(!third.requested.includes(child));
+    assert.equal((await store.listSources()).find((r) => r.url === child)?.selected, false);
+
+    // An explicit selection (the operator saving in Admin) is honored.
+    mock.timers.setTime(BASE + 75 * 60 * 60 * 1000);
+    const rows = await store.listSources();
+    const row = rows.find((r) => r.url === child)!;
+    await store.upsertSources([{ ...row, selected: true, selectionSource: 'user' }]);
+    const fourth = fakeBackends({
+      xml: { [indexUrl]: index([{ loc: child }]), [child]: childXml },
+    });
+    mock.timers.setTime(BASE + 100 * 60 * 60 * 1000);
+    const fourthItems = await discoverFromSitemap(ctxFor(store), fourth.backends, section, 100);
+    assert.deepEqual(fourthItems?.map((i) => i.url), [
       'https://inc.test/news/en/2026/10/01/returnee',
     ]);
+    assert.ok(fourth.requested.includes(child));
     assert.equal((await store.listSources()).find((r) => r.url === child)?.selected, true);
-    assert.ok(third.requested.includes(child));
   } finally {
     mock.timers.reset();
   }
@@ -958,7 +1108,7 @@ test('a 429 on a selected source persists the cooldown and skips the listing fal
   }
 });
 
-test('a changed index lastmod makes an old child due immediately; new children are discovered', async () => {
+test('a changed index lastmod makes an old child due immediately; new children are recorded unchecked', async () => {
   mock.timers.enable({ apis: ['Date'] });
   mock.timers.setTime(BASE);
   try {
@@ -972,8 +1122,16 @@ test('a changed index lastmod makes an old child due immediately; new children a
     ]);
     const childXml = (name: string) =>
       urlset([{ loc: `https://inc.test/news/2023/11/02/${name}`, lastmod: '2023-11-02' }]);
+    // childA is part of the saved selection; childB will arrive new.
     const store = createMemorySitemapStore(
-      [source(indexUrl, { kind: 'index', content: 'unknown', languages: [] })],
+      [
+        source(indexUrl, { kind: 'index', content: 'unknown', languages: [] }),
+        source(childA, {
+          origin: 'index',
+          parentUrl: indexUrl,
+          selectionSource: 'auto',
+        }),
+      ],
       'runtime',
     );
     const first = fakeBackends({ xml: { [indexUrl]: oldIndex, [childA]: childXml('a') } });
@@ -982,17 +1140,20 @@ test('a changed index lastmod makes an old child due immediately; new children a
 
     // 25h later the index is due (bounded no-validator refresh). The changed
     // child lastmod resets the old child's 7-day timer; the new child is
-    // discovered and auto-selected by the language rules.
+    // discovered and recorded as an UNCHECKED candidate — never fetched or
+    // selected by the runtime read.
     mock.timers.setTime(BASE + 25 * 60 * 60 * 1000);
     const second = fakeBackends({
       xml: { [indexUrl]: newIndex, [childA]: childXml('a2'), [childB]: childXml('b') },
     });
     const items = await discoverFromSitemap(ctxFor(store), second.backends, section, 100);
-    assert.deepEqual(second.requested.sort(), [indexUrl, childA, childB].sort());
-    assert.deepEqual(items?.map((i) => i.url).sort(), [
-      'https://inc.test/news/2023/11/02/a2',
-      'https://inc.test/news/2023/11/02/b',
-    ]);
+    assert.deepEqual(second.requested.sort(), [indexUrl, childA].sort());
+    assert.deepEqual(items?.map((i) => i.url).sort(), ['https://inc.test/news/2023/11/02/a2']);
+    const rowB = (await store.listSources()).find((r) => r.url === childB);
+    assert.ok(rowB);
+    assert.equal(rowB!.selected, false);
+    assert.equal(rowB!.state, 'unverified');
+    assert.equal(rowB!.parentUrl, indexUrl);
   } finally {
     mock.timers.reset();
   }
@@ -1007,7 +1168,14 @@ test('an old child is still rechecked periodically even when its index lastmod n
     const xmlIndex = index([{ loc: oldChild, lastmod: '2020-01-01' }]);
     const childXml = urlset([{ loc: 'https://inc.test/news/2020/01/01/old-story' }]);
     const store = createMemorySitemapStore(
-      [source(indexUrl, { kind: 'index', content: 'unknown', languages: [] })],
+      [
+        source(indexUrl, { kind: 'index', content: 'unknown', languages: [] }),
+        source(oldChild, {
+          origin: 'index',
+          parentUrl: indexUrl,
+          selectionSource: 'auto',
+        }),
+      ],
       'runtime',
     );
     const first = fakeBackends({ xml: { [indexUrl]: xmlIndex, [oldChild]: childXml } });
