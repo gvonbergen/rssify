@@ -601,10 +601,15 @@ test('inventory verifies a shared child sampled by a later index despite an earl
     now: BASE,
   });
   assert.ok(requested.includes(shared), 'sampled shared child must be verified');
-  const row = inventory.find((r) => r.url === shared);
+  const byUrl = new Map(inventory.map((r) => [r.url, r]));
+  const row = byUrl.get(shared);
   assert.equal(row?.state, 'verified');
   assert.equal(row?.content, 'article');
   assert.equal(row?.selected, true);
+  for (const indexUrl of [indexA, indexB]) {
+    assert.equal(byUrl.get(indexUrl)?.content, 'article', indexUrl);
+    assert.equal(byUrl.get(indexUrl)?.selected, true, indexUrl);
+  }
 });
 
 test('inventory selects nested indexes from qualified descendant date evidence', async () => {
@@ -637,17 +642,150 @@ test('inventory selects nested indexes from qualified descendant date evidence',
   assert.equal(byUrl.get(leaf)?.selected, true);
 });
 
+test('nested mixed-language indexes qualify through suitable descendant leaves', async () => {
+  const host = 'https://inc.test';
+  const root = `${host}/sitemap.xml`;
+  const nested = `${host}/nested-index.xml`;
+  const enLeaf = `${host}/articles-en.xml`;
+  const frLeaf = `${host}/articles-fr.xml`;
+  const xml: Record<string, string> = {
+    [root]: index([{ loc: nested }]),
+    [nested]: index([{ loc: enLeaf }, { loc: frLeaf }]),
+    [enLeaf]: urlset([{ loc: `${host}/en/news/2026/10/14/en-story` }]),
+    [frLeaf]: urlset([{ loc: `${host}/fr/news/2026/10/14/fr-story` }]),
+  };
+  const store = createMemorySitemapStore([], 'setup');
+  const { backends } = fakeBackends({ xml });
+  const inventory = await discoverSitemapInventory({
+    ctx: ctxFor(store, { sitemapProbeCache: new Map() }),
+    backends,
+    section,
+    config: { discovery: { sitemaps: [root] } },
+    store,
+    languages: ['en', 'de'],
+    autoSelect: true,
+    now: BASE,
+  });
+  const byUrl = new Map(inventory.map((r) => [r.url, r]));
+  assert.equal(byUrl.get(enLeaf)?.selected, true);
+  assert.equal(byUrl.get(frLeaf)?.selected, false);
+  assert.equal(byUrl.get(nested)?.selected, true);
+  assert.equal(byUrl.get(root)?.selected, true);
+});
+
+test('a dated article-shaped child-sitemap URL never qualifies an undated leaf', async () => {
+  const host = 'https://inc.test';
+  const root = `${host}/sitemap.xml`;
+  const nested = `${host}/nested-index.xml`;
+  const leaf = `${host}/news/2026/10/14/articles`;
+  const xml: Record<string, string> = {
+    [root]: index([{ loc: nested }]),
+    [nested]: index([{ loc: leaf }]),
+    [leaf]: urlset([{ loc: `${host}/news/evergreen-story` }]),
+  };
+  const store = createMemorySitemapStore([], 'setup');
+  const { backends } = fakeBackends({ xml });
+  const inventory = await discoverSitemapInventory({
+    ctx: ctxFor(store, { sitemapProbeCache: new Map() }),
+    backends,
+    section,
+    config: { discovery: { sitemaps: [root] } },
+    store,
+    languages: ['en', 'de'],
+    autoSelect: true,
+    now: BASE,
+  });
+  const byUrl = new Map(inventory.map((r) => [r.url, r]));
+  assert.equal(byUrl.get(leaf)?.state, 'verified');
+  assert.equal(byUrl.get(leaf)?.content, 'article');
+  assert.equal(byUrl.get(leaf)?.selected, false);
+  assert.equal(byUrl.get(nested)?.selected, false);
+  assert.equal(byUrl.get(root)?.selected, false);
+});
+
+test('inventory walks a cached nested index discovered only in the cached upgrade pass', async () => {
+  const host = 'https://inc.test';
+  const root = `${host}/sitemap.xml`;
+  const nested = `${host}/nested-index.xml`;
+  const leaf = `${host}/articles-leaf.xml`;
+  const children = Array.from({ length: 20 }, (_, i) =>
+    i === 9 ? nested : `${host}/other-${i + 1}.xml`,
+  );
+  const xml: Record<string, string> = {
+    [root]: index(children.map((loc) => ({ loc }))),
+    [nested]: index([{ loc: leaf }]),
+    [leaf]: urlset([{ loc: `${host}/news/2026/10/14/story` }]),
+  };
+  const cache = new Map<string, SitemapProbeRecord>();
+  for (const url of [root, nested, leaf]) {
+    cache.set(url, { url, status: 'ok', xml: xml[url], fetchedAt: BASE });
+  }
+  const store = createMemorySitemapStore([], 'setup');
+  const { backends, requested } = fakeBackends({ xml });
+  const inventory = await discoverSitemapInventory({
+    ctx: ctxFor(store, { sitemapProbeCache: cache }),
+    backends,
+    section,
+    config: { discovery: { sitemaps: [root] } },
+    store,
+    languages: ['en', 'de'],
+    autoSelect: true,
+    now: BASE,
+  });
+  assert.ok(!requested.includes(nested), 'cached nested index must be reused');
+  assert.ok(!requested.includes(leaf), 'cached leaf must be reused');
+  const byUrl = new Map(inventory.map((r) => [r.url, r]));
+  assert.equal(byUrl.get(leaf)?.state, 'verified');
+  assert.equal(byUrl.get(leaf)?.selected, true);
+  assert.equal(byUrl.get(nested)?.selected, true);
+  assert.equal(byUrl.get(root)?.selected, true);
+});
+
+test('inventory rejects impossible calendar dates and accepts leap day', async () => {
+  const host = 'https://inc.test';
+  const invalidSep = `${host}/invalid-sep.xml`;
+  const invalidCompact = `${host}/invalid-compact.xml`;
+  const leap = `${host}/leap.xml`;
+  const xml: Record<string, string> = {
+    [invalidSep]: urlset([{ loc: `${host}/news/2026/02/31/story` }]),
+    [invalidCompact]: urlset([{ loc: `${host}/news/20260231/story` }]),
+    [leap]: urlset([{ loc: `${host}/news/2024/02/29/story` }]),
+  };
+  const store = createMemorySitemapStore([], 'setup');
+  const { backends } = fakeBackends({ xml });
+  const inventory = await discoverSitemapInventory({
+    ctx: ctxFor(store, { sitemapProbeCache: new Map() }),
+    backends,
+    section,
+    config: { discovery: { sitemaps: [invalidSep, invalidCompact, leap] } },
+    store,
+    languages: ['en', 'de'],
+    autoSelect: true,
+    now: BASE,
+  });
+  const byUrl = new Map(inventory.map((r) => [r.url, r]));
+  assert.equal(byUrl.get(invalidSep)?.state, 'verified');
+  assert.equal(byUrl.get(invalidSep)?.content, 'article');
+  assert.equal(byUrl.get(invalidSep)?.selected, false);
+  assert.equal(byUrl.get(invalidCompact)?.state, 'verified');
+  assert.equal(byUrl.get(invalidCompact)?.content, 'article');
+  assert.equal(byUrl.get(invalidCompact)?.selected, false);
+  assert.equal(byUrl.get(leap)?.selected, true);
+});
+
 test('legacy auto rows without credible dates or article type stay checked but are not emitted', async () => {
   mock.timers.enable({ apis: ['Date'] });
   mock.timers.setTime(BASE);
   try {
     const undated = 'https://inc.test/legacy-undated.xml';
     const unknownType = 'https://inc.test/legacy-unknown.xml';
+    const invalidDate = 'https://inc.test/legacy-invalid-date.xml';
     const freshUndated = 'https://inc.test/legacy-fresh-undated.xml';
     const store = createMemorySitemapStore(
       [
         source(undated, { selectionSource: 'auto' }),
         source(unknownType, { selectionSource: 'auto', content: 'unknown' }),
+        source(invalidDate, { selectionSource: 'auto' }),
         source(freshUndated, {
           selectionSource: 'auto',
           state: 'unverified',
@@ -678,6 +816,18 @@ test('legacy auto rows without credible dates or article type stay checked but a
       entryCount: 1,
       unchangedCount: 0,
     });
+    await store.replaceEntries(invalidDate, [
+      { url: 'https://inc.test/news/2026/02/31/story', position: 0 },
+      { url: 'https://inc.test/news/20260231/story', position: 1 },
+    ]);
+    await store.setScan(invalidDate, {
+      url: invalidDate,
+      lastScanAt: BASE,
+      nextScanAt: BASE + 24 * 60 * 60 * 1000,
+      lastStatus: 'ok',
+      entryCount: 2,
+      unchangedCount: 0,
+    });
     const backends = fakeBackends({
       xml: {
         [freshUndated]: urlset([{ loc: 'https://inc.test/news/evergreen-fresh' }]),
@@ -687,9 +837,10 @@ test('legacy auto rows without credible dates or article type stay checked but a
     assert.equal(items, null);
     assert.ok(!backends.requested.includes(undated));
     assert.ok(!backends.requested.includes(unknownType));
+    assert.ok(!backends.requested.includes(invalidDate));
     assert.ok(backends.requested.includes(freshUndated));
     const rows = new Map((await store.listSources()).map((r) => [r.url, r]));
-    for (const url of [undated, unknownType, freshUndated]) {
+    for (const url of [undated, unknownType, invalidDate, freshUndated]) {
       assert.equal(rows.get(url)?.selected, true, url);
     }
   } finally {
