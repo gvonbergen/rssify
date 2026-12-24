@@ -249,13 +249,47 @@ export function withRateLimit(backends: Backends, band: DelayBand, site: string,
       }
     };
 
+  const camofox: Backends['camofox'] = {
+    fetch: wrapFetch((u, o) => backends.camofox.fetch(u, o as never)),
+  };
+  if (typeof backends.camofox.fetchWithStatus === 'function') {
+    camofox.fetchWithStatus = async (url) => {
+      const ms = await before(url);
+      const t0 = Date.now();
+      try {
+        const res = await backends.camofox.fetchWithStatus!(url);
+        after(url, ms, true, { latencyMs: Date.now() - t0, bytes: res.html?.length ?? 0 });
+        return res;
+      } catch (e) {
+        after(url, ms, false, { latencyMs: Date.now() - t0, err: String((e as Error)?.message ?? e) });
+        throw e;
+      }
+    };
+  }
+  const plain: Backends['plain'] = {
+    fetch: wrapFetch((u, o) => backends.plain.fetch(u, o as never)),
+  };
+  if (typeof backends.plain.fetchConditional === 'function') {
+    plain.fetchConditional = async (url, opts) => {
+      const ms = await before(url);
+      const t0 = Date.now();
+      try {
+        const res = await backends.plain.fetchConditional!(url, opts);
+        after(url, ms, true, { latencyMs: Date.now() - t0, bytes: res.body?.length ?? 0 });
+        return res;
+      } catch (e) {
+        after(url, ms, false, { latencyMs: Date.now() - t0, err: String((e as Error)?.message ?? e) });
+        throw e;
+      }
+    };
+  }
   return {
-    camofox: { fetch: wrapFetch((u, o) => backends.camofox.fetch(u, o as never)) },
+    camofox,
     firecrawl: {
       scrape: wrapScrape((u, o) => backends.firecrawl.scrape(u, o as never)),
     },
-    plain: { fetch: wrapFetch((u, o) => backends.plain.fetch(u, o as never)) },
-  } as Backends;
+    plain,
+  };
 }
 
 interface ScrapeResult {
