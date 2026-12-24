@@ -337,8 +337,8 @@ ordering, caps.
 | `createMemorySitemapStore` | `(initial?, mode?) → SitemapStore` | In-memory store for add-time setup and tests; same selection-stickiness and unselected-auto bound as the DB store |
 | `languageFromUrl` / `languagesSuitable` | URL language-token detection / preferred-language gate | No signal = compatible; explicit other-language signals exclude auto-selection |
 | `classifySitemapSource` | `(url, doc, xml?) → { languages, content }` | URL-derived language signals (entry URLs, else source URL) → language set (`hreflang` alternates are not consulted); content kind `article`/`static`/`video`/`unknown` |
-| `sitemapDateEvidence` | `(doc) → SitemapDateEvidence` | Tallies the classification sample's date signals: `{ sampled, urlDated, lastmodDated }` — URL-path year-month dates vs plausible `<lastmod>` stamps |
-| `hasCredibleArticleDates` | `(ev: SitemapDateEvidence) → boolean` | The automatic-selection date gate: the entry URLs themselves must carry dates — one URL-embedded date qualifies; `<lastmod>` NEVER qualifies, alone or in aggregate (an update stamp is not a publication date); `lastmodDated` is tallied for evidence reporting only |
+| `sitemapDateEvidence` | `(doc) → SitemapDateEvidence` | Tallies the classification sample's `{ urlDated }`: article-candidate entries whose URL path carries a year-month (or fuller) date |
+| `hasCredibleArticleDates` | `(ev: SitemapDateEvidence) → boolean` | The automatic-selection date gate: an article-shaped entry URL itself must carry a date — one such URL-embedded date qualifies; `<lastmod>` NEVER qualifies, alone or in aggregate (an update stamp is not a publication date) |
 | `sitemapChildIsCurrent` | `(url, lastmod, now) → boolean` | Reliable lastmod/URL date within `SITEMAP_CURRENT_WINDOW_MS`; missing/implausible dates count as current (never discarded) |
 
 Types: `SitemapEntry` (`{ url; lastmod? }`), `SitemapDoc` (`{ kind: 'urlset' | 'index'; entries; truncated? }`),
@@ -349,8 +349,7 @@ lastmod scheduling hint), `SitemapScanRecord` (validators + scan history +
 `nextScanAt`), `SitemapEntryRecord` (cached entry + `lastEmittedAt` rotation),
 `SitemapStore` (`runtime` scrapes selected sources only; `setup` may probe but
 never changes a selection), `SitemapProbeRecord` (add-time probe cache),
-`SitemapDateEvidence` (`{ sampled, urlDated, lastmodDated }` — the add-time
-date-evidence tally).
+`SitemapDateEvidence` (`{ urlDated }` — the add-time date-evidence tally).
 
 Internal helpers (not exported): `localName`, `elementChildren`, `nodeText`,
 `directChildText`, `parseSitemapXmlWith`, `lastmodMs`, `sortByLastmodDesc`

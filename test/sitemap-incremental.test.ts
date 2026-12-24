@@ -12,6 +12,7 @@ import type {
   ScraperContext,
   SectionRef,
   SitemapBackoffStore,
+  SitemapProbeRecord,
   SitemapSourceRecord,
 } from '../src/contract.ts';
 import { createGenericScraper } from '../src/extract/generic.ts';
@@ -423,6 +424,7 @@ test('add-time verification samples both index ends and gates selection on credi
   const lastmodOnly = `${host}/lastmod-only.xml`;
   const fr = `${host}/fr-sitemap.xml`;
   const empty = `${host}/empty.xml`;
+  const mixed = `${host}/mixed.xml`;
   const shard = (n: number): string =>
     `${host}/articles-${String(n).padStart(2, '0')}.xml`;
   // 20 children in DOCUMENT order (no index lastmod): the head sample is
@@ -450,6 +452,13 @@ test('add-time verification samples both index ends and gates selection on credi
     [fr]: urlset([{ loc: `${host}/fr/news/2026/10/01/x`, lastmod: '2026-10-01' }]),
     // An empty urlset: nothing to qualify.
     [empty]: urlset([]),
+    // Date evidence and article evidence are on DIFFERENT entries: the
+    // archive path carries a date but is not an article candidate; the
+    // article path has no date. Neither entry qualifies on its own.
+    [mixed]: urlset([
+      { loc: `${host}/archive/2026/10/01/` },
+      { loc: `${host}/news/evergreen-story` },
+    ]),
   };
   for (let n = 1; n <= 20; n++) xml[shard(n)] = datedShard(n);
   const store = createMemorySitemapStore([], 'setup');
@@ -458,7 +467,7 @@ test('add-time verification samples both index ends and gates selection on credi
     ctx: ctxFor(store, { sitemapProbeCache: new Map() }),
     backends,
     section,
-    config: { discovery: { sitemaps: [indexUrl, nodate, lastmodOnly, fr, empty] } },
+    config: { discovery: { sitemaps: [indexUrl, nodate, lastmodOnly, fr, empty, mixed] } },
     store,
     languages: ['en', 'de'],
     autoSelect: true,
@@ -512,6 +521,90 @@ test('add-time verification samples both index ends and gates selection on credi
   // Empty → not selected.
   assert.equal(byUrl.get(empty)?.state, 'empty');
   assert.equal(byUrl.get(empty)?.selected, false);
+
+  // Mixed evidence across different entries does not qualify.
+  assert.equal(byUrl.get(mixed)?.state, 'verified');
+  assert.equal(byUrl.get(mixed)?.content, 'article');
+  assert.equal(byUrl.get(mixed)?.selected, false);
+});
+
+test('inventory upgrades cached index children including unsampled middle shards', async () => {
+  const host = 'https://inc.test';
+  const indexUrl = `${host}/sitemap.xml`;
+  const shard = (n: number): string =>
+    `${host}/articles-${String(n).padStart(2, '0')}.xml`;
+  const children = Array.from({ length: 20 }, (_, i) => shard(i + 1));
+  const datedShard = (n: number): string =>
+    urlset([{ loc: `${host}/news/2026/10/14/story-${n}`, lastmod: '2026-10-14' }]);
+  const xml: Record<string, string> = {
+    [indexUrl]: index(children.map((loc) => ({ loc }))),
+  };
+  for (let n = 1; n <= 20; n++) xml[shard(n)] = datedShard(n);
+  const cache = new Map<string, SitemapProbeRecord>();
+  for (const url of [indexUrl, ...children]) {
+    cache.set(url, { url, status: 'ok', xml: xml[url], fetchedAt: BASE });
+  }
+  for (const url of [`${host}/sitemap_index.xml`, `${host}/wp-sitemap.xml`]) {
+    cache.set(url, { url, status: 'absent', reason: 'HTTP 404', fetchedAt: BASE });
+  }
+  const store = createMemorySitemapStore([], 'setup');
+  const { backends, requested } = fakeBackends({ xml });
+  const inventory = await discoverSitemapInventory({
+    ctx: ctxFor(store, { sitemapProbeCache: cache }),
+    backends,
+    section,
+    config: { discovery: { sitemaps: [indexUrl] } },
+    store,
+    languages: ['en', 'de'],
+    autoSelect: true,
+    now: BASE,
+  });
+  assert.deepEqual(requested, [], 'cached probes must be reused without refetching');
+  const byUrl = new Map(inventory.map((r) => [r.url, r]));
+  assert.equal(byUrl.get(indexUrl)?.selected, true);
+  for (const n of [9, 10, 11, 12]) {
+    const row = byUrl.get(shard(n));
+    assert.equal(row?.state, 'verified', `middle shard ${n}`);
+    assert.equal(row?.content, 'article');
+    assert.equal(row?.selected, true);
+    assert.equal(row?.parentUrl, indexUrl);
+  }
+});
+
+test('inventory verifies a shared child sampled by a later index despite an earlier placeholder', async () => {
+  const host = 'https://inc.test';
+  const indexA = `${host}/index-a.xml`;
+  const indexB = `${host}/index-b.xml`;
+  const shared = `${host}/articles-shared.xml`;
+  const other = Array.from({ length: 19 }, (_, i) => `${host}/articles-${i + 1}.xml`);
+  const childrenA = [...other.slice(0, 9), shared, ...other.slice(9)];
+  const xml: Record<string, string> = {
+    [indexA]: index(childrenA.map((loc) => ({ loc }))),
+    [indexB]: index([{ loc: shared }]),
+    [shared]: urlset([{ loc: `${host}/news/2026/10/14/shared-story` }]),
+  };
+  for (let i = 0; i < other.length; i++) {
+    xml[other[i]] = urlset([
+      { loc: `${host}/news/2026/10/${String((i % 28) + 1).padStart(2, '0')}/a-${i}` },
+    ]);
+  }
+  const store = createMemorySitemapStore([], 'setup');
+  const { backends, requested } = fakeBackends({ xml });
+  const inventory = await discoverSitemapInventory({
+    ctx: ctxFor(store, { sitemapProbeCache: new Map() }),
+    backends,
+    section,
+    config: { discovery: { sitemaps: [indexA, indexB] } },
+    store,
+    languages: ['en', 'de'],
+    autoSelect: true,
+    now: BASE,
+  });
+  assert.ok(requested.includes(shared), 'sampled shared child must be verified');
+  const row = inventory.find((r) => r.url === shared);
+  assert.equal(row?.state, 'verified');
+  assert.equal(row?.content, 'article');
+  assert.equal(row?.selected, true);
 });
 
 test('newly discovered children of a selected index are recorded unchecked and never fetched', async () => {
@@ -591,9 +684,7 @@ test('changing preferred languages does not deselect an already-verified saved c
     section,
     100,
   );
-  assert.deepEqual(items?.map((i) => i.url), [
-    'https://inc.test/news/de/2026/10/01/de-story',
-  ]);
+  assert.equal(items, null);
   const row = (await store.listSources()).find((r) => r.url === child);
   assert.equal(row?.selected, true);
   assert.equal(row?.languages.includes('de'), true);
@@ -671,9 +762,8 @@ test('a saved auto-selected child first classified as an unsupported language st
     assert.equal(rec?.selectionSource, 'auto');
     assert.equal(rec?.languages.includes('fr'), true);
 
-    // The saved membership governs later runs: the child stays in the crawl
-    // rotation, and once verified the saved selection emits it (the language
-    // gate is a first-classification signal only).
+    // The saved membership stays checked, but the unsuitable language keeps
+    // suppressing emission on every later run until the operator acts.
     mock.timers.setTime(BASE + 25 * 60 * 60 * 1000);
     const second = fakeBackends({
       xml: { [indexUrl]: index([{ loc: child }]), [child]: childXml },
@@ -681,34 +771,50 @@ test('a saved auto-selected child first classified as an unsupported language st
     const secondItems = await discoverFromSitemap(ctxFor(store), second.backends, section, 100);
     assert.ok(second.requested.includes(indexUrl));
     assert.ok(second.requested.includes(child));
-    assert.deepEqual(secondItems?.map((i) => i.url), [
-      'https://inc.test/news/fr/2026/10/01/fr-story',
-    ]);
-    assert.equal((await store.listSources()).find((r) => r.url === child)?.selected, true);
+    assert.equal(secondItems, null);
+    const later = (await store.listSources()).find((r) => r.url === child);
+    assert.equal(later?.selected, true);
+    assert.equal(later?.languages.includes('fr'), true);
   } finally {
     mock.timers.reset();
   }
 });
 
-test('a saved auto-selected source classified video stays checked but is not emitted', async () => {
+test('a saved auto-selected source classified video stays checked and stays un-emitted across cached runs', async () => {
   // The source URL carries a video hint, so runtime classifies it video
   // even though its entries are article-shaped. The old contract stopped
   // emitting such sources; under strict saved membership the box stays
   // checked — suitability governs emission, not membership.
-  const sm = 'https://inc.test/video-sitemap.xml';
-  const store = createMemorySitemapStore(
-    [source(sm, { selectionSource: 'auto', state: 'unverified', lastVerifiedAt: null })],
-    'runtime',
-  );
-  const backends = fakeBackends({
-    xml: { [sm]: urlset([{ loc: 'https://inc.test/news/2026/10/01/story' }]) },
-  });
-  const items = await discoverFromSitemap(ctxFor(store), backends.backends, section, 100);
-  assert.equal(items, null);
-  const row = (await store.listSources()).find((r) => r.url === sm);
-  assert.equal(row?.selected, true);
-  assert.equal(row?.selectionSource, 'auto');
-  assert.equal(row?.content, 'video');
+  mock.timers.enable({ apis: ['Date'] });
+  mock.timers.setTime(BASE);
+  try {
+    const sm = 'https://inc.test/video-sitemap.xml';
+    const store = createMemorySitemapStore(
+      [source(sm, { selectionSource: 'auto', state: 'unverified', lastVerifiedAt: null })],
+      'runtime',
+    );
+    const backends = fakeBackends({
+      xml: { [sm]: urlset([{ loc: 'https://inc.test/news/2026/10/01/story' }]) },
+    });
+    const items = await discoverFromSitemap(ctxFor(store), backends.backends, section, 100);
+    assert.equal(items, null);
+    const row = (await store.listSources()).find((r) => r.url === sm);
+    assert.equal(row?.selected, true);
+    assert.equal(row?.selectionSource, 'auto');
+    assert.equal(row?.content, 'video');
+
+    // One hour later the saved source is not due: the cached entries must
+    // stay suppressed too, not start emitting without an operator action.
+    mock.timers.setTime(BASE + 60 * 60 * 1000);
+    const cachedRun = fakeBackends({
+      xml: { [sm]: urlset([{ loc: 'https://inc.test/news/2026/10/01/story' }]) },
+    });
+    const delayed = await discoverFromSitemap(ctxFor(store), cachedRun.backends, section, 100);
+    assert.equal(delayed, null);
+    assert.deepEqual(cachedRun.requested, []);
+  } finally {
+    mock.timers.reset();
+  }
 });
 
 test('a saved auto-selected child dropped from its index stays selected but is not emitted', async () => {

@@ -264,15 +264,11 @@ function safeUrl(raw: string): URL {
 
 /** Date-evidence tally for one probed source's classification sample. */
 export interface SitemapDateEvidence {
-  /** Entries in the classification sample (≤ SITEMAP_INVENTORY_SAMPLE). */
-  sampled: number;
-  /** Sampled entries whose URL path carries a year-month (or fuller) date. */
+  /** Sampled article-candidate entries whose URL path carries a year-month (or fuller) date. */
   urlDated: number;
-  /** Sampled entries carrying a plausible <lastmod> and no URL date. */
-  lastmodDated: number;
 }
 
-const NO_DATE_EVIDENCE: SitemapDateEvidence = { sampled: 0, urlDated: 0, lastmodDated: 0 };
+const NO_DATE_EVIDENCE: SitemapDateEvidence = { urlDated: 0 };
 
 /** Date evidence inside an entry URL path: a year-month (optionally with
  *  day) at a path-segment boundary — `/2026/10/01/`, `/2026/10`,
@@ -288,29 +284,27 @@ function pathHasDate(path: string): boolean {
   return DATE_IN_PATH.test(path) || COMPACT_DATE_IN_PATH.test(path);
 }
 
-/** Tally the date evidence in a parsed source's classification sample: URL-
- *  embedded dates vs. plausible `<lastmod>` stamps. */
+/** Tally the date evidence in a parsed source's classification sample:
+ *  article-candidate entries whose URL path embeds a date. */
 export function sitemapDateEvidence(doc: SitemapDoc | null): SitemapDateEvidence {
   const entries = doc?.entries ?? [];
   const sample = entries.slice(0, SITEMAP_INVENTORY_SAMPLE);
   let urlDated = 0;
-  let lastmodDated = 0;
   for (const e of sample) {
-    let path: string;
+    let parsed: URL;
     try {
-      path = new URL(e.url).pathname;
+      parsed = new URL(e.url);
     } catch {
-      path = e.url;
+      continue;
     }
-    if (pathHasDate(path)) urlDated += 1;
-    else if (e.lastmod && plausibleLastmod(e.lastmod)) lastmodDated += 1;
+    if (isArticleCandidateUrl(parsed) && pathHasDate(parsed.pathname)) urlDated += 1;
   }
-  return { sampled: sample.length, urlDated, lastmodDated };
+  return { urlDated };
 }
 
 /**
- * Credible article-date evidence for automatic selection: the entry URLs
- * themselves must carry dates — one URL-embedded date in the sample
+ * Credible article-date evidence for automatic selection: an article-shaped
+ * entry URL itself must carry a date — one such entry in the sample
  * qualifies. `<lastmod>` NEVER qualifies, alone or in aggregate: an update
  * stamp is not a publication date, and qualification must never be inferred
  * from `<lastmod>`. Filename hints and unknown type/language signals are
@@ -1266,6 +1260,15 @@ function autoSelectable(rec: SitemapSourceRecord, preferred: string[]): boolean 
   );
 }
 
+function autoEmissionSuppressed(rec: SitemapSourceRecord, preferred: string[]): boolean {
+  if (rec.selectionSource !== 'auto' || rec.kind === 'index') return false;
+  return (
+    rec.content === 'static' ||
+    rec.content === 'video' ||
+    !languagesSuitable(rec.languages, preferred)
+  );
+}
+
 /** Date evidence of a probe record (ok probes only; anything else carries no
  *  evidence). Reparses the cached XML when needed — bounded by the inventory
  *  probe budget. */
@@ -1410,6 +1413,8 @@ export async function discoverSitemapInventory(
 
   const records = new Map<string, SitemapSourceRecord>();
   const queue = [...candidates.entries()];
+  const queued = new Set(queue.map(([url]) => url));
+  const probed = new Set<string>();
   const dateEvidence = new Map<string, SitemapDateEvidence>();
   let probes = 0;
   let throttleErr: SitemapThrottledError | null = null;
@@ -1469,6 +1474,7 @@ export async function discoverSitemapInventory(
       }
     }
     probes += 1;
+    probed.add(url);
     const incoming = sourceFromProbe(url, meta.origin, probe, now, meta);
     records.set(
       url,
@@ -1496,10 +1502,14 @@ export async function discoverSitemapInventory(
       if (!existingMeta) {
         const childMeta = { origin: 'index' as const, parentUrl: url, ...(child.lastmod ? { lastmod: child.lastmod } : {}) };
         candidates.set(childUrl, childMeta);
-        if (sampled.has(child.url)) queue.push([childUrl, childMeta]);
       } else if (!existingMeta.parentUrl) {
         existingMeta.parentUrl = url;
         if (child.lastmod) existingMeta.lastmod = child.lastmod;
+      }
+      if (sampled.has(child.url) && !queued.has(childUrl) && !probed.has(childUrl)) {
+        const childMeta = candidates.get(childUrl)!;
+        queued.add(childUrl);
+        queue.push([childUrl, childMeta]);
       }
       const existingRecord = records.get(childUrl);
       if (existingRecord) {
@@ -1528,8 +1538,9 @@ export async function discoverSitemapInventory(
   // index walk fetches the children): that evidence is reused here without
   // any new fetch, so a later shard verified by the dry run still counts.
   for (const [url, meta] of candidates) {
-    if (records.has(url)) continue;
+    if (probed.has(url)) continue;
     const cached = opts.ctx.sitemapProbeCache?.get(url);
+    if (records.has(url) && !cached) continue;
     const incoming = sourceFromProbe(url, meta.origin, cached, now, meta);
     records.set(
       url,
@@ -1686,9 +1697,9 @@ interface CollectedSource {
  * runtime read; only the saved selection (add-time verification or an
  * explicit operator choice) authorizes a child for article discovery. The
  * saved membership itself is IMMUTABLE at runtime: an unsuitable (static/
- * video content, or a first-classification language mismatch) or
- * unreachable saved auto source stays checked but is not emitted. A
- * 304/unchanged 200 reuses the cached entries without reparsing.
+ * video content, or a language mismatch) or unreachable saved auto source
+ * stays checked but is not emitted. A 304/unchanged 200 reuses the cached
+ * entries without reparsing.
  */
 async function collectSelectedSource(
   ctx: ScraperContext,
@@ -1710,7 +1721,7 @@ async function collectSelectedSource(
   const due = !skipFetch && (!scan || scan.nextScanAt <= now);
   let entries = cached;
   let kind = source.kind;
-  let emitSuppressed = false;
+  let emitSuppressed = autoEmissionSuppressed(source, preferred);
 
   if (due) {
     const supportsConditional =
@@ -1768,14 +1779,6 @@ async function collectSelectedSource(
       };
       delete nextSource.note;
       await store.upsertSources([nextSource]);
-      // An unsuitable saved auto source stays checked, but its cached
-      // entries are not emitted: suitability governs emission, not membership.
-      if (
-        source.selectionSource === 'auto' &&
-        (source.content === 'static' || source.content === 'video')
-      ) {
-        emitSuppressed = true;
-      }
       ctx.logger.info(
         { url: source.url, notModified: !!result.notModified, unchanged: !!result.unchanged },
         'sitemap: unchanged — cached entries reused without reparse',
@@ -1826,19 +1829,11 @@ async function collectSelectedSource(
           kind === 'urlset'
             ? classifySitemapSource(source.url, doc, result.xml)
             : { languages: source.languages, content: source.content };
-        const firstClassification = source.state === 'unverified' || source.lastVerifiedAt === null;
-        // The saved membership is IMMUTABLE at runtime: an unsuitable source
-        // stays checked, but checked-ness alone never authorizes emission.
-        const unsuitable =
-          kind === 'urlset' &&
-          source.selectionSource === 'auto' &&
-          (classified.content === 'static' ||
-            classified.content === 'video' ||
-            (Boolean(source.parentUrl) &&
-              firstClassification &&
-              !languagesSuitable(classified.languages, preferred)));
-        if (unsuitable) {
-          emitSuppressed = true;
+        emitSuppressed = autoEmissionSuppressed(
+          { ...source, kind, content: classified.content, languages: classified.languages },
+          preferred,
+        );
+        if (emitSuppressed) {
           ctx.logger.info(
             { url: source.url, content: classified.content },
             'sitemap: selected source classified unsuitable — kept checked, not emitted',
@@ -1884,12 +1879,6 @@ async function collectSelectedSource(
         { url: source.url, reason: result.reason ?? result.status },
         'sitemap: selected source unusable — trying the next selected source',
       );
-      if (
-        source.selectionSource === 'auto' &&
-        (source.content === 'static' || source.content === 'video')
-      ) {
-        emitSuppressed = true;
-      }
     }
   }
 
