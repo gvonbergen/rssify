@@ -703,6 +703,36 @@ test('a dated article-shaped child-sitemap URL never qualifies an undated leaf',
   assert.equal(byUrl.get(root)?.selected, false);
 });
 
+test('inventory qualifies cyclic indexes to a fixed point', async () => {
+  const host = 'https://inc.test';
+  const indexA = `${host}/index-a.xml`;
+  const indexB = `${host}/index-b.xml`;
+  const leaf = `${host}/articles-leaf.xml`;
+  const xml: Record<string, string> = {
+    [indexA]: index([{ loc: indexB }, { loc: leaf }]),
+    [indexB]: index([{ loc: indexA }]),
+    [leaf]: urlset([{ loc: `${host}/news/2026/10/14/story` }]),
+  };
+  const store = createMemorySitemapStore([], 'setup');
+  const { backends } = fakeBackends({ xml });
+  const inventory = await discoverSitemapInventory({
+    ctx: ctxFor(store, { sitemapProbeCache: new Map() }),
+    backends,
+    section,
+    config: { discovery: { sitemaps: [indexA] } },
+    store,
+    languages: ['en', 'de'],
+    autoSelect: true,
+    now: BASE,
+  });
+  const byUrl = new Map(inventory.map((r) => [r.url, r]));
+  assert.equal(byUrl.get(leaf)?.selected, true);
+  for (const url of [indexA, indexB]) {
+    assert.equal(byUrl.get(url)?.content, 'article', url);
+    assert.equal(byUrl.get(url)?.selected, true, url);
+  }
+});
+
 test('inventory walks a cached nested index discovered only in the cached upgrade pass', async () => {
   const host = 'https://inc.test';
   const root = `${host}/sitemap.xml`;

@@ -1640,52 +1640,59 @@ export async function discoverSitemapInventory(
     }
     return out;
   };
-  // Refine indexes bottom-up from their descendants' classification.
-  const refineVisiting = new Set<string>();
-  const refineIndex = (url: string): void => {
-    const rec = records.get(url);
-    if (!rec || rec.kind !== 'index' || refineVisiting.has(url)) return;
-    refineVisiting.add(url);
-    const children = childrenOf(url);
-    for (const child of children) refineIndex(child.url);
-    if (children.some((c) => c.content === 'article')) rec.content = 'article';
-    const langs = new Set(rec.languages);
-    for (const c of children) for (const l of c.languages) langs.add(l);
-    rec.languages = [...langs].sort();
-    refineVisiting.delete(url);
-  };
-  for (const rec of records.values()) {
-    if (rec.kind === 'index') refineIndex(rec.url);
+  // Refine indexes to a fixed point so cyclic links converge regardless of
+  // record traversal order.
+  let refined = true;
+  while (refined) {
+    refined = false;
+    for (const rec of records.values()) {
+      if (rec.kind !== 'index') continue;
+      const children = childrenOf(rec.url);
+      if (children.length === 0) continue;
+      const nextContent = children.some((c) => c.content === 'article')
+        ? 'article'
+        : rec.content;
+      const langs = new Set(rec.languages);
+      for (const c of children) for (const l of c.languages) langs.add(l);
+      const nextLanguages = [...langs].sort();
+      const languagesChanged =
+        nextLanguages.length !== rec.languages.length ||
+        nextLanguages.some((l, i) => l !== rec.languages[i]);
+      if (nextContent !== rec.content || languagesChanged) {
+        rec.content = nextContent;
+        rec.languages = nextLanguages;
+        refined = true;
+      }
+    }
   }
 
   // Qualification is recursive over urlset leaves: indexes carry no date
   // evidence of their own, and an ancestor qualifies when any descendant leaf
   // is verified, article-classified, credibly dated, and language-suitable.
-  const qualifiedMemo = new Map<string, boolean>();
-  const qualifies = (url: string, visiting: Set<string>): boolean => {
-    const memo = qualifiedMemo.get(url);
-    if (memo !== undefined) return memo;
-    if (visiting.has(url)) return false;
-    const rec = records.get(url);
-    if (!rec) return false;
-    let ok = false;
-    if (rec.kind === 'index') {
-      visiting.add(url);
-      for (const childUrl of childrenByParent.get(url) ?? []) {
-        if (qualifies(childUrl, visiting)) {
-          ok = true;
+  const qualified = new Set<string>();
+  for (const rec of records.values()) {
+    if (
+      rec.kind !== 'index' &&
+      autoSelectable(rec, opts.languages) &&
+      hasCredibleArticleDates(dateEvidence.get(rec.url) ?? NO_DATE_EVIDENCE)
+    ) {
+      qualified.add(rec.url);
+    }
+  }
+  let propagated = true;
+  while (propagated) {
+    propagated = false;
+    for (const rec of records.values()) {
+      if (rec.kind !== 'index' || qualified.has(rec.url)) continue;
+      for (const childUrl of childrenByParent.get(rec.url) ?? []) {
+        if (qualified.has(childUrl)) {
+          qualified.add(rec.url);
+          propagated = true;
           break;
         }
       }
-      visiting.delete(url);
-    } else {
-      ok =
-        autoSelectable(rec, opts.languages) &&
-        hasCredibleArticleDates(dateEvidence.get(url) ?? NO_DATE_EVIDENCE);
     }
-    qualifiedMemo.set(url, ok);
-    return ok;
-  };
+  }
   // Recompute automatic selection for NEW rows only (an index may have become
   // suitable after its descendants were classified). Automatic selection
   // demands credible article-date evidence — a date in the entry URLs
@@ -1696,7 +1703,7 @@ export async function discoverSitemapInventory(
   // individually at runtime.
   for (const rec of records.values()) {
     if (existing.has(rec.url)) continue;
-    rec.selected = opts.autoSelect && qualifies(rec.url, new Set());
+    rec.selected = opts.autoSelect && qualified.has(rec.url);
     rec.selectionSource = 'auto';
   }
   const bounded = boundSitemapRecords([...records.values()]);
