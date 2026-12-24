@@ -708,7 +708,7 @@ then `${VAR}` env expansion. Secrets (`*api_key*`) live in `.env`
 | `scrape_concurrency` | 2 | none |
 | `scrape_delay` | `{ lower_sec: 2, upper_sec: 5 }` | `config_json.scrape_delay` |
 | `discover_max` | 100 | `config_json.extract.max` |
-| `sitemap_languages` | `['en', 'de']` | Global Admin setting: languages preselected for NEW sitemap-source recommendations (and new children of selected indexes); saved per-feed selections are never rewritten |
+| `sitemap_languages` | `['en', 'de']` | Global Admin setting: languages used when auto-selecting NEW verified, dated article sitemap sources at add time; saved per-feed selections are never rewritten |
 | `follow` | true | `config_json.extract.follow` |
 | `follow_depth` | 3 | `config_json.extract.followDepth` |
 | `follow_until_404` | false | `config_json.extract.followUntil404` |

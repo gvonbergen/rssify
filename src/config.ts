@@ -101,9 +101,9 @@ export interface AppConfig {
     /** Max candidate articles collected per discovery run; per-site override
      *  lives in the site's config_json `extract.max`. */
     discover_max: number;
-    /** Languages preferred when auto-selecting sitemap sources at add time
-     *  (and for newly discovered children of selected indexes). Saved
-     *  per-feed selections are never rewritten when this changes. */
+    /** Languages preferred when auto-selecting NEW verified, dated article
+     *  sitemap sources at add time. Saved per-feed selections are never
+     *  rewritten when this changes. */
     sitemap_languages: string[];
     /** Follow category-scoped pagination/listing pages during discovery
      *  (global switch; per-site override: config_json `extract.follow`). */
