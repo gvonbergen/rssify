@@ -1409,12 +1409,20 @@ export async function discoverSitemapInventory(
       }
       if (!/^https?:$/i.test(resolved.protocol) || resolved.origin !== scope.origin) continue;
       const childUrl = normalizeUrl(resolved.href);
-      if (!candidates.has(childUrl)) {
+      const existingMeta = candidates.get(childUrl);
+      if (!existingMeta) {
         const childMeta = { origin: 'index' as const, parentUrl: url, ...(child.lastmod ? { lastmod: child.lastmod } : {}) };
         candidates.set(childUrl, childMeta);
         queue.push([childUrl, childMeta]);
+      } else if (!existingMeta.parentUrl) {
+        existingMeta.parentUrl = url;
+        if (child.lastmod) existingMeta.lastmod = child.lastmod;
       }
-      if (!records.has(childUrl)) {
+      const existingRecord = records.get(childUrl);
+      if (existingRecord) {
+        if (!existingRecord.parentUrl) existingRecord.parentUrl = url;
+        if (child.lastmod && !existingRecord.lastmod) existingRecord.lastmod = child.lastmod;
+      } else {
         const childIncoming = sourceFromProbe(childUrl, 'index', undefined, now, {
           parentUrl: url,
           ...(child.lastmod ? { lastmod: child.lastmod } : {}),
@@ -1567,12 +1575,13 @@ async function collectSelectedSource(
   now: number,
   budget: { remaining: number },
   seen: Set<string>,
+  skipFetch = false,
 ): Promise<CollectedSource> {
   if (seen.has(source.url)) return { entries: [], usable: false };
   seen.add(source.url);
   const scan = await store.getScan(source.url);
   const cached = await store.getEntries(source.url);
-  const due = !scan || scan.nextScanAt <= now;
+  const due = !skipFetch && (!scan || scan.nextScanAt <= now);
   let entries = cached;
   let kind = source.kind;
   let excluded = false;
@@ -1787,27 +1796,43 @@ async function collectSelectedSource(
     }
     if (childRecords.length) await store.upsertSources(childRecords);
 
-    const out: CandidateEntry[] = [];
-    let usable = false;
-    for (const child of childRecords) {
+    const plans: Array<{
+      child: SitemapSourceRecord;
+      due: boolean;
+      lastScanAt: number;
+      order: number;
+    }> = [];
+    for (let i = 0; i < childRecords.length; i++) {
+      const child = childRecords[i];
       if (!child.selected) continue;
       const childScan = await store.getScan(child.url);
-      const childDue = !childScan || childScan.nextScanAt <= now;
-      if (childDue) {
-        if (budget.remaining <= 0) continue;
-        budget.remaining -= 1;
+      const due = !childScan || childScan.nextScanAt <= now;
+      plans.push({ child, due, lastScanAt: childScan?.lastScanAt ?? 0, order: i });
+    }
+    const duePlans = plans
+      .filter((p) => p.due)
+      .sort((a, b) => a.lastScanAt - b.lastScanAt || a.order - b.order);
+    const cachedPlans = plans.filter((p) => !p.due);
+    const out: CandidateEntry[] = [];
+    let usable = false;
+    for (const plan of [...duePlans, ...cachedPlans]) {
+      let skipFetch = false;
+      if (plan.due) {
+        if (budget.remaining <= 0) skipFetch = true;
+        else budget.remaining -= 1;
       }
       const res = await collectSelectedSource(
         ctx,
         backends,
         section,
         scope,
-        child,
+        plan.child,
         store,
         preferred,
         now,
         budget,
         seen,
+        skipFetch,
       );
       if (res.usable) usable = true;
       out.push(...res.entries);

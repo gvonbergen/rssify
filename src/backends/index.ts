@@ -19,12 +19,14 @@ export function buildBackends(config: AppConfig, logger?: FirecrawlLogger): Back
   return {
     camofox: {
       fetch: (url, opts) => camofox.fetch(url, opts),
+      fetchWithStatus: (url) => camofox.fetchWithStatus(url),
     },
     firecrawl: {
       scrape: (url, opts) => firecrawl.scrape(url, opts),
     },
     plain: {
       fetch: (url, opts) => plain.fetch(url, opts),
+      fetchConditional: (url, opts) => plain.fetchConditional(url, opts),
     },
   };
 }
