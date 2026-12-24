@@ -1243,6 +1243,7 @@ function mergeInventoryRecord(
       selectionSource: existing.selectionSource,
       firstSeenAt: existing.firstSeenAt,
     };
+    delete merged.note;
     if (incoming.parentUrl && !incoming.lastmod) delete merged.lastmod;
     return merged;
   }
@@ -1582,7 +1583,8 @@ async function collectSelectedSource(
     }
 
     if (result.status === 'ok' && (result.notModified || result.unchanged)) {
-      const hasValidators = Boolean(result.etag || result.lastModified || validators);
+      const hasValidators =
+        supportsConditional && Boolean(result.etag || result.lastModified || validators);
       await store.setScan(source.url, {
         url: source.url,
         ...(result.etag || scan?.etag ? { etag: result.etag ?? scan?.etag } : {}),
@@ -1596,6 +1598,16 @@ async function collectSelectedSource(
         entryCount: scan?.entryCount ?? cached.length,
         unchangedCount: (scan?.unchangedCount ?? 0) + 1,
       });
+      const nextSource: SitemapSourceRecord = {
+        ...source,
+        state: cached.length === 0 ? 'empty' : 'verified',
+        entryCount: cached.length,
+        sampleCount: Math.min(cached.length, SITEMAP_INVENTORY_SAMPLE),
+        lastVerifiedAt: now,
+        lastSeenAt: now,
+      };
+      delete nextSource.note;
+      await store.upsertSources([nextSource]);
       ctx.logger.info(
         { url: source.url, notModified: !!result.notModified, unchanged: !!result.unchanged },
         'sitemap: unchanged — cached entries reused without reparse',
@@ -1654,20 +1666,20 @@ async function collectSelectedSource(
             classified.content === 'video' ||
             !languagesSuitable(classified.languages, preferred));
         if (autoDeselect) excluded = true;
-        await store.upsertSources([
-          {
-            ...source,
-            state: doc.entries.length === 0 ? 'empty' : 'verified',
-            kind,
-            languages: classified.languages,
-            content: classified.content,
-            selected: autoDeselect ? false : source.selected,
-            entryCount: doc.entries.length,
-            sampleCount: Math.min(doc.entries.length, SITEMAP_INVENTORY_SAMPLE),
-            lastVerifiedAt: now,
-            lastSeenAt: now,
-          },
-        ]);
+        const nextSource: SitemapSourceRecord = {
+          ...source,
+          state: doc.entries.length === 0 ? 'empty' : 'verified',
+          kind,
+          languages: classified.languages,
+          content: classified.content,
+          selected: autoDeselect ? false : source.selected,
+          entryCount: doc.entries.length,
+          sampleCount: Math.min(doc.entries.length, SITEMAP_INVENTORY_SAMPLE),
+          lastVerifiedAt: now,
+          lastSeenAt: now,
+        };
+        delete nextSource.note;
+        await store.upsertSources([nextSource]);
       }
     } else {
       // Failed/absent: keep any cached entries (stale-while-error) so unseen
