@@ -766,6 +766,93 @@ test('a cold-cache scrape keeps a child still advertised by a later selected ind
   }
 });
 
+test('an auto-selected child removed by topology is re-selected when its index lists it again', async () => {
+  mock.timers.enable({ apis: ['Date'] });
+  mock.timers.setTime(BASE);
+  try {
+    const indexUrl = 'https://inc.test/sitemap.xml';
+    const child = 'https://inc.test/sitemap-a.xml';
+    const childXml = urlset([{ loc: 'https://inc.test/news/en/2026/10/01/returnee' }]);
+    const store = createMemorySitemapStore(
+      [
+        source(indexUrl, {
+          kind: 'index',
+          content: 'unknown',
+          languages: [],
+          selectionSource: 'user',
+        }),
+      ],
+      'runtime',
+    );
+    const first = fakeBackends({
+      xml: { [indexUrl]: index([{ loc: child }]), [child]: childXml },
+    });
+    const firstItems = await discoverFromSitemap(ctxFor(store), first.backends, section, 100);
+    assert.deepEqual(firstItems?.map((i) => i.url), [
+      'https://inc.test/news/en/2026/10/01/returnee',
+    ]);
+    assert.equal((await store.listSources()).find((r) => r.url === child)?.selected, true);
+
+    mock.timers.setTime(BASE + 25 * 60 * 60 * 1000);
+    const second = fakeBackends({
+      xml: { [indexUrl]: index([]), [child]: childXml },
+    });
+    await discoverFromSitemap(ctxFor(store), second.backends, section, 100);
+    assert.equal((await store.listSources()).find((r) => r.url === child)?.selected, false);
+
+    mock.timers.setTime(BASE + 50 * 60 * 60 * 1000);
+    const third = fakeBackends({
+      xml: { [indexUrl]: index([{ loc: child }]), [child]: childXml },
+    });
+    const thirdItems = await discoverFromSitemap(ctxFor(store), third.backends, section, 100);
+    assert.deepEqual(thirdItems?.map((i) => i.url), [
+      'https://inc.test/news/en/2026/10/01/returnee',
+    ]);
+    assert.equal((await store.listSources()).find((r) => r.url === child)?.selected, true);
+    assert.ok(third.requested.includes(child));
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('an explicitly user-deselected child stays deselected when its index lists it again', async () => {
+  mock.timers.enable({ apis: ['Date'] });
+  mock.timers.setTime(BASE);
+  try {
+    const indexUrl = 'https://inc.test/sitemap.xml';
+    const child = 'https://inc.test/sitemap-user-off.xml';
+    const childXml = urlset([{ loc: 'https://inc.test/news/en/2026/10/01/blocked' }]);
+    const store = createMemorySitemapStore(
+      [
+        source(indexUrl, {
+          kind: 'index',
+          content: 'unknown',
+          languages: [],
+          selectionSource: 'user',
+        }),
+        source(child, {
+          origin: 'index',
+          parentUrl: indexUrl,
+          selected: false,
+          selectionSource: 'user',
+        }),
+      ],
+      'runtime',
+    );
+    const backends = fakeBackends({
+      xml: { [indexUrl]: index([{ loc: child }]), [child]: childXml },
+    });
+    const items = await discoverFromSitemap(ctxFor(store), backends.backends, section, 100);
+    assert.equal(items, null);
+    assert.ok(!backends.requested.includes(child));
+    const row = (await store.listSources()).find((r) => r.url === child);
+    assert.equal(row?.selected, false);
+    assert.equal(row?.selectionSource, 'user');
+  } finally {
+    mock.timers.reset();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Listing fallback + cooldown
 // ---------------------------------------------------------------------------

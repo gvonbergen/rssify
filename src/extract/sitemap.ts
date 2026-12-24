@@ -1875,6 +1875,13 @@ async function collectSelectedSource(
         const nextChild: SitemapSourceRecord = { ...prev, lastSeenAt: now };
         if (child.lastmod) nextChild.lastmod = child.lastmod;
         else delete nextChild.lastmod;
+        if (
+          !nextChild.selected &&
+          nextChild.selectionSource === 'auto' &&
+          childAutoSelected(nextChild, preferred)
+        ) {
+          nextChild.selected = true;
+        }
         childRecords.push(nextChild);
         continue;
       }
