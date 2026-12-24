@@ -275,8 +275,10 @@ const NO_DATE_EVIDENCE: SitemapDateEvidence = { urlDated: 0 };
  *  `/2026-10-01`, `/2026-10` — or a compact `/20261001` (1900–2099).
  *  A bare year is NOT date evidence: an archive-year page is not a dated
  *  article. */
-const DATE_IN_PATH =
-  /(?:^|\/)((?:19|20)\d{2})[/-](0?[1-9]|1[0-2])(?:[/-](0?[1-9]|[12]\d|3[01]))?(?=[/?#]|$)/g;
+const DATE_WITH_DAY_IN_PATH =
+  /(?:^|\/)((?:19|20)\d{2})[/-](0?[1-9]|1[0-2])[/-](0?[1-9]|[12]\d|3[01])(?=[/?#]|$)/g;
+const MONTH_ONLY_IN_PATH =
+  /(?:^|\/)((?:19|20)\d{2})[/-](0?[1-9]|1[0-2])(?![/-]\d)(?=[/?#]|$)/g;
 const COMPACT_DATE_IN_PATH =
   /(?:^|\/)((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?=[/?#]|$)/g;
 
@@ -292,8 +294,11 @@ function validUtcPathDate(year: string, month: string, day?: string): boolean {
 }
 
 function pathHasDate(path: string): boolean {
-  for (const m of path.matchAll(new RegExp(DATE_IN_PATH))) {
+  for (const m of path.matchAll(new RegExp(DATE_WITH_DAY_IN_PATH))) {
     if (validUtcPathDate(m[1], m[2], m[3])) return true;
+  }
+  for (const m of path.matchAll(new RegExp(MONTH_ONLY_IN_PATH))) {
+    if (validUtcPathDate(m[1], m[2])) return true;
   }
   for (const m of path.matchAll(new RegExp(COMPACT_DATE_IN_PATH))) {
     if (validUtcPathDate(m[1], m[2], m[3])) return true;

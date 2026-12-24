@@ -747,7 +747,11 @@ test('inventory rejects impossible calendar dates and accepts leap day', async (
   const invalidCompact = `${host}/invalid-compact.xml`;
   const leap = `${host}/leap.xml`;
   const xml: Record<string, string> = {
-    [invalidSep]: urlset([{ loc: `${host}/news/2026/02/31/story` }]),
+    [invalidSep]: urlset([
+      { loc: `${host}/news/2026/02/31/story` },
+      { loc: `${host}/news/2026/02/32/story` },
+      { loc: `${host}/news/2026-02-32/story` },
+    ]),
     [invalidCompact]: urlset([{ loc: `${host}/news/20260231/story` }]),
     [leap]: urlset([{ loc: `${host}/news/2024/02/29/story` }]),
   };
@@ -818,7 +822,8 @@ test('legacy auto rows without credible dates or article type stay checked but a
     });
     await store.replaceEntries(invalidDate, [
       { url: 'https://inc.test/news/2026/02/31/story', position: 0 },
-      { url: 'https://inc.test/news/20260231/story', position: 1 },
+      { url: 'https://inc.test/news/2026/02/32/story', position: 1 },
+      { url: 'https://inc.test/news/20260231/story', position: 2 },
     ]);
     await store.setScan(invalidDate, {
       url: invalidDate,

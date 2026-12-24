@@ -365,9 +365,7 @@ fetch), `discoverFromSitemapLocation`
 advertised hint or promoted last-good — with the same-origin gate),
 `rememberedSitemapUrl` / `rememberGoodSitemap` (the per-section promotion
 memory), `sampleIndexChildren` (the add-time both-ends document-order child
-sample), `pathHasDate` + `DATE_IN_PATH` / `COMPACT_DATE_IN_PATH` (URL-path
-date detection with real UTC calendar validation — a bare year or impossible
-date is never date evidence), `parseProbeDoc` /
+sample), `pathHasDate` + `DATE_WITH_DAY_IN_PATH` / `MONTH_ONLY_IN_PATH` / `COMPACT_DATE_IN_PATH` (URL-path date detection with real UTC calendar validation — a bare year or impossible date is never date evidence), `parseProbeDoc` /
 `NO_DATE_EVIDENCE` (probe-record parsing and date evidence; cached dry-run XML
 is reused without a new fetch).
 
