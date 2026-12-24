@@ -628,7 +628,7 @@ test('language-neutral entry URLs with hreflang alternates are still auto-select
   assert.equal(rec?.selected, true);
 });
 
-test('a saved auto-selected child first classified as an unsupported language is deselected and not refetched', async () => {
+test('a saved auto-selected child first classified as an unsupported language stays selected but is not emitted', async () => {
   mock.timers.enable({ apis: ['Date'] });
   mock.timers.setTime(BASE);
   try {
@@ -644,8 +644,9 @@ test('a saved auto-selected child first classified as an unsupported language is
           selectionSource: 'user',
         }),
         // A saved automatic selection that runtime verifies for the first
-        // time (legacy-style row): the narrowing safety still deselects it
-        // on a first classification that contradicts the language rules.
+        // time (legacy-style row). The first classification contradicts the
+        // language rules, so the source is NOT emitted — but the runtime
+        // never edits the saved membership: the box stays checked.
         source(child, {
           origin: 'index',
           parentUrl: indexUrl,
@@ -666,22 +667,51 @@ test('a saved auto-selected child first classified as an unsupported language is
     assert.equal(items, null);
     assert.ok(first.requested.includes(child));
     const rec = (await store.listSources()).find((r) => r.url === child);
-    assert.equal(rec?.selected, false);
+    assert.equal(rec?.selected, true);
+    assert.equal(rec?.selectionSource, 'auto');
     assert.equal(rec?.languages.includes('fr'), true);
 
+    // The saved membership governs later runs: the child stays in the crawl
+    // rotation, and once verified the saved selection emits it (the language
+    // gate is a first-classification signal only).
     mock.timers.setTime(BASE + 25 * 60 * 60 * 1000);
     const second = fakeBackends({
       xml: { [indexUrl]: index([{ loc: child }]), [child]: childXml },
     });
-    await discoverFromSitemap(ctxFor(store), second.backends, section, 100);
+    const secondItems = await discoverFromSitemap(ctxFor(store), second.backends, section, 100);
     assert.ok(second.requested.includes(indexUrl));
-    assert.ok(!second.requested.includes(child));
+    assert.ok(second.requested.includes(child));
+    assert.deepEqual(secondItems?.map((i) => i.url), [
+      'https://inc.test/news/fr/2026/10/01/fr-story',
+    ]);
+    assert.equal((await store.listSources()).find((r) => r.url === child)?.selected, true);
   } finally {
     mock.timers.reset();
   }
 });
 
-test('a saved auto-selected child dropped from its index is deselected and not refetched', async () => {
+test('a saved auto-selected source classified video stays checked but is not emitted', async () => {
+  // The source URL carries a video hint, so runtime classifies it video
+  // even though its entries are article-shaped. The old contract stopped
+  // emitting such sources; under strict saved membership the box stays
+  // checked — suitability governs emission, not membership.
+  const sm = 'https://inc.test/video-sitemap.xml';
+  const store = createMemorySitemapStore(
+    [source(sm, { selectionSource: 'auto', state: 'unverified', lastVerifiedAt: null })],
+    'runtime',
+  );
+  const backends = fakeBackends({
+    xml: { [sm]: urlset([{ loc: 'https://inc.test/news/2026/10/01/story' }]) },
+  });
+  const items = await discoverFromSitemap(ctxFor(store), backends.backends, section, 100);
+  assert.equal(items, null);
+  const row = (await store.listSources()).find((r) => r.url === sm);
+  assert.equal(row?.selected, true);
+  assert.equal(row?.selectionSource, 'auto');
+  assert.equal(row?.content, 'video');
+});
+
+test('a saved auto-selected child dropped from its index stays selected but is not emitted', async () => {
   mock.timers.enable({ apis: ['Date'] });
   mock.timers.setTime(BASE);
   try {
@@ -720,8 +750,10 @@ test('a saved auto-selected child dropped from its index is deselected and not r
     const secondItems = await discoverFromSitemap(ctxFor(store), second.backends, section, 100);
     assert.equal(secondItems, null);
     assert.deepEqual(second.requested, [indexUrl]);
+    // The saved membership is preserved: the dropped child stays checked —
+    // reachability is an emit concern, not a membership edit.
     const after = (await store.listSources()).find((r) => r.url === child);
-    assert.equal(after?.selected, false);
+    assert.equal(after?.selected, true);
   } finally {
     mock.timers.reset();
   }
@@ -812,7 +844,7 @@ test('emitted bookkeeping matches normalized URLs for raw tracking-parameter loc
   }
 });
 
-test('removing a child index deselects auto descendants without touching user or shared selections', async () => {
+test('removing a child index preserves saved membership — unreachable auto sources stop emitting, reachable and user sources continue', async () => {
   mock.timers.enable({ apis: ['Date'] });
   mock.timers.setTime(BASE);
   try {
@@ -886,10 +918,16 @@ test('removing a child index deselects auto descendants without touching user or
     const second = fakeBackends({ xml: { ...xmls, [rootA]: index([]) } });
     const secondItems = await discoverFromSitemap(ctxFor(store), second.backends, section, 100);
     const rows = new Map((await store.listSources()).map((r) => [r.url, r]));
-    assert.equal(rows.get(childB)?.selected, false);
-    assert.equal(rows.get(grandchildC1)?.selected, false);
+    // Membership is preserved: the runtime never unchecks anything.
+    assert.equal(rows.get(childB)?.selected, true);
+    assert.equal(rows.get(grandchildC1)?.selected, true);
     assert.equal(rows.get(userSibling)?.selected, true);
     assert.equal(rows.get(grandchildC2)?.selected, true);
+    // childB is unreachable (no reachable selected index lists it): kept
+    // checked but neither crawled nor emitted. C1 is listed only by the
+    // unreachable childB, so it stops emitting too; C2 stays reachable
+    // through otherIndex, and the user row always emits.
+    assert.ok(!second.requested.includes(childB));
     assert.ok(!second.requested.includes(grandchildC1));
     assert.ok(second.requested.includes(userSibling));
     assert.ok(second.requested.includes(grandchildC2));
@@ -954,7 +992,7 @@ test('a cold-cache scrape keeps a child still advertised by a later selected ind
   }
 });
 
-test('an auto-deselected child stays deselected when its index lists it again — only an explicit choice restores it', async () => {
+test('a child dropped and re-listed by its index keeps its saved selection throughout — the crawl never edits membership', async () => {
   mock.timers.enable({ apis: ['Date'] });
   mock.timers.setTime(BASE);
   try {
@@ -986,39 +1024,29 @@ test('an auto-deselected child stays deselected when its index lists it again �
     ]);
     assert.equal((await store.listSources()).find((r) => r.url === child)?.selected, true);
 
+    // The index drops the child: it is unreachable, so it stops emitting —
+    // but the runtime NEVER edits the saved membership: the box stays checked.
     mock.timers.setTime(BASE + 25 * 60 * 60 * 1000);
     const second = fakeBackends({
       xml: { [indexUrl]: index([]), [child]: childXml },
     });
-    await discoverFromSitemap(ctxFor(store), second.backends, section, 100);
-    assert.equal((await store.listSources()).find((r) => r.url === child)?.selected, false);
+    const secondItems = await discoverFromSitemap(ctxFor(store), second.backends, section, 100);
+    assert.equal(secondItems, null);
+    assert.ok(!second.requested.includes(child));
+    assert.equal((await store.listSources()).find((r) => r.url === child)?.selected, true);
 
-    // The index lists the child again. Reading the index is inventory only:
-    // the re-listed child is NOT silently re-selected or refetched — only an
-    // explicit operator choice may restore it to the crawl list.
+    // The index lists the child again: reachability returns with the listing,
+    // and the saved selection emits it again — no operator action needed,
+    // because membership was never changed.
     mock.timers.setTime(BASE + 50 * 60 * 60 * 1000);
     const third = fakeBackends({
       xml: { [indexUrl]: index([{ loc: child }]), [child]: childXml },
     });
     const thirdItems = await discoverFromSitemap(ctxFor(store), third.backends, section, 100);
-    assert.equal(thirdItems, null);
-    assert.ok(!third.requested.includes(child));
-    assert.equal((await store.listSources()).find((r) => r.url === child)?.selected, false);
-
-    // An explicit selection (the operator saving in Admin) is honored.
-    mock.timers.setTime(BASE + 75 * 60 * 60 * 1000);
-    const rows = await store.listSources();
-    const row = rows.find((r) => r.url === child)!;
-    await store.upsertSources([{ ...row, selected: true, selectionSource: 'user' }]);
-    const fourth = fakeBackends({
-      xml: { [indexUrl]: index([{ loc: child }]), [child]: childXml },
-    });
-    mock.timers.setTime(BASE + 100 * 60 * 60 * 1000);
-    const fourthItems = await discoverFromSitemap(ctxFor(store), fourth.backends, section, 100);
-    assert.deepEqual(fourthItems?.map((i) => i.url), [
+    assert.deepEqual(thirdItems?.map((i) => i.url), [
       'https://inc.test/news/en/2026/10/01/returnee',
     ]);
-    assert.ok(fourth.requested.includes(child));
+    assert.ok(third.requested.includes(child));
     assert.equal((await store.listSources()).find((r) => r.url === child)?.selected, true);
   } finally {
     mock.timers.reset();

@@ -1195,106 +1195,6 @@ export function createMemorySitemapStore(
   };
 }
 
-async function deselectAutoDescendants(store: SitemapStore, rootUrls: string[]): Promise<void> {
-  const rows = await store.listSources();
-  const byUrl = new Map(rows.map((r) => [r.url, r]));
-  const candidates = new Set<string>();
-  const queue: string[] = [];
-  for (const url of rootUrls) {
-    if (candidates.has(url)) continue;
-    const row = byUrl.get(url);
-    if (!row || row.selectionSource === 'user') continue;
-    candidates.add(url);
-    queue.push(url);
-  }
-  while (queue.length) {
-    const parent = queue.shift()!;
-    for (const row of rows) {
-      if (row.parentUrl !== parent || row.selectionSource === 'user') continue;
-      if (candidates.has(row.url)) continue;
-      candidates.add(row.url);
-      queue.push(row.url);
-    }
-  }
-  if (candidates.size === 0) return;
-
-  const reachable = new Set<string>();
-  const traversal: string[] = [];
-  const visited = new Set<string>();
-  for (const row of rows) {
-    if (row.kind !== 'index' || !row.selected || candidates.has(row.url)) continue;
-    traversal.push(row.url);
-  }
-  while (traversal.length) {
-    const indexUrl = traversal.shift()!;
-    if (visited.has(indexUrl)) continue;
-    visited.add(indexUrl);
-    let entries: SitemapEntryRecord[];
-    try {
-      entries = await store.getEntries(indexUrl);
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      let childUrl: string;
-      try {
-        const resolved = new URL(entry.url, indexUrl);
-        if (!/^https?:$/i.test(resolved.protocol)) continue;
-        childUrl = normalizeUrl(resolved.href);
-      } catch {
-        continue;
-      }
-      reachable.add(childUrl);
-      const childRow = byUrl.get(childUrl);
-      if (childRow && childRow.kind === 'index' && childRow.selected && !visited.has(childUrl)) {
-        traversal.push(childUrl);
-      }
-    }
-  }
-  const updates: SitemapSourceRecord[] = [];
-  for (const url of candidates) {
-    const row = byUrl.get(url);
-    if (!row || row.selectionSource === 'user' || !row.selected) continue;
-    if (reachable.has(url)) continue;
-    updates.push({ ...row, selected: false });
-  }
-  if (updates.length) await store.upsertSources(updates);
-}
-
-interface PendingDeselection {
-  roots: Set<string>;
-  candidates: Set<string>;
-}
-
-async function queueAutoDeselection(
-  store: SitemapStore,
-  rootUrls: string[],
-  pending: PendingDeselection,
-): Promise<void> {
-  if (rootUrls.length === 0) return;
-  const rows = await store.listSources();
-  const byUrl = new Map(rows.map((r) => [r.url, r]));
-  const queue: string[] = [];
-  for (const url of rootUrls) {
-    pending.roots.add(url);
-    const row = byUrl.get(url);
-    if (!row || row.selectionSource === 'user') continue;
-    if (!pending.candidates.has(url)) {
-      pending.candidates.add(url);
-      queue.push(url);
-    }
-  }
-  while (queue.length) {
-    const parent = queue.shift()!;
-    for (const row of rows) {
-      if (row.parentUrl !== parent || row.selectionSource === 'user') continue;
-      if (pending.candidates.has(row.url)) continue;
-      pending.candidates.add(row.url);
-      queue.push(row.url);
-    }
-  }
-}
-
 function sourceFromProbe(
   url: string,
   origin: SitemapSourceRecord['origin'],
@@ -1784,7 +1684,10 @@ interface CollectedSource {
  * budget: reading an index is inventory only — a newly discovered child is
  * recorded as an UNCHECKED candidate and is never fetched or selected by a
  * runtime read; only the saved selection (add-time verification or an
- * explicit operator choice) authorizes a child for article discovery. A
+ * explicit operator choice) authorizes a child for article discovery. The
+ * saved membership itself is IMMUTABLE at runtime: an unsuitable (static/
+ * video content, or a first-classification language mismatch) or
+ * unreachable saved auto source stays checked but is not emitted. A
  * 304/unchanged 200 reuses the cached entries without reparsing.
  */
 async function collectSelectedSource(
@@ -1798,7 +1701,6 @@ async function collectSelectedSource(
   now: number,
   budget: { remaining: number },
   seen: Set<string>,
-  pending: PendingDeselection,
   skipFetch = false,
 ): Promise<CollectedSource> {
   if (seen.has(source.url)) return { entries: [], usable: false };
@@ -1808,7 +1710,7 @@ async function collectSelectedSource(
   const due = !skipFetch && (!scan || scan.nextScanAt <= now);
   let entries = cached;
   let kind = source.kind;
-  let excluded = false;
+  let emitSuppressed = false;
 
   if (due) {
     const supportsConditional =
@@ -1866,6 +1768,14 @@ async function collectSelectedSource(
       };
       delete nextSource.note;
       await store.upsertSources([nextSource]);
+      // An unsuitable saved auto source stays checked, but its cached
+      // entries are not emitted: suitability governs emission, not membership.
+      if (
+        source.selectionSource === 'auto' &&
+        (source.content === 'static' || source.content === 'video')
+      ) {
+        emitSuppressed = true;
+      }
       ctx.logger.info(
         { url: source.url, notModified: !!result.notModified, unchanged: !!result.unchanged },
         'sitemap: unchanged — cached entries reused without reparse',
@@ -1917,23 +1827,29 @@ async function collectSelectedSource(
             ? classifySitemapSource(source.url, doc, result.xml)
             : { languages: source.languages, content: source.content };
         const firstClassification = source.state === 'unverified' || source.lastVerifiedAt === null;
-        const autoDeselect =
+        // The saved membership is IMMUTABLE at runtime: an unsuitable source
+        // stays checked, but checked-ness alone never authorizes emission.
+        const unsuitable =
           kind === 'urlset' &&
           source.selectionSource === 'auto' &&
-          source.selected &&
           (classified.content === 'static' ||
             classified.content === 'video' ||
             (Boolean(source.parentUrl) &&
               firstClassification &&
               !languagesSuitable(classified.languages, preferred)));
-        if (autoDeselect) excluded = true;
+        if (unsuitable) {
+          emitSuppressed = true;
+          ctx.logger.info(
+            { url: source.url, content: classified.content },
+            'sitemap: selected source classified unsuitable — kept checked, not emitted',
+          );
+        }
         const nextSource: SitemapSourceRecord = {
           ...source,
           state: doc.entries.length === 0 ? 'empty' : 'verified',
           kind,
           languages: classified.languages,
           content: classified.content,
-          selected: autoDeselect ? false : source.selected,
           entryCount: doc.entries.length,
           sampleCount: Math.min(doc.entries.length, SITEMAP_INVENTORY_SAMPLE),
           lastVerifiedAt: now,
@@ -1941,7 +1857,6 @@ async function collectSelectedSource(
         };
         delete nextSource.note;
         await store.upsertSources([nextSource]);
-        if (autoDeselect) await queueAutoDeselection(store, [source.url], pending);
       }
     } else {
       // Failed/absent: keep any cached entries (stale-while-error) so unseen
@@ -1969,11 +1884,16 @@ async function collectSelectedSource(
         { url: source.url, reason: result.reason ?? result.status },
         'sitemap: selected source unusable — trying the next selected source',
       );
+      if (
+        source.selectionSource === 'auto' &&
+        (source.content === 'static' || source.content === 'video')
+      ) {
+        emitSuppressed = true;
+      }
     }
   }
 
   if (kind === 'index') {
-    if (excluded) return { entries: [], usable: false };
     const childEntries = sortByLastmodDesc(entries);
     const existing = new Map((await store.listSources()).map((r) => [r.url, r]));
     const childRecords: SitemapSourceRecord[] = [];
@@ -2027,21 +1947,6 @@ async function collectSelectedSource(
       // discovery, and the saved crawl list is never expanded silently.
       childRecords.push(rec);
     }
-    const advertisedChildUrls = new Set(childRecords.map((r) => r.url));
-    const removedChildren = [...existing.values()].filter(
-      (r) =>
-        r.parentUrl === source.url &&
-        r.selectionSource === 'auto' &&
-        r.selected &&
-        !advertisedChildUrls.has(r.url),
-    );
-    if (removedChildren.length) {
-      await queueAutoDeselection(
-        store,
-        removedChildren.map((r) => r.url),
-        pending,
-      );
-    }
     if (childRecords.length) await store.upsertSources(childRecords);
 
     const plans: Array<{
@@ -2080,7 +1985,6 @@ async function collectSelectedSource(
         now,
         budget,
         seen,
-        pending,
         skipFetch,
       );
       if (res.usable) usable = true;
@@ -2119,11 +2023,72 @@ async function collectSelectedSource(
       ...(e.lastEmittedAt ? { lastEmittedAt: e.lastEmittedAt } : {}),
     });
   }
-  if (excluded) return { entries: [], usable: false };
+  if (emitSuppressed) return { entries: [], usable: false };
   return { entries: sectionEntries, usable: sectionEntries.length > 0 };
 }
 
-/** Runtime discovery across SELECTED sources only. */
+/**
+ * True when a saved row is reachable for emission: a root (no parentUrl)
+ * always is; a child is reachable when some SELECTED index lists it AND that
+ * index is itself reachable. Reachability is an EMIT concern — it never
+ * edits membership. `memo`/`visiting` make the recursion run-local and
+ * cycle-safe.
+ */
+async function savedSourceIsReachable(
+  store: SitemapStore,
+  url: string,
+  hasParent: boolean,
+  memo: Map<string, boolean>,
+  visiting: Set<string>,
+): Promise<boolean> {
+  if (!hasParent) return true;
+  const known = memo.get(url);
+  if (known !== undefined) return known;
+  if (visiting.has(url)) return false;
+  visiting.add(url);
+  let reachable = false;
+  const rows = await store.listSources();
+  for (const row of rows) {
+    if (reachable) break;
+    if (!row.selected || row.kind !== 'index' || row.url === url) continue;
+    let entries: SitemapEntryRecord[];
+    try {
+      entries = await store.getEntries(row.url);
+    } catch {
+      continue;
+    }
+    let listed = false;
+    for (const entry of entries) {
+      try {
+        const resolved = new URL(entry.url, row.url);
+        if (!/^https?:$/i.test(resolved.protocol)) continue;
+        if (normalizeUrl(resolved.href) === url) {
+          listed = true;
+          break;
+        }
+      } catch {
+        continue;
+      }
+    }
+    if (!listed) continue;
+    if (
+      await savedSourceIsReachable(store, row.url, Boolean(row.parentUrl), memo, visiting)
+    ) {
+      reachable = true;
+    }
+  }
+  visiting.delete(url);
+  memo.set(url, reachable);
+  return reachable;
+}
+
+/**
+ * Runtime discovery across SELECTED sources only. The saved membership is
+ * immutable here: nothing is ever selected or deselected by a runtime read.
+ * Unsuitable or unreachable saved auto sources stay checked but are not
+ * emitted; reachability/eligibility, verification/status and cooldown/cache
+ * behavior are kept separate from membership.
+ */
 async function discoverFromSelectedSources(
   ctx: ScraperContext,
   backends: Backends,
@@ -2151,10 +2116,11 @@ async function discoverFromSelectedSources(
   const all: CandidateEntry[] = [];
   let usable = false;
   const seen = new Set<string>();
-  const pending: PendingDeselection = { roots: new Set(), candidates: new Set() };
+  const reachMemo = new Map<string, boolean>();
+  const reachVisiting = new Set<string>();
   for (const source of selected) {
     const latest = (await store.listSources()).find((r) => r.url === source.url);
-    if (!latest || !latest.selected || pending.candidates.has(latest.url)) continue;
+    if (!latest || !latest.selected) continue;
     // Same-origin gate for the selected root too (index children already
     // have it): a tampered/stale inventory row must not become an SSRF or
     // cross-origin fetch target.
@@ -2174,6 +2140,26 @@ async function discoverFromSelectedSources(
       );
       continue;
     }
+    // Reachability is an EMIT concern, kept separate from membership: a saved
+    // auto child that no reachable selected index lists anymore stays checked,
+    // but is neither crawled nor emitted until an index (or the operator)
+    // lists it again.
+    if (latest.selectionSource === 'auto' && latest.parentUrl) {
+      const reachable = await savedSourceIsReachable(
+        store,
+        latest.url,
+        true,
+        reachMemo,
+        reachVisiting,
+      );
+      if (!reachable) {
+        ctx.logger.info(
+          { url: latest.url },
+          'sitemap: selected source is not listed by any selected index — kept checked, not emitted',
+        );
+        continue;
+      }
+    }
     const res = await collectSelectedSource(
       ctx,
       backends,
@@ -2185,13 +2171,9 @@ async function discoverFromSelectedSources(
       now,
       { remaining: SITEMAP_MAX_INDEX_CHILDREN },
       seen,
-      pending,
     );
     if (res.usable) usable = true;
     all.push(...res.entries);
-  }
-  if (pending.roots.size) {
-    await deselectAutoDescendants(store, [...pending.roots]);
   }
   if (!usable) {
     ctx.logger.info(
