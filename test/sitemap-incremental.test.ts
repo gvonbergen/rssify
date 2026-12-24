@@ -713,6 +713,59 @@ test('removing a child index deselects auto descendants without touching user or
   }
 });
 
+test('a cold-cache scrape keeps a child still advertised by a later selected index', async () => {
+  mock.timers.enable({ apis: ['Date'] });
+  mock.timers.setTime(BASE);
+  try {
+    const indexA = 'https://inc.test/index-a.xml';
+    const indexB = 'https://inc.test/index-b.xml';
+    const childC = 'https://inc.test/sitemap-c.xml';
+    const store = createMemorySitemapStore(
+      [
+        source(indexA, {
+          kind: 'index',
+          content: 'unknown',
+          languages: [],
+          selected: true,
+          selectionSource: 'user',
+        }),
+        source(indexB, {
+          kind: 'index',
+          content: 'unknown',
+          languages: [],
+          selected: true,
+          selectionSource: 'user',
+        }),
+        source(childC, {
+          origin: 'index',
+          parentUrl: indexA,
+          selected: true,
+          selectionSource: 'auto',
+        }),
+      ],
+      'runtime',
+    );
+    const backends = fakeBackends({
+      xml: {
+        [indexA]: index([]),
+        [indexB]: index([{ loc: childC }]),
+        [childC]: urlset([{ loc: 'https://inc.test/news/en/2026/10/01/shared-child' }]),
+      },
+    });
+    const items = await discoverFromSitemap(ctxFor(store), backends.backends, section, 100);
+    assert.deepEqual(items?.map((i) => i.url), [
+      'https://inc.test/news/en/2026/10/01/shared-child',
+    ]);
+    const row = (await store.listSources()).find((r) => r.url === childC);
+    assert.equal(row?.selected, true);
+    assert.ok(backends.requested.includes(indexA));
+    assert.ok(backends.requested.includes(indexB));
+    assert.ok(backends.requested.includes(childC));
+  } finally {
+    mock.timers.reset();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Listing fallback + cooldown
 // ---------------------------------------------------------------------------

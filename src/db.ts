@@ -586,14 +586,25 @@ export function sitemapStore(db: Db, site: string, mode: 'runtime' | 'setup' = '
       return listSitemapSources(db, site);
     },
     async upsertSources(records) {
-      const protectedRows = records
-        .filter((r) => r.selected || r.selectionSource === 'user')
-        .sort((a, b) => Number(b.selected) - Number(a.selected) || b.lastSeenAt - a.lastSeenAt);
-      const autoRows = records
-        .filter((r) => !r.selected && r.selectionSource !== 'user')
-        .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
-        .slice(0, 100);
-      upsertSitemapSources(db, site, [...protectedRows, ...autoRows]);
+      const persisted = new Map(listSitemapSources(db, site).map((r) => [r.url, r]));
+      const protectedRows: typeof records = [];
+      const autoRows: typeof records = [];
+      for (const r of records) {
+        const previousSelected = persisted.get(r.url)?.selected === true;
+        if (r.selected || r.selectionSource === 'user' || previousSelected) {
+          protectedRows.push(r);
+        } else {
+          autoRows.push(r);
+        }
+      }
+      protectedRows.sort(
+        (a, b) => Number(b.selected) - Number(a.selected) || b.lastSeenAt - a.lastSeenAt,
+      );
+      autoRows.sort((a, b) => b.lastSeenAt - a.lastSeenAt);
+      upsertSitemapSources(db, site, [
+        ...protectedRows,
+        ...autoRows.slice(0, 100),
+      ]);
       pruneSitemapKvToInventory(db, site);
     },
     async getScan(url) {

@@ -1228,6 +1228,40 @@ async function deselectAutoDescendants(store: SitemapStore, rootUrls: string[]):
   if (updates.length) await store.upsertSources(updates);
 }
 
+interface PendingDeselection {
+  roots: Set<string>;
+  candidates: Set<string>;
+}
+
+async function queueAutoDeselection(
+  store: SitemapStore,
+  rootUrls: string[],
+  pending: PendingDeselection,
+): Promise<void> {
+  if (rootUrls.length === 0) return;
+  const rows = await store.listSources();
+  const byUrl = new Map(rows.map((r) => [r.url, r]));
+  const queue: string[] = [];
+  for (const url of rootUrls) {
+    pending.roots.add(url);
+    const row = byUrl.get(url);
+    if (!row || row.selectionSource === 'user') continue;
+    if (!pending.candidates.has(url)) {
+      pending.candidates.add(url);
+      queue.push(url);
+    }
+  }
+  while (queue.length) {
+    const parent = queue.shift()!;
+    for (const row of rows) {
+      if (row.parentUrl !== parent || row.selectionSource === 'user') continue;
+      if (pending.candidates.has(row.url)) continue;
+      pending.candidates.add(row.url);
+      queue.push(row.url);
+    }
+  }
+}
+
 function sourceFromProbe(
   url: string,
   origin: SitemapSourceRecord['origin'],
@@ -1644,6 +1678,7 @@ async function collectSelectedSource(
   now: number,
   budget: { remaining: number },
   seen: Set<string>,
+  pending: PendingDeselection,
   skipFetch = false,
 ): Promise<CollectedSource> {
   if (seen.has(source.url)) return { entries: [], usable: false };
@@ -1783,7 +1818,7 @@ async function collectSelectedSource(
         };
         delete nextSource.note;
         await store.upsertSources([nextSource]);
-        if (autoDeselect) await deselectAutoDescendants(store, [source.url]);
+        if (autoDeselect) await queueAutoDeselection(store, [source.url], pending);
       }
     } else {
       // Failed/absent: keep any cached entries (stale-while-error) so unseen
@@ -1873,9 +1908,10 @@ async function collectSelectedSource(
         !advertisedChildUrls.has(r.url),
     );
     if (removedChildren.length) {
-      await deselectAutoDescendants(
+      await queueAutoDeselection(
         store,
         removedChildren.map((r) => r.url),
+        pending,
       );
     }
     if (childRecords.length) await store.upsertSources(childRecords);
@@ -1916,6 +1952,7 @@ async function collectSelectedSource(
         now,
         budget,
         seen,
+        pending,
         skipFetch,
       );
       if (res.usable) usable = true;
@@ -1986,9 +2023,10 @@ async function discoverFromSelectedSources(
   const all: CandidateEntry[] = [];
   let usable = false;
   const seen = new Set<string>();
+  const pending: PendingDeselection = { roots: new Set(), candidates: new Set() };
   for (const source of selected) {
     const latest = (await store.listSources()).find((r) => r.url === source.url);
-    if (!latest || !latest.selected) continue;
+    if (!latest || !latest.selected || pending.candidates.has(latest.url)) continue;
     // Same-origin gate for the selected root too (index children already
     // have it): a tampered/stale inventory row must not become an SSRF or
     // cross-origin fetch target.
@@ -2019,9 +2057,13 @@ async function discoverFromSelectedSources(
       now,
       { remaining: SITEMAP_MAX_INDEX_CHILDREN },
       seen,
+      pending,
     );
     if (res.usable) usable = true;
     all.push(...res.entries);
+  }
+  if (pending.roots.size) {
+    await deselectAutoDescendants(store, [...pending.roots]);
   }
   if (!usable) {
     ctx.logger.info(

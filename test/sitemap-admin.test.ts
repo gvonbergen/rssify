@@ -271,3 +271,26 @@ test('more than 100 selected sitemap sources survive one upsert', async () => {
     await removeTempDir(dir);
   }
 });
+
+test('SQLite sitemap store applies a >100-row deselection transition completely', async () => {
+  const dir = await makeTempDir();
+  const { db } = openTempDb(dir);
+  try {
+    insertSite(db, { ...siteRow('transition'), config_json: '{}', module_path: 'sites/transition.ts' });
+    const store = sitemapStore(db, 'transition', 'runtime');
+    const records = Array.from({ length: 105 }, (_, i) =>
+      src(`https://transition.test/sitemap-${i}.xml`, {
+        selected: true,
+        selectionSource: 'auto',
+      }),
+    );
+    await store.upsertSources(records);
+    assert.equal((await store.listSources()).filter((r) => r.selected).length, 105);
+    const current = await store.listSources();
+    await store.upsertSources(current.map((r) => ({ ...r, selected: false })));
+    assert.equal((await store.listSources()).filter((r) => r.selected).length, 0);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
