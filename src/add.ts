@@ -571,6 +571,7 @@ export async function add(
         backoff: sitemapBackoffStore(db),
       },
     );
+    const existingSelected = existingSources.some((s) => s.selected);
     let inventory: SitemapSourceRecord[] = [];
     try {
       inventory = await discoverSitemapInventory({
@@ -580,13 +581,13 @@ export async function add(
         config: configInputs,
         store: sitemapStore,
         languages: sitemapLanguages,
-        autoSelect: existingSources.length > 0,
+        autoSelect: existingSelected,
       });
     } catch (e) {
       log.push(`sitemap inventory warning: ${String((e as Error)?.message ?? e)}`);
       inventory = await sitemapStore.listSources();
     }
-    sitemapSetupSummary(log, inventory, sitemapLanguages, existingSources.length > 0);
+    sitemapSetupSummary(log, inventory, sitemapLanguages, existingSelected);
     insertSection(db, {
       site: existingSite.site,
       section,
