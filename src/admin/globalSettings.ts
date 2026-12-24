@@ -523,8 +523,15 @@ export function applyGlobalSettings(
   if (p.scrapeDelayLowerSec !== undefined) w.push(['defaults.scrape_delay.lower_sec', p.scrapeDelayLowerSec]);
   if (p.scrapeDelayUpperSec !== undefined) w.push(['defaults.scrape_delay.upper_sec', p.scrapeDelayUpperSec]);
   if (p.discoverMax !== undefined) w.push(['defaults.discover_max', p.discoverMax]);
-  if (p.sitemapLanguages !== undefined)
-    w.push(['defaults.sitemap_languages', p.sitemapLanguages.map((s) => s.toLowerCase())]);
+  if (p.sitemapLanguages !== undefined) {
+    const normalized: string[] = [];
+    for (const raw of p.sitemapLanguages) {
+      const code = raw.trim().toLowerCase();
+      if (!/^[a-z]{2,3}(?:-[a-z0-9]{2,8})?$/.test(code)) continue;
+      if (!normalized.includes(code)) normalized.push(code);
+    }
+    w.push(['defaults.sitemap_languages', normalized]);
+  }
   if (p.follow !== undefined) w.push(['defaults.follow', p.follow]);
   if (p.followDepth !== undefined) w.push(['defaults.follow_depth', p.followDepth]);
   if (p.followUntil404 !== undefined) w.push(['defaults.follow_until_404', p.followUntil404]);

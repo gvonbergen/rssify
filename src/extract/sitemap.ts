@@ -220,24 +220,26 @@ export function classifySitemapSource(
   const entries = doc?.entries ?? [];
   const sample = entries.slice(0, SITEMAP_INVENTORY_SAMPLE);
   const languages = new Set<string>();
-  const urlLang = languageFromUrl(url);
-  if (urlLang) languages.add(urlLang);
-  // hreflang alternates are the strongest per-entry language signal.
-  if (xml) {
-    const re = /hreflang\s*=\s*["']([a-zA-Z0-9_-]+)["']/g;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(xml)) !== null) {
-      const raw = m[1].toLowerCase();
-      if (raw === 'x-default') continue;
-      if (!/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/.test(raw)) continue;
-      const code = raw.split('-')[0];
-      if (code === 'und' || code === 'mul' || code === 'mis' || code === 'zxx') continue;
-      languages.add(code);
-    }
-  }
   for (const e of sample) {
     const l = languageFromUrl(e.url);
     if (l) languages.add(l);
+  }
+  if (languages.size === 0) {
+    const urlLang = languageFromUrl(url);
+    if (urlLang) {
+      languages.add(urlLang);
+    } else if (xml) {
+      const re = /hreflang\s*=\s*["']([a-zA-Z0-9_-]+)["']/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(xml)) !== null) {
+        const raw = m[1].toLowerCase();
+        if (raw === 'x-default') continue;
+        if (!/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/.test(raw)) continue;
+        const code = raw.split('-')[0];
+        if (code === 'und' || code === 'mul' || code === 'mis' || code === 'zxx') continue;
+        languages.add(code);
+      }
+    }
   }
   const videoEntries = sample.filter((e) => {
     let p: string;
@@ -1696,9 +1698,7 @@ async function collectSelectedSource(
           kind === 'urlset' &&
           source.selectionSource === 'auto' &&
           source.selected &&
-          (classified.content === 'static' ||
-            classified.content === 'video' ||
-            !languagesSuitable(classified.languages, preferred));
+          (classified.content === 'static' || classified.content === 'video');
         if (autoDeselect) excluded = true;
         const nextSource: SitemapSourceRecord = {
           ...source,
