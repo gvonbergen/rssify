@@ -385,8 +385,11 @@
     const hidden = qs('input[type="hidden"][data-json-list]', picker);
     const boxes = qsa('input[type="checkbox"][data-sitemap-source]', picker);
     if (!hidden || boxes.length === 0) continue;
+    const initial = JSON.stringify(boxes.filter((b) => b.checked).map((b) => b.value));
     const sync = () => {
-      hidden.value = JSON.stringify(boxes.filter((b) => b.checked).map((b) => b.value));
+      const current = JSON.stringify(boxes.filter((b) => b.checked).map((b) => b.value));
+      hidden.value = current;
+      hidden.disabled = current === initial;
     };
     for (const box of boxes) box.addEventListener('change', sync);
     sync();

@@ -1240,3 +1240,36 @@ test('password change: a non-JSON failure keeps the form and reports the status'
   );
   assert.equal(navs.length, 0);
 });
+
+test('sitemap picker omits unchanged sitemapSelected and submits changed selection', async () => {
+  const fx = loadAdmin('site-config.html', 'http://localhost/admin/sites/heise?tab=config', {
+    restore: (doc) => {
+      const form = doc.querySelector('form[data-admin-form]');
+      if (!form) return;
+      const field = doc.createElement('div');
+      field.className = 'admin-field';
+      field.setAttribute('data-sitemap-sources', '');
+      field.innerHTML =
+        '<input type="hidden" name="sitemapSelected" data-json-list value=\'["https://x.test/a.xml"]\'>' +
+        '<input type="checkbox" data-sitemap-source value="https://x.test/a.xml" checked>' +
+        '<input type="checkbox" data-sitemap-source value="https://x.test/b.xml">';
+      form.insertBefore(field, form.firstChild);
+    },
+  });
+  const form = fx.dom.window.document.querySelector('form[data-admin-form]');
+  assert.ok(form);
+  submit(fx.win, form);
+  await tick();
+  assert.equal(sent(fx.calls).patch.sitemapSelected, undefined);
+
+  const boxB = form.querySelector('input[data-sitemap-source][value="https://x.test/b.xml"]') as HTMLInputElement | null;
+  assert.ok(boxB);
+  boxB.checked = true;
+  boxB.dispatchEvent(new fx.win.Event('change', { bubbles: true }));
+  submit(fx.win, form);
+  await tick();
+  assert.deepEqual(sent(fx.calls).patch.sitemapSelected, [
+    'https://x.test/a.xml',
+    'https://x.test/b.xml',
+  ]);
+});

@@ -1068,9 +1068,8 @@ async function rememberGoodSitemap(
  * An active cooldown at run start skips the probes the same way. Never
  * throws.
  *
- * The `<lastmod>` rides along as the discovery date hint: the article page's
- * own structured date still wins downstream (`choosePublishedDate`), and the
- * hint only fills the gap for pages that expose no date at all.
+ * `<lastmod>` is a scheduling/prioritization hint only, never a publication
+ * date hint.
  */
 function boundSitemapRecords(records: SitemapSourceRecord[]): SitemapSourceRecord[] {
   const protectedRows = records

@@ -31,10 +31,11 @@ import {
   getSite,
   listSitemapSources,
   parseSiteConfig,
-  replaceSitemapSources,
   updateSiteConfig,
   updateSiteSchedule,
   updateSiteTitle,
+  updateSitemapSourceSelections,
+  upsertSitemapSources,
   type Db,
   type SiteRow,
 } from '../db.ts';
@@ -645,12 +646,25 @@ export function applySiteSettings(
   if (patch.sitemapSelected !== undefined && sitemapInventory) {
     const selected = patch.sitemapSelected === null ? [] : [...new Set(patch.sitemapSelected)];
     const wanted = new Set(selected);
+    const persistedUrls = new Set(listSitemapSources(db, site).map((r) => r.url));
+    const existingChanges: Array<{
+      url: string;
+      selected: boolean;
+      selectionSource: 'user';
+    }> = [];
+    const newRows: SitemapSourceRecord[] = [];
     for (const rec of sitemapInventory) {
-      rec.selected = wanted.has(rec.url);
-      rec.selectionSource = 'user';
+      const nextSelected = wanted.has(rec.url);
+      if (nextSelected === rec.selected) continue;
+      if (persistedUrls.has(rec.url)) {
+        existingChanges.push({ url: rec.url, selected: nextSelected, selectionSource: 'user' });
+      } else {
+        newRows.push({ ...rec, selected: nextSelected, selectionSource: 'user' });
+      }
     }
-    replaceSitemapSources(db, site, sitemapInventory);
-    changed.push('sitemapSelected');
+    if (existingChanges.length) updateSitemapSourceSelections(db, site, existingChanges);
+    if (newRows.length) upsertSitemapSources(db, site, newRows);
+    if (existingChanges.length || newRows.length) changed.push('sitemapSelected');
   }
   if (changed.length > 0) updateSiteConfig(db, site, JSON.stringify(cfg));
   return { changed };

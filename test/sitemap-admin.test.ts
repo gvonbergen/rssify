@@ -294,3 +294,95 @@ test('SQLite sitemap store applies a >100-row deselection transition completely'
     await removeTempDir(dir);
   }
 });
+
+test('unchanged sitemapSelected on a title save preserves provenance and concurrent rows', async () => {
+  const dir = await makeTempDir();
+  const { db } = openTempDb(dir);
+  try {
+    insertSite(db, { ...siteRow('generic'), config_json: JSON.stringify({ template: 'generic' }), module_path: 'sites/generic.ts' });
+    const selectedUrl = 'https://generic.test/sitemap-a.xml';
+    const otherUrl = 'https://generic.test/sitemap-b.xml';
+    const concurrentUrl = 'https://generic.test/sitemap-concurrent.xml';
+    upsertSitemapSources(db, 'generic', [
+      src(selectedUrl, { selected: true, selectionSource: 'auto' }),
+      src(otherUrl, { selected: false, selectionSource: 'auto' }),
+    ]);
+    upsertSitemapSources(db, 'generic', [
+      src(concurrentUrl, { selected: false, selectionSource: 'auto' }),
+    ]);
+    const config = structuredClone(DEFAULT_CONFIG);
+    applySiteSettings(db, 'generic', { title: 'Renamed', sitemapSelected: [selectedUrl] }, config);
+    const stored = new Map(listSitemapSources(db, 'generic').map((r) => [r.url, r]));
+    assert.equal(stored.get(selectedUrl)?.selectionSource, 'auto');
+    assert.equal(stored.get(selectedUrl)?.selected, true);
+    assert.equal(stored.get(otherUrl)?.selectionSource, 'auto');
+    const concurrent = stored.get(concurrentUrl);
+    assert.ok(concurrent);
+    assert.equal(concurrent?.selectionSource, 'auto');
+    assert.equal(concurrent?.selected, false);
+    assert.equal(getSite(db, 'generic')?.title, 'Renamed');
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('stale form sitemap selection changes mark only changed rows user-owned', async () => {
+  const dir = await makeTempDir();
+  const { db } = openTempDb(dir);
+  try {
+    insertSite(db, { ...siteRow('generic'), config_json: JSON.stringify({ template: 'generic' }), module_path: 'sites/generic.ts' });
+    const a = 'https://generic.test/sitemap-a.xml';
+    const b = 'https://generic.test/sitemap-b.xml';
+    const c = 'https://generic.test/sitemap-c.xml';
+    const d = 'https://generic.test/sitemap-d.xml';
+    upsertSitemapSources(db, 'generic', [
+      src(a, { selected: true, selectionSource: 'auto' }),
+      src(b, { selected: false, selectionSource: 'auto' }),
+      src(c, { selected: false, selectionSource: 'auto' }),
+      src(d, { selected: true, selectionSource: 'auto' }),
+    ]);
+    const config = structuredClone(DEFAULT_CONFIG);
+    applySiteSettings(db, 'generic', { sitemapSelected: [b, d] }, config);
+    const stored = new Map(listSitemapSources(db, 'generic').map((r) => [r.url, r]));
+    assert.equal(stored.get(a)?.selected, false);
+    assert.equal(stored.get(a)?.selectionSource, 'user');
+    assert.equal(stored.get(b)?.selected, true);
+    assert.equal(stored.get(b)?.selectionSource, 'user');
+    assert.equal(stored.get(c)?.selected, false);
+    assert.equal(stored.get(c)?.selectionSource, 'auto');
+    assert.equal(stored.get(d)?.selected, true);
+    assert.equal(stored.get(d)?.selectionSource, 'auto');
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('an explicitly Admin-deselected sitemap row is not silently re-selected', async () => {
+  const dir = await makeTempDir();
+  const { db } = openTempDb(dir);
+  try {
+    insertSite(db, { ...siteRow('generic'), config_json: JSON.stringify({ template: 'generic' }), module_path: 'sites/generic.ts' });
+    const url = 'https://generic.test/sitemap-a.xml';
+    upsertSitemapSources(db, 'generic', [
+      src(url, { selected: true, selectionSource: 'auto' }),
+    ]);
+    const config = structuredClone(DEFAULT_CONFIG);
+    applySiteSettings(db, 'generic', { sitemapSelected: [] }, config);
+    let row = listSitemapSources(db, 'generic').find((r) => r.url === url);
+    assert.equal(row?.selected, false);
+    assert.equal(row?.selectionSource, 'user');
+    applySiteSettings(db, 'generic', { title: 'Unrelated' }, config);
+    row = listSitemapSources(db, 'generic').find((r) => r.url === url);
+    assert.equal(row?.selected, false);
+    assert.equal(row?.selectionSource, 'user');
+    applySiteSettings(db, 'generic', { title: 'Still unrelated', sitemapSelected: [] }, config);
+    row = listSitemapSources(db, 'generic').find((r) => r.url === url);
+    assert.equal(row?.selected, false);
+    assert.equal(row?.selectionSource, 'user');
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});

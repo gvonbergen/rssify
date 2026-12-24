@@ -549,6 +549,22 @@ export function upsertSitemapSources(db: Db, site: string, records: SitemapSourc
   ).run(site, site);
 }
 
+/** Update selected/selection_source for existing rows in place. */
+export function updateSitemapSourceSelections(
+  db: Db,
+  site: string,
+  changes: Array<{ url: string; selected: boolean; selectionSource: SitemapSelectionSource }>,
+): void {
+  if (changes.length === 0) return;
+  const stmt = db.prepare(
+    'UPDATE sitemap_sources SET selected=?, selection_source=? WHERE site=? AND url=?',
+  );
+  const tx = db.transaction((rows: typeof changes) => {
+    for (const r of rows) stmt.run(r.selected ? 1 : 0, r.selectionSource, site, r.url);
+  });
+  tx(changes);
+}
+
 /** Drop scan/entry cache rows whose source is no longer in the inventory. */
 function pruneSitemapKvToInventory(db: Db, site: string): void {
   const keep = new Set<string>();
