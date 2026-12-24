@@ -622,13 +622,18 @@ test('add captures advertised sitemaps, persists them, and later discovery runs 
       result.log.some((l) => /advertised sitemap URL\(s\) captured/.test(l) && /custom-sitemap\.xml/.test(l)),
     );
     // Registration-time discovery went through the advertised sitemap
-    // (early success — no conventional probes, no second robots fetch):
+    // (early success — no conventional probes during the dry run, no second
+    // robots fetch). The bounded inventory pass afterwards probes the
+    // conventional candidates to record their verification state.
     assert.deepEqual(stub.fetched, [
       'https://hints.test/robots.txt', // add-time gate
       'https://hints.test/news', // the gate's redirect probe
       'https://hints.test/news', // the add snapshot
       'https://hints.test/custom-sitemap.xml', // dry-run discovery via the hint
       'https://hints.test/news/2026/08/03/gamma', // dry-run parse validation
+      'https://hints.test/sitemap.xml', // inventory verification
+      'https://hints.test/sitemap_index.xml',
+      'https://hints.test/wp-sitemap.xml',
     ]);
     // The site is registered with the hints persisted in config_json.
     const row = getSite(db, siteId);
@@ -751,9 +756,12 @@ test('Mode B add uses persisted advertised sitemaps when the current robots fetc
     assert.equal(second.section, 'news2');
     assert.equal(stub.fetched[0], `${siteUrl}/robots.txt`);
     assert.ok(stub.fetched.includes(`${siteUrl}/custom-sitemap.xml`));
-    assert.ok(!stub.fetched.includes(`${siteUrl}/sitemap.xml`));
-    assert.ok(!stub.fetched.includes(`${siteUrl}/sitemap_index.xml`));
-    assert.ok(!stub.fetched.includes(`${siteUrl}/wp-sitemap.xml`));
+    // The dry run used the persisted advertised source (candidates=1 for
+    // this section); the conventional probes are the bounded inventory
+    // pass, not a substitution of an unselected runtime source.
+    assert.ok(
+      second.log.some((line) => line.includes('custom-sitemap.xml') && line.includes('candidates=3')),
+    );
     assert.ok(
       stub.fetched.some((url) => url.startsWith(`${siteUrl}/news2/2026/08/`)),
     );

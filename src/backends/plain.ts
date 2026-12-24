@@ -1,4 +1,5 @@
 import type { BackendPlainConfig } from '../config.ts';
+import type { PlainConditionalResult, PlainFetchConditionalOpts } from '../contract.ts';
 import { parseRetryAfterMs } from './retry-after.ts';
 
 /** Built-in User-Agent the plain engine sends when no custom
@@ -23,7 +24,11 @@ export class PlainBackend {
     this.cfg = cfg;
   }
 
-  async fetch(url: string, opts?: { headers?: Record<string, string> }): Promise<string> {
+  private async request(
+    url: string,
+    opts?: { headers?: Record<string, string> },
+    allowNotModified = false,
+  ): Promise<Response> {
     const headers: Record<string, string> = {
       // Browser-like defaults: sites like Forbes' WAF 403 on minimal/"bot"
       // accept headers, but allow a realistic Chrome header set.
@@ -45,8 +50,7 @@ export class PlainBackend {
       redirect: 'follow',
       signal: AbortSignal.timeout(this.cfg.request_timeout_ms),
     });
-    const ct = res.headers.get('content-type') ?? '';
-    if (!res.ok) {
+    if (!res.ok && !(allowNotModified && res.status === 304)) {
       const err = new Error(`plain fetch ${url} -> ${res.status}`) as Error & {
         status?: number;
         retryAfterMs?: number;
@@ -60,9 +64,41 @@ export class PlainBackend {
       }
       throw err;
     }
+    return res;
+  }
+
+  async fetch(url: string, opts?: { headers?: Record<string, string> }): Promise<string> {
+    const res = await this.request(url, opts);
+    const ct = res.headers.get('content-type') ?? '';
     if (!ct.includes('html') && !ct.includes('text')) {
       // Not HTML; still return whatever text we can.
     }
     return res.text();
+  }
+
+  /**
+   * Conditional variant for sitemap revalidation. Sends the stored
+   * validators and resolves a 304 instead of throwing, so the caller can
+   * reuse its cached entries without downloading or reparsing the XML.
+   */
+  async fetchConditional(
+    url: string,
+    opts?: PlainFetchConditionalOpts,
+  ): Promise<PlainConditionalResult> {
+    const headers: Record<string, string> = { ...(opts?.headers ?? {}) };
+    if (opts?.etag) headers['if-none-match'] = opts.etag;
+    if (opts?.lastModified) headers['if-modified-since'] = opts.lastModified;
+    const res = await this.request(url, { headers }, true);
+    const etag = res.headers.get('etag') ?? undefined;
+    const lastModified = res.headers.get('last-modified') ?? undefined;
+    if (res.status === 304) {
+      return { status: 304, body: '', ...(etag ? { etag } : {}), ...(lastModified ? { lastModified } : {}) };
+    }
+    return {
+      status: res.status,
+      body: await res.text(),
+      ...(etag ? { etag } : {}),
+      ...(lastModified ? { lastModified } : {}),
+    };
   }
 }

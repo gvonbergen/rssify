@@ -72,6 +72,21 @@ program
         console.log(`  merged feed:     http://127.0.0.1:3000/${result.site}`);
         console.log(`  section feed:    http://127.0.0.1:3000/${result.site}/${result.section}`);
         console.log(`  status:          http://127.0.0.1:3000/${result.site}/status\n`);
+        const selected = (result.sitemapSources ?? []).filter((s) => s.selected);
+        if (selected.length) {
+          console.log('Sitemap sources selected (scrape only these):');
+          for (const s of selected) console.log(`  ${s.url}`);
+          console.log(
+            '  complete discovered-sources inventory: Admin → feed → Extraction config.\n',
+          );
+        } else if (result.sitemapSources?.length) {
+          console.log(
+            'No sitemap source was preselected — scrapes use the registered listing page.',
+          );
+          console.log(
+            '  complete discovered-sources inventory: Admin → feed → Extraction config.\n',
+          );
+        }
         console.log('Next: run `rssify scrape ' + result.site + '` for a manual scrape, or `rssify serve`.');
       } catch (e) {
         console.error(`\nadd failed: ${(e as Error).message}\n`);
@@ -413,7 +428,7 @@ program
   .addCommand(
     new Command('refresh')
       .description(
-        "Read the site's robots.txt once and save its advertised Sitemap: URLs to the existing feed (discovery.sitemaps) for sitemap-first discovery — or save explicit URLs with --sitemap-url. Feeds registered before the add-time robots capture pick the hints up on their next scrape; robots.txt is never fetched at crawl time.",
+        "Read the site's robots.txt once and add its advertised Sitemap: URLs to the feed's sitemap inventory as UNSELECTED candidates — or save explicit URLs with --sitemap-url. Select the ones you want in Admin (feed → Extraction config) before runtime scrapes use them; existing selections are not reset, and robots.txt is never fetched at crawl time.",
       )
       .argument('<site>', 'site identifier')
       .option(
@@ -1136,7 +1151,9 @@ function printSitemapRefreshOutcome(o: SitemapRefreshOutcome): void {
       if (added.length) console.log(`  added: ${sitemapUrlList(added)}`);
       if (removed.length) console.log(`  removed: ${sitemapUrlList(removed)}`);
       if (customNote) console.log(`  ${customNote}`);
-      console.log('  discovery consumes these hints on the next scrape (robots.txt is never fetched at crawl time).');
+      console.log(
+        '  these URLs are in the feed\'s sitemap inventory as UNSELECTED candidates — select them in Admin (feed → Extraction config) before runtime scrapes use them (robots.txt is never fetched at crawl time).',
+      );
       return;
     }
   }

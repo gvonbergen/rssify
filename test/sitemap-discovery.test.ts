@@ -170,7 +170,7 @@ test('discoverFromSitemap applies the shared article filter, dedupes, and exclud
     items.map((i) => i.url),
     ['https://example.test/news/2026/08/05/first-story'],
   );
-  assert.equal(items[0].hintDate, '2026-08-05');
+  assert.equal(items[0].hintDate, undefined);
   assert.deepEqual(requested, ['https://example.test/sitemap.xml']);
 });
 
@@ -198,7 +198,7 @@ test('discoverFromSitemap scopes each section to its own path prefix before the 
   assert.deepEqual(crypto?.map((i) => i.url), ['https://example.test/crypto/2026/08/06/c2']);
 });
 
-test('discoverFromSitemap drops future lastmod dates from hints', async () => {
+test('discoverFromSitemap keeps future-lastmod URLs but never uses lastmod as a publication hint', async () => {
   const xml = urlset([
     { loc: 'https://example.test/news/2026/08/future', lastmod: '2099-01-01' },
     { loc: 'https://example.test/news/2026/08/past', lastmod: '2026-08-01' },
@@ -210,7 +210,7 @@ test('discoverFromSitemap drops future lastmod dates from hints', async () => {
     items.map((i) => i.url),
     ['https://example.test/news/2026/08/past', 'https://example.test/news/2026/08/future'],
   );
-  assert.equal(items[0].hintDate, '2026-08-01');
+  assert.equal(items[0].hintDate, undefined);
   assert.equal(items[1].hintDate, undefined);
 });
 
@@ -271,7 +271,7 @@ test('discoverFromSitemap finds a section after the raw cap inside an index chil
   assert.deepEqual(items?.map((i) => i.url), ['https://example.test/payments/2026/08/child-p1']);
 });
 
-test('discoverFromSitemap orders newest-lastmod first and validates lastmod plausibility', async () => {
+test('discoverFromSitemap orders newest-lastmod first and validates lastmod for prioritization only', async () => {
   const xml = urlset([
     { loc: 'https://example.test/news/2026/08/a', lastmod: '2026-08-01' },
     { loc: 'https://example.test/news/2026/08/b' }, // no lastmod — document order after dated ones
@@ -292,8 +292,8 @@ test('discoverFromSitemap orders newest-lastmod first and validates lastmod plau
       'https://example.test/news/2026/08/e',
     ],
   );
-  assert.equal(items[0].hintDate, '2026-08-03');
-  assert.equal(items[1].hintDate, '2026-08-01');
+  assert.equal(items[0].hintDate, undefined);
+  assert.equal(items[1].hintDate, undefined);
   assert.equal(items[2].hintDate, undefined);
   assert.equal(items[3].hintDate, undefined);
   assert.equal(items[4].hintDate, undefined);
@@ -308,9 +308,10 @@ test('discoverFromSitemap caps candidates at the discovery max', async () => {
   const items = await discoverFromSitemap(ctx({}, 10), backends, section, 10);
   assert.ok(items);
   assert.equal(items.length, 10);
-  // Newest-first under the cap: every kept item must be >= the oldest kept date.
-  const dates = items.map((i) => Date.parse(i.hintDate!));
-  assert.ok(dates.every((d) => Number.isFinite(d)));
+  // The cap is applied after newest-lastmod-first prioritization; sitemap
+  // lastmod is NOT exposed as a publication hint.
+  assert.ok(items.every((i) => i.hintDate === undefined));
+  assert.equal(new Set(items.map((i) => i.url)).size, 10);
 });
 
 test('discoverFromSitemap fetches sitemap-index children newest-first and skips failed children', async () => {
@@ -431,7 +432,7 @@ test('generic discovery prefers the sitemap and never fetches the listing page',
   const scraper = createGenericScraper('test');
   const items = await scraper.discover(ctx({ extract: { follow: false } }), backends, section);
   assert.deepEqual(items, [
-    { url: 'https://example.test/news/2026/08/06/sitemap-only', hintDate: '2026-08-06' },
+    { url: 'https://example.test/news/2026/08/06/sitemap-only' },
   ]);
   assert.deepEqual(requested, ['https://example.test/sitemap.xml']);
 });

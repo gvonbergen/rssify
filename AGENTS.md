@@ -269,7 +269,12 @@ When updating this file, preserve this bar for all agents and keep entries conci
   at run start skips the probes the same way — so the listing crawl is skipped
   while the host is throttled. Never retry a throttled sitemap request via
   another engine.
-- Last-good sitemap promotion is per-section (kv `sitemap_good:<section>`):
+- Runtime scraping uses ONLY the per-feed Admin-selected sitemap inventory
+  (`sitemap_sources`); unselected sources are never substituted, and a feed
+  with no usable selected source falls back to its exact registered listing
+  URL. The all-source order (last-good promotion, robots-advertised hints,
+  conventional probes) applies only to store-less/setup discovery. In that
+  path last-good promotion is per-section (kv `sitemap_good:<section>`):
   only a source that produced accepted candidates for THIS section is
   promoted first next run — a video-only sitemap that fed a video section is
   never auto-promoted into a written-article section.

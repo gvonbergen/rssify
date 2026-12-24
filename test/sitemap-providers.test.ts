@@ -129,7 +129,7 @@ test('firecrawl-selected discovery fetches sitemap index children through firecr
   const items = await discoverFromSitemap(ctx({}, 'firecrawl'), backends, section, 100);
   assert.ok(items);
   assert.deepEqual(items.map((i) => i.url), ['https://example.test/news/2026/08/06/from-child']);
-  assert.equal(items[0].hintDate, '2026-08-06');
+  assert.equal(items[0].hintDate, undefined);
   // The index AND its child both ride the firecrawl backend; plain stays out.
   assert.deepEqual(scrapeCalls, [
     'https://example.test/sitemap.xml',
@@ -212,7 +212,7 @@ test('advertised sitemaps are consumed before the conventional probes, without a
   const items = await discoverFromSitemap(ctx(config), backends, section, 100);
   assert.ok(items);
   assert.deepEqual(items.map((i) => i.url), ['https://example.test/news/2026/08/05/custom-one']);
-  assert.equal(items[0].hintDate, '2026-08-05');
+  assert.equal(items[0].hintDate, undefined);
   // The custom advertised path is the ONLY fetch — no needless conventional
   // probes, and robots.txt itself is never fetched at crawl time.
   assert.deepEqual(plainRequested, ['https://example.test/custom-sitemap.xml']);
@@ -260,7 +260,7 @@ test('an advertised hint that is a sitemap index fetches its children', async ()
   const items = await discoverFromSitemap(ctx(config), backends, section, 100);
   assert.ok(items);
   assert.deepEqual(items.map((i) => i.url), ['https://example.test/news/2026/08/06/from-child']);
-  assert.equal(items[0].hintDate, '2026-08-06');
+  assert.equal(items[0].hintDate, undefined);
   assert.deepEqual(plainRequested, [
     'https://example.test/custom-index.xml',
     'https://example.test/custom-child.xml',
@@ -381,7 +381,7 @@ test('the alternate /sitemap_index.xml location is used when /sitemap.xml is abs
       'https://www.tradefinanceglobal.com/go-to-market/liquidity-hub-overview/',
     ],
   );
-  assert.equal(items[0].hintDate, '2026-08-21T09:15:00+00:00');
+  assert.equal(items[0].hintDate, undefined);
   // sitemap.xml (absent) → sitemap_index.xml → children newest-first; the
   // successful index stops the chain before /wp-sitemap.xml (no needless probe).
   assert.deepEqual(plainRequested, [

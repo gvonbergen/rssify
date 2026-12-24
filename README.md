@@ -91,26 +91,40 @@ restore exact single-engine behavior via `engine`, or override per site with
 config_json. Feed discovery (index/listing pages) is not part of the cascade —
 it always stays on the `engine` setting (Google News feed discovery is
 hardcoded plain HTTP). Generic sites additionally run **sitemap-first
-discovery** across approved sources in order: the last sitemap that produced
-accepted candidates for the section (promoted first — the memory is
-per-section, so a video-only sitemap that fed a video section is never
-auto-promoted into a written-article section); the robots.txt-advertised
-sitemap URLs captured at add time (or refreshed on demand with
-`rssify sitemap refresh`; persisted under `discovery.sitemaps` —
-robots.txt is never re-fetched at crawl time); then the conventional
-`<origin>/sitemap.xml`, `<origin>/sitemap_index.xml`, and
-`<origin>/wp-sitemap.xml` locations (plain HTTP — or, when the site's engine
-is firecrawl, fetched through the Firecrawl scrape backend, which returns the
-sitemap XML wrapped in an HTML shell that the parser reads from inside). The
-first source with usable
-candidates for the section replaces the listing-page crawl for that run; when
-every source is absent, broken, or section-empty, the unchanged listing crawl
-runs. A target-site HTTP 429 on a sitemap source is treated as host
-throttling: further probes stop, a short per-host cooldown (the server's
-`Retry-After` when usable) is persisted across runs, and the listing crawl is
-skipped while the cooldown is active. Add-time discovery reuses the same page-fetch pacing
-(the `scrape_delay` band via the shared rate-limit wrapper) as runtime
-scrapes.
+discovery over explicitly selected sitemap sources**. At add time the app
+inventories every advertised sitemap source (robots.txt `Sitemap:` URLs plus
+the conventional `<origin>/sitemap.xml`, `<origin>/sitemap_index.xml`, and
+`<origin>/wp-sitemap.xml` locations, and a bounded sample of index children),
+verifies a bounded sample of each, classifies language from URL-derived
+signals (entry URLs, or the source URL when entry URLs are language-neutral)
+and content kind (article vs. static pages vs. video), and preselects the
+suitable English and German article sources
+(configurable via `defaults.sitemap_languages` in Admin Settings; other
+languages, static page and video-only sources are never auto-selected). After
+`rssify add` the CLI prints a concise summary (source counts plus the
+selected/preselection status) and points to the feed's Admin view; the
+complete discovered-sources inventory, including every source's verification
+state, language, and saved per-feed selection, lives in Admin → feed →
+Extraction config — only SELECTED sources are ever scraped, and no
+unselected source is silently substituted. Runtime retrieval is incremental:
+per-sitemap ETag/`Last-Modified` validators and scan history are persisted,
+unchanged XML is revalidated with a 304 (or skipped via a content-hash guard)
+without re-downloading or reparsing, indexes are revisited regularly, current
+children more often than older children, and a backend without conditional
+support gets a bounded refresh instead of a silent backend switch. Sitemap
+`lastmod` and URL dates are prioritization/scheduling hints ONLY — the
+article page's own metadata remains authoritative for publication dates, and
+a URL is never discarded solely for a missing or old lastmod. Previously
+skipped/capped unseen URLs stay discoverable through cached entry rotation.
+When no selected source yields usable candidates, the exact registered
+listing URL is the fallback (subject to cooldown); an existing feed without
+any saved selection scrapes its listing page until sources are explicitly
+selected in Admin. A target-site HTTP 429 on a sitemap source is treated as
+host throttling: further probes stop, a short per-host cooldown (the server's
+`Retry-After` when usable) is persisted across runs, and the listing fallback
+is skipped while the cooldown is active. Add-time discovery reuses the same
+page-fetch pacing (the `scrape_delay` band via the shared rate-limit wrapper)
+as runtime scrapes.
 
 ```sh
 # Add a site (new domain) — the app auto-discovers its layout:
@@ -164,7 +178,7 @@ controlled separately by `defaults.feed_item_limit`.
 | `rssify delete-article <site> <hash>` | Delete exactly one stored article and all of its artifacts |
 | `rssify delay <site> [lower upper]` | View or set a site's random scrape-delay band in seconds |
 | `rssify reprofile <site>` | Re-probe a site and update its auto-adaptive extraction profile |
-| `rssify sitemap refresh <site> [--sitemap-url <url>]... [--dry-run]` | Read the site's robots.txt once on demand and save its advertised `Sitemap:` URLs to the existing feed for sitemap-first discovery — the explicit opt-in for feeds registered before the add-time robots capture; `--sitemap-url` saves explicit URLs instead, `--dry-run` previews without writing |
+| `rssify sitemap refresh <site> [--sitemap-url <url>]... [--dry-run]` | Read the site's robots.txt once on demand and add its advertised `Sitemap:` URLs to the existing feed's sitemap inventory as unselected candidates for Admin selection — the explicit opt-in for feeds registered before the add-time robots capture; `--sitemap-url` saves explicit URLs instead, `--dry-run` previews without writing |
 | `rssify reprocess <site>` | Re-clean stored items from saved raw HTML (no re-scrape) — refreshes content/date after extraction fixes; for a YouTube channel it instead refreshes premature video items in place from their transcripts (see [YouTube channels](#youtube-channels-transcript--llm-summary)) |
 | `rssify logs <site> [--tail N]` | Recent scrape runs + log lines |
 | `rssify config show / config set <key> <value>` | Edit config; secret values (`*.api_key`, `admin.password`) write to `.env` |
@@ -230,22 +244,32 @@ asked crawlers not to touch it.
 The same robots.txt response also carries the site's advertised sitemap
 locations: every `Sitemap:` directive the check reads (across the whole
 redirect chain) is captured, and `add` persists the valid URLs under the site
-config's `discovery.sitemaps`. Sitemap-first discovery consumes them before
-the conventional probe locations, and later runs read the persisted list —
-robots.txt itself is never fetched at crawl time. A denied add with `--force`
-keeps the captured hints too.
+config's `discovery.sitemaps`; the add-time sitemap inventory includes them
+alongside the conventional probe locations, and later runs read the persisted
+list — robots.txt itself is never fetched at crawl time. A denied add with
+`--force` keeps the captured hints too.
 
 Feeds registered before this capture existed — or whose robots.txt changed
 afterwards — can opt in explicitly: `rssify sitemap refresh <site>` reads the
 site's robots.txt **once on demand**, displays the advertised `Sitemap:`
 URLs, and saves them to the existing feed under the same `discovery.sitemaps`
-key (site/section IDs, articles, feed URLs, and unrelated settings are all
-preserved; discovery picks the hints up on the next scrape). `--dry-run`
+key (site/section IDs, articles, feed URLs, unrelated settings, and existing
+selections are all preserved; the refreshed URLs join the inventory as
+unselected candidates). `--dry-run`
 previews without writing, and `--sitemap-url <url>` (repeatable) saves explicit
 URLs instead of reading robots.txt. A failed or empty read never erases valid
 persisted hints, and discovery modules that cannot use sitemap hints (the
 `youtube-channel` source, Google News topics) are refused with a clear message
-before anything is fetched or written.
+before anything is fetched or written. An explicit refresh never approves a
+source on your behalf: refreshed advertised URLs appear in the per-feed
+inventory as unverified/unselected and must be selected in Admin.
+
+Admin → feed → Extraction config lists every advertised/discovered sitemap
+source with its verification state, language, and content kind, plus a
+"Discover / verify sources" action (a bounded inventory refresh that never
+changes saved selections). Global Settings → Sitemaps holds the preferred
+languages (default `en, de`) for future recommendations; changing them never
+rewrites saved per-feed selections.
 
 ## Admin dashboard (`/admin`)
 

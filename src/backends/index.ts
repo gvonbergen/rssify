@@ -25,6 +25,7 @@ export function buildBackends(config: AppConfig, logger?: FirecrawlLogger): Back
     },
     plain: {
       fetch: (url, opts) => plain.fetch(url, opts),
+      fetchConditional: (url, opts) => plain.fetchConditional(url, opts),
     },
   };
 }

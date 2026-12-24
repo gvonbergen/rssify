@@ -7,9 +7,19 @@ import {
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ROOT } from './logger.ts';
-import type { AppConfig } from './config.ts';
+import { resolveSitemapLanguages, type AppConfig } from './config.ts';
 import { buildBackends, type EngineName } from './backends/index.ts';
-import { getSection, getSite, insertSection, insertSite, updateSiteConfig, type Db } from './db.ts';
+import {
+  getSection,
+  getSite,
+  insertSection,
+  insertSite,
+  listSitemapSources,
+  replaceSitemapSources,
+  sitemapBackoffStore,
+  updateSiteConfig,
+  type Db,
+} from './db.ts';
 import { extractMetadata } from './clean.ts';
 import {
   genericModuleSource,
@@ -18,7 +28,11 @@ import {
 } from './extract/profile.ts';
 import { isValidIdentifier, nowMs, slugify } from './util.ts';
 import { checkAddRobots, crawlerUserAgent, enforceAddRobots } from './robots.ts';
-import { withAdvertisedSitemaps } from './extract/sitemap.ts';
+import {
+  createMemorySitemapStore,
+  discoverSitemapInventory,
+  withAdvertisedSitemaps,
+} from './extract/sitemap.ts';
 import { withRateLimit, delayBandMs } from './scraper.ts';
 import { resolveLlmEndpoints, type LlmEndpointConfig } from './llm.ts';
 import {
@@ -33,8 +47,12 @@ import type {
   DiscoveredItem,
   Logger,
   ScraperContext,
+  ScraperKV,
   SectionRef,
   SiteScraper,
+  SitemapProbeRecord,
+  SitemapSourceRecord,
+  SitemapStore,
 } from './contract.ts';
 
 /** Shared module implementing the `youtube-channel` source type: every
@@ -228,7 +246,18 @@ function dryRunContext(
   followDepth: number,
   followUntil404: boolean,
   llm?: { endpoints: LlmEndpointConfig[]; language: string },
+  sitemap?: {
+    store?: SitemapStore;
+    probeCache?: Map<string, SitemapProbeRecord>;
+    languages?: string[];
+    backoff?: ScraperContext['sitemapBackoff'];
+  },
 ): ScraperContext {
+  const kv: ScraperKV = {
+    get: async () => null,
+    set: async () => {},
+    del: async () => {},
+  };
   return {
     logger: {
       info: (...a) => logBuf.push('[dry] ' + a.map(formatLogArg).join(' ')),
@@ -237,11 +266,11 @@ function dryRunContext(
       debug: () => {},
     },
     config: configInputs,
-    kv: {
-      get: async () => null,
-      set: async () => {},
-      del: async () => {},
-    },
+    kv,
+    ...(sitemap?.store ? { sitemapStore: sitemap.store } : {}),
+    ...(sitemap?.probeCache ? { sitemapProbeCache: sitemap.probeCache } : {}),
+    ...(sitemap?.backoff ? { sitemapBackoff: sitemap.backoff } : {}),
+    sitemapLanguages: sitemap?.languages ?? ['en', 'de'],
     engine,
     discoverMax,
     follow,
@@ -250,6 +279,30 @@ function dryRunContext(
     waitMs: 0,
     ...(llm ? { llm } : {}),
   };
+}
+
+/** Log + return the add-time sitemap inventory summary. */
+function sitemapSetupSummary(
+  log: string[],
+  sources: SitemapSourceRecord[],
+  languages: string[],
+  autoSelect: boolean,
+): SitemapSourceRecord[] {
+  const selected = sources.filter((s) => s.selected);
+  const verified = sources.filter((s) => s.state === 'verified').length;
+  log.push(
+    `sitemap sources: ${sources.length} discovered (${verified} verified), ` +
+      `${selected.length} selected for languages ${languages.join(', ') || '(none)'}` +
+      (selected.length ? `: ${selected.map((s) => s.url).join(', ')}` : ''),
+  );
+  if (!selected.length) {
+    log.push(
+      autoSelect
+        ? 'sitemap sources: no suitable article source was verified — scrapes will use the registered listing page'
+        : 'sitemap sources: this existing feed has no saved selection — review the discovered sources in Admin; scrapes will use the registered listing page until sources are selected',
+    );
+  }
+  return sources;
 }
 
 /** Every dry-run candidate was deferred by the source itself (not an error). */
@@ -274,6 +327,10 @@ export async function dryRun(opts: {
   followDepth?: number;
   followUntil404?: boolean;
   llm?: { endpoints: LlmEndpointConfig[]; language: string };
+  sitemapStore?: SitemapStore;
+  sitemapProbeCache?: Map<string, SitemapProbeRecord>;
+  sitemapLanguages?: string[];
+  sitemapBackoff?: ScraperContext['sitemapBackoff'];
 }): Promise<{ candidates: DiscoveredItem[]; article: Article }> {
   const scraper = await loadScraperFor(opts.site, opts.modulePath);
   const ctx = dryRunContext(
@@ -286,6 +343,12 @@ export async function dryRun(opts: {
     opts.followDepth ?? 3,
     opts.followUntil404 ?? false,
     opts.llm,
+    {
+      store: opts.sitemapStore,
+      probeCache: opts.sitemapProbeCache,
+      languages: opts.sitemapLanguages,
+      backoff: opts.sitemapBackoff,
+    },
   );
   const candidates = await scraper.discover(ctx, opts.backends, opts.section);
   if (!candidates || candidates.length === 0) {
@@ -350,6 +413,8 @@ export interface AddResult {
   section: string;
   newDomain: boolean;
   log: string[];
+  /** Add-time sitemap inventory (verification state + saved selections). */
+  sitemapSources?: SitemapSourceRecord[];
 }
 
 /**
@@ -465,6 +530,10 @@ export async function add(
       // into a string buffer, so the adapter above stands in for it.
       rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
     );
+    const existingSources = listSitemapSources(db, existingSite.site);
+    const sitemapStore = createMemorySitemapStore(existingSources, 'setup');
+    const sitemapProbeCache = new Map<string, SitemapProbeRecord>();
+    const sitemapLanguages = resolveSitemapLanguages(config);
     await dryRun({
       site: existingSite.site,
       modulePath,
@@ -477,7 +546,48 @@ export async function add(
       follow: config.defaults.follow,
       followDepth: config.defaults.follow_depth,
       followUntil404: config.defaults.follow_until_404,
+      sitemapStore,
+      sitemapProbeCache,
+      sitemapLanguages,
+      sitemapBackoff: sitemapBackoffStore(db),
     });
+    // Inventory: an existing feed with saved sources may auto-select newly
+    // discovered suitable ones; a legacy feed with NO saved selection stays
+    // explicitly unselected (never silently approve sources for it).
+    const inventoryCtx = dryRunContext(
+      configInputs,
+      section,
+      log,
+      engine,
+      config.defaults.discover_max,
+      config.defaults.follow,
+      config.defaults.follow_depth,
+      config.defaults.follow_until_404,
+      undefined,
+      {
+        store: sitemapStore,
+        probeCache: sitemapProbeCache,
+        languages: sitemapLanguages,
+        backoff: sitemapBackoffStore(db),
+      },
+    );
+    const existingSelected = existingSources.some((s) => s.selected);
+    let inventory: SitemapSourceRecord[] = [];
+    try {
+      inventory = await discoverSitemapInventory({
+        ctx: inventoryCtx,
+        backends: pacedBackends,
+        section: sectionRef,
+        config: configInputs,
+        store: sitemapStore,
+        languages: sitemapLanguages,
+        autoSelect: existingSelected,
+      });
+    } catch (e) {
+      log.push(`sitemap inventory warning: ${String((e as Error)?.message ?? e)}`);
+      inventory = await sitemapStore.listSources();
+    }
+    sitemapSetupSummary(log, inventory, sitemapLanguages, existingSelected);
     insertSection(db, {
       site: existingSite.site,
       section,
@@ -487,8 +597,9 @@ export async function add(
       created_at: nowMs(),
     });
     updateSiteConfig(db, existingSite.site, JSON.stringify(configInputs));
+    replaceSitemapSources(db, existingSite.site, inventory);
     log.push(`Registered section '${section}' on existing site '${existingSite.site}' (index: ${indexUrl})`);
-    return { site: existingSite.site, section, newDomain: false, log };
+    return { site: existingSite.site, section, newDomain: false, log, sitemapSources: inventory };
   }
 
   // ---- Mode A: the app realizes extraction on its own (generic adaptive
@@ -566,6 +677,9 @@ async function tryGenericAdd(
   );
 
   const sectionRef: SectionRef = { section, indexUrl };
+  const sitemapStore = createMemorySitemapStore([], 'setup');
+  const sitemapProbeCache = new Map<string, SitemapProbeRecord>();
+  const sitemapLanguages = resolveSitemapLanguages(config);
   let dry: { candidates: DiscoveredItem[]; article: Article };
   try {
     dry = await dryRun({
@@ -580,6 +694,10 @@ async function tryGenericAdd(
       follow: config.defaults.follow,
       followDepth: config.defaults.follow_depth,
       followUntil404: config.defaults.follow_until_404,
+      sitemapStore,
+      sitemapProbeCache,
+      sitemapLanguages,
+      sitemapBackoff: sitemapBackoffStore(db),
     });
   } catch (e) {
     log.push(`auto-extraction dry-run failed: ${String(e)}`);
@@ -599,6 +717,45 @@ async function tryGenericAdd(
       detail: discoveryFailureDetail(url, log, `found only ${dry.candidates.length} candidate(s)`),
     };
   }
+
+  // Bounded inventory + sample validation (no article crawling): list every
+  // advertised/conventional source, probe a bounded sample, and auto-select
+  // suitable article sources in the configured languages.
+  const inventoryCtx = dryRunContext(
+    configJson,
+    section,
+    log,
+    engine,
+    config.defaults.discover_max,
+    config.defaults.follow,
+    config.defaults.follow_depth,
+    config.defaults.follow_until_404,
+    undefined,
+    {
+      store: sitemapStore,
+      probeCache: sitemapProbeCache,
+      languages: sitemapLanguages,
+      backoff: sitemapBackoffStore(db),
+    },
+  );
+  let inventory: SitemapSourceRecord[] = [];
+  try {
+    inventory = await discoverSitemapInventory({
+      ctx: inventoryCtx,
+      backends: pacedBackends,
+      section: sectionRef,
+      config: configJson,
+      store: sitemapStore,
+      languages: sitemapLanguages,
+      autoSelect: true,
+    });
+  } catch (e) {
+    // A 429 during the inventory pass must not undo a successful dry run;
+    // the sources probed so far are still persisted below.
+    log.push(`sitemap inventory warning: ${String((e as Error)?.message ?? e)}`);
+    inventory = await sitemapStore.listSources();
+  }
+  sitemapSetupSummary(log, inventory, sitemapLanguages, true);
 
   // Feed name is user-provided (mandatory) — never lifted from the page. The
   // sidecar/snapshot title stays available as context only.
@@ -622,8 +779,9 @@ async function tryGenericAdd(
     description: '',
     created_at: nowMs(),
   });
+  replaceSitemapSources(db, ident, inventory);
   log.push(`Registered site '${ident}' with auto-extracted template (section '${section}', index ${indexUrl})`);
-  return { ok: true, result: { site: ident, section, newDomain: true, log } };
+  return { ok: true, result: { site: ident, section, newDomain: true, log, sitemapSources: inventory } };
 }
 
 function formatLogArg(arg: unknown): string {

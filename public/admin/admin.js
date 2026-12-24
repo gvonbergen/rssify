@@ -102,6 +102,16 @@
   function collectPatch(form) {
     const patch = {};
 
+    // 0) explicit JSON list transports (the sitemap source picker).
+    for (const input of qsa('input[type="hidden"][data-json-list]', form)) {
+      if (input.disabled) continue;
+      try {
+        setKey(patch, input.name, JSON.parse(input.value || '[]'));
+      } catch (e) {
+        setKey(patch, input.name, []);
+      }
+    }
+
     // 1) chip lists: the hidden JSON input is the transport.
     for (const list of qsa('.chip-list[data-field]', form)) {
       const input = qs('input[type="hidden"][name]', list);
@@ -369,6 +379,56 @@
     sync();
   }
 
+  /* ---------- sitemap source picker ---------- */
+
+  for (const picker of qsa('[data-sitemap-sources]')) {
+    const hidden = qs('input[type="hidden"][data-json-list]', picker);
+    const boxes = qsa('input[type="checkbox"][data-sitemap-source]', picker);
+    if (!hidden || boxes.length === 0) continue;
+    const initial = JSON.stringify(boxes.filter((b) => b.checked).map((b) => b.value));
+    const sync = () => {
+      const current = JSON.stringify(boxes.filter((b) => b.checked).map((b) => b.value));
+      hidden.value = current;
+      hidden.disabled = current === initial;
+    };
+    for (const box of boxes) box.addEventListener('change', sync);
+    sync();
+  }
+
+  /* ---------- sitemap inventory refresh ---------- */
+
+  for (const btn of qsa('button[data-sitemap-discover]')) {
+    btn.addEventListener('click', async () => {
+      if (btn.getAttribute('aria-disabled') === 'true') return;
+      const url = btn.dataset.sitemapUrl;
+      if (!url) return;
+      btn.setAttribute('aria-disabled', 'true');
+      setStatus('Discovering sitemap sources…');
+      showAlert('');
+      try {
+        const res = await postJson(url, {});
+        if (res.ok && isJson(res)) {
+          setStatus('Sitemap sources updated.');
+          location.reload();
+          return;
+        }
+        setStatus('');
+        if (isJson(res)) {
+          const data = await res.json().catch(() => ({}));
+          showErrors(typeof data.error === 'string' ? data.error : 'Sitemap discovery failed.', data.fields);
+          return;
+        }
+        if (await swapLoginPage(res)) return;
+        showAlert('Sitemap discovery failed (HTTP ' + res.status + ').');
+      } catch (e) {
+        setStatus('');
+        showAlert('Network error: ' + (e && e.message ? e.message : String(e)));
+      } finally {
+        btn.removeAttribute('aria-disabled');
+      }
+    });
+  }
+
   /* ---------- forms ---------- */
 
   for (const form of qsa('form[data-admin-form]')) {
@@ -482,6 +542,27 @@
         for (const key of Object.keys(patch)) {
           if (!differs(patch, key)) delete patch[key];
         }
+      }
+      if (Array.isArray(patch.sitemapLanguages) && patch.sitemapLanguages.length === 0) {
+        showErrors('', { sitemapLanguages: 'At least one language is required.' });
+        return;
+      }
+      for (const picker of qsa('[data-sitemap-sources][data-initial]', form)) {
+        const hidden = qs('input[type="hidden"][data-json-list]', picker);
+        if (!hidden || hidden.disabled) continue;
+        const initial = JSON.parse(picker.dataset.initial || '[]');
+        const current = JSON.parse(hidden.value || '[]');
+        const initialSet = new Set(initial);
+        const currentSet = new Set(current);
+        const changes = [];
+        for (const url of initial) {
+          if (!currentSet.has(url)) changes.push({ url, selected: false });
+        }
+        for (const url of current) {
+          if (!initialSet.has(url)) changes.push({ url, selected: true });
+        }
+        delete patch.sitemapSelected;
+        if (changes.length) patch.sitemapSelectionChanges = changes;
       }
       if (Number.isNaN(patch.follow)) {
         showErrors('', { follow: 'Follow depth must be a whole number from 0 to 8.' });

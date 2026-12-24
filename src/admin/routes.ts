@@ -33,8 +33,23 @@ import {
   readSiteSettings,
   type SiteSettingsPatch,
 } from './siteSettings.ts';
-import { loadConfig, configSet, type AppConfig, type ConfigPaths } from '../config.ts';
-import { getSite, type Db } from '../db.ts';
+import { loadConfig, configSet, resolveSitemapLanguages, type AppConfig, type ConfigPaths } from '../config.ts';
+import {
+  getSite,
+  listSections,
+  listSitemapSources,
+  parseSiteConfig,
+  replaceSitemapSources,
+  sitemapBackoffStore,
+  type Db,
+} from '../db.ts';
+import {
+  createMemorySitemapStore,
+  discoverSitemapInventory,
+} from '../extract/sitemap.ts';
+import { buildBackends } from '../backends/index.ts';
+import { delayBandMs, withRateLimit } from '../scraper.ts';
+import type { ScraperContext, SitemapProbeRecord } from '../contract.ts';
 import { DeleteArticleError, deleteStoredArticle } from '../delete-article.ts';
 import { isScrapeInFlight, runSiteScrape } from '../scraper.ts';
 import { logger, siteLogger } from '../logger.ts';
@@ -236,6 +251,61 @@ export function createAdminApp(
     } catch (e) {
       const status = e instanceof Error && /no such site/.test(e.message) ? 404 : 400;
       return c.json(settingsError(e), status);
+    }
+  });
+
+  // Bounded sitemap inventory refresh for an existing feed. It discovers
+  // and verifies sources but NEVER changes saved selections (autoSelect
+  // false): an operator must explicitly approve sources in the feed form.
+  app.post('/sites/:site/sitemaps/discover', async (c) => {
+    const site = c.req.param('site') ?? '';
+    const row = getSite(db, site);
+    if (!row) return c.json({ error: `no such site: ${site}` }, 404);
+    const sections = listSections(db, site);
+    if (sections.length === 0) return c.json({ error: 'no sections registered' }, 400);
+    const config = cfg();
+    const siteCfg = parseSiteConfig(row);
+    const store = createMemorySitemapStore(listSitemapSources(db, site), 'setup');
+    const probeCache = new Map<string, SitemapProbeRecord>();
+    const languages = resolveSitemapLanguages(config);
+    const log = siteLogger(site);
+    const backends = withRateLimit(
+      buildBackends(config, log),
+      delayBandMs(siteCfg, config.defaults.scrape_delay),
+      site,
+      log,
+    );
+    const ctx: ScraperContext = {
+      logger: log,
+      config: siteCfg,
+      kv: { get: async () => null, set: async () => {}, del: async () => {} },
+      sitemapStore: store,
+      sitemapProbeCache: probeCache,
+      sitemapLanguages: languages,
+      sitemapBackoff: sitemapBackoffStore(db),
+      engine: config.defaults.engine,
+      discoverMax: config.defaults.discover_max,
+      follow: config.defaults.follow,
+      followDepth: config.defaults.follow_depth,
+      followUntil404: config.defaults.follow_until_404,
+      waitMs: config.defaults.wait_ms,
+    };
+    try {
+      const inventory = await discoverSitemapInventory({
+        ctx,
+        backends,
+        section: { section: sections[0].section, indexUrl: sections[0].index_url },
+        config: siteCfg,
+        store,
+        languages,
+        autoSelect: false,
+      });
+      replaceSitemapSources(db, site, inventory);
+      return c.json({ ok: true, sources: inventory });
+    } catch (e) {
+      const partial = await store.listSources();
+      if (partial.length) replaceSitemapSources(db, site, partial);
+      return c.json({ error: `sitemap discovery failed: ${(e as Error).message}` }, 400);
     }
   });
 

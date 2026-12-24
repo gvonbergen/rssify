@@ -249,7 +249,7 @@ test('global settings form: every field name is a flat patch key (no dotted name
     const allowed = new Set([
       'schedule', 'scheduleJitterSeconds', 'websiteItemLimit', 'feedItemLimit',
       'keepContentForever', 'engine', 'enginePriority', 'scrapeConcurrency',
-      'scrapeDelayLowerSec', 'scrapeDelayUpperSec', 'discoverMax', 'follow',
+      'scrapeDelayLowerSec', 'scrapeDelayUpperSec', 'discoverMax', 'sitemapLanguages', 'follow',
       'followDepth', 'followUntil404', 'waitMs', 'ignoreImages', 'storeRaw',
       'urlBlacklist', 'skipUrlPatterns', 'boilerplateMarkers', 'publicUrl',
       'camofoxBaseUrl', 'camofoxUserId', 'camofoxRequestTimeoutMs',

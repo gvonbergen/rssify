@@ -73,6 +73,105 @@ export interface Article {
   skip?: string;
 }
 
+/** A sitemap URL discovered at add time or from a selected index. */
+export type SitemapSourceState = 'verified' | 'unverified' | 'failed' | 'empty' | 'throttled';
+export type SitemapSourceKind = 'index' | 'urlset' | 'unknown';
+export type SitemapContentKind = 'article' | 'static' | 'video' | 'unknown';
+export type SitemapSelectionSource = 'auto' | 'user';
+
+/**
+ * Per-feed sitemap inventory row. `selected` is the ONLY runtime approval:
+ * discovery scrapes selected sources and never silently substitutes an
+ * unselected one. `selectionSource` distinguishes an automatic recommendation
+ * from an explicit operator choice, so re-discovery never re-selects a source
+ * the operator cleared.
+ */
+export interface SitemapSourceRecord {
+  url: string;
+  origin: 'advertised' | 'conventional' | 'index' | 'last-good' | 'manual';
+  parentUrl?: string;
+  state: SitemapSourceState;
+  kind: SitemapSourceKind;
+  /** Detected language codes (e.g. ['en'], ['de'], ['fr']); [] = no signal. */
+  languages: string[];
+  content: SitemapContentKind;
+  selected: boolean;
+  selectionSource: SitemapSelectionSource;
+  entryCount: number;
+  sampleCount: number;
+  lastVerifiedAt: number | null;
+  /** Child lastmod advertised by a parent index — a scheduling hint only. */
+  lastmod?: string;
+  note?: string;
+  firstSeenAt: number;
+  lastSeenAt: number;
+}
+
+/** Per-sitemap conditional-request validators + bounded scan schedule. */
+export interface SitemapScanRecord {
+  url: string;
+  etag?: string;
+  lastModified?: string;
+  contentHash?: string;
+  lastScanAt: number;
+  nextScanAt: number;
+  lastStatus: 'ok' | 'absent' | 'unavailable' | 'throttled' | 'not-modified';
+  entryCount: number;
+  unchangedCount: number;
+}
+
+/** One cached `<url>` (or child `<sitemap>`) entry of a sitemap source. */
+export interface SitemapEntryRecord {
+  url: string;
+  lastmod?: string;
+  position: number;
+  /** Last time this entry was handed to the scrape pipeline (rotation). */
+  lastEmittedAt?: number;
+}
+
+export interface SitemapDoc {
+  kind: 'urlset' | 'index';
+  /** `<url>` entries of a urlset, or `<sitemap>` entries of an index. */
+  entries: SitemapEntry[];
+  /** True when the document had more accepted entries than the entry cap. */
+  truncated?: boolean;
+}
+
+export interface SitemapEntry {
+  /** `<loc>` text, resolved to an absolute URL by the caller's filters. */
+  url: string;
+  /** `<lastmod>` text, verbatim (validated before use as a date hint). */
+  lastmod?: string;
+}
+
+/** One raw sitemap probe, shared between add-time discovery and inventory. */
+export interface SitemapProbeRecord {
+  url: string;
+  status: 'ok' | 'absent' | 'unavailable' | 'throttled';
+  xml?: string;
+  doc?: SitemapDoc;
+  reason?: string;
+  retryAfterMs?: number;
+  fetchedAt: number;
+}
+
+/**
+ * Per-site sitemap persistence. Runtime contexts always provide one; the
+ * `runtime` mode scrapes SELECTED sources only. `setup` is the add-time
+ * inventory mode: it may probe candidates to classify them, but never changes
+ * an existing selection.
+ */
+export interface SitemapStore {
+  readonly mode: 'runtime' | 'setup';
+  listSources(): Promise<SitemapSourceRecord[]>;
+  upsertSources(records: SitemapSourceRecord[]): Promise<void>;
+  getScan(url: string): Promise<SitemapScanRecord | null>;
+  setScan(url: string, scan: SitemapScanRecord): Promise<void>;
+  getEntries(url: string): Promise<SitemapEntryRecord[]>;
+  replaceEntries(url: string, entries: SitemapEntryRecord[]): Promise<void>;
+  markEmitted?(sourceUrl: string, urls: string[], at: number): Promise<void>;
+}
+
 /** Per-site key/value persistence scoped to the module's own site. */
 export interface ScraperKV {
   get(key: string): Promise<string | null>;
@@ -98,6 +197,17 @@ export interface ScraperContext {
   /** The per-site configurable inputs registered at add time (opaque to the app). */
   config: Record<string, unknown>;
   kv: ScraperKV;
+  /** App-wired per-site sitemap inventory + scan state. Absent in legacy
+   *  unit-test contexts, which keep the pre-selection discovery behavior. */
+  sitemapStore?: SitemapStore;
+  /** Add-time probe cache shared by the dry run and inventory pass. */
+  sitemapProbeCache?: Map<string, SitemapProbeRecord>;
+  /** Global default languages for sitemap recommendations (defaults
+   *  ['en','de']); saved per-feed selections are never rewritten by it. */
+  sitemapLanguages?: string[];
+  /** App-wired known-URL check (normalized URL or its slash twin). Lets
+   *  discovery rotate past already-stored entries to unseen ones. */
+  isKnownUrl?: (url: string) => boolean | Promise<boolean>;
   /** App-wired per-host sitemap throttle backoff (see SitemapBackoffStore);
    *  absent in dry-run/test contexts, which never persist a cooldown. */
   sitemapBackoff?: SitemapBackoffStore;
@@ -170,6 +280,19 @@ export interface PlainFetchOpts {
   headers?: Record<string, string>;
 }
 
+export interface PlainFetchConditionalOpts extends PlainFetchOpts {
+  /** Stored validators; sent as If-None-Match / If-Modified-Since. */
+  etag?: string;
+  lastModified?: string;
+}
+
+export interface PlainConditionalResult {
+  status: number;
+  body: string;
+  etag?: string;
+  lastModified?: string;
+}
+
 export interface FirecrawlScrapeOpts {
   /** Milliseconds to wait for JS rendering (the API accepts a number; some
    *  self-hosted builds also accept "6s"-style strings). */
@@ -195,6 +318,13 @@ export interface Backends {
   plain: {
     /** Plain fetch → raw page HTML (cleaned by the app with readability). */
     fetch(url: string, opts?: PlainFetchOpts): Promise<string>;
+    /**
+     * Optional conditional fetch used by incremental sitemap retrieval.
+     * Returns the raw body plus HTTP validators; a 304 resolves with
+     * `status: 304` and an empty body. Backends without it force bounded
+     * refresh scheduling instead of a silent backend switch.
+     */
+    fetchConditional?(url: string, opts?: PlainFetchConditionalOpts): Promise<PlainConditionalResult>;
   };
 }
 

@@ -3,16 +3,16 @@
  * refresh for feeds that ALREADY exist.
  *
  * Feeds registered before the add-time robots.txt capture existed (or whose
- * robots.txt changed afterwards) carry no `discovery.sitemaps` hints, so
- * sitemap-first discovery only ever reaches the conventional probe
- * locations. This command closes that gap WITHOUT changing crawl-time
- * behavior: it reads the site's robots.txt ONCE on demand (the only new
- * robots request path — no automatic crawl-time fetch, no bulk refresh),
- * displays the advertised `Sitemap:` URLs, and saves them to the existing
- * feed's config under the SAME persisted representation `add` uses
- * (`discovery.sitemaps` via `withAdvertisedSitemaps`). Discovery modules
- * pick the hints up on their next scrape; robots.txt is never re-fetched at
- * crawl time.
+ * robots.txt changed afterwards) have no advertised `discovery.sitemaps`
+ * hints in their add-time inventory. This command closes that gap WITHOUT
+ * changing crawl-time behavior: it reads the site's robots.txt ONCE on
+ * demand (the only new robots request path — no automatic crawl-time fetch,
+ * no bulk refresh), displays the advertised `Sitemap:` URLs, saves them to
+ * the existing feed's config under the SAME persisted representation `add`
+ * uses (`discovery.sitemaps` via `withAdvertisedSitemaps`) and mirrors them
+ * into the feed's sitemap inventory as UNSELECTED candidates for Admin
+ * review; runtime scrapes only Admin-selected sources. robots.txt is never
+ * re-fetched at crawl time.
  *
  * Rules honored here:
  *  - Unsupported discovery is detected BEFORE any fetch or write: the
@@ -22,9 +22,11 @@
  *  - Valid persisted hints are NEVER erased on a failed or empty
  *    auto-detection: an unreadable robots.txt, a missing file, or a file
  *    advertising nothing all leave the stored config untouched.
- *  - The write touches config_json only (`updateSiteConfig`): site/section
- *    IDs, articles, feed URLs, unrelated settings, and run history are
- *    preserved; module files are never rewritten (custom modules included).
+ *  - The write updates config_json (`updateSiteConfig`) plus unverified,
+ *    unselected inventory rows (`syncAdvertisedInventory`); site/section IDs,
+ *    articles, feed URLs, unrelated settings, saved selections and run
+ *    history are preserved; module files are never rewritten (custom modules
+ *    included).
  *  - `--dry-run` shows the set that would be saved without writing;
  *    `--sitemap-url <url>` (repeatable) saves explicit URLs instead of
  *    reading robots.txt at all.
@@ -32,9 +34,13 @@
 
 import type { AppConfig } from './config.ts';
 import type { Db, SiteRow } from './db.ts';
-import { getSite, updateSiteConfig } from './db.ts';
+import { getSite, listSitemapSources, updateSiteConfig, upsertSitemapSources } from './db.ts';
 import { crawlerUserAgent, fetchAdvertisedSitemaps } from './robots.ts';
-import { advertisedSitemapUrls, withAdvertisedSitemaps } from './extract/sitemap.ts';
+import {
+  advertisedSitemapUrls,
+  classifySitemapSource,
+  withAdvertisedSitemaps,
+} from './extract/sitemap.ts';
 import { GENERIC_TEMPLATE, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
 import { YOUTUBE_CHANNEL_MODULE } from './add.ts';
 import { normalizeUrl } from './util.ts';
@@ -61,7 +67,8 @@ export interface SitemapConsumer {
  *  - `googlenews` (the shared module path): Google Alerts Atom discovery —
  *    hints never apply;
  *  - `generic` (`template: "generic"`): the generated generic scraper runs
- *    sitemap-first discovery and consumes `discovery.sitemaps` hints;
+ *    sitemap-first discovery and its add-time inventory consumes
+ *    `discovery.sitemaps` hints (runtime scrapes only selected rows);
  *  - `custom` (everything else): a hand-written module — hints are
  *    persisted for the feed, but only if its `discover()` reads them.
  */
@@ -188,6 +195,52 @@ export interface SitemapRefreshOutcome {
 }
 
 /**
+ * Make advertised URLs visible in the per-feed inventory as UNVERIFIED and
+ * UNSELECTED. Existing rows (and their saved selections) are preserved; an
+ * explicit refresh never approves a source on the operator's behalf.
+ */
+function syncAdvertisedInventory(db: Db, site: string, urls: string[], siteUrl: string): void {
+  let origin: string | null = null;
+  try {
+    origin = new URL(siteUrl).origin;
+  } catch {
+    origin = null;
+  }
+  const existing = new Map(listSitemapSources(db, site).map((r) => [r.url, r]));
+  const now = Date.now();
+  const records = urls.flatMap((url) => {
+    if (!origin) return [];
+    try {
+      const u = new URL(url);
+      if (!/^https?:$/i.test(u.protocol) || u.origin !== origin) return [];
+    } catch {
+      return [];
+    }
+    const prev = existing.get(url);
+    if (prev) return [prev];
+    const hints = classifySitemapSource(url, null);
+    return [
+      {
+        url,
+        origin: 'advertised' as const,
+        state: 'unverified' as const,
+        kind: 'unknown' as const,
+        languages: hints.languages,
+        content: hints.content,
+        selected: false,
+        selectionSource: 'auto' as const,
+        entryCount: 0,
+        sampleCount: 0,
+        lastVerifiedAt: null,
+        firstSeenAt: now,
+        lastSeenAt: now,
+      },
+    ];
+  });
+  if (records.length) upsertSitemapSources(db, site, records);
+}
+
+/**
  * Refresh one existing feed's sitemap hints. See the module doc for the
  * full contract; throws `no such site: <site>` for an unknown identifier.
  */
@@ -268,6 +321,7 @@ export async function refreshSiteSitemaps(
 
   // An identical set leaves the stored config untouched (no churn write).
   if (sitemaps.length === previous.length && sitemaps.every((u, i) => u === previous[i])) {
+    if (!base.dryRun) syncAdvertisedInventory(db, site, sitemaps, row.url);
     return { ...base, status: 'unchanged', sitemaps: previous, robotsUrl };
   }
   if (base.dryRun) {
@@ -277,5 +331,6 @@ export async function refreshSiteSitemaps(
   // every other config key (and the site/section rows, items, and run
   // history) is preserved; module files are never touched.
   updateSiteConfig(db, site, JSON.stringify(withAdvertisedSitemaps(cfg, sitemaps)));
+  syncAdvertisedInventory(db, site, sitemaps, row.url);
   return { ...base, status: 'updated', sitemaps, robotsUrl };
 }
