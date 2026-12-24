@@ -94,26 +94,36 @@ hardcoded plain HTTP). Generic sites additionally run **sitemap-first
 discovery over explicitly selected sitemap sources**. At add time the app
 inventories every advertised sitemap source (robots.txt `Sitemap:` URLs plus
 the conventional `<origin>/sitemap.xml`, `<origin>/sitemap_index.xml`, and
-`<origin>/wp-sitemap.xml` locations, and a bounded sample of index children),
-verifies a bounded sample of each, classifies language from URL-derived
-signals (entry URLs, or the source URL when entry URLs are language-neutral)
-and content kind (article vs. static pages vs. video), and preselects the
-suitable English and German article sources
-(configurable via `defaults.sitemap_languages` in Admin Settings; other
-languages, static page and video-only sources are never auto-selected). After
+`<origin>/wp-sitemap.xml` locations), probes root sources and both ends of
+each index's child list (reusing cached dry-run XML without new fetches),
+classifies language from URL-derived signals (entry URLs, or the source URL
+when entry URLs are language-neutral) and content kind (article vs. static
+pages vs. video), and preselects the suitable article sources that carry
+credible article dates in their entry URLs (never `<lastmod>`) in the preferred
+languages (configurable via `defaults.sitemap_languages` in Admin Settings;
+other languages, undated, static page and video-only sources are never
+auto-selected). After
 `rssify add` the CLI prints a concise summary (source counts plus the
 selected/preselection status) and points to the feed's Admin view; the
 complete discovered-sources inventory, including every source's verification
 state, language, and saved per-feed selection, lives in Admin → feed →
 Extraction config — only SELECTED sources are ever scraped, and no
-unselected source is silently substituted. Runtime retrieval is incremental:
+unselected source is silently substituted. Reading a selected index at runtime
+is inventory only: newly discovered children are recorded as UNCHECKED
+candidates and never crawled or selected automatically (the crawl list is
+never silently expanded). Saved auto-selected sources that stop qualifying
+(content, language, or no credible article date) stay checked but are not
+emitted; sources you explicitly check are honored as chosen.
+Runtime retrieval is incremental:
 per-sitemap ETag/`Last-Modified` validators and scan history are persisted,
 unchanged XML is revalidated with a 304 (or skipped via a content-hash guard)
 without re-downloading or reparsing, indexes are revisited regularly, current
 children more often than older children, and a backend without conditional
 support gets a bounded refresh instead of a silent backend switch. Sitemap
-`lastmod` and URL dates are prioritization/scheduling hints ONLY — the
-article page's own metadata remains authoritative for publication dates, and
+`lastmod` is a scheduling hint only and never qualifies a source for automatic
+selection; URL dates serve as selection/emission evidence and prioritization,
+but the article page's own metadata remains authoritative for publication
+dates, and
 a URL is never discarded solely for a missing or old lastmod. Previously
 skipped/capped unseen URLs stay discoverable through cached entry rotation.
 When no selected source yields usable candidates, the exact registered
@@ -267,8 +277,9 @@ inventory as unverified/unselected and must be selected in Admin.
 Admin → feed → Extraction config lists every advertised/discovered sitemap
 source with its verification state, language, and content kind, plus a
 "Discover / verify sources" action (a bounded inventory refresh that never
-changes saved selections). Global Settings → Sitemaps holds the preferred
-languages (default `en, de`) for future recommendations; changing them never
+changes saved selections; newly discovered sources appear as unchecked
+candidates). Global Settings → Sitemaps holds the preferred
+languages (default `en, de`) for add-time auto-selection; changing them never
 rewrites saved per-feed selections.
 
 ## Admin dashboard (`/admin`)

@@ -57,8 +57,8 @@ defaults:
     lower_sec: 2
     upper_sec: 5
   discover_max: 100
-  # Languages preselected for newly discovered sitemap sources (Admin Settings;
-  # affects future recommendations only — saved per-feed selections are kept).
+  # Languages used when auto-selecting new sitemap sources at add time (Admin
+  # Settings; affects future recommendations only — saved selections are kept).
   sitemap_languages: [en, de]
   follow: true
   follow_depth: 3

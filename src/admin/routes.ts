@@ -261,7 +261,8 @@ export function createAdminApp(
 
   // Bounded sitemap inventory refresh for an existing feed. It discovers
   // and verifies sources but NEVER changes saved selections (autoSelect
-  // false): an operator must explicitly approve sources in the feed form.
+  // false): newly discovered sources are recorded as UNCHECKED candidates
+  // and an operator must explicitly approve sources in the feed form.
   app.post('/sites/:site/sitemaps/discover', async (c) => {
     const site = c.req.param('site') ?? '';
     const row = getSite(db, site);

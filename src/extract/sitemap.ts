@@ -122,7 +122,9 @@ export const SITEMAP_BACKOFF_DEFAULT_MS = 60 * 60 * 1000; // 1 h
 
 /** Bounded inventory size per feed (selected rows are kept first). */
 export const SITEMAP_MAX_SOURCES = 100;
-/** Add-time inventory probes are bounded: roots + a sample of index children. */
+/** Add-time inventory probes are bounded: roots + a sample of index children
+ *  (BOTH ends of each index's document order — a later shard such as
+ *  articles-14.xml must not hide behind a head-only slice). */
 export const SITEMAP_INVENTORY_MAX_PROBES = 40;
 export const SITEMAP_INVENTORY_MAX_CHILDREN = 8;
 /** Entries sampled per source to classify language/content. */
@@ -258,6 +260,84 @@ function safeUrl(raw: string): URL {
   } catch {
     return new URL('https://invalid.example/');
   }
+}
+
+/** Date-evidence tally for one probed source's classification sample. */
+export interface SitemapDateEvidence {
+  /** Sampled article-candidate entries whose URL path carries a year-month (or fuller) date. */
+  urlDated: number;
+}
+
+const NO_DATE_EVIDENCE: SitemapDateEvidence = { urlDated: 0 };
+
+/** Date evidence inside an entry URL path: a year-month (optionally with
+ *  day) at a path-segment boundary — `/2026/10/01/`, `/2026/10`,
+ *  `/2026-10-01`, `/2026-10` — or a compact `/20261001` (1900–2099).
+ *  A bare year is NOT date evidence: an archive-year page is not a dated
+ *  article. */
+const DATE_WITH_DAY_IN_PATH =
+  /(?:^|\/)((?:19|20)\d{2})[/-](0?[1-9]|1[0-2])[/-](0?[1-9]|[12]\d|3[01])(?=[/?#]|$)/g;
+const MONTH_ONLY_IN_PATH =
+  /(?:^|\/)((?:19|20)\d{2})[/-](0?[1-9]|1[0-2])(?![/-]\d)(?=[/?#]|$)/g;
+const COMPACT_DATE_IN_PATH =
+  /(?:^|\/)((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?=[/?#]|$)/g;
+
+function validUtcPathDate(year: string, month: string, day?: string): boolean {
+  const y = Number(year);
+  const m = Number(month);
+  if (m < 1 || m > 12) return false;
+  if (day === undefined) return true;
+  const d = Number(day);
+  if (d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+function pathHasDate(path: string): boolean {
+  for (const m of path.matchAll(new RegExp(DATE_WITH_DAY_IN_PATH))) {
+    if (validUtcPathDate(m[1], m[2], m[3])) return true;
+  }
+  for (const m of path.matchAll(new RegExp(MONTH_ONLY_IN_PATH))) {
+    if (validUtcPathDate(m[1], m[2])) return true;
+  }
+  for (const m of path.matchAll(new RegExp(COMPACT_DATE_IN_PATH))) {
+    if (validUtcPathDate(m[1], m[2], m[3])) return true;
+  }
+  return false;
+}
+
+function entryHasCredibleArticleDate(e: { url: string }): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(e.url);
+  } catch {
+    return false;
+  }
+  return isArticleCandidateUrl(parsed) && pathHasDate(parsed.pathname);
+}
+
+/** Tally the date evidence in a parsed source's classification sample:
+ *  article-candidate entries whose URL path embeds a date. */
+export function sitemapDateEvidence(doc: SitemapDoc | null): SitemapDateEvidence {
+  const entries = doc?.entries ?? [];
+  const sample = entries.slice(0, SITEMAP_INVENTORY_SAMPLE);
+  let urlDated = 0;
+  for (const e of sample) {
+    if (entryHasCredibleArticleDate(e)) urlDated += 1;
+  }
+  return { urlDated };
+}
+
+/**
+ * Credible article-date evidence for automatic selection: an article-shaped
+ * entry URL itself must carry a date — one such entry in the sample
+ * qualifies. `<lastmod>` NEVER qualifies, alone or in aggregate: an update
+ * stamp is not a publication date, and qualification must never be inferred
+ * from `<lastmod>`. Filename hints and unknown type/language signals are
+ * never evidence by themselves.
+ */
+export function hasCredibleArticleDates(ev: SitemapDateEvidence): boolean {
+  return ev.urlDated >= 1;
 }
 
 /** A child is current when a reliable lastmod or URL date is recent. Missing
@@ -1135,104 +1215,9 @@ export function createMemorySitemapStore(
   };
 }
 
-async function deselectAutoDescendants(store: SitemapStore, rootUrls: string[]): Promise<void> {
-  const rows = await store.listSources();
-  const byUrl = new Map(rows.map((r) => [r.url, r]));
-  const candidates = new Set<string>();
-  const queue: string[] = [];
-  for (const url of rootUrls) {
-    if (candidates.has(url)) continue;
-    const row = byUrl.get(url);
-    if (!row || row.selectionSource === 'user') continue;
-    candidates.add(url);
-    queue.push(url);
-  }
-  while (queue.length) {
-    const parent = queue.shift()!;
-    for (const row of rows) {
-      if (row.parentUrl !== parent || row.selectionSource === 'user') continue;
-      if (candidates.has(row.url)) continue;
-      candidates.add(row.url);
-      queue.push(row.url);
-    }
-  }
-  if (candidates.size === 0) return;
-
-  const reachable = new Set<string>();
-  const traversal: string[] = [];
-  const visited = new Set<string>();
-  for (const row of rows) {
-    if (row.kind !== 'index' || !row.selected || candidates.has(row.url)) continue;
-    traversal.push(row.url);
-  }
-  while (traversal.length) {
-    const indexUrl = traversal.shift()!;
-    if (visited.has(indexUrl)) continue;
-    visited.add(indexUrl);
-    let entries: SitemapEntryRecord[];
-    try {
-      entries = await store.getEntries(indexUrl);
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      let childUrl: string;
-      try {
-        const resolved = new URL(entry.url, indexUrl);
-        if (!/^https?:$/i.test(resolved.protocol)) continue;
-        childUrl = normalizeUrl(resolved.href);
-      } catch {
-        continue;
-      }
-      reachable.add(childUrl);
-      const childRow = byUrl.get(childUrl);
-      if (childRow && childRow.kind === 'index' && childRow.selected && !visited.has(childUrl)) {
-        traversal.push(childUrl);
-      }
-    }
-  }
-  const updates: SitemapSourceRecord[] = [];
-  for (const url of candidates) {
-    const row = byUrl.get(url);
-    if (!row || row.selectionSource === 'user' || !row.selected) continue;
-    if (reachable.has(url)) continue;
-    updates.push({ ...row, selected: false });
-  }
-  if (updates.length) await store.upsertSources(updates);
-}
-
-interface PendingDeselection {
-  roots: Set<string>;
-  candidates: Set<string>;
-}
-
-async function queueAutoDeselection(
-  store: SitemapStore,
-  rootUrls: string[],
-  pending: PendingDeselection,
-): Promise<void> {
-  if (rootUrls.length === 0) return;
-  const rows = await store.listSources();
-  const byUrl = new Map(rows.map((r) => [r.url, r]));
-  const queue: string[] = [];
-  for (const url of rootUrls) {
-    pending.roots.add(url);
-    const row = byUrl.get(url);
-    if (!row || row.selectionSource === 'user') continue;
-    if (!pending.candidates.has(url)) {
-      pending.candidates.add(url);
-      queue.push(url);
-    }
-  }
-  while (queue.length) {
-    const parent = queue.shift()!;
-    for (const row of rows) {
-      if (row.parentUrl !== parent || row.selectionSource === 'user') continue;
-      if (pending.candidates.has(row.url)) continue;
-      pending.candidates.add(row.url);
-      queue.push(row.url);
-    }
-  }
+function parseProbeDoc(probe: SitemapProbeRecord | undefined): SitemapDoc | null {
+  if (!probe || probe.status !== 'ok') return null;
+  return probe.xml ? parseSitemapXml(probe.xml) : (probe.doc ?? null);
 }
 
 function sourceFromProbe(
@@ -1241,6 +1226,7 @@ function sourceFromProbe(
   probe: SitemapProbeRecord | undefined,
   now: number,
   extra: { parentUrl?: string; lastmod?: string } = {},
+  parsedDoc?: SitemapDoc | null,
 ): SitemapSourceRecord {
   const base: SitemapSourceRecord = {
     url,
@@ -1278,7 +1264,7 @@ function sourceFromProbe(
     base.note = probe.reason ?? 'unavailable';
     return base;
   }
-  const doc = probe.xml ? parseSitemapXml(probe.xml) : (probe.doc ?? null);
+  const doc = parsedDoc !== undefined ? parsedDoc : parseProbeDoc(probe);
   if (!doc) {
     base.state = 'failed';
     base.note = 'response is not a recognizable sitemap';
@@ -1295,12 +1281,49 @@ function sourceFromProbe(
   return base;
 }
 
+/** The state/content/language gate for automatic selection. Callers MUST add
+ *  the date-evidence gate (`hasCredibleArticleDates`) — a verified article-
+ *  shaped source WITHOUT credible article dates is not qualified. */
 function autoSelectable(rec: SitemapSourceRecord, preferred: string[]): boolean {
   return (
     rec.state === 'verified' &&
     rec.content === 'article' &&
     languagesSuitable(rec.languages, preferred)
   );
+}
+
+function autoEmissionSuppressed(
+  rec: SitemapSourceRecord,
+  preferred: string[],
+  entries: ReadonlyArray<{ url: string }>,
+): boolean {
+  if (rec.selectionSource !== 'auto' || rec.kind === 'index') return false;
+  if (rec.content !== 'article') return true;
+  if (!languagesSuitable(rec.languages, preferred)) return true;
+  return !entries
+    .slice(0, SITEMAP_INVENTORY_SAMPLE)
+    .some((e) => entryHasCredibleArticleDate(e));
+}
+
+/** Add-time verification sample of an index's children: the FIRST and LAST
+ *  `SITEMAP_INVENTORY_MAX_CHILDREN` entries in DOCUMENT order (deduped). A
+ *  head-only or newest-`<lastmod>`-first slice hides later shards (e.g.
+ *  articles-14.xml) that may carry the recent articles; both ends must be
+ *  verified. Indexes with ≤ 2× the cap sample every child. */
+function sampleIndexChildren(entries: SitemapEntry[]): SitemapEntry[] {
+  if (entries.length <= SITEMAP_INVENTORY_MAX_CHILDREN * 2) return [...entries];
+  const out: SitemapEntry[] = [];
+  const seen = new Set<string>();
+  const push = (e: SitemapEntry): void => {
+    if (seen.has(e.url)) return;
+    seen.add(e.url);
+    out.push(e);
+  };
+  for (let i = 0; i < SITEMAP_INVENTORY_MAX_CHILDREN; i++) push(entries[i]);
+  for (let i = entries.length - SITEMAP_INVENTORY_MAX_CHILDREN; i < entries.length; i++) {
+    push(entries[i]);
+  }
+  return out;
 }
 
 function mergeInventoryRecord(
@@ -1372,10 +1395,15 @@ export interface SitemapInventoryOptions {
 
 /**
  * Bounded add-time sitemap inventory. Lists advertised + conventional
- * sources, probes a bounded number of them (roots plus a sample of index
- * children), classifies language/content, and persists verification state.
- * It never crawls article pages. Existing selections are preserved;
- * `autoSelect` controls only newly discovered rows.
+ * sources, probes a bounded number of them (roots plus BOTH ends of each
+ * index's document order), and records EVERY child of a probed index as an
+ * inventory row — unprobed children stay honest unverified candidates. It
+ * classifies language/content and persists verification state. It never
+ * crawls article pages. Automatic selection (new rows only, `autoSelect`
+ * runs) requires credible article-date evidence: a date in the entry URLs
+ * themselves — never `<lastmod>` (alone or in aggregate), a filename hint,
+ * an unknown type, or an unknown language. Existing selections are
+ * preserved; an index is never re-selected or deselected by a later run.
  */
 export async function discoverSitemapInventory(
   opts: SitemapInventoryOptions,
@@ -1411,7 +1439,16 @@ export async function discoverSitemapInventory(
   if (good) add(good, 'last-good');
 
   const records = new Map<string, SitemapSourceRecord>();
-  const queue = [...candidates.entries()];
+  const queue: Array<
+    [
+      string,
+      { origin: SitemapSourceRecord['origin']; parentUrl?: string; lastmod?: string },
+    ]
+  > = [...candidates.entries()];
+  const queued = new Set(queue.map(([url]) => url));
+  const probed = new Set<string>();
+  const dateEvidence = new Map<string, SitemapDateEvidence>();
+  const childrenByParent = new Map<string, Set<string>>();
   let probes = 0;
   let throttleErr: SitemapThrottledError | null = null;
   let cooldownActive = false;
@@ -1419,21 +1456,84 @@ export async function discoverSitemapInventory(
     const notBefore = await opts.ctx.sitemapBackoff.notBefore(hostnameOf(scope.origin));
     cooldownActive = notBefore > Date.now();
   }
-  for (
-    let i = 0;
-    i < queue.length && probes < SITEMAP_INVENTORY_MAX_PROBES && !cooldownActive;
-    i++
-  ) {
-    const [url, meta] = queue[i];
-    let probe = opts.ctx.sitemapProbeCache?.get(url);
-    if (probe?.status === 'throttled') {
-      throttleErr = new SitemapThrottledError(
-        url,
-        hostnameOf(url),
-        (probe as { retryAfterMs?: number }).retryAfterMs,
-      );
+  const addEdge = (parentUrl: string, childUrl: string): void => {
+    const set = childrenByParent.get(parentUrl) ?? new Set<string>();
+    set.add(childUrl);
+    childrenByParent.set(parentUrl, set);
+  };
+  const walkIndex = (url: string, doc: SitemapDoc): void => {
+    // EVERY child of a probed index becomes an inventory row; only a bounded
+    // sample — BOTH ends of the document order — is probed for verification,
+    // so a later shard (e.g. articles-14.xml) is never hidden behind a
+    // head-only slice. Unprobed children stay honest unverified candidates
+    // (recorded below); reading the index never authorizes its children.
+    const sampled = new Set(sampleIndexChildren(doc.entries).map((c) => c.url));
+    for (const child of doc.entries) {
+      let resolved: URL;
+      try {
+        resolved = new URL(child.url, url);
+      } catch {
+        continue;
+      }
+      if (!/^https?:$/i.test(resolved.protocol) || resolved.origin !== scope.origin) continue;
+      const childUrl = normalizeUrl(resolved.href);
+      const existingMeta = candidates.get(childUrl);
+      if (!existingMeta) {
+        const childMeta = {
+          origin: 'index' as const,
+          parentUrl: url,
+          ...(child.lastmod ? { lastmod: child.lastmod } : {}),
+        };
+        candidates.set(childUrl, childMeta);
+      } else if (!existingMeta.parentUrl) {
+        existingMeta.parentUrl = url;
+        if (child.lastmod) existingMeta.lastmod = child.lastmod;
+      }
+      addEdge(url, childUrl);
+      if (sampled.has(child.url) && !queued.has(childUrl) && !probed.has(childUrl)) {
+        const childMeta = candidates.get(childUrl)!;
+        queued.add(childUrl);
+        queue.push([childUrl, childMeta]);
+      }
+      const existingRecord = records.get(childUrl);
+      if (existingRecord) {
+        if (!existingRecord.parentUrl) existingRecord.parentUrl = url;
+        if (child.lastmod && !existingRecord.lastmod) existingRecord.lastmod = child.lastmod;
+      } else {
+        const childIncoming = sourceFromProbe(childUrl, 'index', undefined, now, {
+          parentUrl: url,
+          ...(child.lastmod ? { lastmod: child.lastmod } : {}),
+        });
+        records.set(
+          childUrl,
+          mergeInventoryRecord(
+            existing.get(childUrl),
+            childIncoming,
+            opts.autoSelect,
+            opts.languages,
+            false,
+          ),
+        );
+      }
     }
+  };
+  const processUrl = async (
+    url: string,
+    meta: { origin: SitemapSourceRecord['origin']; parentUrl?: string; lastmod?: string },
+    cached: SitemapProbeRecord | undefined,
+    allowFetch: boolean,
+  ): Promise<boolean> => {
+    if (probed.has(url)) return false;
+    let probe = cached;
     if (!probe) {
+      if (
+        !allowFetch ||
+        cooldownActive ||
+        probes >= SITEMAP_INVENTORY_MAX_PROBES ||
+        throttleErr
+      ) {
+        return false;
+      }
       try {
         const res = await fetchSitemapAtUrl(
           url,
@@ -1468,94 +1568,142 @@ export async function discoverSitemapInventory(
           };
         }
       }
+      probes += 1;
+    } else if (probe.status === 'throttled') {
+      throttleErr = new SitemapThrottledError(
+        url,
+        hostnameOf(url),
+        probe.retryAfterMs,
+      );
     }
-    probes += 1;
-    const incoming = sourceFromProbe(url, meta.origin, probe, now, meta);
+    probed.add(url);
+    const probeDoc = parseProbeDoc(probe);
+    const incoming = sourceFromProbe(url, meta.origin, probe, now, meta, probeDoc);
     records.set(
       url,
       mergeInventoryRecord(existing.get(url), incoming, opts.autoSelect, opts.languages, true),
     );
-    if (throttleErr) break;
-    if (incoming.kind !== 'index' || !probe?.doc) continue;
-    const children = sortByLastmodDesc(probe.doc.entries).slice(0, SITEMAP_INVENTORY_MAX_CHILDREN);
-    for (const child of children) {
-      let resolved: URL;
-      try {
-        resolved = new URL(child.url, url);
-      } catch {
-        continue;
+    if (probe?.status === 'ok' && incoming.kind !== 'index') {
+      dateEvidence.set(url, sitemapDateEvidence(probeDoc));
+    }
+    if (incoming.kind === 'index' && probeDoc) walkIndex(url, probeDoc);
+    return true;
+  };
+  let queueCursor = 0;
+  const drainQueue = async (allowFetch: boolean): Promise<boolean> => {
+    let progressed = false;
+    for (; queueCursor < queue.length; queueCursor++) {
+      if (throttleErr) break;
+      const [url, meta] = queue[queueCursor];
+      if (probed.has(url)) continue;
+      const cached = opts.ctx.sitemapProbeCache?.get(url);
+      if (await processUrl(url, meta, cached, !cached && allowFetch)) progressed = true;
+    }
+    return progressed;
+  };
+  await drainQueue(true);
+  if (!throttleErr) {
+    // Candidates beyond the probe budget are still shown, honestly unverified
+    // — UNLESS an earlier probe already cached their XML (the add-time dry
+    // run's index walk fetches the children): that evidence is reused here
+    // without any new fetch, and cached indexes walk their children too.
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const [url, meta] of [...candidates]) {
+        if (throttleErr) break;
+        if (probed.has(url)) continue;
+        const cached = opts.ctx.sitemapProbeCache?.get(url);
+        if (!cached) continue;
+        if (await processUrl(url, meta, cached, false)) progressed = true;
       }
-      if (!/^https?:$/i.test(resolved.protocol) || resolved.origin !== scope.origin) continue;
-      const childUrl = normalizeUrl(resolved.href);
-      const existingMeta = candidates.get(childUrl);
-      if (!existingMeta) {
-        const childMeta = { origin: 'index' as const, parentUrl: url, ...(child.lastmod ? { lastmod: child.lastmod } : {}) };
-        candidates.set(childUrl, childMeta);
-        queue.push([childUrl, childMeta]);
-      } else if (!existingMeta.parentUrl) {
-        existingMeta.parentUrl = url;
-        if (child.lastmod) existingMeta.lastmod = child.lastmod;
-      }
-      const existingRecord = records.get(childUrl);
-      if (existingRecord) {
-        if (!existingRecord.parentUrl) existingRecord.parentUrl = url;
-        if (child.lastmod && !existingRecord.lastmod) existingRecord.lastmod = child.lastmod;
-      } else {
-        const childIncoming = sourceFromProbe(childUrl, 'index', undefined, now, {
-          parentUrl: url,
-          ...(child.lastmod ? { lastmod: child.lastmod } : {}),
-        });
-        records.set(
-          childUrl,
-          mergeInventoryRecord(
-            existing.get(childUrl),
-            childIncoming,
-            opts.autoSelect,
-            opts.languages,
-            false,
-          ),
-        );
-      }
+      if (await drainQueue(false)) progressed = true;
     }
   }
-  // Candidates beyond the probe budget are still shown, honestly unverified.
   for (const [url, meta] of candidates) {
-    if (records.has(url)) continue;
+    if (probed.has(url) || records.has(url)) continue;
     const incoming = sourceFromProbe(url, meta.origin, undefined, now, meta);
     records.set(
       url,
       mergeInventoryRecord(existing.get(url), incoming, opts.autoSelect, opts.languages, false),
     );
   }
-  // Refine an index's suitability from its sampled children.
   for (const rec of records.values()) {
-    if (rec.kind !== 'index') continue;
-    const children = [...records.values()].filter((r) => r.parentUrl === rec.url);
-    if (children.some((c) => c.content === 'article')) rec.content = 'article';
-    const langs = new Set(rec.languages);
-    for (const c of children) for (const l of c.languages) langs.add(l);
-    rec.languages = [...langs].sort();
+    if (rec.parentUrl) addEdge(rec.parentUrl, rec.url);
+  }
+
+  const childrenOf = (url: string): SitemapSourceRecord[] => {
+    const out: SitemapSourceRecord[] = [];
+    for (const childUrl of childrenByParent.get(url) ?? []) {
+      const child = records.get(childUrl);
+      if (child) out.push(child);
+    }
+    return out;
+  };
+  // Refine indexes to a fixed point so cyclic links converge regardless of
+  // record traversal order.
+  let refined = true;
+  while (refined) {
+    refined = false;
+    for (const rec of records.values()) {
+      if (rec.kind !== 'index') continue;
+      const children = childrenOf(rec.url);
+      if (children.length === 0) continue;
+      const nextContent = children.some((c) => c.content === 'article')
+        ? 'article'
+        : rec.content;
+      const langs = new Set(rec.languages);
+      for (const c of children) for (const l of c.languages) langs.add(l);
+      const nextLanguages = [...langs].sort();
+      const languagesChanged =
+        nextLanguages.length !== rec.languages.length ||
+        nextLanguages.some((l, i) => l !== rec.languages[i]);
+      if (nextContent !== rec.content || languagesChanged) {
+        rec.content = nextContent;
+        rec.languages = nextLanguages;
+        refined = true;
+      }
+    }
+  }
+
+  // Qualification is recursive over urlset leaves: indexes carry no date
+  // evidence of their own, and an ancestor qualifies when any descendant leaf
+  // is verified, article-classified, credibly dated, and language-suitable.
+  const qualified = new Set<string>();
+  for (const rec of records.values()) {
+    if (
+      rec.kind !== 'index' &&
+      autoSelectable(rec, opts.languages) &&
+      hasCredibleArticleDates(dateEvidence.get(rec.url) ?? NO_DATE_EVIDENCE)
+    ) {
+      qualified.add(rec.url);
+    }
+  }
+  let propagated = true;
+  while (propagated) {
+    propagated = false;
+    for (const rec of records.values()) {
+      if (rec.kind !== 'index' || qualified.has(rec.url)) continue;
+      for (const childUrl of childrenByParent.get(rec.url) ?? []) {
+        if (qualified.has(childUrl)) {
+          qualified.add(rec.url);
+          propagated = true;
+          break;
+        }
+      }
+    }
   }
   // Recompute automatic selection for NEW rows only (an index may have become
-  // suitable after its children were classified). An index is suitable when
-  // at least one sampled child is a suitable article source — a mixed-language
-  // index still reaches its English/German children, while the children
-  // themselves are filtered individually at runtime.
+  // suitable after its descendants were classified). Automatic selection
+  // demands credible article-date evidence — a date in the entry URLs
+  // themselves, never a filename hint, an unknown type, or `<lastmod>` (alone
+  // or in aggregate). An index is suitable when at least one descendant leaf
+  // carries that evidence — a mixed-language index still reaches its
+  // English/German children, while the children themselves are filtered
+  // individually at runtime.
   for (const rec of records.values()) {
     if (existing.has(rec.url)) continue;
-    if (rec.kind === 'index') {
-      const children = [...records.values()].filter((r) => r.parentUrl === rec.url);
-      rec.selected =
-        opts.autoSelect &&
-        children.some(
-          (c) =>
-            c.state === 'verified' &&
-            c.content === 'article' &&
-            languagesSuitable(c.languages, opts.languages),
-        );
-    } else {
-      rec.selected = opts.autoSelect && autoSelectable(rec, opts.languages);
-    }
+    rec.selected = opts.autoSelect && qualified.has(rec.url);
     rec.selectionSource = 'auto';
   }
   const bounded = boundSitemapRecords([...records.values()]);
@@ -1649,11 +1797,6 @@ function nextScanAt(
   return now + interval;
 }
 
-function childAutoSelected(rec: SitemapSourceRecord, preferred: string[]): boolean {
-  if (!languagesSuitable(rec.languages, preferred)) return false;
-  return rec.content !== 'static' && rec.content !== 'video';
-}
-
 interface CollectedSource {
   entries: CandidateEntry[];
   /** The source yielded section-matching article URLs (even if all known). */
@@ -1662,8 +1805,15 @@ interface CollectedSource {
 
 /**
  * Load one selected source's entries, using cached scan state when it is not
- * due. Indexes recurse into their selected children under the same child
- * budget. A 304/unchanged 200 reuses the cached entries without reparsing.
+ * due. Indexes recurse into their SELECTED children under the same child
+ * budget: reading an index is inventory only — a newly discovered child is
+ * recorded as an UNCHECKED candidate and is never fetched or selected by a
+ * runtime read; only the saved selection (add-time verification or an
+ * explicit operator choice) authorizes a child for article discovery. The
+ * saved membership itself is IMMUTABLE at runtime: an unsuitable (non-
+ * article/unknown content, no credible article dates, or a language mismatch)
+ * saved auto source stays checked but is not emitted. A 304/unchanged 200
+ * reuses the cached entries without reparsing.
  */
 async function collectSelectedSource(
   ctx: ScraperContext,
@@ -1676,7 +1826,6 @@ async function collectSelectedSource(
   now: number,
   budget: { remaining: number },
   seen: Set<string>,
-  pending: PendingDeselection,
   skipFetch = false,
 ): Promise<CollectedSource> {
   if (seen.has(source.url)) return { entries: [], usable: false };
@@ -1686,7 +1835,7 @@ async function collectSelectedSource(
   const due = !skipFetch && (!scan || scan.nextScanAt <= now);
   let entries = cached;
   let kind = source.kind;
-  let excluded = false;
+  let emitSuppressed = autoEmissionSuppressed(source, preferred, entries);
 
   if (due) {
     const supportsConditional =
@@ -1794,24 +1943,23 @@ async function collectSelectedSource(
           kind === 'urlset'
             ? classifySitemapSource(source.url, doc, result.xml)
             : { languages: source.languages, content: source.content };
-        const firstClassification = source.state === 'unverified' || source.lastVerifiedAt === null;
-        const autoDeselect =
-          kind === 'urlset' &&
-          source.selectionSource === 'auto' &&
-          source.selected &&
-          (classified.content === 'static' ||
-            classified.content === 'video' ||
-            (Boolean(source.parentUrl) &&
-              firstClassification &&
-              !languagesSuitable(classified.languages, preferred)));
-        if (autoDeselect) excluded = true;
+        emitSuppressed = autoEmissionSuppressed(
+          { ...source, kind, content: classified.content, languages: classified.languages },
+          preferred,
+          entries,
+        );
+        if (emitSuppressed) {
+          ctx.logger.info(
+            { url: source.url, content: classified.content },
+            'sitemap: selected source classified unsuitable — kept checked, not emitted',
+          );
+        }
         const nextSource: SitemapSourceRecord = {
           ...source,
           state: doc.entries.length === 0 ? 'empty' : 'verified',
           kind,
           languages: classified.languages,
           content: classified.content,
-          selected: autoDeselect ? false : source.selected,
           entryCount: doc.entries.length,
           sampleCount: Math.min(doc.entries.length, SITEMAP_INVENTORY_SAMPLE),
           lastVerifiedAt: now,
@@ -1819,7 +1967,6 @@ async function collectSelectedSource(
         };
         delete nextSource.note;
         await store.upsertSources([nextSource]);
-        if (autoDeselect) await queueAutoDeselection(store, [source.url], pending);
       }
     } else {
       // Failed/absent: keep any cached entries (stale-while-error) so unseen
@@ -1851,7 +1998,6 @@ async function collectSelectedSource(
   }
 
   if (kind === 'index') {
-    if (excluded) return { entries: [], usable: false };
     const childEntries = sortByLastmodDesc(entries);
     const existing = new Map((await store.listSources()).map((r) => [r.url, r]));
     const childRecords: SitemapSourceRecord[] = [];
@@ -1876,13 +2022,9 @@ async function collectSelectedSource(
         const nextChild: SitemapSourceRecord = { ...prev, lastSeenAt: now };
         if (child.lastmod) nextChild.lastmod = child.lastmod;
         else delete nextChild.lastmod;
-        if (
-          !nextChild.selected &&
-          nextChild.selectionSource === 'auto' &&
-          childAutoSelected(nextChild, preferred)
-        ) {
-          nextChild.selected = true;
-        }
+        // Reading an index is INVENTORY ONLY: a re-listed child never has
+        // its saved selection changed in either direction — only an explicit
+        // operator choice (or add-time verification) may select a child.
         childRecords.push(nextChild);
         continue;
       }
@@ -1904,23 +2046,10 @@ async function collectSelectedSource(
         firstSeenAt: now,
         lastSeenAt: now,
       };
-      rec.selected = childAutoSelected(rec, preferred);
+      // A newly discovered child is an UNCHECKED candidate: reading the
+      // index for inventory never authorizes it for recurring article
+      // discovery, and the saved crawl list is never expanded silently.
       childRecords.push(rec);
-    }
-    const advertisedChildUrls = new Set(childRecords.map((r) => r.url));
-    const removedChildren = [...existing.values()].filter(
-      (r) =>
-        r.parentUrl === source.url &&
-        r.selectionSource === 'auto' &&
-        r.selected &&
-        !advertisedChildUrls.has(r.url),
-    );
-    if (removedChildren.length) {
-      await queueAutoDeselection(
-        store,
-        removedChildren.map((r) => r.url),
-        pending,
-      );
     }
     if (childRecords.length) await store.upsertSources(childRecords);
 
@@ -1960,7 +2089,6 @@ async function collectSelectedSource(
         now,
         budget,
         seen,
-        pending,
         skipFetch,
       );
       if (res.usable) usable = true;
@@ -1999,11 +2127,17 @@ async function collectSelectedSource(
       ...(e.lastEmittedAt ? { lastEmittedAt: e.lastEmittedAt } : {}),
     });
   }
-  if (excluded) return { entries: [], usable: false };
+  if (emitSuppressed) return { entries: [], usable: false };
   return { entries: sectionEntries, usable: sectionEntries.length > 0 };
 }
 
-/** Runtime discovery across SELECTED sources only. */
+/**
+ * Runtime discovery across SELECTED sources only. The saved membership is
+ * immutable here: nothing is ever selected or deselected by a runtime read.
+ * Unsuitable saved auto sources stay checked but are not emitted;
+ * suitability, verification/status and cooldown/cache behavior are kept
+ * separate from membership.
+ */
 async function discoverFromSelectedSources(
   ctx: ScraperContext,
   backends: Backends,
@@ -2031,10 +2165,9 @@ async function discoverFromSelectedSources(
   const all: CandidateEntry[] = [];
   let usable = false;
   const seen = new Set<string>();
-  const pending: PendingDeselection = { roots: new Set(), candidates: new Set() };
   for (const source of selected) {
     const latest = (await store.listSources()).find((r) => r.url === source.url);
-    if (!latest || !latest.selected || pending.candidates.has(latest.url)) continue;
+    if (!latest || !latest.selected) continue;
     // Same-origin gate for the selected root too (index children already
     // have it): a tampered/stale inventory row must not become an SSRF or
     // cross-origin fetch target.
@@ -2065,13 +2198,9 @@ async function discoverFromSelectedSources(
       now,
       { remaining: SITEMAP_MAX_INDEX_CHILDREN },
       seen,
-      pending,
     );
     if (res.usable) usable = true;
     all.push(...res.entries);
-  }
-  if (pending.roots.size) {
-    await deselectAutoDescendants(store, [...pending.roots]);
   }
   if (!usable) {
     ctx.logger.info(
@@ -2134,10 +2263,12 @@ async function discoverFromSelectedSources(
  * Sitemap-first discovery for one section.
  *
  * Runtime contexts carry a SitemapStore: only explicitly selected sources
- * are scraped (selected indexes may auto-select suitable newly discovered
- * children). No selection → the registered listing page is the fallback;
- * an unusable selected source is never replaced by an unselected one.
- * Store-less contexts keep the legacy all-source behavior for compatibility.
+ * are scraped. Reading a selected index is inventory only — newly discovered
+ * children are recorded as UNCHECKED candidates and are never crawled or
+ * auto-selected until an explicit choice approves them. No selection → the
+ * registered listing page is the fallback; an unusable selected source is
+ * never replaced by an unselected one. Store-less contexts keep the legacy
+ * all-source behavior for compatibility.
  *
  * Returns null when the caller should use its listing crawl; an empty
  * (non-null) list means a 429 cooldown is active and the listing crawl must
