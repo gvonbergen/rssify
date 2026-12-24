@@ -110,6 +110,8 @@ export interface SiteSettingsPatch {
   /** Selected sitemap source URLs. `null` clears every selection (explicit
    *  listing-page fallback); omitted leaves the saved selection untouched. */
   sitemapSelected?: string[] | null;
+  /** Operator checkbox delta from the rendered baseline: only toggled rows. */
+  sitemapSelectionChanges?: Array<{ url: string; selected: boolean }>;
 }
 
 function isInt(v: unknown): v is number {
@@ -218,6 +220,24 @@ export function validateSitePatch(
   if (p.sitemapSelected !== null && p.sitemapSelected !== undefined) {
     if (!Array.isArray(p.sitemapSelected) || p.sitemapSelected.some((u) => typeof u !== 'string' || u.trim() === '')) {
       errors.push({ field: 'sitemapSelected', message: 'must be a list of sitemap source URLs (or null to clear)' });
+    }
+  }
+  if (p.sitemapSelectionChanges !== undefined) {
+    if (
+      !Array.isArray(p.sitemapSelectionChanges) ||
+      p.sitemapSelectionChanges.some(
+        (c) =>
+          !c ||
+          typeof c !== 'object' ||
+          typeof c.url !== 'string' ||
+          c.url.trim() === '' ||
+          typeof c.selected !== 'boolean',
+      )
+    ) {
+      errors.push({
+        field: 'sitemapSelectionChanges',
+        message: 'must be a list of {url, selected} sitemap changes',
+      });
     }
   }
   return errors;
@@ -448,16 +468,32 @@ export function applySiteSettings(
   // Validate sitemap selections BEFORE any mutation so the save stays
   // all-or-nothing (title/schedule writes below must not leak on a bad URL).
   let sitemapInventory: SitemapSourceRecord[] | null = null;
-  if (normalized.sitemapSelected !== undefined) {
+  if (
+    normalized.sitemapSelected !== undefined ||
+    normalized.sitemapSelectionChanges !== undefined
+  ) {
     sitemapInventory = sitemapInventoryForAdmin(db, row, config);
     const known = new Set(sitemapInventory.map((r) => r.url));
-    const selected = normalized.sitemapSelected === null ? [] : [...new Set(normalized.sitemapSelected)];
-    const unknown = selected.filter((u) => !known.has(u));
-    if (unknown.length) {
-      errors.push({
-        field: 'sitemapSelected',
-        message: `unknown sitemap source(s): ${unknown.join(', ')} — discover them first`,
-      });
+    if (normalized.sitemapSelected !== undefined) {
+      const selected = normalized.sitemapSelected === null ? [] : [...new Set(normalized.sitemapSelected)];
+      const unknown = selected.filter((u) => !known.has(u));
+      if (unknown.length) {
+        errors.push({
+          field: 'sitemapSelected',
+          message: `unknown sitemap source(s): ${unknown.join(', ')} — discover them first`,
+        });
+      }
+    }
+    if (Array.isArray(normalized.sitemapSelectionChanges)) {
+      const unknown = [
+        ...new Set(normalized.sitemapSelectionChanges.map((c) => c.url)),
+      ].filter((u) => !known.has(u));
+      if (unknown.length) {
+        errors.push({
+          field: 'sitemapSelectionChanges',
+          message: `unknown sitemap source(s): ${unknown.join(', ')} — discover them first`,
+        });
+      }
     }
   }
   if (errors.length > 0) {
@@ -660,6 +696,32 @@ export function applySiteSettings(
         existingChanges.push({ url: rec.url, selected: nextSelected, selectionSource: 'user' });
       } else {
         newRows.push({ ...rec, selected: nextSelected, selectionSource: 'user' });
+      }
+    }
+    if (existingChanges.length) updateSitemapSourceSelections(db, site, existingChanges);
+    if (newRows.length) upsertSitemapSources(db, site, newRows);
+    if (existingChanges.length || newRows.length) changed.push('sitemapSelected');
+  }
+  if (patch.sitemapSelectionChanges !== undefined && sitemapInventory) {
+    const byUrl = new Map(sitemapInventory.map((r) => [r.url, r]));
+    const persistedUrls = new Set(listSitemapSources(db, site).map((r) => r.url));
+    const changesByUrl = new Map<string, boolean>();
+    for (const change of patch.sitemapSelectionChanges) {
+      changesByUrl.set(change.url, change.selected);
+    }
+    const existingChanges: Array<{
+      url: string;
+      selected: boolean;
+      selectionSource: 'user';
+    }> = [];
+    const newRows: SitemapSourceRecord[] = [];
+    for (const [url, selected] of changesByUrl) {
+      const rec = byUrl.get(url);
+      if (!rec) continue;
+      if (persistedUrls.has(url)) {
+        existingChanges.push({ url, selected, selectionSource: 'user' });
+      } else if (selected) {
+        newRows.push({ ...rec, selected: true, selectionSource: 'user' });
       }
     }
     if (existingChanges.length) updateSitemapSourceSelections(db, site, existingChanges);

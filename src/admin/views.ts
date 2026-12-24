@@ -20,8 +20,8 @@
  *   list in the save patch ONLY when its current value differs from
  *   data-initial (user edited it); an untouched inherited list must be
  *   omitted from the patch so a plain save never creates an override.
- *   data-initial is EXCLUSIVE to these list editors: the pinned admin.js
- *   iterates every [data-initial] in a form and expects a list container
+ *   data-initial is EXCLUSIVE to list editors (chip-list, reorder-list, and
+ *   the sitemap source picker): the pinned admin.js expects a list container
  *   with a hidden input, so scalar/checkbox/radio controls must NOT carry
  *   it. Per-feed forms filter CLIENT-side (a list is sent only when it
  *   differs from data-initial; scalar/checkbox fields are compared against
@@ -406,7 +406,7 @@ export function settingsPage(view: GlobalSettings, passwordSet: boolean): string
           'sitemapLanguages',
           'Preferred sitemap languages',
           view.sitemapLanguages,
-          'Languages preselected for newly discovered sitemap sources (and new children of selected indexes). Changing this affects future recommendations only — saved per-feed selections are never rewritten.',
+          'At least one language is required (defaults to en, de when unset). Languages preselected for newly discovered sitemap sources (and new children of selected indexes). Changing this affects future recommendations only — saved per-feed selections are never rewritten.',
         ),
       ].join('\n'),
     ),
@@ -748,10 +748,10 @@ function sitemapSourcePicker(view: SiteSettings): string {
 </tr>`;
     })
     .join('\n');
-  return `<div class="admin-field" data-sitemap-sources>
+  return `<div class="admin-field" data-sitemap-sources data-initial='${esc(JSON.stringify(selected))}'>
 <label>Sitemap sources</label>
 <p class="field-help" id="sitemap-sources-help">Only selected sources are scraped. If none is usable, the registered listing page is the fallback. Verification and language/type are shown for every advertised or discovered source; changing the global languages never rewrites these saved selections.</p>
-<input type="hidden" name="sitemapSelected" data-json-list value='${esc(JSON.stringify(selected))}'>
+<input type="hidden" name="sitemapSelected" data-json-list value='${esc(JSON.stringify(selected))}' aria-describedby="sitemap-sources-help">
 <div class="admin-table-wrap" tabindex="0" role="region" aria-label="Sitemap sources">
 <table class="admin-table">
 <thead><tr><th scope="col">Selected source</th><th scope="col">State</th><th scope="col">Kind</th><th scope="col">Language</th><th scope="col">Type</th><th scope="col">Verified</th></tr></thead>

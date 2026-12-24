@@ -543,6 +543,27 @@
           if (!differs(patch, key)) delete patch[key];
         }
       }
+      if (Array.isArray(patch.sitemapLanguages) && patch.sitemapLanguages.length === 0) {
+        showErrors('', { sitemapLanguages: 'At least one language is required.' });
+        return;
+      }
+      for (const picker of qsa('[data-sitemap-sources][data-initial]', form)) {
+        const hidden = qs('input[type="hidden"][data-json-list]', picker);
+        if (!hidden || hidden.disabled) continue;
+        const initial = JSON.parse(picker.dataset.initial || '[]');
+        const current = JSON.parse(hidden.value || '[]');
+        const initialSet = new Set(initial);
+        const currentSet = new Set(current);
+        const changes = [];
+        for (const url of initial) {
+          if (!currentSet.has(url)) changes.push({ url, selected: false });
+        }
+        for (const url of current) {
+          if (!initialSet.has(url)) changes.push({ url, selected: true });
+        }
+        delete patch.sitemapSelected;
+        if (changes.length) patch.sitemapSelectionChanges = changes;
+      }
       if (Number.isNaN(patch.follow)) {
         showErrors('', { follow: 'Follow depth must be a whole number from 0 to 8.' });
         return;

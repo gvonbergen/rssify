@@ -18,9 +18,9 @@ import { makeTempDir, removeTempDir, siteRow } from './helpers.ts';
  * throws (observed: `Cannot read properties of null (reading 'disabled')`
  * aborted every admin form, degrading saves to native form POSTs).
  *
- * Contract pinned here: data-initial appears ONLY on .chip-list and
- * .reorder-list editors; scalar/checkbox/radio/followDepth controls never
- * carry it. (Per-feed forms filter client-side against data-initial and the
+ * Contract pinned here: data-initial appears ONLY on list editors
+ * (.chip-list, .reorder-list, and [data-sitemap-sources]);
+ * scalar/checkbox/radio/followDepth controls never carry it. (Per-feed forms filter client-side against data-initial and the
  * rendered values, global settings send every field, and the server skips
  * values equal to the current setting, so unchanged scalars never become
  * overrides — see applySiteSettings / applyGlobalSettings.)
@@ -84,7 +84,12 @@ function assertInitialsOnlyOnListEditors(html: string, label: string): void {
   const all = $('form[data-admin-form] [data-initial]');
   assert.ok(all.length >= 1, `${label}: at least one list editor must carry data-initial`);
   const offenders = all
-    .filter((_, el) => !$(el).hasClass('chip-list') && !$(el).hasClass('reorder-list'))
+    .filter(
+      (_, el) =>
+        !$(el).hasClass('chip-list') &&
+        !$(el).hasClass('reorder-list') &&
+        !$(el).is('[data-sitemap-sources]'),
+    )
     .map((_, el) => `${$(el).get(0)?.tagName ?? 'unknown'} name=${$(el).attr('name') ?? ''} class=${$(el).attr('class') ?? ''}`)
     .get();
   assert.deepEqual(

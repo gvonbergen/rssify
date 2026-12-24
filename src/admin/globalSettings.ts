@@ -239,6 +239,9 @@ export function validateGlobalPatch(patch: GlobalSettingsPatch, config: AppConfi
   if (p.sitemapLanguages !== undefined) {
     const langs = stringList(p.sitemapLanguages, 'sitemapLanguages', errors);
     if (langs) {
+      if (langs.length === 0) {
+        errors.push({ field: 'sitemapLanguages', message: 'at least one language is required' });
+      }
       const bad = langs.filter((l) => !/^[a-z]{2,3}(?:-[a-z0-9]{2,8})?$/i.test(l));
       if (bad.length) {
         errors.push({

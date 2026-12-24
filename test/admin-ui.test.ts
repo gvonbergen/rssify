@@ -1249,6 +1249,7 @@ test('sitemap picker omits unchanged sitemapSelected and submits changed selecti
       const field = doc.createElement('div');
       field.className = 'admin-field';
       field.setAttribute('data-sitemap-sources', '');
+      field.setAttribute('data-initial', JSON.stringify(['https://x.test/a.xml']));
       field.innerHTML =
         '<input type="hidden" name="sitemapSelected" data-json-list value=\'["https://x.test/a.xml"]\'>' +
         '<input type="checkbox" data-sitemap-source value="https://x.test/a.xml" checked>' +
@@ -1261,6 +1262,7 @@ test('sitemap picker omits unchanged sitemapSelected and submits changed selecti
   submit(fx.win, form);
   await tick();
   assert.equal(sent(fx.calls).patch.sitemapSelected, undefined);
+  assert.equal(sent(fx.calls).patch.sitemapSelectionChanges, undefined);
 
   const boxB = form.querySelector('input[data-sitemap-source][value="https://x.test/b.xml"]') as HTMLInputElement | null;
   assert.ok(boxB);
@@ -1268,8 +1270,8 @@ test('sitemap picker omits unchanged sitemapSelected and submits changed selecti
   boxB.dispatchEvent(new fx.win.Event('change', { bubbles: true }));
   submit(fx.win, form);
   await tick();
-  assert.deepEqual(sent(fx.calls).patch.sitemapSelected, [
-    'https://x.test/a.xml',
-    'https://x.test/b.xml',
+  assert.equal(sent(fx.calls).patch.sitemapSelected, undefined);
+  assert.deepEqual(sent(fx.calls).patch.sitemapSelectionChanges, [
+    { url: 'https://x.test/b.xml', selected: true },
   ]);
 });

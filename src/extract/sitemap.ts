@@ -1795,13 +1795,16 @@ async function collectSelectedSource(
           kind === 'urlset'
             ? classifySitemapSource(source.url, doc, result.xml)
             : { languages: source.languages, content: source.content };
+        const firstClassification = source.state === 'unverified' || source.lastVerifiedAt === null;
         const autoDeselect =
           kind === 'urlset' &&
           source.selectionSource === 'auto' &&
           source.selected &&
           (classified.content === 'static' ||
             classified.content === 'video' ||
-            (Boolean(source.parentUrl) && !languagesSuitable(classified.languages, preferred)));
+            (Boolean(source.parentUrl) &&
+              firstClassification &&
+              !languagesSuitable(classified.languages, preferred)));
         if (autoDeselect) excluded = true;
         const nextSource: SitemapSourceRecord = {
           ...source,

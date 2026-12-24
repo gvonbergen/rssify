@@ -386,3 +386,43 @@ test('an explicitly Admin-deselected sitemap row is not silently re-selected', a
     await removeTempDir(dir);
   }
 });
+
+test('stale form sitemap selection delta preserves concurrently auto-selected rows', async () => {
+  const dir = await makeTempDir();
+  const { db } = openTempDb(dir);
+  try {
+    insertSite(db, { ...siteRow('generic'), config_json: JSON.stringify({ template: 'generic' }), module_path: 'sites/generic.ts' });
+    const a = 'https://generic.test/sitemap-a.xml';
+    const concurrent = 'https://generic.test/sitemap-concurrent.xml';
+    upsertSitemapSources(db, 'generic', [
+      src(a, { selected: true, selectionSource: 'auto' }),
+      src(concurrent, { selected: true, selectionSource: 'auto' }),
+    ]);
+    const config = structuredClone(DEFAULT_CONFIG);
+    applySiteSettings(db, 'generic', {
+      sitemapSelectionChanges: [{ url: a, selected: false }],
+    }, config);
+    const stored = new Map(listSitemapSources(db, 'generic').map((r) => [r.url, r]));
+    assert.equal(stored.get(a)?.selected, false);
+    assert.equal(stored.get(a)?.selectionSource, 'user');
+    assert.equal(stored.get(concurrent)?.selected, true);
+    assert.equal(stored.get(concurrent)?.selectionSource, 'auto');
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('an explicitly empty sitemap language list is rejected without mutating settings', async () => {
+  const { dir, paths } = await isolatedConfig();
+  try {
+    applyGlobalSettings({ sitemapLanguages: ['en'] }, paths);
+    assert.throws(
+      () => applyGlobalSettings({ sitemapLanguages: [] }, paths),
+      /at least one language/,
+    );
+    assert.deepEqual(readGlobalSettings(paths).sitemapLanguages, ['en']);
+  } finally {
+    await removeTempDir(dir);
+  }
+});

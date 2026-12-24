@@ -429,6 +429,51 @@ test('new children of a selected index follow the language rules; unselected chi
   assert.ok(!requested.includes(fr), 'an unselected child must not be fetched');
 });
 
+test('changing preferred languages does not deselect an already-verified saved child', async () => {
+  const indexUrl = 'https://inc.test/sitemap.xml';
+  const child = 'https://inc.test/sitemap-child.xml';
+  const store = createMemorySitemapStore(
+    [
+      source(indexUrl, {
+        kind: 'index',
+        content: 'unknown',
+        languages: [],
+        selectionSource: 'user',
+      }),
+      source(child, {
+        origin: 'index',
+        parentUrl: indexUrl,
+        kind: 'urlset',
+        content: 'article',
+        languages: ['de'],
+        state: 'verified',
+        lastVerifiedAt: BASE,
+        selected: true,
+        selectionSource: 'auto',
+      }),
+    ],
+    'runtime',
+  );
+  const backends = fakeBackends({
+    xml: {
+      [indexUrl]: index([{ loc: child }]),
+      [child]: urlset([{ loc: 'https://inc.test/news/de/2026/10/01/de-story' }]),
+    },
+  });
+  const items = await discoverFromSitemap(
+    ctxFor(store, { sitemapLanguages: ['en'] }),
+    backends.backends,
+    section,
+    100,
+  );
+  assert.deepEqual(items?.map((i) => i.url), [
+    'https://inc.test/news/de/2026/10/01/de-story',
+  ]);
+  const row = (await store.listSources()).find((r) => r.url === child);
+  assert.equal(row?.selected, true);
+  assert.equal(row?.languages.includes('de'), true);
+});
+
 test('language-neutral entry URLs with hreflang alternates are still auto-selected', async () => {
   const sm = 'https://inc.test/sitemap-articles.xml';
   const xml =
