@@ -95,9 +95,10 @@ discovery over explicitly selected sitemap sources**. At add time the app
 inventories every advertised sitemap source (robots.txt `Sitemap:` URLs plus
 the conventional `<origin>/sitemap.xml`, `<origin>/sitemap_index.xml`, and
 `<origin>/wp-sitemap.xml` locations, and a bounded sample of index children),
-verifies a bounded sample of each, classifies language (from `hreflang`
-alternates and URL shape) and content kind (article vs. static pages vs.
-video), and preselects the suitable English and German article sources
+verifies a bounded sample of each, classifies language from URL-derived
+signals (entry URLs, or the source URL when entry URLs are language-neutral)
+and content kind (article vs. static pages vs. video), and preselects the
+suitable English and German article sources
 (configurable via `defaults.sitemap_languages` in Admin Settings; other
 languages, static page and video-only sources are never auto-selected). After
 `rssify add` the CLI prints a concise summary (source counts plus the

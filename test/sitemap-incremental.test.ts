@@ -585,6 +585,134 @@ test('an explicit user-selected child survives language classification and index
   }
 });
 
+test('emitted bookkeeping matches normalized URLs for raw tracking-parameter locations', async () => {
+  mock.timers.enable({ apis: ['Date'] });
+  mock.timers.setTime(BASE);
+  try {
+    const sourceUrl = 'https://inc.test/sitemap.xml';
+    const rawFirst = 'https://inc.test/news/2026/10/01/first?utm_source=feed';
+    const second = 'https://inc.test/news/2026/10/02/second';
+    const xml = urlset([{ loc: rawFirst }, { loc: second }]);
+    const store = createMemorySitemapStore([source(sourceUrl)], 'runtime');
+    const first = fakeBackends({ xml: { [sourceUrl]: xml } });
+    const firstItems = await discoverFromSitemap(
+      ctxFor(store, { isKnownUrl: () => false }),
+      first.backends,
+      section,
+      1,
+    );
+    assert.deepEqual(firstItems?.map((i) => i.url), [
+      'https://inc.test/news/2026/10/01/first',
+    ]);
+    const cached = await store.getEntries(sourceUrl);
+    assert.equal(cached.find((e) => e.url === rawFirst)?.lastEmittedAt, BASE);
+
+    mock.timers.setTime(BASE + 60 * 60 * 1000);
+    const subsequent = fakeBackends({ xml: { [sourceUrl]: xml } });
+    const secondItems = await discoverFromSitemap(
+      ctxFor(store, { isKnownUrl: () => false }),
+      subsequent.backends,
+      section,
+      1,
+    );
+    assert.deepEqual(secondItems?.map((i) => i.url), [
+      'https://inc.test/news/2026/10/02/second',
+    ]);
+    assert.equal(subsequent.requested.length, 0);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('removing a child index deselects auto descendants without touching user or shared selections', async () => {
+  mock.timers.enable({ apis: ['Date'] });
+  mock.timers.setTime(BASE);
+  try {
+    const rootA = 'https://inc.test/index-a.xml';
+    const childB = 'https://inc.test/index-b.xml';
+    const grandchildC1 = 'https://inc.test/sitemap-c1.xml';
+    const grandchildC2 = 'https://inc.test/sitemap-c2.xml';
+    const userSibling = 'https://inc.test/sitemap-user.xml';
+    const otherIndex = 'https://inc.test/index-d.xml';
+    const articleXml = (name: string) =>
+      urlset([{ loc: `https://inc.test/news/en/2026/10/01/${name}` }]);
+    const store = createMemorySitemapStore(
+      [
+        source(rootA, {
+          kind: 'index',
+          content: 'unknown',
+          languages: [],
+          selected: true,
+          selectionSource: 'user',
+        }),
+        source(childB, {
+          origin: 'index',
+          parentUrl: rootA,
+          kind: 'index',
+          content: 'unknown',
+          languages: [],
+          selected: true,
+          selectionSource: 'auto',
+        }),
+        source(grandchildC1, {
+          origin: 'index',
+          parentUrl: childB,
+          selected: true,
+          selectionSource: 'auto',
+        }),
+        source(grandchildC2, {
+          origin: 'index',
+          parentUrl: childB,
+          selected: true,
+          selectionSource: 'auto',
+        }),
+        source(userSibling, {
+          origin: 'index',
+          parentUrl: childB,
+          selected: true,
+          selectionSource: 'user',
+        }),
+        source(otherIndex, {
+          kind: 'index',
+          content: 'unknown',
+          languages: [],
+          selected: true,
+          selectionSource: 'user',
+        }),
+      ],
+      'runtime',
+    );
+    const xmls: Record<string, string> = {
+      [rootA]: index([{ loc: childB }]),
+      [childB]: index([{ loc: grandchildC1 }, { loc: grandchildC2 }, { loc: userSibling }]),
+      [grandchildC1]: articleXml('c1'),
+      [grandchildC2]: articleXml('c2'),
+      [userSibling]: articleXml('user'),
+      [otherIndex]: index([{ loc: grandchildC2 }]),
+    };
+    const first = fakeBackends({ xml: xmls });
+    const firstItems = await discoverFromSitemap(ctxFor(store), first.backends, section, 100);
+    assert.ok(firstItems?.some((i) => i.url.endsWith('/c1')));
+
+    mock.timers.setTime(BASE + 25 * 60 * 60 * 1000);
+    const second = fakeBackends({ xml: { ...xmls, [rootA]: index([]) } });
+    const secondItems = await discoverFromSitemap(ctxFor(store), second.backends, section, 100);
+    const rows = new Map((await store.listSources()).map((r) => [r.url, r]));
+    assert.equal(rows.get(childB)?.selected, false);
+    assert.equal(rows.get(grandchildC1)?.selected, false);
+    assert.equal(rows.get(userSibling)?.selected, true);
+    assert.equal(rows.get(grandchildC2)?.selected, true);
+    assert.ok(!second.requested.includes(grandchildC1));
+    assert.ok(second.requested.includes(userSibling));
+    assert.ok(second.requested.includes(grandchildC2));
+    assert.ok(!secondItems?.some((i) => i.url.endsWith('/c1')));
+    assert.ok(secondItems?.some((i) => i.url.endsWith('/c2')));
+    assert.ok(secondItems?.some((i) => i.url.endsWith('/user')));
+  } finally {
+    mock.timers.reset();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Listing fallback + cooldown
 // ---------------------------------------------------------------------------

@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import Database from 'better-sqlite3';
 import { ROOT } from './logger.ts';
-import { sha1 } from './util.ts';
+import { normalizeUrl, sha1 } from './util.ts';
 import type { AppConfig } from './config.ts';
 import type {
   SitemapBackoffStore,
@@ -537,12 +537,13 @@ export function upsertSitemapSources(db: Db, site: string, records: SitemapSourc
     }
   });
   tx(records);
-  // Bound unselected inventory rows; explicit user selections are never
-  // dropped by the bound.
+  // Bound only unselected auto rows; selected and explicit user rows are
+  // never dropped by the bound.
   db.prepare(
     `DELETE FROM sitemap_sources
-     WHERE site=? AND selected=0 AND url NOT IN (
-       SELECT url FROM sitemap_sources WHERE site=? AND selected=0
+     WHERE site=? AND selected=0 AND selection_source != 'user' AND url NOT IN (
+       SELECT url FROM sitemap_sources
+       WHERE site=? AND selected=0 AND selection_source != 'user'
        ORDER BY last_seen_at DESC LIMIT 100
      )`,
   ).run(site, site);
@@ -585,11 +586,14 @@ export function sitemapStore(db: Db, site: string, mode: 'runtime' | 'setup' = '
       return listSitemapSources(db, site);
     },
     async upsertSources(records) {
-      // Bound the inventory: selected + most recently seen rows win.
-      const bounded = [...records]
-        .sort((a, b) => Number(b.selected) - Number(a.selected) || b.lastSeenAt - a.lastSeenAt)
+      const protectedRows = records
+        .filter((r) => r.selected || r.selectionSource === 'user')
+        .sort((a, b) => Number(b.selected) - Number(a.selected) || b.lastSeenAt - a.lastSeenAt);
+      const autoRows = records
+        .filter((r) => !r.selected && r.selectionSource !== 'user')
+        .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
         .slice(0, 100);
-      upsertSitemapSources(db, site, bounded);
+      upsertSitemapSources(db, site, [...protectedRows, ...autoRows]);
       pruneSitemapKvToInventory(db, site);
     },
     async getScan(url) {
@@ -625,11 +629,18 @@ export function sitemapStore(db: Db, site: string, mode: 'runtime' | 'setup' = '
     },
     async markEmitted(sourceUrl, urls, at) {
       if (!urls.length) return;
+      const norm = (u: string): string => {
+        try {
+          return normalizeUrl(u);
+        } catch {
+          return u;
+        }
+      };
+      const wanted = new Set(urls.map(norm));
       const entries = await this.getEntries(sourceUrl);
-      const wanted = new Set(urls);
       let changed = false;
       for (const e of entries) {
-        if (wanted.has(e.url)) {
+        if (wanted.has(norm(e.url))) {
           e.lastEmittedAt = at;
           changed = true;
         }

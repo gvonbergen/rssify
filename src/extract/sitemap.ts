@@ -1072,6 +1072,17 @@ async function rememberGoodSitemap(
  * own structured date still wins downstream (`choosePublishedDate`), and the
  * hint only fills the gap for pages that expose no date at all.
  */
+function boundSitemapRecords(records: SitemapSourceRecord[]): SitemapSourceRecord[] {
+  const protectedRows = records
+    .filter((r) => r.selected || r.selectionSource === 'user')
+    .sort((a, b) => Number(b.selected) - Number(a.selected) || b.lastSeenAt - a.lastSeenAt);
+  const autoRows = records
+    .filter((r) => !r.selected && r.selectionSource !== 'user')
+    .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
+    .slice(0, SITEMAP_MAX_SOURCES);
+  return [...protectedRows, ...autoRows];
+}
+
 /**
  * In-memory SitemapStore for add-time setup and tests. Selection merging
  * mirrors the DB store: an explicit user choice is sticky; automatic
@@ -1087,9 +1098,7 @@ export function createMemorySitemapStore(
   for (const r of initial) sources.set(r.url, { ...r });
   const bound = (): void => {
     if (sources.size <= SITEMAP_MAX_SOURCES) return;
-    const keep = [...sources.values()]
-      .sort((a, b) => Number(b.selected) - Number(a.selected) || b.lastSeenAt - a.lastSeenAt)
-      .slice(0, SITEMAP_MAX_SOURCES);
+    const keep = boundSitemapRecords([...sources.values()]);
     sources.clear();
     for (const r of keep) sources.set(r.url, r);
   };
@@ -1138,12 +1147,85 @@ export function createMemorySitemapStore(
       );
     },
     async markEmitted(sourceUrl, urls, at) {
-      const wanted = new Set(urls);
+      const norm = (u: string): string => {
+        try {
+          return normalizeUrl(u);
+        } catch {
+          return u;
+        }
+      };
+      const wanted = new Set(urls.map(norm));
       const list = entries.get(sourceUrl);
       if (!list) return;
-      for (const e of list) if (wanted.has(e.url)) e.lastEmittedAt = at;
+      for (const e of list) if (wanted.has(norm(e.url))) e.lastEmittedAt = at;
     },
   };
+}
+
+async function deselectAutoDescendants(store: SitemapStore, rootUrls: string[]): Promise<void> {
+  const rows = await store.listSources();
+  const byUrl = new Map(rows.map((r) => [r.url, r]));
+  const candidates = new Set<string>();
+  const queue: string[] = [];
+  for (const url of rootUrls) {
+    if (candidates.has(url)) continue;
+    const row = byUrl.get(url);
+    if (!row || row.selectionSource === 'user') continue;
+    candidates.add(url);
+    queue.push(url);
+  }
+  while (queue.length) {
+    const parent = queue.shift()!;
+    for (const row of rows) {
+      if (row.parentUrl !== parent || row.selectionSource === 'user') continue;
+      if (candidates.has(row.url)) continue;
+      candidates.add(row.url);
+      queue.push(row.url);
+    }
+  }
+  if (candidates.size === 0) return;
+
+  const reachable = new Set<string>();
+  const traversal: string[] = [];
+  const visited = new Set<string>();
+  for (const row of rows) {
+    if (row.kind !== 'index' || !row.selected || candidates.has(row.url)) continue;
+    traversal.push(row.url);
+  }
+  while (traversal.length) {
+    const indexUrl = traversal.shift()!;
+    if (visited.has(indexUrl)) continue;
+    visited.add(indexUrl);
+    let entries: SitemapEntryRecord[];
+    try {
+      entries = await store.getEntries(indexUrl);
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      let childUrl: string;
+      try {
+        const resolved = new URL(entry.url, indexUrl);
+        if (!/^https?:$/i.test(resolved.protocol)) continue;
+        childUrl = normalizeUrl(resolved.href);
+      } catch {
+        continue;
+      }
+      reachable.add(childUrl);
+      const childRow = byUrl.get(childUrl);
+      if (childRow && childRow.kind === 'index' && childRow.selected && !visited.has(childUrl)) {
+        traversal.push(childUrl);
+      }
+    }
+  }
+  const updates: SitemapSourceRecord[] = [];
+  for (const url of candidates) {
+    const row = byUrl.get(url);
+    if (!row || row.selectionSource === 'user' || !row.selected) continue;
+    if (reachable.has(url)) continue;
+    updates.push({ ...row, selected: false });
+  }
+  if (updates.length) await store.upsertSources(updates);
 }
 
 function sourceFromProbe(
@@ -1469,9 +1551,7 @@ export async function discoverSitemapInventory(
     }
     rec.selectionSource = 'auto';
   }
-  const bounded = [...records.values()]
-    .sort((a, b) => Number(b.selected) - Number(a.selected) || b.lastSeenAt - a.lastSeenAt)
-    .slice(0, SITEMAP_MAX_SOURCES);
+  const bounded = boundSitemapRecords([...records.values()]);
   await opts.store.upsertSources(bounded);
   if (throttleErr) {
     await recordSitemapThrottle(opts.ctx, throttleErr);
@@ -1703,6 +1783,7 @@ async function collectSelectedSource(
         };
         delete nextSource.note;
         await store.upsertSources([nextSource]);
+        if (autoDeselect) await deselectAutoDescendants(store, [source.url]);
       }
     } else {
       // Failed/absent: keep any cached entries (stale-while-error) so unseen
@@ -1792,7 +1873,10 @@ async function collectSelectedSource(
         !advertisedChildUrls.has(r.url),
     );
     if (removedChildren.length) {
-      await store.upsertSources(removedChildren.map((r) => ({ ...r, selected: false })));
+      await deselectAutoDescendants(
+        store,
+        removedChildren.map((r) => r.url),
+      );
     }
     if (childRecords.length) await store.upsertSources(childRecords);
 

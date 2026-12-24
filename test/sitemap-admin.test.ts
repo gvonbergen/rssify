@@ -11,13 +11,15 @@ import {
   listSitemapSources,
   openDb,
   parseSiteConfig,
+  sitemapStore,
   updateSiteConfig,
   upsertSitemapSources,
   type Db,
 } from '../src/db.ts';
 import { applyGlobalSettings, readGlobalSettings } from '../src/admin/globalSettings.ts';
 import { applySiteSettings, readSiteSettings } from '../src/admin/siteSettings.ts';
-import type { SitemapSourceRecord } from '../src/contract.ts';
+import type { Backends, ScraperContext, SitemapSourceRecord } from '../src/contract.ts';
+import { createMemorySitemapStore, discoverSitemapInventory } from '../src/extract/sitemap.ts';
 import { makeTempDir, openTempDb, removeTempDir, siteRow } from './helpers.ts';
 
 function src(url: string, over: Partial<SitemapSourceRecord> = {}): SitemapSourceRecord {
@@ -164,6 +166,106 @@ test('admin renders sitemap sources with verification state and saved selection'
     const settings = await app.request('http://internal.test/admin/settings', { headers: { cookie } });
     assert.equal(settings.status, 200);
     assert.match(await settings.text(), /name="sitemapLanguages"/);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('explicit user deselection survives the sitemap inventory bound and is not auto-reselected', async () => {
+  const dir = await makeTempDir();
+  const { db } = openTempDb(dir);
+  try {
+    insertSite(db, { ...siteRow('bounded'), config_json: '{}', module_path: 'sites/bounded.ts' });
+    const userUrl = 'https://bounded.test/sitemap-user.xml';
+    const now = Date.now();
+    const records = [
+      src(userUrl, {
+        selected: false,
+        selectionSource: 'user',
+        lastSeenAt: now - 100_000,
+        firstSeenAt: now - 100_000,
+      }),
+      ...Array.from({ length: 120 }, (_, i) =>
+        src(`https://bounded.test/auto-${i}.xml`, {
+          selected: false,
+          selectionSource: 'auto',
+          lastSeenAt: now + i,
+          firstSeenAt: now + i,
+        }),
+      ),
+    ];
+    upsertSitemapSources(db, 'bounded', records);
+    let stored = listSitemapSources(db, 'bounded');
+    assert.equal(stored.find((r) => r.url === userUrl)?.selected, false);
+    assert.equal(stored.find((r) => r.url === userUrl)?.selectionSource, 'user');
+
+    const store = sitemapStore(db, 'bounded', 'setup');
+    const backends: Backends = {
+      plain: {
+        async fetch(url) {
+          if (url !== userUrl) throw new Error(`unexpected fetch ${url}`);
+          return (
+            '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' +
+            '<url><loc>https://bounded.test/news/en/2026/10/01/story</loc></url></urlset>'
+          );
+        },
+      },
+      camofox: { async fetch() { throw new Error('camofox must not be used'); } },
+      firecrawl: { async scrape() { throw new Error('firecrawl must not be used'); } },
+    };
+    const ctx: ScraperContext = {
+      logger: { info() {}, warn() {}, error() {}, debug() {} },
+      config: {},
+      kv: { async get() { return null; }, async set() {}, async del() {} },
+      sitemapStore: store,
+      sitemapLanguages: ['en', 'de'],
+      engine: 'plain',
+      discoverMax: 100,
+      follow: true,
+      followDepth: 3,
+      followUntil404: false,
+      waitMs: 0,
+    };
+    const inventory = await discoverSitemapInventory({
+      ctx,
+      backends,
+      section: { section: 'news', indexUrl: 'https://bounded.test/news' },
+      config: { discovery: { sitemaps: [userUrl] } },
+      store,
+      languages: ['en', 'de'],
+      autoSelect: true,
+      now,
+    });
+    const rec = inventory.find((r) => r.url === userUrl);
+    assert.equal(rec?.selected, false);
+    assert.equal(rec?.selectionSource, 'user');
+    stored = listSitemapSources(db, 'bounded');
+    assert.equal(stored.find((r) => r.url === userUrl)?.selected, false);
+    assert.equal(stored.find((r) => r.url === userUrl)?.selectionSource, 'user');
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('more than 100 selected sitemap sources survive one upsert', async () => {
+  const dir = await makeTempDir();
+  const { db } = openTempDb(dir);
+  try {
+    insertSite(db, { ...siteRow('many'), config_json: '{}', module_path: 'sites/many.ts' });
+    const records = Array.from({ length: 105 }, (_, i) =>
+      src(`https://many.test/sitemap-${i}.xml`, {
+        selected: true,
+        selectionSource: 'auto',
+      }),
+    );
+    const store = sitemapStore(db, 'many', 'runtime');
+    await store.upsertSources(records);
+    assert.equal((await store.listSources()).filter((r) => r.selected).length, 105);
+    const mem = createMemorySitemapStore([]);
+    await mem.upsertSources(records);
+    assert.equal((await mem.listSources()).filter((r) => r.selected).length, 105);
   } finally {
     db.close();
     await removeTempDir(dir);
