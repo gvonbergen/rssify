@@ -16,6 +16,7 @@ import {
   insertSite,
   listSitemapSources,
   replaceSitemapSources,
+  sitemapBackoffStore,
   updateSiteConfig,
   type Db,
 } from './db.ts';
@@ -249,6 +250,7 @@ function dryRunContext(
     store?: SitemapStore;
     probeCache?: Map<string, SitemapProbeRecord>;
     languages?: string[];
+    backoff?: ScraperContext['sitemapBackoff'];
   },
 ): ScraperContext {
   const kv: ScraperKV = {
@@ -267,6 +269,7 @@ function dryRunContext(
     kv,
     ...(sitemap?.store ? { sitemapStore: sitemap.store } : {}),
     ...(sitemap?.probeCache ? { sitemapProbeCache: sitemap.probeCache } : {}),
+    ...(sitemap?.backoff ? { sitemapBackoff: sitemap.backoff } : {}),
     sitemapLanguages: sitemap?.languages ?? ['en', 'de'],
     engine,
     discoverMax,
@@ -327,6 +330,7 @@ export async function dryRun(opts: {
   sitemapStore?: SitemapStore;
   sitemapProbeCache?: Map<string, SitemapProbeRecord>;
   sitemapLanguages?: string[];
+  sitemapBackoff?: ScraperContext['sitemapBackoff'];
 }): Promise<{ candidates: DiscoveredItem[]; article: Article }> {
   const scraper = await loadScraperFor(opts.site, opts.modulePath);
   const ctx = dryRunContext(
@@ -343,6 +347,7 @@ export async function dryRun(opts: {
       store: opts.sitemapStore,
       probeCache: opts.sitemapProbeCache,
       languages: opts.sitemapLanguages,
+      backoff: opts.sitemapBackoff,
     },
   );
   const candidates = await scraper.discover(ctx, opts.backends, opts.section);
@@ -544,6 +549,7 @@ export async function add(
       sitemapStore,
       sitemapProbeCache,
       sitemapLanguages,
+      sitemapBackoff: sitemapBackoffStore(db),
     });
     // Inventory: an existing feed with saved sources may auto-select newly
     // discovered suitable ones; a legacy feed with NO saved selection stays
@@ -558,17 +564,28 @@ export async function add(
       config.defaults.follow_depth,
       config.defaults.follow_until_404,
       undefined,
-      { store: sitemapStore, probeCache: sitemapProbeCache, languages: sitemapLanguages },
+      {
+        store: sitemapStore,
+        probeCache: sitemapProbeCache,
+        languages: sitemapLanguages,
+        backoff: sitemapBackoffStore(db),
+      },
     );
-    const inventory = await discoverSitemapInventory({
-      ctx: inventoryCtx,
-      backends: pacedBackends,
-      section: sectionRef,
-      config: configInputs,
-      store: sitemapStore,
-      languages: sitemapLanguages,
-      autoSelect: existingSources.length > 0,
-    });
+    let inventory: SitemapSourceRecord[] = [];
+    try {
+      inventory = await discoverSitemapInventory({
+        ctx: inventoryCtx,
+        backends: pacedBackends,
+        section: sectionRef,
+        config: configInputs,
+        store: sitemapStore,
+        languages: sitemapLanguages,
+        autoSelect: existingSources.length > 0,
+      });
+    } catch (e) {
+      log.push(`sitemap inventory warning: ${String((e as Error)?.message ?? e)}`);
+      inventory = await sitemapStore.listSources();
+    }
     sitemapSetupSummary(log, inventory, sitemapLanguages, existingSources.length > 0);
     insertSection(db, {
       site: existingSite.site,
@@ -679,6 +696,7 @@ async function tryGenericAdd(
       sitemapStore,
       sitemapProbeCache,
       sitemapLanguages,
+      sitemapBackoff: sitemapBackoffStore(db),
     });
   } catch (e) {
     log.push(`auto-extraction dry-run failed: ${String(e)}`);
@@ -712,7 +730,12 @@ async function tryGenericAdd(
     config.defaults.follow_depth,
     config.defaults.follow_until_404,
     undefined,
-    { store: sitemapStore, probeCache: sitemapProbeCache, languages: sitemapLanguages },
+    {
+      store: sitemapStore,
+      probeCache: sitemapProbeCache,
+      languages: sitemapLanguages,
+      backoff: sitemapBackoffStore(db),
+    },
   );
   let inventory: SitemapSourceRecord[] = [];
   try {

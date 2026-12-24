@@ -40,6 +40,7 @@ import {
   listSitemapSources,
   parseSiteConfig,
   replaceSitemapSources,
+  sitemapBackoffStore,
   type Db,
 } from '../db.ts';
 import {
@@ -281,6 +282,7 @@ export function createAdminApp(
       sitemapStore: store,
       sitemapProbeCache: probeCache,
       sitemapLanguages: languages,
+      sitemapBackoff: sitemapBackoffStore(db),
       engine: config.defaults.engine,
       discoverMax: config.defaults.discover_max,
       follow: config.defaults.follow,
@@ -301,6 +303,8 @@ export function createAdminApp(
       replaceSitemapSources(db, site, inventory);
       return c.json({ ok: true, sources: inventory });
     } catch (e) {
+      const partial = await store.listSources();
+      if (partial.length) replaceSitemapSources(db, site, partial);
       return c.json({ error: `sitemap discovery failed: ${(e as Error).message}` }, 400);
     }
   });

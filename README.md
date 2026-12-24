@@ -99,10 +99,12 @@ verifies a bounded sample of each, classifies language (from `hreflang`
 alternates and URL shape) and content kind (article vs. static pages vs.
 video), and preselects the suitable English and German article sources
 (configurable via `defaults.sitemap_languages` in Admin Settings; other
-languages, static page and video-only sources are never auto-selected). The
-discovered sources, their verification state, and the saved per-feed
-selection are shown after `rssify add` and editable per feed in Admin → feed
-→ Extraction config — only SELECTED sources are ever scraped, and no
+languages, static page and video-only sources are never auto-selected). After
+`rssify add` the CLI prints a concise summary (source counts plus the
+selected/preselection status) and points to the feed's Admin view; the
+complete discovered-sources inventory, including every source's verification
+state, language, and saved per-feed selection, lives in Admin → feed →
+Extraction config — only SELECTED sources are ever scraped, and no
 unselected source is silently substituted. Runtime retrieval is incremental:
 per-sitemap ETag/`Last-Modified` validators and scan history are persisted,
 unchanged XML is revalidated with a 304 (or skipped via a content-hash guard)

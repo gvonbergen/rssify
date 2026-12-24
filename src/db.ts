@@ -628,7 +628,12 @@ export function sitemapStore(db: Db, site: string, mode: 'runtime' | 'setup' = '
       }
     },
     async replaceEntries(url, entries) {
-      kvSet(db, site, entriesKey(url), JSON.stringify(entries));
+      const prev = new Map((await this.getEntries(url)).map((e) => [e.url, e]));
+      const merged = entries.map((e) => {
+        const before = prev.get(e.url);
+        return before?.lastEmittedAt ? { ...e, lastEmittedAt: before.lastEmittedAt } : { ...e };
+      });
+      kvSet(db, site, entriesKey(url), JSON.stringify(merged));
     },
     async markEmitted(sourceUrl, urls, at) {
       if (!urls.length) return;

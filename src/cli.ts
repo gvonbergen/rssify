@@ -76,12 +76,16 @@ program
         if (selected.length) {
           console.log('Sitemap sources selected (scrape only these):');
           for (const s of selected) console.log(`  ${s.url}`);
-          console.log('  review/adjust per feed: Admin → feed → Extraction config.\n');
+          console.log(
+            '  complete discovered-sources inventory: Admin → feed → Extraction config.\n',
+          );
         } else if (result.sitemapSources?.length) {
           console.log(
             'No sitemap source was preselected — scrapes use the registered listing page.',
           );
-          console.log('  review the discovered sources: Admin → feed → Extraction config.\n');
+          console.log(
+            '  complete discovered-sources inventory: Admin → feed → Extraction config.\n',
+          );
         }
         console.log('Next: run `rssify scrape ' + result.site + '` for a manual scrape, or `rssify serve`.');
       } catch (e) {

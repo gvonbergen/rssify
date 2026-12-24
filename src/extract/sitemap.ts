@@ -496,6 +496,22 @@ function throttleSignalFrom(err: unknown, url: string): SitemapThrottledError | 
   );
 }
 
+function sitemapBackoffMs(err: SitemapThrottledError): number {
+  return typeof err.retryAfterMs === 'number' && err.retryAfterMs > 0
+    ? err.retryAfterMs
+    : SITEMAP_BACKOFF_DEFAULT_MS;
+}
+
+async function recordSitemapThrottle(
+  ctx: ScraperContext,
+  err: SitemapThrottledError,
+): Promise<{ backoffMs: number; notBefore: number }> {
+  const backoffMs = sitemapBackoffMs(err);
+  const notBefore = Date.now() + backoffMs;
+  if (ctx.sitemapBackoff) await ctx.sitemapBackoff.setNotBefore(err.host, notBefore);
+  return { backoffMs, notBefore };
+}
+
 /**
  * Fetch ONE sitemap XML URL's text. Firecrawl-selected engines fetch it
  * through the firecrawl scrape backend (the removed `/v2/map` endpoint is
@@ -1159,7 +1175,7 @@ function sourceFromProbe(
     base.note = probe.reason ?? 'unavailable';
     return base;
   }
-  const doc = probe.doc ?? (probe.xml ? parseSitemapXml(probe.xml) : null);
+  const doc = probe.xml ? parseSitemapXml(probe.xml) : (probe.doc ?? null);
   if (!doc) {
     base.state = 'failed';
     base.note = 'response is not a recognizable sitemap';
@@ -1188,17 +1204,32 @@ function mergeInventoryRecord(
   incoming: SitemapSourceRecord,
   autoSelect: boolean,
   preferred: string[],
+  probed: boolean,
 ): SitemapSourceRecord {
   if (existing) {
+    if (!probed) {
+      const merged: SitemapSourceRecord = {
+        ...existing,
+        lastSeenAt: Math.max(existing.lastSeenAt, incoming.lastSeenAt),
+      };
+      if (incoming.parentUrl) {
+        merged.parentUrl = incoming.parentUrl;
+        if (incoming.lastmod) merged.lastmod = incoming.lastmod;
+        else delete merged.lastmod;
+      }
+      return merged;
+    }
     // Saved selections are sticky: global language changes affect future
     // recommendations only, never an already saved per-feed selection.
-    return {
+    const merged: SitemapSourceRecord = {
       ...existing,
       ...incoming,
       selected: existing.selected,
       selectionSource: existing.selectionSource,
       firstSeenAt: existing.firstSeenAt,
     };
+    if (incoming.parentUrl && !incoming.lastmod) delete merged.lastmod;
+    return merged;
   }
   return {
     ...incoming,
@@ -1243,6 +1274,13 @@ export async function discoverSitemapInventory(
     origin: SitemapSourceRecord['origin'],
     extra: { parentUrl?: string; lastmod?: string } = {},
   ): void => {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return;
+    }
+    if (!/^https?:$/i.test(parsed.protocol) || parsed.origin !== scope.origin) return;
     if (!candidates.has(url)) candidates.set(url, { origin, ...extra });
   };
   for (const url of advertisedSitemapUrls(opts.config).slice(0, SITEMAP_MAX_ADVERTISED)) {
@@ -1256,6 +1294,7 @@ export async function discoverSitemapInventory(
   const records = new Map<string, SitemapSourceRecord>();
   const queue = [...candidates.entries()];
   let probes = 0;
+  let throttleErr: SitemapThrottledError | null = null;
   for (let i = 0; i < queue.length && probes < SITEMAP_INVENTORY_MAX_PROBES; i++) {
     const [url, meta] = queue[i];
     let probe = opts.ctx.sitemapProbeCache?.get(url);
@@ -1276,18 +1315,32 @@ export async function discoverSitemapInventory(
           fetchedAt: now,
         };
       } catch (e) {
-        if (e instanceof SitemapThrottledError) throw e;
-        probe = {
-          url,
-          status: 'unavailable',
-          reason: String((e as Error)?.message ?? e),
-          fetchedAt: now,
-        };
+        if (e instanceof SitemapThrottledError) {
+          throttleErr = e;
+          probe = {
+            url,
+            status: 'throttled',
+            reason: e.message,
+            ...(e.retryAfterMs !== undefined ? { retryAfterMs: e.retryAfterMs } : {}),
+            fetchedAt: now,
+          };
+        } else {
+          probe = {
+            url,
+            status: 'unavailable',
+            reason: String((e as Error)?.message ?? e),
+            fetchedAt: now,
+          };
+        }
       }
     }
     probes += 1;
     const incoming = sourceFromProbe(url, meta.origin, probe, now, meta);
-    records.set(url, mergeInventoryRecord(existing.get(url), incoming, opts.autoSelect, opts.languages));
+    records.set(
+      url,
+      mergeInventoryRecord(existing.get(url), incoming, opts.autoSelect, opts.languages, true),
+    );
+    if (throttleErr) break;
     if (incoming.kind !== 'index' || !probe?.doc) continue;
     const children = sortByLastmodDesc(probe.doc.entries).slice(0, SITEMAP_INVENTORY_MAX_CHILDREN);
     for (const child of children) {
@@ -1311,7 +1364,13 @@ export async function discoverSitemapInventory(
         });
         records.set(
           childUrl,
-          mergeInventoryRecord(existing.get(childUrl), childIncoming, opts.autoSelect, opts.languages),
+          mergeInventoryRecord(
+            existing.get(childUrl),
+            childIncoming,
+            opts.autoSelect,
+            opts.languages,
+            false,
+          ),
         );
       }
     }
@@ -1320,7 +1379,10 @@ export async function discoverSitemapInventory(
   for (const [url, meta] of candidates) {
     if (records.has(url)) continue;
     const incoming = sourceFromProbe(url, meta.origin, undefined, now, meta);
-    records.set(url, mergeInventoryRecord(existing.get(url), incoming, opts.autoSelect, opts.languages));
+    records.set(
+      url,
+      mergeInventoryRecord(existing.get(url), incoming, opts.autoSelect, opts.languages, false),
+    );
   }
   // Refine an index's suitability from its sampled children.
   for (const rec of records.values()) {
@@ -1357,6 +1419,10 @@ export async function discoverSitemapInventory(
     .sort((a, b) => Number(b.selected) - Number(a.selected) || b.lastSeenAt - a.lastSeenAt)
     .slice(0, SITEMAP_MAX_SOURCES);
   await opts.store.upsertSources(bounded);
+  if (throttleErr) {
+    await recordSitemapThrottle(opts.ctx, throttleErr);
+    throw throttleErr;
+  }
   return bounded;
 }
 
@@ -1545,7 +1611,10 @@ async function collectSelectedSource(
           entryCount: doc.entries.length,
           unchangedCount: 0,
         });
-        const classified = classifySitemapSource(source.url, doc, result.xml);
+        const classified =
+          kind === 'urlset'
+            ? classifySitemapSource(source.url, doc, result.xml)
+            : { languages: source.languages, content: source.content };
         const autoDeselect =
           kind === 'urlset' &&
           source.selectionSource === 'auto' &&
@@ -1621,11 +1690,10 @@ async function collectSelectedSource(
           const childScan = await store.getScan(childUrl);
           if (childScan) await store.setScan(childUrl, { ...childScan, nextScanAt: 0 });
         }
-        childRecords.push({
-          ...prev,
-          ...(child.lastmod ? { lastmod: child.lastmod } : {}),
-          lastSeenAt: now,
-        });
+        const nextChild: SitemapSourceRecord = { ...prev, lastSeenAt: now };
+        if (child.lastmod) nextChild.lastmod = child.lastmod;
+        else delete nextChild.lastmod;
+        childRecords.push(nextChild);
         continue;
       }
       const hints = classifySitemapSource(childUrl, null);
@@ -1671,6 +1739,24 @@ async function collectSelectedSource(
       );
       if (res.usable) usable = true;
       out.push(...res.entries);
+    }
+    const fresh = new Map((await store.listSources()).map((r) => [r.url, r]));
+    const current = fresh.get(source.url) ?? source;
+    const children = childRecords.map((c) => fresh.get(c.url) ?? c);
+    const hints = classifySitemapSource(source.url, null);
+    const langs = new Set(hints.languages);
+    let content = current.content;
+    for (const child of children) {
+      for (const l of child.languages) langs.add(l);
+      if (child.content === 'article') content = 'article';
+    }
+    const languages = [...langs].sort();
+    if (
+      content !== current.content ||
+      languages.length !== current.languages.length ||
+      languages.some((l, i) => l !== current.languages[i])
+    ) {
+      await store.upsertSources([{ ...current, languages, content }]);
     }
     return { entries: out, usable };
   }
@@ -1763,6 +1849,7 @@ async function discoverFromSelectedSources(
   const candidates: CandidateEntry[] = [];
   for (const e of byUrl.values()) {
     if (ctx.isKnownUrl && (await ctx.isKnownUrl(e.url))) continue;
+    if (e.lastEmittedAt && now - e.lastEmittedAt < SITEMAP_EMIT_RETRY_MS) continue;
     candidates.push(e);
   }
   candidates.sort((a, b) => {
@@ -1840,13 +1927,7 @@ export async function discoverFromSitemap(
     return await discoverFromAllSources(ctx, backends, section, scope, max);
   } catch (err) {
     if (err instanceof SitemapThrottledError) {
-      const retryAfterMs = err.retryAfterMs;
-      const backoffMs =
-        typeof retryAfterMs === 'number' && retryAfterMs > 0
-          ? retryAfterMs
-          : SITEMAP_BACKOFF_DEFAULT_MS;
-      const notBefore = Date.now() + backoffMs;
-      if (backoff) await backoff.setNotBefore(err.host, notBefore);
+      const { backoffMs, notBefore } = await recordSitemapThrottle(ctx, err);
       ctx.logger.info(
         {
           host: err.host,

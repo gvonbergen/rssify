@@ -265,6 +265,22 @@ function sitemapInventoryForAdmin(
       lastSeenAt: now,
     });
   };
+  let siteOrigin: string | null = null;
+  try {
+    siteOrigin = new URL(row.url).origin;
+  } catch {
+    siteOrigin = null;
+  }
+  const addAdvertised = (url: string): void => {
+    if (!siteOrigin) return;
+    try {
+      const u = new URL(url);
+      if (!/^https?:$/i.test(u.protocol) || u.origin !== siteOrigin) return;
+    } catch {
+      return;
+    }
+    add(url, 'advertised');
+  };
   let cfg: Record<string, unknown> = {};
   try {
     cfg = JSON.parse(row.config_json || '{}') as Record<string, unknown>;
@@ -277,13 +293,10 @@ function sitemapInventoryForAdmin(
       ? (discovery as Record<string, unknown>)['sitemaps']
       : undefined;
   if (Array.isArray(advertised)) {
-    for (const u of advertised) if (typeof u === 'string') add(u, 'advertised');
+    for (const u of advertised) if (typeof u === 'string') addAdvertised(u);
   }
-  try {
-    const origin = new URL(row.url).origin;
-    for (const path of SITEMAP_PROBE_PATHS) add(origin + path, 'conventional');
-  } catch {
-    /* invalid site URL: no conventional candidates */
+  if (siteOrigin) {
+    for (const path of SITEMAP_PROBE_PATHS) add(siteOrigin + path, 'conventional');
   }
   return [...byUrl.values()].sort(
     (a, b) => Number(b.selected) - Number(a.selected) || a.url.localeCompare(b.url),

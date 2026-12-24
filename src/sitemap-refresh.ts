@@ -196,28 +196,43 @@ export interface SitemapRefreshOutcome {
  * UNSELECTED. Existing rows (and their saved selections) are preserved; an
  * explicit refresh never approves a source on the operator's behalf.
  */
-function syncAdvertisedInventory(db: Db, site: string, urls: string[]): void {
+function syncAdvertisedInventory(db: Db, site: string, urls: string[], siteUrl: string): void {
+  let origin: string | null = null;
+  try {
+    origin = new URL(siteUrl).origin;
+  } catch {
+    origin = null;
+  }
   const existing = new Map(listSitemapSources(db, site).map((r) => [r.url, r]));
   const now = Date.now();
-  const records = urls.map((url) => {
+  const records = urls.flatMap((url) => {
+    if (!origin) return [];
+    try {
+      const u = new URL(url);
+      if (!/^https?:$/i.test(u.protocol) || u.origin !== origin) return [];
+    } catch {
+      return [];
+    }
     const prev = existing.get(url);
-    if (prev) return prev;
+    if (prev) return [prev];
     const hints = classifySitemapSource(url, null);
-    return {
-      url,
-      origin: 'advertised' as const,
-      state: 'unverified' as const,
-      kind: 'unknown' as const,
-      languages: hints.languages,
-      content: hints.content,
-      selected: false,
-      selectionSource: 'auto' as const,
-      entryCount: 0,
-      sampleCount: 0,
-      lastVerifiedAt: null,
-      firstSeenAt: now,
-      lastSeenAt: now,
-    };
+    return [
+      {
+        url,
+        origin: 'advertised' as const,
+        state: 'unverified' as const,
+        kind: 'unknown' as const,
+        languages: hints.languages,
+        content: hints.content,
+        selected: false,
+        selectionSource: 'auto' as const,
+        entryCount: 0,
+        sampleCount: 0,
+        lastVerifiedAt: null,
+        firstSeenAt: now,
+        lastSeenAt: now,
+      },
+    ];
   });
   if (records.length) upsertSitemapSources(db, site, records);
 }
@@ -303,7 +318,7 @@ export async function refreshSiteSitemaps(
 
   // An identical set leaves the stored config untouched (no churn write).
   if (sitemaps.length === previous.length && sitemaps.every((u, i) => u === previous[i])) {
-    if (!base.dryRun) syncAdvertisedInventory(db, site, sitemaps);
+    if (!base.dryRun) syncAdvertisedInventory(db, site, sitemaps, row.url);
     return { ...base, status: 'unchanged', sitemaps: previous, robotsUrl };
   }
   if (base.dryRun) {
@@ -313,6 +328,6 @@ export async function refreshSiteSitemaps(
   // every other config key (and the site/section rows, items, and run
   // history) is preserved; module files are never touched.
   updateSiteConfig(db, site, JSON.stringify(withAdvertisedSitemaps(cfg, sitemaps)));
-  syncAdvertisedInventory(db, site, sitemaps);
+  syncAdvertisedInventory(db, site, sitemaps, row.url);
   return { ...base, status: 'updated', sitemaps, robotsUrl };
 }
