@@ -1118,7 +1118,8 @@ export function createMemorySitemapStore(
         url,
         next.map((e) => {
           const before = prev.get(e.url);
-          return before?.lastEmittedAt ? { ...e, lastEmittedAt: before.lastEmittedAt } : { ...e };
+          const lastEmittedAt = e.lastEmittedAt ?? before?.lastEmittedAt;
+          return lastEmittedAt ? { ...e, lastEmittedAt } : { ...e };
         }),
       );
     },
@@ -1159,7 +1160,6 @@ function sourceFromProbe(
   base.languages = hints.languages;
   base.content = hints.content;
   if (!probe) return base;
-  base.lastVerifiedAt = probe.fetchedAt;
   if (probe.status === 'throttled') {
     base.state = 'throttled';
     base.note = probe.reason ?? 'HTTP 429';
@@ -1182,6 +1182,7 @@ function sourceFromProbe(
     return base;
   }
   const classified = classifySitemapSource(url, doc, probe.xml);
+  base.lastVerifiedAt = probe.fetchedAt;
   base.kind = doc.kind;
   base.languages = classified.languages;
   base.content = classified.content;
@@ -1210,6 +1211,20 @@ function mergeInventoryRecord(
     if (!probed) {
       const merged: SitemapSourceRecord = {
         ...existing,
+        lastSeenAt: Math.max(existing.lastSeenAt, incoming.lastSeenAt),
+      };
+      if (incoming.parentUrl) {
+        merged.parentUrl = incoming.parentUrl;
+        if (incoming.lastmod) merged.lastmod = incoming.lastmod;
+        else delete merged.lastmod;
+      }
+      return merged;
+    }
+    if (incoming.state === 'failed' || incoming.state === 'throttled') {
+      const merged: SitemapSourceRecord = {
+        ...existing,
+        state: incoming.state,
+        ...(incoming.note ? { note: incoming.note } : {}),
         lastSeenAt: Math.max(existing.lastSeenAt, incoming.lastSeenAt),
       };
       if (incoming.parentUrl) {
@@ -1295,9 +1310,25 @@ export async function discoverSitemapInventory(
   const queue = [...candidates.entries()];
   let probes = 0;
   let throttleErr: SitemapThrottledError | null = null;
-  for (let i = 0; i < queue.length && probes < SITEMAP_INVENTORY_MAX_PROBES; i++) {
+  let cooldownActive = false;
+  if (opts.ctx.sitemapBackoff) {
+    const notBefore = await opts.ctx.sitemapBackoff.notBefore(hostnameOf(scope.origin));
+    cooldownActive = notBefore > Date.now();
+  }
+  for (
+    let i = 0;
+    i < queue.length && probes < SITEMAP_INVENTORY_MAX_PROBES && !cooldownActive;
+    i++
+  ) {
     const [url, meta] = queue[i];
     let probe = opts.ctx.sitemapProbeCache?.get(url);
+    if (probe?.status === 'throttled') {
+      throttleErr = new SitemapThrottledError(
+        url,
+        hostnameOf(url),
+        (probe as { retryAfterMs?: number }).retryAfterMs,
+      );
+    }
     if (!probe) {
       try {
         const res = await fetchSitemapAtUrl(
@@ -1669,7 +1700,7 @@ async function collectSelectedSource(
 
   if (kind === 'index') {
     if (excluded) return { entries: [], usable: false };
-    const childEntries = entries;
+    const childEntries = sortByLastmodDesc(entries);
     const existing = new Map((await store.listSources()).map((r) => [r.url, r]));
     const childRecords: SitemapSourceRecord[] = [];
     for (const child of childEntries) {
@@ -1723,8 +1754,12 @@ async function collectSelectedSource(
     let usable = false;
     for (const child of childRecords) {
       if (!child.selected) continue;
-      if (budget.remaining <= 0) break;
-      budget.remaining -= 1;
+      const childScan = await store.getScan(child.url);
+      const childDue = !childScan || childScan.nextScanAt <= now;
+      if (childDue) {
+        if (budget.remaining <= 0) continue;
+        budget.remaining -= 1;
+      }
       const res = await collectSelectedSource(
         ctx,
         backends,
