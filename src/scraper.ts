@@ -272,7 +272,7 @@ export function withRateLimit(backends: Backends, band: DelayBand, site: string,
       scrape: wrapScrape((u, o) => backends.firecrawl.scrape(u, o as never)),
     },
     plain,
-  };
+  } as Backends;
 }
 
 interface ScrapeResult {

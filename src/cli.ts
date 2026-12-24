@@ -428,7 +428,7 @@ program
   .addCommand(
     new Command('refresh')
       .description(
-        "Read the site's robots.txt once and save its advertised Sitemap: URLs to the existing feed (discovery.sitemaps) for sitemap-first discovery — or save explicit URLs with --sitemap-url. Feeds registered before the add-time robots capture pick the hints up on their next scrape; robots.txt is never fetched at crawl time.",
+        "Read the site's robots.txt once and add its advertised Sitemap: URLs to the feed's sitemap inventory as UNSELECTED candidates — or save explicit URLs with --sitemap-url. Select the ones you want in Admin (feed → Extraction config) before runtime scrapes use them; existing selections are not reset, and robots.txt is never fetched at crawl time.",
       )
       .argument('<site>', 'site identifier')
       .option(
@@ -1151,7 +1151,9 @@ function printSitemapRefreshOutcome(o: SitemapRefreshOutcome): void {
       if (added.length) console.log(`  added: ${sitemapUrlList(added)}`);
       if (removed.length) console.log(`  removed: ${sitemapUrlList(removed)}`);
       if (customNote) console.log(`  ${customNote}`);
-      console.log('  discovery consumes these hints on the next scrape (robots.txt is never fetched at crawl time).');
+      console.log(
+        '  these URLs are in the feed\'s sitemap inventory as UNSELECTED candidates — select them in Admin (feed → Extraction config) before runtime scrapes use them (robots.txt is never fetched at crawl time).',
+      );
       return;
     }
   }

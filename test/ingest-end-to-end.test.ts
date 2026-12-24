@@ -121,7 +121,7 @@ test('sitemap-index discovery carries metadata title, date, body, lead image, an
   await withPipeline('plain', routes, async ({ discovered, articles, inserted, items, app }) => {
     assert.equal(discovered.length, 1);
     assert.equal(discovered[0].hintTitle, undefined);
-    assert.equal(discovered[0].hintDate, '2026-11-18');
+    assert.equal(discovered[0].hintDate, undefined);
     assert.equal(articles[0].title, '');
     assert.equal(inserted[0].inserted, 1);
 

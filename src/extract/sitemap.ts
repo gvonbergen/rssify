@@ -1949,7 +1949,13 @@ async function discoverFromSelectedSources(
   const candidates: CandidateEntry[] = [];
   for (const e of byUrl.values()) {
     if (ctx.isKnownUrl && (await ctx.isKnownUrl(e.url))) continue;
-    if (e.lastEmittedAt && now - e.lastEmittedAt < SITEMAP_EMIT_RETRY_MS) continue;
+    if (
+      ctx.isKnownUrl &&
+      e.lastEmittedAt &&
+      now - e.lastEmittedAt < SITEMAP_EMIT_RETRY_MS
+    ) {
+      continue;
+    }
     candidates.push(e);
   }
   candidates.sort((a, b) => {
