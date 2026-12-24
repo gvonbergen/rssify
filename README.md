@@ -178,7 +178,7 @@ controlled separately by `defaults.feed_item_limit`.
 | `rssify delete-article <site> <hash>` | Delete exactly one stored article and all of its artifacts |
 | `rssify delay <site> [lower upper]` | View or set a site's random scrape-delay band in seconds |
 | `rssify reprofile <site>` | Re-probe a site and update its auto-adaptive extraction profile |
-| `rssify sitemap refresh <site> [--sitemap-url <url>]... [--dry-run]` | Read the site's robots.txt once on demand and save its advertised `Sitemap:` URLs to the existing feed for sitemap-first discovery — the explicit opt-in for feeds registered before the add-time robots capture; `--sitemap-url` saves explicit URLs instead, `--dry-run` previews without writing |
+| `rssify sitemap refresh <site> [--sitemap-url <url>]... [--dry-run]` | Read the site's robots.txt once on demand and add its advertised `Sitemap:` URLs to the existing feed's sitemap inventory as unselected candidates for Admin selection — the explicit opt-in for feeds registered before the add-time robots capture; `--sitemap-url` saves explicit URLs instead, `--dry-run` previews without writing |
 | `rssify reprocess <site>` | Re-clean stored items from saved raw HTML (no re-scrape) — refreshes content/date after extraction fixes; for a YouTube channel it instead refreshes premature video items in place from their transcripts (see [YouTube channels](#youtube-channels-transcript--llm-summary)) |
 | `rssify logs <site> [--tail N]` | Recent scrape runs + log lines |
 | `rssify config show / config set <key> <value>` | Edit config; secret values (`*.api_key`, `admin.password`) write to `.env` |
@@ -244,17 +244,18 @@ asked crawlers not to touch it.
 The same robots.txt response also carries the site's advertised sitemap
 locations: every `Sitemap:` directive the check reads (across the whole
 redirect chain) is captured, and `add` persists the valid URLs under the site
-config's `discovery.sitemaps`. Sitemap-first discovery consumes them before
-the conventional probe locations, and later runs read the persisted list —
-robots.txt itself is never fetched at crawl time. A denied add with `--force`
-keeps the captured hints too.
+config's `discovery.sitemaps`; the add-time sitemap inventory includes them
+alongside the conventional probe locations, and later runs read the persisted
+list — robots.txt itself is never fetched at crawl time. A denied add with
+`--force` keeps the captured hints too.
 
 Feeds registered before this capture existed — or whose robots.txt changed
 afterwards — can opt in explicitly: `rssify sitemap refresh <site>` reads the
 site's robots.txt **once on demand**, displays the advertised `Sitemap:`
 URLs, and saves them to the existing feed under the same `discovery.sitemaps`
-key (site/section IDs, articles, feed URLs, and unrelated settings are all
-preserved; discovery picks the hints up on the next scrape). `--dry-run`
+key (site/section IDs, articles, feed URLs, unrelated settings, and existing
+selections are all preserved; the refreshed URLs join the inventory as
+unselected candidates). `--dry-run`
 previews without writing, and `--sitemap-url <url>` (repeatable) saves explicit
 URLs instead of reading robots.txt. A failed or empty read never erases valid
 persisted hints, and discovery modules that cannot use sitemap hints (the

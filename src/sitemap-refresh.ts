@@ -3,16 +3,16 @@
  * refresh for feeds that ALREADY exist.
  *
  * Feeds registered before the add-time robots.txt capture existed (or whose
- * robots.txt changed afterwards) carry no `discovery.sitemaps` hints, so
- * sitemap-first discovery only ever reaches the conventional probe
- * locations. This command closes that gap WITHOUT changing crawl-time
- * behavior: it reads the site's robots.txt ONCE on demand (the only new
- * robots request path — no automatic crawl-time fetch, no bulk refresh),
- * displays the advertised `Sitemap:` URLs, and saves them to the existing
- * feed's config under the SAME persisted representation `add` uses
- * (`discovery.sitemaps` via `withAdvertisedSitemaps`). Discovery modules
- * pick the hints up on their next scrape; robots.txt is never re-fetched at
- * crawl time.
+ * robots.txt changed afterwards) have no advertised `discovery.sitemaps`
+ * hints in their add-time inventory. This command closes that gap WITHOUT
+ * changing crawl-time behavior: it reads the site's robots.txt ONCE on
+ * demand (the only new robots request path — no automatic crawl-time fetch,
+ * no bulk refresh), displays the advertised `Sitemap:` URLs, saves them to
+ * the existing feed's config under the SAME persisted representation `add`
+ * uses (`discovery.sitemaps` via `withAdvertisedSitemaps`) and mirrors them
+ * into the feed's sitemap inventory as UNSELECTED candidates for Admin
+ * review; runtime scrapes only Admin-selected sources. robots.txt is never
+ * re-fetched at crawl time.
  *
  * Rules honored here:
  *  - Unsupported discovery is detected BEFORE any fetch or write: the
@@ -22,9 +22,11 @@
  *  - Valid persisted hints are NEVER erased on a failed or empty
  *    auto-detection: an unreadable robots.txt, a missing file, or a file
  *    advertising nothing all leave the stored config untouched.
- *  - The write touches config_json only (`updateSiteConfig`): site/section
- *    IDs, articles, feed URLs, unrelated settings, and run history are
- *    preserved; module files are never rewritten (custom modules included).
+ *  - The write updates config_json (`updateSiteConfig`) plus unverified,
+ *    unselected inventory rows (`syncAdvertisedInventory`); site/section IDs,
+ *    articles, feed URLs, unrelated settings, saved selections and run
+ *    history are preserved; module files are never rewritten (custom modules
+ *    included).
  *  - `--dry-run` shows the set that would be saved without writing;
  *    `--sitemap-url <url>` (repeatable) saves explicit URLs instead of
  *    reading robots.txt at all.
@@ -65,7 +67,8 @@ export interface SitemapConsumer {
  *  - `googlenews` (the shared module path): Google Alerts Atom discovery —
  *    hints never apply;
  *  - `generic` (`template: "generic"`): the generated generic scraper runs
- *    sitemap-first discovery and consumes `discovery.sitemaps` hints;
+ *    sitemap-first discovery and its add-time inventory consumes
+ *    `discovery.sitemaps` hints (runtime scrapes only selected rows);
  *  - `custom` (everything else): a hand-written module — hints are
  *    persisted for the feed, but only if its `discover()` reads them.
  */

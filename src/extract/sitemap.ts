@@ -30,11 +30,12 @@ export type {
 /**
  * Sitemap-first discovery.
  *
- * Discovery reads the site's sitemaps instead of crawling index/follow
- * pages whenever an approved sitemap source yields usable article URLs.
- * The approved sources, IN ORDER (the first that yields candidates wins;
- * the advertised list is harvested from robots.txt `Sitemap:` directives at
- * ADD time):
+ * Runtime contexts carry a SitemapStore and scrape ONLY explicitly selected
+ * inventory rows (incremental revalidation, bounded child scheduling, and
+ * exact-listing fallback — see discoverFromSelectedSources). Store-less and
+ * add-time setup contexts use the legacy all-source order below (the first
+ * source that yields candidates wins; the advertised list is harvested from
+ * robots.txt `Sitemap:` directives at ADD time):
  *
  *  1. the last sitemap that produced accepted candidates for THIS section
  *     (promoted first when still same-origin — the memory is per-section, so
@@ -1043,34 +1044,7 @@ async function rememberGoodSitemap(
   }
 }
 
-/**
- * Sitemap-first discovery for one section, across the approved sitemap
- * sources IN ORDER — the first source that yields usable candidates wins:
- *
- *  1. the last sitemap that produced accepted candidates for THIS section
- *     (promoted only when still same-origin; the per-section memory means a
- *     video-only sitemap that fed a video section is never auto-promoted
- *     into a written-article section),
- *  2. the robots.txt-advertised sitemap URLs persisted at add time
- *     (`discovery.sitemaps`, capped at `SITEMAP_MAX_ADVERTISED`; robots.txt
- *     itself is never re-fetched at crawl time),
- *  3. the conventional XML locations `/sitemap.xml`, then
- *     `/sitemap_index.xml`, then `/wp-sitemap.xml` (plain HTTP, or via the
- *     firecrawl scrape backend when firecrawl is the selected engine).
- *
- * Returns null only when EVERY source is exhausted without usable candidates
- * (absent/unavailable/zero section URLs/cap overflow), after logging which
- * cases applied — the caller then falls back to its existing listing
- * discovery. An HTTP 429 is the exception: it stops every remaining probe,
- * persists the per-host cooldown (server Retry-After when usable, else
- * `SITEMAP_BACKOFF_DEFAULT_MS`) and returns an EMPTY (non-null) list — the
- * caller must treat that as a final answer and skip the listing crawl too.
- * An active cooldown at run start skips the probes the same way. Never
- * throws.
- *
- * `<lastmod>` is a scheduling/prioritization hint only, never a publication
- * date hint.
- */
+/** Keep all selected/user-owned inventory rows; bound only unselected auto rows. */
 function boundSitemapRecords(records: SitemapSourceRecord[]): SitemapSourceRecord[] {
   const protectedRows = records
     .filter((r) => r.selected || r.selectionSource === 'user')
@@ -1593,9 +1567,34 @@ export async function discoverSitemapInventory(
   return bounded;
 }
 
-/** Legacy/all-source discovery: used when no SitemapStore is wired (unit
- *  tests) and by add-time setup, where candidates must be found before a
- *  selection exists. Runtime scraping never uses this path. */
+/**
+ * Legacy/all-source discovery: used when no runtime SitemapStore is wired
+ * (unit tests, add-time setup), where candidates must be found before a
+ * selection exists. Runtime scraping never uses this path.
+ *
+ * Walks the approved sitemap sources IN ORDER — the first source that yields
+ * usable candidates wins:
+ *
+ *  1. the last sitemap that produced accepted candidates for THIS section
+ *     (promoted only when still same-origin; the per-section memory means a
+ *     video-only sitemap that fed a video section is never auto-promoted
+ *     into a written-article section),
+ *  2. the robots.txt-advertised sitemap URLs persisted at add time
+ *     (`discovery.sitemaps`, capped at `SITEMAP_MAX_ADVERTISED`; robots.txt
+ *     itself is never re-fetched at crawl time),
+ *  3. the conventional XML locations `/sitemap.xml`, then
+ *     `/sitemap_index.xml`, then `/wp-sitemap.xml` (plain HTTP, or via the
+ *     firecrawl scrape backend when firecrawl is the selected engine).
+ *
+ * Returns null only when EVERY source is exhausted without usable candidates
+ * (absent/unavailable/zero section URLs/cap overflow), after logging which
+ * cases applied — the caller then falls back to its existing listing
+ * discovery. An HTTP 429 stops every remaining probe and returns an EMPTY
+ * (non-null) list so the caller skips the listing crawl too.
+ *
+ * `<lastmod>` is a scheduling/prioritization hint only, never a publication
+ * date hint.
+ */
 async function discoverFromAllSources(
   ctx: ScraperContext,
   backends: Backends,

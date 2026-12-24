@@ -28,7 +28,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | Respect robots.txt when adding a site | [§20b `src/robots.ts`](#20b-srcrobotsts--add-time-robotstxt-gate), `rssify add --force` |
 | Refresh sitemap hints for an already-registered feed | [§20c `src/sitemap-refresh.ts`](#20c-srcsitemap-refreshts--explicit-sitemap-hint-refresh), `rssify sitemap refresh` |
 | Understand discovery (anchors / embedded JSON / JSON-LD) | [§8 `src/extract/discover.ts`](#8-srcextractdiscoverts--discovery-engine) |
-| Understand sitemap-first discovery (advertised / conventional paths) | [§8b `src/extract/sitemap.ts`](#8b-srcextractsitemapts--sitemap-first-discovery) |
+| Understand sitemap-first discovery (selected inventory, incremental retrieval, fallback) | [§8b `src/extract/sitemap.ts`](#8b-srcextractsitemapts--sitemap-first-discovery) |
 | See feed/HTML routes | [HTTP routes](#3-http-routes) |
 | Query the DB | [§12 `src/db.ts`](#12-database-schema-srcdbts) + [schema](#12-database-schema-srcdbts) |
 | Change global config | [§13 `src/config.ts`](#13-global-config-configyaml-env) + [`config.yaml`](#13-global-config-configyaml-env) |
@@ -43,13 +43,13 @@ without re-reading the whole codebase. Written from the source (verified against
 | `src/cli.ts` | All CLI commands (commander) |
 | `src/add.ts` | `rssify add` — site registration, dry-run |
 | `src/robots.ts` | Add-time robots.txt gate for `rssify add` (parse + decide + `--force` override + `Sitemap:` directive harvest) ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) |
-| `src/sitemap-refresh.ts` | `rssify sitemap refresh` — explicit per-feed robots.txt read + `discovery.sitemaps` save for feeds that already exist ([§20c](#20c-srcsitemap-refreshts--explicit-sitemap-hint-refresh)) |
+| `src/sitemap-refresh.ts` | `rssify sitemap refresh` — explicit per-feed robots.txt read + `discovery.sitemaps` save and unselected inventory sync for feeds that already exist ([§20c](#20c-srcsitemap-refreshts--explicit-sitemap-hint-refresh)) |
 | `src/delete-article.ts` | `rssify delete-article` — deletes one item row + its own artifacts (tombstone staging, DB-commit rollback) |
 | `src/scraper.ts` | Scrape engine: discovery loop, parse phase, persist, paywall/ad filters, quality tracking, rate limiting |
 | `src/clean.ts` | Readability cleaning, ad-block stripping, metadata extraction, image stripping |
 | `src/extract/generic.ts` | Generic scraper used by the generic `sites/<site>.ts` modules |
 | `src/extract/discover.ts` | Layout-agnostic candidate discovery + follow-link crawling |
-| `src/extract/sitemap.ts` | Sitemap-first discovery: robots-advertised URLs, conventional `/sitemap.xml` + `/sitemap_index.xml` + `/wp-sitemap.xml` probes, shared article filter |
+| `src/extract/sitemap.ts` | Sitemap-first discovery: per-feed source inventory/selection, incremental revalidation, bounded child scheduling, legacy advertised/conventional probes, shared article filter |
 | `src/extract/profile.ts` | Auto-adaptive site profile generation + re-probe |
 | `src/llm.ts` | OpenAI-compatible LLM endpoint resolution (`backends.llm` / `defaults.llm`) + `llmChat` |
 | `src/youtube.ts` | YouTube channel Atom feed / transcript / prompt helpers |
@@ -242,16 +242,14 @@ Rules (scraper-module contract):
 | `createGenericScraper` | `(site: string) → SiteScraper` | The default scraper used by every site module |
 | `statusFromError` | `(msg: string) → number \| null` | Pulls HTTP status out of error text (`-> 404`) |
 
-`createGenericScraper().discover`: **sitemap-first** — walks the approved
-sitemap sources in order (`discoverFromSitemap`, §8b): the section's
-remembered last-good sitemap, the robots-advertised URLs persisted at add
-time or refreshed on demand with `rssify sitemap refresh`
-(`discovery.sitemaps`, §20c), then the conventional `/sitemap.xml` →
-`/sitemap_index.xml` → `/wp-sitemap.xml` locations. The first source
-yielding candidates wins and the listing crawl is skipped entirely. Only
-when EVERY source is exhausted (absent/unavailable/ zero usable URLs), the
-unchanged listing crawl runs; an HTTP 429 or active per-host cooldown
-returns an empty list, which also skips the listing crawl. BFS over index +
+`createGenericScraper().discover`: **sitemap-first** over the per-feed
+selected inventory (`discoverFromSitemap`, §8b): runtime scrapes only the
+saved selected sources and falls back to the exact registered listing URL
+when none is usable; store-less/setup contexts keep the legacy all-source
+order (per-section last-good, robots-advertised `discovery.sitemaps`,
+conventional `/sitemap.xml` → `/sitemap_index.xml` → `/wp-sitemap.xml`).
+An HTTP 429 or active per-host cooldown returns an empty list, which skips
+the listing crawl too. BFS over index +
 follow pages (bounded by
 `extract.max`, `followDepth` ≤ 8, safety ≤ 40 pages), merges candidates from
 `discoverCandidates`, follows category-scoped listing links via `findFollowLinks`.
@@ -288,18 +286,17 @@ Internal helpers (not exported): `collectAnchors`, `collectJson`,
 
 ## 8b. `src/extract/sitemap.ts` — sitemap-first discovery
 
-Discovery walks the approved sitemap sources **in order** — the first source
-that yields usable candidates wins; only when EVERY source is exhausted does
-`discoverFromSitemap` return null (the caller keeps its listing crawl):
-
 Runtime contexts carry an app-wired `SitemapStore` and scrape ONLY the
 per-feed SELECTED sources (`discoverFromSelectedSources`): the saved
 selection is authoritative, no unselected source is silently substituted,
 and a feed with no usable selected source falls back to its exact registered
 listing URL (subject to the 429 cooldown). Selected indexes may auto-select
 newly discovered suitable children (language rules); a same-origin gate runs
-before every selected source. Store-less contexts (unit tests, add-time dry
-runs) keep the legacy all-source order:
+before every selected source. In store-less or setup-mode contexts (unit
+tests, add-time setup/dry runs) discovery walks the approved sitemap sources
+**in order** — the first source that yields usable candidates wins; only
+when EVERY source is exhausted does `discoverFromSitemap` return null (the
+caller keeps its listing crawl):
 
 1. **Last-good promotion** — the sitemap URL that last produced accepted candidates for THIS section (per-section kv memory `sitemap_good:<section>`, written best-effort on every success). Re-vetted same-origin before the fetch; the memory is per-section, so a video-only sitemap that fed a video section is never auto-promoted into a written-article section.
 2. **robots-advertised URLs** — `ctx.config.discovery.sitemaps`, persisted at add time from the same robots.txt response (`parseSitemapDirectives` in §20b) or by the explicit `rssify sitemap refresh` (§20c); robots.txt itself is NEVER re-fetched at crawl time. Capped at `SITEMAP_MAX_ADVERTISED` per run (bounded fetch amplification); each hint gets the same-origin gate BEFORE fetching (the protection index children apply), then the full XML pipeline.
@@ -309,9 +306,10 @@ runs) keep the legacy all-source order:
 
 XML fetching is plain HTTP — **EXCEPT when the selected engine is firecrawl**: then every concrete sitemap XML URL (advertised hints, conventional probes AND sitemap-index children) is fetched through the firecrawl scrape backend (`fetchSitemapXml`, never the removed `/v2/map`). The provider returns the sitemap XML wrapped in an HTML shell (`webkit-xml-viewer-source-xml` div around the `<urlset>`/`<sitemapindex>`), which `parseSitemapXmlWith` locates inside; a target 404/410/429 arrives as `metadata.statusCode` on a successful API call — including when the HTML body is empty, where the scrape error carries the structured `status` (404/410 classify `absent` like the plain path; 429 raises the target throttle). Rate limiting still applies (the backends are rate-limit-wrapped).
 
-Every XML source feeds the same pipeline: `<urlset>`/`<sitemapindex>` parsing,
-index children newest-`<lastmod>`-first (same-origin only, bounded), the
-shared article/section filters, dedupe, ordering, caps.
+In the all-source path every XML source feeds the same pipeline:
+`<urlset>`/`<sitemapindex>` parsing, index children newest-`<lastmod>`-first
+(same-origin only, bounded), the shared article/section filters, dedupe,
+ordering, caps.
 
 | Export | Signature | Notes |
 |---|---|---|
@@ -335,7 +333,7 @@ shared article/section filters, dedupe, ordering, caps.
 | `discoverSitemapInventory` | `(opts: { ctx, backends, section, config, store, languages, autoSelect, now? }) → Promise<SitemapSourceRecord[]>` | Bounded add-time inventory: lists advertised + conventional + remembered sources and a sample of index children (≤ `SITEMAP_INVENTORY_MAX_PROBES` probes), classifies language/content, persists verification state, and auto-selects suitable article sources for `autoSelect` runs ONLY for NEW rows (saved selections are sticky; existing legacy feeds stay explicitly unselected) |
 | `createMemorySitemapStore` | `(initial?, mode?) → SitemapStore` | In-memory store for add-time setup and tests; same selection-stickiness and unselected-auto bound as the DB store |
 | `languageFromUrl` / `languagesSuitable` | URL language-token detection / preferred-language gate | No signal = compatible; explicit other-language signals exclude auto-selection |
-| `classifySitemapSource` | `(url, doc, xml?) → { languages, content }` | URL-derived language signals (entry URLs, else source URL) → language set (`hreflang` alternates never disqualify a source); content kind `article`/`static`/`video`/`unknown` |
+| `classifySitemapSource` | `(url, doc, xml?) → { languages, content }` | URL-derived language signals (entry URLs, else source URL) → language set (`hreflang` alternates are not consulted); content kind `article`/`static`/`video`/`unknown` |
 | `sitemapChildIsCurrent` | `(url, lastmod, now) → boolean` | Reliable lastmod/URL date within `SITEMAP_CURRENT_WINDOW_MS`; missing/implausible dates count as current (never discarded) |
 
 Types: `SitemapEntry` (`{ url; lastmod? }`), `SitemapDoc` (`{ kind: 'urlset' | 'index'; entries; truncated? }`),
@@ -510,9 +508,11 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
    `defaults.engine`), filtered by `filterConfiguredEngines` (firecrawl skipped
    without an API key; never returns an empty list). Discovery is NOT cascaded
    and NOT priority-driven — listing/index discovery uses the legacy
-   `defaults.engine`; generic sites run sitemap-first discovery (§8b): the
-   robots-advertised URLs persisted at add time, else the conventional
-   `/sitemap.xml` → `/sitemap_index.xml` → `/wp-sitemap.xml` probes over
+   `defaults.engine`; generic sites run sitemap-first discovery over their
+   selected sitemap inventory (§8b), falling back to the registered listing
+   page when no selected source is usable; setup/store-less contexts probe
+   the robots-advertised URLs persisted at add time, else the conventional
+   `/sitemap.xml` → `/sitemap_index.xml` → `/wp-sitemap.xml` locations over
    plain HTTP (or via the firecrawl scrape backend when the site's engine is
    firecrawl — the XML sitemap sources never use the cascade), and Google News
    feed discovery is hardcoded plain HTTP.
@@ -645,7 +645,7 @@ Tables (all created idempotently by `openDb`):
 | `kvGet` / `kvSet` / `kvDel` | | scratch_kv upsert/read/delete |
 | `sitemapBackoffGet` / `sitemapBackoffSet` | `(db, host) → number` / `(db, host, notBefore)` | sitemap_backoff read / upsert (extends only — never shortens an existing cooldown) |
 | `sitemapBackoffStore` | `(db) → SitemapBackoffStore` | The app-wired async store `makeContext` attaches to `ScraperContext` |
-| `listSitemapSources` / `upsertSitemapSources` / `replaceSitemapSources` | sitemap_sources CRUD | Upsert preserves an existing row's saved selection/first-seen; bounded to `SITEMAP_MAX_SOURCES` unselected auto rows while keeping all selected and explicit user rows; `replace` prunes orphaned scan/entry cache rows |
+| `listSitemapSources` / `upsertSitemapSources` / `updateSitemapSourceSelections` / `replaceSitemapSources` | sitemap_sources CRUD | Upsert preserves an existing row's saved selection/first-seen; bounded to `SITEMAP_MAX_SOURCES` unselected auto rows while keeping all selected and explicit user rows; `updateSitemapSourceSelections` updates selected/selection_source in place for operator deltas; `replace` prunes orphaned scan/entry cache rows |
 | `sitemapStore` | `(db, site, mode?) → SitemapStore` | App-wired `SitemapStore` over `sitemap_sources` + per-site scratch_kv scan/entry caches (keys hashed) |
 
 Row interfaces: `SiteRow`, `SectionRow`, `ItemRow`, `RunRow`, `ScrapeQuality`.
@@ -675,6 +675,7 @@ then `${VAR}` env expansion. Secrets (`*api_key*`) live in `.env`
 | `resolveConfigPaths` | `(paths) → Required<ConfigPaths>` | Resolves explicit paths or `RSSIFY_CONFIG_PATH` / `RSSIFY_ENV_PATH` overrides |
 | `configWriteValue` | `(dotted path, value, paths?)` | Typed/list-aware YAML writer for the admin settings backend; writes values verbatim and refuses secret paths (`api_key`, `access_key`, `*KEY*`, `admin.password`) |
 | `setEnvVar` | `(name, value, paths?)` | Sets one variable in `.env` (created if missing), keeping the others; used by `configSet` secrets and the admin LLM endpoint keys (`LLM_<NAME>_API_KEY`) |
+| `resolveSitemapLanguages` | `(config) → string[]` | Effective `defaults.sitemap_languages` (defensively normalized; missing/malformed falls back to `['en', 'de']`) |
 
 ### `defaults` keys (with per-site override)
 
@@ -968,7 +969,8 @@ channel feed.
    proceed (each logged distinctly). The same response's `Sitemap:` directives
    are harvested into `advertisedSitemaps` (valid URLs, redirect-chain origins
    included) and persisted with the site config (`discovery.sitemaps`) for
-   sitemap-first discovery (§8b) — never re-fetched at crawl time. Runs BEFORE
+   the add-time sitemap inventory and selection (§8b) — never re-fetched at
+   crawl time. Runs BEFORE
    any discovery or registration side effect; the explicit `youtube-channel`
    source is exempt. See
    [§20b](#20b-srcrobotsts--add-time-robotstxt-gate).
@@ -1026,8 +1028,8 @@ pages); runtime scraping, the fetch cascade, and feed discovery never consult
 robots.txt. The SAME add-time robots.txt response also carries the site's
 advertised sitemap locations: `checkAddRobots` harvests every readable file's
 `Sitemap:` directives, `add` persists them under the site config's
-`discovery.sitemaps`, and sitemap-first discovery (§8b) consumes them —
-robots.txt is never re-fetched at crawl time. The explicit
+`discovery.sitemaps`, and the add-time sitemap inventory (§8b) includes them
+as candidates — robots.txt is never re-fetched at crawl time. The explicit
 `rssify sitemap refresh` command is the only other reader: one on-demand
 robots.txt fetch per feed via `fetchAdvertisedSitemaps` (§20c).
 
@@ -1065,18 +1067,21 @@ afterwards): it reads the site's robots.txt ONCE on demand (via
 automatic crawl-time fetch, no bulk refresh), displays the advertised
 `Sitemap:` URLs, and saves them to the existing feed under the SAME
 persisted representation `add` uses (`discovery.sitemaps` via
-`withAdvertisedSitemaps`). Discovery picks the hints up on the next scrape;
-robots.txt is never fetched at crawl time. The ONE write touches config_json
-only (`updateSiteConfig`) — site/section IDs, articles, feed URLs, unrelated
-settings, and run history are preserved, and module files are never rewritten
-(custom modules included).
+`withAdvertisedSitemaps`) and mirrors them into the feed's `sitemap_sources`
+inventory as UNVERIFIED/UNSELECTED candidates (existing rows and saved
+selections preserved); runtime scrapes only Admin-selected sources, and
+robots.txt is never fetched at crawl time. The write touches config_json
+(`updateSiteConfig`) plus inventory rows (`upsertSitemapSources`) — existing
+site/section IDs, articles, feed URLs, unrelated settings, saved selections,
+and run history are preserved, and module files are never rewritten (custom
+modules included).
 
 | Export | Notes |
 |---|---|
 | `GOOGLENWS_MODULE` | const `'sites/googlenews.ts'` — the shared Google News module path |
-| `classifySitemapConsumer(site)` | Classifies the discovery from the site row (module path + `template` marker — the same markers reprofile/reprocess use): `generic` (consumes hints automatically), `youtube-channel` / `googlenews` (Atom-feed discovery — hints can never apply; REFUSED before any fetch/write), `custom` (hints saved, consumed only if the module's `discover()` reads `discovery.sitemaps` itself); every verdict carries a clear note for the CLI report |
+| `classifySitemapConsumer(site)` | Classifies the discovery from the site row (module path + `template` marker — the same markers reprofile/reprocess use): `generic` (add-time inventory consumes hints as candidates; runtime scrapes only selected inventory rows), `youtube-channel` / `googlenews` (Atom-feed discovery — hints can never apply; REFUSED before any fetch/write), `custom` (hints saved, consumed only if the module's `discover()` reads `discovery.sitemaps` itself); every verdict carries a clear note for the CLI report |
 | `validateExplicitSitemapUrls(urls)` | `--sitemap-url` values with the robots-harvest rules (absolute http(s) only, `normalizeUrl`ded, deduped, document order); throws listing every invalid value |
-| `refreshSiteSitemaps(db, config, site, opts)` | The command logic: `{ sitemapUrls?, dryRun?, fetchImpl? }` → `SitemapRefreshOutcome` (`updated` / `unchanged` / `dry-run` / `nothing-found` / `no-file` / `fetch-failed` / `unsupported`). Failed/empty auto-detection NEVER erases valid persisted hints; an identical set leaves the config untouched (no churn write); throws `no such site` for unknown identifiers |
+| `refreshSiteSitemaps(db, config, site, opts)` | The command logic: `{ sitemapUrls?, dryRun?, fetchImpl? }` → `SitemapRefreshOutcome` (`updated` / `unchanged` / `dry-run` / `nothing-found` / `no-file` / `fetch-failed` / `unsupported`). Failed/empty auto-detection NEVER erases valid persisted hints; an identical set leaves the config untouched (no churn write) but still syncs unselected inventory rows; throws `no such site` for unknown identifiers |
 
 Types: `SitemapConsumerKind`, `SitemapConsumer`, `SitemapRefreshOptions`,
 `SitemapRefreshStatus`, `SitemapRefreshOutcome`.
@@ -1195,7 +1200,7 @@ initial bootstrap and recovery (`rssify config set admin.password`).
 
 | Export | Signature | Notes |
 |---|---|---|
-| `createAdminApp` | `(db, bootConfig, { paths, auth? }) → Hono` | Login/logout, the signed-in operator's `POST /password` change (current password required + confirmation; `configSet` → `.env`; other sessions revoked; 500 on an unwritable `.env`), dashboard data, global and per-feed page/save routes, the per-feed `POST /sites/:site/scrape` launch route (background `runSiteScrape`; answers started / already-running / 400 / 404, never the scrape outcome) and the per-article `POST /sites/:site/articles/:hash/delete` route (reuses `deleteStoredArticle`; the body's `confirm` must equal the hash — unconfirmed is a 400 cancel); every mutation body must be JSON (`{patch}` for saves, `{}` for scrape, `{confirm: <hash>}` for article delete; native urlencoded posts are accepted by the login and password routes only) |
+| `createAdminApp` | `(db, bootConfig, { paths, auth? }) → Hono` | Login/logout, the signed-in operator's `POST /password` change (current password required + confirmation; `configSet` → `.env`; other sessions revoked; 500 on an unwritable `.env`), dashboard data, global and per-feed page/save routes, the per-feed `POST /sites/:site/sitemaps/discover` bounded inventory refresh (discovers/verifies sources without changing saved selections), the per-feed `POST /sites/:site/scrape` launch route (background `runSiteScrape`; answers started / already-running / 400 / 404, never the scrape outcome) and the per-article `POST /sites/:site/articles/:hash/delete` route (reuses `deleteStoredArticle`; the body's `confirm` must equal the hash — unconfirmed is a 400 cancel); every mutation body must be JSON (`{patch}` for saves, `{}` for scrape/discover, `{confirm: <hash>}` for article delete; native urlencoded posts are accepted by the login and password routes only) |
 
 Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
 (field-error mapping), `isRecord`, `BAD_BODY`, `BAD_PASSWORD_BODY`, `TABS`.
@@ -1204,8 +1209,8 @@ Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
 
 | Export | Signature | Notes |
 |---|---|---|
-| `GlobalSettings` | interface | Flat global view: non-secret settings, set/unset secret flags (never values), LLM endpoint definitions (`llmEndpoints`, editable) and the LLM order |
-| `GlobalSettingsPatch` | type | Flat patch keys accepted by `POST /admin/settings`, incl. writable `llmEndpoints` (`<i>.<field>` numeric-keyed object or array; endpoint names stay a config.yaml edit) and the blank-keeps secret keys `camofoxAccessKey` / `firecrawlApiKey` |
+| `GlobalSettings` | interface | Flat global view: non-secret settings (incl. `sitemapLanguages`), set/unset secret flags (never values), LLM endpoint definitions (`llmEndpoints`, editable) and the LLM order |
+| `GlobalSettingsPatch` | type | Flat patch keys accepted by `POST /admin/settings`, incl. writable `llmEndpoints` (`<i>.<field>` numeric-keyed object or array; endpoint names stay a config.yaml edit), `sitemapLanguages`, and the blank-keeps secret keys `camofoxAccessKey` / `firecrawlApiKey` |
 | `ApplyGlobalResult` | interface | `{ changed }` — setting paths written by the save: dotted config.yaml paths plus `.env`-written secret paths (`backends.camofox.access_key`, `backends.firecrawl.api_key`, `backends.llm.<i>.api_key`) |
 | `LlmOrder`, `LlmEndpointView`, `FieldError` | interfaces/types | Usable/tried LLM endpoints, per-endpoint view (definition + key set flag), validation errors |
 | `llmEndpointOrder` | `(config, siteConfig?) → LlmOrder` | Tried endpoints in runtime order, then remaining configured endpoints |
@@ -1219,8 +1224,8 @@ Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
 | Export | Signature | Notes |
 |---|---|---|
 | `FollowMode` | type | `on`, `off`, `until404`, `depth`, or a depth `0–8` |
-| `SiteSetting<T>`, `SiteSettings` | interfaces | `{ value, source: 'site'\|'default', effective }` per-feed view plus LLM order |
-| `SiteSettingsPatch` | type | Per-feed patch keys; `null` resets to the inherited default |
+| `SiteSetting<T>`, `SiteSettings` | interfaces | `{ value, source: 'site'\|'default', effective }` per-feed view plus LLM order and the sitemap-source inventory |
+| `SiteSettingsPatch` | type | Per-feed patch keys; `null` resets to the inherited default; `sitemapSelected`/`sitemapSelectionChanges` persist explicit per-feed sitemap selections without rewriting untouched/concurrent rows |
 | `SiteSettingsRow`, `ApplySiteResult` | interface/type | Row-shape input (`site`, `title`, `schedule`, `config_json`) and `{ changed }` result of `applySiteSettings` |
 | `validateSitePatch` | `(patch, config) → FieldError[]` | CLI-parity validation (cron, caps, delay bounds, follow depth, lists, LLM names) |
 | `readSiteSettings` | `(db, site, config) → SiteSettings` | One site's stored view + inheritance/effective values |
@@ -1242,5 +1247,5 @@ Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
 Internal: `shell`, `head`, `statusSlots`, `tableWrap`, `group`, `textField`,
 `checkField`, `selectField`, `reorderList`, `chipList`, `fieldHeading`, `inheritBadge`,
 `resetButton`, `effectChip`, `siteControls`, `siteConfig`, `siteActivity`,
-`llmEndpointEditor`, `passwordGroup`, `readFileEnd`, `loggedSite`, `LOG_TAIL_BYTES`, `esc`,
-`fmtTime`.
+`llmEndpointEditor`, `sitemapSourcePicker`, `passwordGroup`, `readFileEnd`,
+`loggedSite`, `LOG_TAIL_BYTES`, `esc`, `fmtTime`.
