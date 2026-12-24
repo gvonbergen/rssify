@@ -142,9 +142,20 @@ export const SITEMAP_EMIT_RETRY_MS = 24 * 60 * 60 * 1000;
 
 /** Language tokens recognized in sitemap/child URLs (en/de + common names). */
 const LANGUAGE_TOKEN = String.raw`(?:en|de|fr|es|it|pt|nl|pl|ru|ja|zh|ko|ar|hi|tr|sv|da|fi|no|cs|el|he|uk|english|german|deutsch|french|spanish)`;
-const LANGUAGE_SPLIT = new RegExp(`(?:^|[/_.?&=-])(${LANGUAGE_TOKEN})(?=$|[/_.?&=_-])`, 'i');
+const LANGUAGE_EXACT = new RegExp(`^(?:${LANGUAGE_TOKEN})$`, 'i');
+const LANGUAGE_SEGMENT = new RegExp(`^(?:${LANGUAGE_TOKEN})(?:-[a-z]{2})?$`, 'i');
 
-/** Detect a language code from a URL path/host token, or null. */
+function canonicalLanguageToken(token: string): string {
+  const t = token.toLowerCase();
+  if (t === 'english') return 'en';
+  if (t === 'german' || t === 'deutsch') return 'de';
+  if (t === 'french') return 'fr';
+  if (t === 'spanish') return 'es';
+  return t;
+}
+
+/** Detect a language code from a URL path segment, host prefix, or sitemap
+ *  filename, or null. */
 export function languageFromUrl(rawUrl: string): string | null {
   let u: URL;
   try {
@@ -152,15 +163,25 @@ export function languageFromUrl(rawUrl: string): string | null {
   } catch {
     return null;
   }
-  const hay = `${u.hostname}${u.pathname}${u.search}`;
-  const m = LANGUAGE_SPLIT.exec(hay);
-  if (!m) return null;
-  const token = m[1].toLowerCase();
-  if (token === 'english') return 'en';
-  if (token === 'german' || token === 'deutsch') return 'de';
-  if (token === 'french') return 'fr';
-  if (token === 'spanish') return 'es';
-  return token;
+  const labels = u.hostname.toLowerCase().split('.');
+  if (labels.length > 2) {
+    for (const label of labels.slice(0, -2)) {
+      if (LANGUAGE_EXACT.test(label)) return canonicalLanguageToken(label);
+    }
+  }
+  for (const raw of u.pathname.split('/')) {
+    const seg = raw.toLowerCase();
+    if (!seg) continue;
+    if (LANGUAGE_SEGMENT.test(seg)) {
+      return canonicalLanguageToken(seg.split('-')[0]);
+    }
+    if (seg.endsWith('.xml') && seg.includes('sitemap')) {
+      for (const part of seg.split(/[._-]+/)) {
+        if (part && LANGUAGE_EXACT.test(part)) return canonicalLanguageToken(part);
+      }
+    }
+  }
+  return null;
 }
 
 /** True when every detected language is one of the preferred languages.
@@ -203,11 +224,15 @@ export function classifySitemapSource(
   if (urlLang) languages.add(urlLang);
   // hreflang alternates are the strongest per-entry language signal.
   if (xml) {
-    const re = /hreflang\s*=\s*["']([a-zA-Z-]+)["']/g;
+    const re = /hreflang\s*=\s*["']([a-zA-Z0-9_-]+)["']/g;
     let m: RegExpExecArray | null;
     while ((m = re.exec(xml)) !== null) {
-      const code = m[1].toLowerCase().split('-')[0];
-      if (code) languages.add(code);
+      const raw = m[1].toLowerCase();
+      if (raw === 'x-default') continue;
+      if (!/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/.test(raw)) continue;
+      const code = raw.split('-')[0];
+      if (code === 'und' || code === 'mul' || code === 'mis' || code === 'zxx') continue;
+      languages.add(code);
     }
   }
   for (const e of sample) {
@@ -1845,22 +1870,25 @@ async function discoverFromSelectedSources(
   }
   const all: CandidateEntry[] = [];
   let usable = false;
+  const seen = new Set<string>();
   for (const source of selected) {
+    const latest = (await store.listSources()).find((r) => r.url === source.url);
+    if (!latest || !latest.selected) continue;
     // Same-origin gate for the selected root too (index children already
     // have it): a tampered/stale inventory row must not become an SSRF or
     // cross-origin fetch target.
     let sourceOrigin: string;
     try {
-      const u = new URL(source.url);
+      const u = new URL(latest.url);
       if (!/^https?:$/i.test(u.protocol)) throw new Error('protocol');
       sourceOrigin = u.origin;
     } catch {
-      ctx.logger.warn({ url: source.url }, 'sitemap: selected source URL is invalid — skipping');
+      ctx.logger.warn({ url: latest.url }, 'sitemap: selected source URL is invalid — skipping');
       continue;
     }
     if (sourceOrigin !== scope.origin) {
       ctx.logger.warn(
-        { url: source.url, origin: sourceOrigin, expected: scope.origin },
+        { url: latest.url, origin: sourceOrigin, expected: scope.origin },
         'sitemap: selected source is not same-origin — skipping',
       );
       continue;
@@ -1870,12 +1898,12 @@ async function discoverFromSelectedSources(
       backends,
       section,
       scope,
-      source,
+      latest,
       store,
       preferred,
       now,
       { remaining: SITEMAP_MAX_INDEX_CHILDREN },
-      new Set(),
+      seen,
     );
     if (res.usable) usable = true;
     all.push(...res.entries);
