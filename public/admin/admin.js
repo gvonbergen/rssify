@@ -42,6 +42,14 @@
  *   swaps in the login page; the row button is aria-disabled while its
  *   delete request is in flight. The server rejects a missing or mismatched
  *   confirm field (400), so the confirmation is backed by the request.
+ * - form[data-add-feed]   → POST {url, name, force} JSON to the form action
+ *   (the shared `rssify add` service launches in the background); then polls
+ *   GET /admin/add/status?url=… — progress lines fill the status slot, a
+ *   committed feed is carried across a reload via sessionStorage, a failure
+ *   fills the alert slot. The submit button is aria-disabled (activation
+ *   guarded here) while the launch is in flight or the job runs; the server
+ *   job registry allows only one active add and is the real guard. A page reload
+ *   resumes polling a still-running job (sessionStorage remembers the URL).
  * - chip lists: start from the list's data-initial JSON; the hidden JSON input
  *   is rewritten from that state at load and on add (Enter / button) and
  *   remove. Uncommitted .chip-input text blocks a save, with a .field-error in
@@ -763,5 +771,199 @@
       if (choice !== 'delete' || !target) return;
       void sendDelete(target);
     });
+  }
+
+  /* ---------- add a feed ---------- */
+
+  const addForm = qs('form[data-add-feed]');
+  if (addForm) {
+    const urlInput = qs('input[name="url"]', addForm);
+    const nameInput = qs('input[name="name"]', addForm);
+    const forceInput = qs('input[name="force"]', addForm);
+    const submitBtn = qs('button[data-add-submit]', addForm);
+    // The registered-feed message survives the success reload; the submitted
+    // URL lets a page reload resume polling a still-running job.
+    const RESULT_KEY = 'rssify-admin-add-result';
+    const URL_KEY = 'rssify-admin-add-url';
+    const store = {
+      get: (k) => { try { return window.sessionStorage.getItem(k); } catch { return null; } },
+      set: (k, v) => { try { window.sessionStorage.setItem(k, v); } catch { /* ignore */ } },
+      remove: (k) => { try { window.sessionStorage.removeItem(k); } catch { /* ignore */ } },
+    };
+    let pollTimer = null;
+
+    const carried = store.get(RESULT_KEY);
+    if (carried) {
+      store.remove(RESULT_KEY);
+      setStatus(carried);
+    }
+
+    function addFieldError(name, msg) {
+      const el = qs('.field-error[data-error-for="' + escAttr(name) + '"]', addForm);
+      const input = qs('[name="' + escAttr(name) + '"]', addForm);
+      if (el) {
+        el.textContent = msg;
+        el.hidden = false;
+      }
+      if (input) {
+        // aria-invalid tracks the visible error state (forms guidance: sync
+        // the programmatic state with it, clear once resolved).
+        input.setAttribute('aria-invalid', 'true');
+        const wrap = input.closest('.admin-field');
+        if (wrap) wrap.classList.add('field-invalid');
+      }
+    }
+    function clearAddFieldErrors() {
+      for (const el of qsa('.field-error', addForm)) {
+        el.textContent = '';
+        el.hidden = true;
+      }
+      for (const input of qsa('input[name]', addForm)) {
+        input.removeAttribute('aria-invalid');
+        const wrap = input.closest('.admin-field');
+        if (wrap) wrap.classList.remove('field-invalid');
+      }
+    }
+    // An error clears as soon as the user edits its field (validate-on-submit
+    // stays; the error must not linger over a fixed value).
+    for (const input of qsa('input[name]', addForm)) {
+      input.addEventListener('input', () => {
+        const el = qs('.field-error[data-error-for="' + escAttr(input.name) + '"]', addForm);
+        if (el && !el.hidden) {
+          el.textContent = '';
+          el.hidden = true;
+        }
+        input.removeAttribute('aria-invalid');
+        const wrap = input.closest('.admin-field');
+        if (wrap) wrap.classList.remove('field-invalid');
+      });
+    }
+
+    function stopPolling() {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    }
+
+    function pollAddStatus(url) {
+      stopPolling();
+      const tick = async () => {
+        let res;
+        try {
+          res = await fetch('/admin/add/status?url=' + encodeURIComponent(url), {
+            credentials: 'same-origin',
+          });
+        } catch (e) {
+          return; // a transient network error — the next tick retries
+        }
+        if (!isJson(res)) {
+          // The admin redirects unauthenticated GETs to the login page.
+          stopPolling();
+          if (submitBtn) submitBtn.removeAttribute('aria-disabled');
+          setStatus('');
+          showAlert('Add status unavailable — the admin session may have expired; sign in again to check the result.');
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
+        const job = data.job;
+        if (!job) {
+          // The job is gone (e.g. the server restarted mid-add): say so.
+          stopPolling();
+          store.remove(URL_KEY);
+          if (submitBtn) submitBtn.removeAttribute('aria-disabled');
+          setStatus('');
+          showAlert('The add of ' + url + ' is no longer tracked — the server may have restarted. Check the feed list before adding it again.');
+          return;
+        }
+        if (job.state === 'running') {
+          const lines = Array.isArray(job.log) ? job.log : [];
+          setStatus('Adding ' + url + '…' + (lines.length ? ' — ' + lines[lines.length - 1] : ''));
+          return;
+        }
+        stopPolling();
+        store.remove(URL_KEY);
+        if (submitBtn) submitBtn.removeAttribute('aria-disabled');
+        if (job.state === 'done') {
+          const r = job.result || {};
+          let msg = 'Registered feed "' + (r.site || url) + '"';
+          if (r.section) msg += ' (section: ' + r.section + ')';
+          if (r.site) msg += ' — live at /' + encodeURIComponent(r.site);
+          store.set(RESULT_KEY, msg);
+          location.reload();
+        } else {
+          setStatus('');
+          showAlert('Add failed: ' + (job.error || 'unknown error'));
+        }
+      };
+      // First tick immediately (the launch already happened), then poll.
+      void tick();
+      pollTimer = setInterval(tick, 1500);
+    }
+
+    addForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      clearAddFieldErrors();
+      showAlert('');
+      // Double-submission guard: aria-disabled keeps the button focusable
+      // while the launch is in flight or the job runs; activation is guarded
+      // here (the server job registry is the real duplicate prevention).
+      if (submitBtn && submitBtn.getAttribute('aria-disabled') === 'true') return;
+      const url = urlInput && urlInput.value ? urlInput.value.trim() : '';
+      if (!url) {
+        addFieldError('url', 'Enter the site or section URL to register.');
+        if (urlInput) urlInput.focus();
+        return;
+      }
+      if (submitBtn) submitBtn.setAttribute('aria-disabled', 'true');
+      setStatus('Submitting…');
+      let res;
+      try {
+        res = await postJson(addForm.getAttribute('action') || '/admin/add', {
+          url: url,
+          name: nameInput && nameInput.value ? nameInput.value.trim() : '',
+          force: !!(forceInput && forceInput.checked),
+        });
+      } catch (err) {
+        if (submitBtn) submitBtn.removeAttribute('aria-disabled');
+        setStatus('');
+        showAlert('Network error: ' + (err && err.message ? err.message : String(err)));
+        return;
+      }
+      if (res.ok && isJson(res)) {
+        const data = await res.json().catch(() => ({}));
+        store.set(URL_KEY, data.url || url);
+        if (data.status === 'already-running') {
+          setStatus('An add of ' + (data.url || url) + ' is already running — following its progress.');
+        } else {
+          setStatus('Adding ' + url + ' — discovery runs in the background.');
+        }
+        // The button stays aria-disabled: the job runs in the background and
+        // the poll re-enables it on the outcome.
+        pollAddStatus(data.url || url);
+        return;
+      }
+      if (submitBtn) submitBtn.removeAttribute('aria-disabled');
+      setStatus('');
+      if (isJson(res)) {
+        const data = await res.json().catch(() => ({}));
+        showErrors(typeof data.error === 'string' ? data.error : 'Add failed (HTTP ' + res.status + ').', data.fields);
+        for (const name of Object.keys(data.fields || {})) {
+          addFieldError(name, String((data.fields || {})[name]));
+        }
+        return;
+      }
+      if (await swapLoginPage(res)) return;
+      showAlert('Add failed (HTTP ' + res.status + ').');
+    });
+
+    // Resume after a page reload: a job still running keeps its progress
+    // reported; a finished one was already carried via RESULT_KEY.
+    const resumeUrl = store.get(URL_KEY);
+    if (resumeUrl) {
+      if (submitBtn) submitBtn.setAttribute('aria-disabled', 'true');
+      setStatus('Checking the add of ' + resumeUrl + '…');
+      pollAddStatus(resumeUrl);
+    }
   }
 })();

@@ -427,15 +427,19 @@ export interface AddResult {
  * robots.txt refuses the add unless the caller passes it. The flag is
  * scoped to this call — nothing about it is persisted, and runtime
  * fetching never consults robots.txt.
+ *
+ * `opts.onLog` receives every progress line as it is produced (the admin
+ * "Add feed" launch reports them while the add runs in the background).
+ * The CLI passes nothing and keeps the live stderr echo — the default.
  */
 export async function add(
   db: Db,
   config: AppConfig,
   url: string,
   name?: string,
-  opts: { force?: boolean } = {},
+  opts: { force?: boolean; onLog?: (line: string) => void } = {},
 ): Promise<AddResult> {
-  const log: string[] = liveLog();
+  const log: string[] = liveLog(opts.onLog);
 
   // A YouTube channel URL is an explicit source type: it gets a dedicated
   // site record backed by the shared youtube-channel module — neither the
