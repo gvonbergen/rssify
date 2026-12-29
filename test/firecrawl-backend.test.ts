@@ -133,6 +133,11 @@ test('scrape preserves metadata target status when HTML is empty', async () => {
 });
 
 test('scrape honors Retry-After and retries once on a 429', async () => {
+  let retryObservations = 0;
+  const observedBackend = new FirecrawlBackend({
+    ...cfg,
+    logger: { info() {}, onRetry: () => { retryObservations++; } },
+  });
   const stub = stubFetch([
     { status: 429, body: '{"error":"rate limited"}', headers: { 'retry-after': '0' } },
     {
@@ -141,8 +146,9 @@ test('scrape honors Retry-After and retries once on a 429', async () => {
     },
   ]);
   try {
-    const r = await backend.scrape('https://firecrawl.dev/x');
+    const r = await observedBackend.scrape('https://firecrawl.dev/x');
     assert.equal(r.html, '<p>ok</p>');
+    assert.equal(retryObservations, 1);
     assert.equal(stub.calls.length, 2);
     assert.equal(stub.calls[0].url, 'https://api.firecrawl.dev/v2/scrape');
     assert.equal(stub.calls[1].url, 'https://api.firecrawl.dev/v2/scrape');

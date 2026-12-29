@@ -341,6 +341,7 @@ test('sitemap discovery followed by Firecrawl candidate failures is visible in A
   const url = `${origin}/news/private-path?token=query-secret#private-fragment`;
   const providerBody = 'Keyless free-tier limit; credential=provider-secret; sign up at https://signup.test/private';
   const sitemap = `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${origin}/news/private-path/2026-08-12/private-story</loc></url><url><loc>${origin}/news/private-path/2026-08-13/private-target-story</loc></url><url><loc>${origin}/news/private-path/2026-08-14/private-second-story</loc></url></urlset>`;
+  let privateStoryAttempts = 0;
   const stub = stubFetch((requestUrl, init) => {
     if (requestUrl === `${origin}/robots.txt`) return new Response('', { status: 404 });
     assert.equal(requestUrl, 'https://api.firecrawl.dev/v2/scrape');
@@ -348,7 +349,11 @@ test('sitemap discovery followed by Firecrawl candidate failures is visible in A
     if (target.pathname === '/sitemap.xml') return Response.json({ data: { html: sitemap } });
     if (target.pathname === '/news/private-path') return Response.json({ data: { html: '<html><title>News</title></html>' } });
     if (target.pathname.endsWith('/private-story')) {
-      return new Response(providerBody, { status: 429, headers: { 'Retry-After': '0' } });
+      privateStoryAttempts++;
+      if (privateStoryAttempts === 1) {
+        return new Response(providerBody, { status: 429, headers: { 'Retry-After': '0' } });
+      }
+      return new Response(providerBody, { status: 503 });
     }
     if (target.pathname.endsWith('/private-target-story')) {
       return Response.json({ data: { html: '', metadata: { statusCode: 429 } } });
@@ -374,13 +379,20 @@ test('sitemap discovery followed by Firecrawl candidate failures is visible in A
 
     assertAddLogSequence(records, 'failed');
     assert.ok(records.some((r) => r.event === 'progress' && r.stage === 'sitemap-candidates'));
+    const providerRetries = records.filter(
+      (r) => r.event === 'progress' && r.stage === 'provider-retry',
+    );
+    assert.deepEqual(
+      providerRetries.map((r) => [r.provider, r.apiStatus, r.status]),
+      [['firecrawl', 429, undefined]],
+    );
     const candidateFailures = records.filter(
       (r) => r.event === 'progress' && r.stage === 'candidate-parse-failed',
     );
     assert.deepEqual(
       candidateFailures.map((r) => [r.provider, r.apiStatus, r.status]),
       [
-        ['firecrawl', 429, undefined],
+        ['firecrawl', 503, undefined],
         ['firecrawl', undefined, 429],
         ['firecrawl', 503, undefined],
       ],

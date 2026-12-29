@@ -29,6 +29,7 @@ function sleep(ms: number): Promise<void> {
 
 export interface FirecrawlLogger {
   info(obj: Record<string, unknown>, msg: string): void;
+  onRetry?(): void;
 }
 
 export class FirecrawlBackend {
@@ -73,6 +74,7 @@ export class FirecrawlBackend {
         { waitSeconds, url: logUrl },
         'firecrawl 429 — rate limited, waiting before retry',
       );
+      this.cfg.logger?.onRetry?.();
       await sleep(waitSeconds * 1000);
       res = await post();
     }

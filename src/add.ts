@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { ROOT } from './logger.ts';
 import { resolveSitemapLanguages, type AppConfig } from './config.ts';
 import { buildBackends, type EngineName } from './backends/index.ts';
+import type { FirecrawlLogger } from './backends/firecrawl.ts';
 import {
   getSection,
   getSite,
@@ -339,6 +340,7 @@ export type AddEventStage =
   | 'dry-run-failed'
   | 'sitemap-inventory'
   | 'channel-feed-check'
+  | 'provider-retry'
   | 'registered';
 
 export interface AddEvent {
@@ -349,6 +351,19 @@ export interface AddEvent {
 }
 
 const KNOWN_PROVIDERS = new Set(['plain', 'camofox', 'firecrawl']);
+
+function isHttpStatus(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599;
+}
+
+function providerRetryLogger(onEvent?: (event: AddEvent) => void): FirecrawlLogger | undefined {
+  if (!onEvent) return undefined;
+  return {
+    info: () => {},
+    onRetry: () =>
+      onEvent({ stage: 'provider-retry', provider: 'firecrawl', apiStatus: 429 }),
+  };
+}
 
 function candidateFailureFields(err: unknown): {
   provider?: string;
@@ -361,12 +376,8 @@ function candidateFailureFields(err: unknown): {
   if (typeof e['provider'] === 'string' && KNOWN_PROVIDERS.has(e['provider'])) {
     out.provider = e['provider'];
   }
-  if (typeof e['apiStatus'] === 'number' && Number.isFinite(e['apiStatus'])) {
-    out.apiStatus = e['apiStatus'];
-  }
-  if (typeof e['status'] === 'number' && Number.isFinite(e['status'])) {
-    out.status = e['status'];
-  }
+  if (isHttpStatus(e['apiStatus'])) out.apiStatus = e['apiStatus'];
+  if (isHttpStatus(e['status'])) out.status = e['status'];
   return out;
 }
 
@@ -574,7 +585,7 @@ export async function add(
       `robots: ${advertisedSitemaps.length} advertised sitemap URL(s) captured for discovery: ${advertisedSitemaps.join(', ')}`,
     );
   }
-  const backends = buildBackends(config);
+  const backends = buildBackends(config, providerRetryLogger(emit));
   const engine = config.defaults.engine;
 
   if (existingSite) {
@@ -734,7 +745,7 @@ async function tryGenericAdd(
   log: string[],
   onEvent?: (event: AddEvent) => void,
 ): Promise<GenericAddOutcome> {
-  const backends = buildBackends(config);
+  const backends = buildBackends(config, providerRetryLogger(onEvent));
   const section = deriveSectionId(url);
   const indexUrl = optionalIndexUrl(url, section);
   let base = deriveBaseIdent(url);
@@ -1012,7 +1023,7 @@ async function youtubeChannelAdd(
   onEvent?: (event: AddEvent) => void,
 ): Promise<AddResult> {
   log.push('add: YouTube channel URL — creating an explicit `youtube-channel` source (no generic discovery)');
-  const backends = buildBackends(config);
+  const backends = buildBackends(config, providerRetryLogger(onEvent));
 
   const detected = detectYouTubeChannelUrl(url)!;
   let channelId = detected.channelId;
