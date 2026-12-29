@@ -222,8 +222,13 @@ export function withRateLimit(
     const msg = String(extra.err ?? '');
     const status = extractStatus(msg);
     if (extra.deferred === true) {
-      const { deferred: _deferred, ...rest } = extra;
-      log.info({ url, delayMs: ms, ...rest }, 'rate-limit: request deferred — host cooldown active');
+      const { deferred: _deferred, deferredReason, ...rest } = extra;
+      log.info(
+        { url, delayMs: ms, ...rest },
+        deferredReason === 'exhausted'
+          ? 'rate-limit: request skipped — already exhausted in this run'
+          : 'rate-limit: request deferred — host cooldown active',
+      );
     } else if (!ok && isThrottle(msg)) {
       log.warn(
         { url, status, delayMs: ms, ...extra },
@@ -247,7 +252,9 @@ export function withRateLimit(
         after(url, ms, false, {
           latencyMs: Date.now() - t0,
           err: String((e as Error)?.message ?? e),
-          ...(isArticleDeferredError(e) ? { deferred: true } : {}),
+          ...(isArticleDeferredError(e)
+            ? { deferred: true, ...(e.reason === 'exhausted' ? { deferredReason: 'exhausted' } : {}) }
+            : {}),
         });
         throw e;
       }
@@ -266,7 +273,9 @@ export function withRateLimit(
         after(url, ms, false, {
           latencyMs: Date.now() - t0,
           err: String((e as Error)?.message ?? e),
-          ...(isArticleDeferredError(e) ? { deferred: true } : {}),
+          ...(isArticleDeferredError(e)
+            ? { deferred: true, ...(e.reason === 'exhausted' ? { deferredReason: 'exhausted' } : {}) }
+            : {}),
         });
         throw e;
       }
@@ -624,11 +633,13 @@ export async function runSiteScrape(
               total,
               url: cand.url,
               engine: err.engine ?? 'article',
-              retryAfterMs: err.retryAfterMs,
+              ...(err.reason === 'exhausted' ? {} : { retryAfterMs: err.retryAfterMs }),
             },
             err.reason === 'throttle'
               ? 'parse: article fetch throttled — deferred to a later run'
-              : 'parse: article deferred — host cooldown active',
+              : err.reason === 'exhausted'
+                ? 'parse: article skipped — already exhausted in this run'
+                : 'parse: article deferred — host cooldown active',
           );
           return {
             cand: cand.url,

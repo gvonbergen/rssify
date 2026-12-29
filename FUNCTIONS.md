@@ -581,7 +581,7 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
 | `buildBackends` | re-export from `src/backends/index.ts` | |
 | `DelayBand` | interface | `{ lowerMs; upperMs }` |
 | `delayBandMs` | `(siteConfig, globalDefault) → DelayBand` | Per-site `scrape_delay` wins over `defaults.scrape_delay`; ms conversion |
-| `withRateLimit` | `(backends, band, site, log) → Backends` | Wraps every fetch with a random sleep + latency/status logging; warns on throttling (403/429/503/529, rate-limit text), except article deferrals (`ArticleDeferredError`), which log at info as deferred. Also wraps the add-time dry-run backends (§20) — the same pacing the runtime applies |
+| `withRateLimit` | `(backends, band, site, log) → Backends` | Wraps every fetch with a random sleep + latency/status logging; warns on throttling (403/429/503/529, rate-limit text), except article deferrals (`ArticleDeferredError`), which log at info as deferred or as a run-local exhausted skip (no host-cooldown/429 attribution). Also wraps the add-time dry-run backends (§20) — the same pacing the runtime applies |
 | `looksBotGated` | `(html) → boolean` | True when HTML carries a bot-protection marker (`BOT_GATE_MARKERS`: Cloudflare `cf-chl`/`challenge-platform`/etc., DataDome `captcha-delivery`/`datadome`). Only consulted when cleaning fails on the legacy single-engine path — with a cascade the fetch advances to the next engine instead |
 | `looksLikePictureItem` | `(content, text) → boolean` | Picture-item gate: ≥1 `<img>` AND text < 500 chars AND paragraphs ≥80 chars / total < 0.7 |
 | `summarizeParseResults` | `(results, quality) → { newItems; paywalled; pictures; deferred }` | Aggregates per-candidate `ParseOutcome`s into the quality tallies; duplicates, paywalls, picture items and module-declared deferrals never count |
@@ -855,10 +855,10 @@ article retry to surface target 429 delays.
 | Export | Signature | Notes |
 |---|---|---|
 | `ARTICLE_RETRY_DEFAULT_MS` / `ARTICLE_RETRY_MAX_WAIT_MS` | const `5000` / `30000` | Default host cooldown without Retry-After / per-candidate inline wait budget |
-| `ArticleDeferredError` | class | Carries `retryAfterMs`, optional `engine`, `dispatched`, `reason` (`'cooldown' \| 'throttle'`), optional `storageError`; `isArticleDeferredError(err)` type guard |
+| `ArticleDeferredError` | class | Carries `retryAfterMs`, optional `engine`, `dispatched`, `reason` (`'cooldown' \| 'throttle' \| 'exhausted'`), optional `storageError`; `isArticleDeferredError(err)` type guard |
 | `createArticleWaitBudget` | `() → ArticleWaitBudget` | Shared per-candidate wait budget `{ cutoff?; dispatched? }` |
 | `awaitHostCooldown` | `(url, cooldown, budget) → Promise<void>` | Wait for the `article:<host>` cooldown while it fits the budget, else throw `ArticleDeferredError` (reason `cooldown`) |
-| `withArticleCooldown` | `(backends, { url, cooldown, budget, onDispatch?, isExhaustedUrl? }) → Backends` | Attaches the dispatch gate / throttle callback only to requests whose normalized destination matches the candidate URL; the gate rejects a run-exhausted URL (as undispatched when no request was sent yet), records dispatch and invokes `onDispatch?.()` when it actually dispatches (after cooldown check), then enforces the cooldown before `start()` |
+| `withArticleCooldown` | `(backends, { url, cooldown, budget, onDispatch?, isExhaustedUrl? }) → Backends` | Attaches the dispatch gate / throttle callback only to requests whose normalized destination matches the candidate URL; the gate rejects a run-exhausted URL (reason `exhausted`, undispatched when no request was sent yet), rechecks exhaustion after waiting out a cooldown immediately before recording dispatch and invoking `onDispatch?.()`, then enforces the cooldown before `start()` |
 | `withArticleRetry` | `(backends, { url, cooldown, budget }) → Backends` | Wraps plain/camofox/firecrawl article calls matching the candidate: on structured `status: 429` persists the host cooldown from `retryAfterMs` or the 5 s default, waits and retries once inline when it fits the 30 s budget, otherwise (including a second 429) throws `ArticleDeferredError` (never silently advances to another engine) |
 | `articleBackendsForCandidate` | `(backends, { url, cooldown, onDispatch?, isExhaustedUrl? }, pace) → Backends` | Composes pacing + cooldown + retry for one article candidate, forwarding the run-local exhausted predicate to the dispatch gate |
 
@@ -1058,8 +1058,10 @@ channel feed.
    article-policy keys (`extract.{enginePriority,urlBlacklist,url_blacklist,
    skipUrlPatterns,skip_url_patterns}`) are never overwritten by a section
    add: they are snapshotted before the dry run, checked at each article
-   dispatch and before commit, and a concurrent change aborts the add with
-   nothing written.
+   dispatch and before commit, and a concurrent change aborts the add before
+   committing the section, site config and inventory transaction (the
+   already-published article host cooldown from a dry-run 429 is not rolled
+   back).
 
 Both modes' dry runs reuse the runtime page-fetch pacing: the dry-run
 backends are wrapped with the shared `withRateLimit` wrapper over the

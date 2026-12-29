@@ -661,9 +661,47 @@ test('the dispatch gate rejects a run-exhausted destination before dispatch', as
   ]) {
     await assert.rejects(
       request,
-      (err: unknown) => err instanceof ArticleDeferredError && err.dispatched === false,
+      (err: unknown) =>
+        err instanceof ArticleDeferredError &&
+        err.reason === 'exhausted' &&
+        err.dispatched === false &&
+        !/429|cooldown|retry after/i.test(err.message),
     );
   }
+  assert.equal(dispatches, 0);
+});
+
+test('dispatch gate rechecks run exhaustion after waiting for host cooldown', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.timers.setTime(BASE);
+  const cooldown = createMemoryCooldownStore();
+  await cooldown.setNotBefore('publisher.test', BASE + 1_000);
+  let exhausted = false;
+  let dispatches = 0;
+  const base = fakeBackends({
+    plain: async () => {
+      dispatches++;
+      return 'article html';
+    },
+  });
+  const gated = withArticleCooldown(base, {
+    cooldown,
+    url: articleUrl,
+    budget: createArticleWaitBudget(),
+    isExhaustedUrl: () => exhausted,
+  });
+  const request = gated.plain.fetch(articleUrl);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(dispatches, 0);
+  exhausted = true;
+  t.mock.timers.tick(1_000);
+  await assert.rejects(
+    request,
+    (err: unknown) =>
+      err instanceof ArticleDeferredError &&
+      err.reason === 'exhausted' &&
+      err.dispatched === false,
+  );
   assert.equal(dispatches, 0);
 });
 

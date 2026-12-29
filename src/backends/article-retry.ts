@@ -4,7 +4,7 @@ import { normalizeUrl } from '../util.ts';
 export const ARTICLE_RETRY_DEFAULT_MS = 5_000;
 export const ARTICLE_RETRY_MAX_WAIT_MS = 30_000;
 
-export type ArticleDeferralReason = 'cooldown' | 'throttle';
+export type ArticleDeferralReason = 'cooldown' | 'throttle' | 'exhausted';
 
 export class ArticleDeferredError extends Error {
   retryAfterMs: number;
@@ -21,7 +21,9 @@ export class ArticleDeferredError extends Error {
     super(
       reason === 'throttle'
         ? `article fetch ${url} -> 429 (deferred; retry after ${Math.ceil(retryAfterMs / 1000)}s)`
-        : `article fetch ${url} deferred — host cooldown active (retry after ${Math.ceil(retryAfterMs / 1000)}s)`,
+        : reason === 'cooldown'
+          ? `article fetch ${url} deferred — host cooldown active (retry after ${Math.ceil(retryAfterMs / 1000)}s)`
+          : `article fetch ${url} skipped — already exhausted in this run`,
     );
     this.name = 'ArticleDeferredError';
     this.retryAfterMs = retryAfterMs;
@@ -98,17 +100,18 @@ export function withArticleCooldown(
   opts: ArticleDestinationOptions & { onDispatch?: () => void },
 ): Backends {
   const { cooldown, url: targetUrl, budget, isExhaustedUrl } = opts;
+  const exhaustedError = (requestedUrl: string): ArticleDeferredError =>
+    new ArticleDeferredError(requestedUrl, 0, budget.dispatched === true, 'exhausted');
   const gateFor = (requestedUrl: string): DispatchGate => async (start) => {
     if (!sameDestination(requestedUrl, targetUrl)) return start();
-    if (isExhaustedUrl?.(requestedUrl)) {
-      throw new ArticleDeferredError(requestedUrl, 0, budget.dispatched === true, 'throttle');
-    }
+    if (isExhaustedUrl?.(requestedUrl)) throw exhaustedError(requestedUrl);
     const host = hostnameOf(requestedUrl);
     for (;;) {
       const notBefore = cooldown.notBeforeSync(host);
       const now = Date.now();
       const remaining = notBefore - now;
       if (remaining <= 0) {
+        if (isExhaustedUrl?.(requestedUrl)) throw exhaustedError(requestedUrl);
         budget.dispatched = true;
         opts.onDispatch?.();
         return start();
@@ -275,6 +278,6 @@ export function articleBackendsForCandidate(
         isExhaustedUrl: opts.isExhaustedUrl,
       }),
     ),
-    { cooldown: opts.cooldown, url: opts.url, budget, isExhaustedUrl: opts.isExhaustedUrl },
+    { cooldown: opts.cooldown, url: opts.url, budget },
   );
 }
