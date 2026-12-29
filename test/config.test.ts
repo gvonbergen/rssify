@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { camofoxBaseUrl, camofoxConfigured, configGet, configSet, DEFAULT_CONFIG, ensureConfig, firecrawlConfigured, firecrawlEndpoint, loadConfig, loadEnvFile } from '../src/config.ts';
+import { resolveArticleEngines } from '../src/engines.ts';
 import { makeTempDir, removeTempDir } from './helpers.ts';
 
 test('loadEnvFile parses comments, whitespace, quoted values, and malformed lines', async () => {
@@ -116,6 +117,21 @@ test('loadConfig preserves explicit null engine priority and Firecrawl base URL'
     const config = loadConfig({ configPath, envPath: join(dir, '.env') });
     assert.equal(config.defaults.engine_priority as unknown, null);
     assert.equal(config.backends.firecrawl.base_url as unknown, null);
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
+test('loadConfig preserves explicit null engine for selected-fallback validation', async () => {
+  const dir = await makeTempDir();
+  try {
+    const configPath = join(dir, 'config.yaml');
+    await writeFile(configPath, 'defaults:\n  engine: null\n  engine_priority: []\n', 'utf8');
+    const config = loadConfig({ configPath, envPath: join(dir, '.env') });
+    assert.equal(config.defaults.engine as unknown, null);
+    const resolved = resolveArticleEngines(config, {});
+    assert.deepEqual(resolved.engines, []);
+    assert.match(resolved.error ?? '', /defaults\.engine/);
   } finally {
     await removeTempDir(dir);
   }

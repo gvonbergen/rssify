@@ -813,6 +813,22 @@ test('global settings: a legacy invalid Camofox URL is preserved unless edited o
   assert.equal(sent(cleared.calls).patch.camofoxBaseUrl, '');
 });
 
+test('global settings: text baseline normalizes browser-stripped line breaks', async () => {
+  const raw = 'https://browser.example/proxy?route=api\n&x=1';
+  const { win, calls } = loadAdmin('settings.html', 'http://localhost/admin/settings', {
+    restore: (doc) => {
+      const input = doc.querySelector('input[name="camofoxBaseUrl"]');
+      input.setAttribute('value', raw);
+      input.value = raw.replace(/[\r\n]/g, '');
+    },
+  });
+  submit(win, win.document.querySelector('form[data-admin-form]'));
+  await tick();
+  const patch = sent(calls).patch;
+  assert.equal('camofoxBaseUrl' in patch, false);
+  assert.equal(patch.feedItemLimit, 10);
+});
+
 test('global settings: browser-restored preserve-marked scalars are compared to server-rendered values', async () => {
   const { win, calls } = loadAdmin('settings.html', 'http://localhost/admin/settings', {
     restore: (doc) => {

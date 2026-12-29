@@ -346,10 +346,18 @@ export function loadConfig(paths: ConfigPaths = {}): AppConfig {
   const merged = deepMerge(structuredClone(DEFAULT_CONFIG) as unknown, disk);
   preserveExplicitNullConfig(merged, disk);
   const config = walk(merged, env) as AppConfig;
-  const diskEngine = (disk as { defaults?: { engine?: unknown } }).defaults?.engine;
+  const diskDefaults =
+    disk && typeof disk === 'object' && !Array.isArray(disk)
+      ? (disk as { defaults?: unknown }).defaults
+      : undefined;
+  const hasDiskEngine =
+    !!diskDefaults &&
+    typeof diskDefaults === 'object' &&
+    !Array.isArray(diskDefaults) &&
+    Object.prototype.hasOwnProperty.call(diskDefaults, 'engine');
   // Keep explicit selections and the legacy default for configured Firecrawl.
   // With no selection or usable Firecrawl backend, match fresh config files.
-  if (diskEngine == null && config.defaults.engine === 'firecrawl' && !firecrawlConfigured(config.backends.firecrawl)) {
+  if (!hasDiskEngine && config.defaults.engine === 'firecrawl' && !firecrawlConfigured(config.backends.firecrawl)) {
     config.defaults.engine = 'plain';
   }
   return config;
@@ -399,6 +407,10 @@ function preserveExplicitNullConfig(merged: unknown, disk: unknown): void {
   if (isObj(diskDefaults) && Object.prototype.hasOwnProperty.call(diskDefaults, 'engine_priority') && diskDefaults['engine_priority'] === null) {
     const mergedDefaults = merged['defaults'];
     if (isObj(mergedDefaults)) mergedDefaults['engine_priority'] = null;
+  }
+  if (isObj(diskDefaults) && Object.prototype.hasOwnProperty.call(diskDefaults, 'engine') && diskDefaults['engine'] === null) {
+    const mergedDefaults = merged['defaults'];
+    if (isObj(mergedDefaults)) mergedDefaults['engine'] = null;
   }
   const diskBackends = disk['backends'];
   const diskFirecrawl = isObj(diskBackends) ? diskBackends['firecrawl'] : undefined;

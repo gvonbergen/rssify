@@ -709,7 +709,7 @@ then `${VAR}` env expansion. Secrets (`*api_key*`) live in `.env`
 | `ConfigPaths` | interface | Optional `configPath` / `envPath` overrides accepted by the loaders and settings writers |
 | `DEFAULT_CONFIG` | const | See below |
 | `loadEnvFile` | `() → Record<string, string>` | Minimal `.env` parser |
-| `loadConfig` | `(paths?) → AppConfig` | deep-merge defaults + disk + env expansion; explicit paths or `RSSIFY_CONFIG_PATH`/`RSSIFY_ENV_PATH` overrides. A null on-disk `defaults.engine_priority` or `backends.firecrawl.base_url` is preserved instead of being replaced by the merge default. When `defaults.engine` is omitted and Firecrawl is unconfigured, the effective engine becomes `plain`; an explicit on-disk engine is preserved |
+| `loadConfig` | `(paths?) → AppConfig` | deep-merge defaults + disk + env expansion; explicit paths or `RSSIFY_CONFIG_PATH`/`RSSIFY_ENV_PATH` overrides. An explicit null on-disk `defaults.engine_priority`, `defaults.engine` or `backends.firecrawl.base_url` is preserved instead of being replaced by the merge default. When `defaults.engine` is omitted and Firecrawl is unconfigured, the effective engine becomes `plain`; an explicit on-disk engine (including null) is preserved |
 | `ensureConfig` | `(paths?)` | Writes default `config.yaml` + `.env` if missing (honors the same path overrides); generated configs explicitly select `defaults.engine: plain` |
 | `configGet` | `(dotted path) → unknown` | |
 | `configSet` | `(path, value) → string \| null` | Secrets → `.env` (including `admin.password` → `ADMIN_PASSWORD`); otherwise YAML write; returns env key name when secret |

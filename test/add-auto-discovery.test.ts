@@ -510,6 +510,14 @@ test('YAML null engine priority and Firecrawl base URL fail before any outbound 
       },
       setting: /No configured article engine/,
     },
+    {
+      label: 'null engine with empty priority list',
+      yaml: 'defaults:\n  engine: null\n  engine_priority: []\n',
+      checkConfig: (config: ReturnType<typeof loadConfig>) => {
+        assert.equal(config.defaults.engine as unknown, null);
+      },
+      setting: /defaults\.engine/,
+    },
   ];
   for (const entry of cases) {
     const host = `yaml-null-${randomUUID().slice(0, 8)}.test`;
@@ -961,6 +969,91 @@ export default { site, discover, parse };
       await removeTempDir(dir);
       if (created) rmSync(join(ROOT, modulePath), { force: true });
     }
+  }
+});
+
+test('section add preserves concurrent non-policy settings at commit', async () => {
+  const id = randomUUID().slice(0, 8);
+  const host = `inflight-settings-${id}.test`;
+  const origin = `https://${host}`;
+  const candidateUrl = `${origin}/news/2026-08-12/alpha-story`;
+  const ident = `fm-inflight-settings-${id}`;
+  const modulePath = `sites/${ident}.ts`;
+  const articleHtml = `<html><head><title>Story</title><meta property="article:published_time" content="2026-08-12T00:00:00Z"></head><body><article><p>${'A substantial report about payment technology and markets today. '.repeat(12)}</p></article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['plain'] });
+  const source = `import { fetchHtml } from '../src/extract/generic.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = '${ident}';
+export async function discover(_ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  return [{ url: '${candidateUrl}', hintTitle: 'Story' }];
+}
+export async function parse(ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: item.hintTitle || '', html: await fetchHtml(backends, ctx.engine ?? 'plain', item.url) };
+}
+export default { site, discover, parse };
+`;
+  let releaseRobots!: () => void;
+  const robotsGate = new Promise<void>((resolve) => { releaseRobots = resolve; });
+  let markRobotsStarted!: () => void;
+  const robotsStarted = new Promise<void>((resolve) => { markRobotsStarted = resolve; });
+  const stub = stubFetch(async (url) => {
+    if (url === `${origin}/robots.txt`) {
+      markRobotsStarted();
+      await robotsGate;
+      return new Response('', { status: 404 });
+    }
+    if (url === candidateUrl) {
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (
+      url === `${origin}/sitemap.xml` ||
+      url === `${origin}/sitemap_index.xml` ||
+      url === `${origin}/wp-sitemap.xml`
+    ) {
+      return new Response('', { status: 404 });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  let created = false;
+  try {
+    await writeFile(modulePath, source, { encoding: 'utf8', flag: 'wx' });
+    created = true;
+    insertSite(db, {
+      ...siteRow(ident),
+      url: origin,
+      config_json: JSON.stringify({ template: 'generic', extract: { mode: 'auto' } }),
+      module_path: modulePath,
+    });
+    insertSection(db, sectionRow(ident, 'news'));
+    const pending = add(db, config, `${origin}/extra`);
+    await robotsStarted;
+    const edited = {
+      template: 'generic',
+      extract: { mode: 'auto' },
+      scrape_delay: { lower_sec: 7, upper_sec: 9 },
+      wait_ms: 250,
+    };
+    updateSiteConfig(db, ident, JSON.stringify(edited));
+    releaseRobots();
+    await pending;
+    const saved = JSON.parse(getSite(db, ident)!.config_json) as {
+      template: string;
+      extract: Record<string, unknown>;
+      scrape_delay: { lower_sec: number; upper_sec: number };
+      wait_ms: number;
+    };
+    assert.equal(saved.template, 'generic');
+    assert.deepEqual(saved.extract, { mode: 'auto' });
+    assert.deepEqual(saved.scrape_delay, { lower_sec: 7, upper_sec: 9 });
+    assert.equal(saved.wait_ms, 250);
+    assert.deepEqual(listSections(db, ident).map((s) => s.section), ['news', 'extra']);
+  } finally {
+    releaseRobots();
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+    if (created) rmSync(join(ROOT, modulePath), { force: true });
   }
 });
 

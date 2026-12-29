@@ -458,17 +458,11 @@
       const field = el.name;
       if (!field || el.disabled) continue;
       if (el.tagName === 'SELECT') {
+        if (el.multiple) continue;
         const opt = Array.from(el.options).find((o) => o.defaultSelected) || el.options[0];
         setKey(rendered, field, opt ? opt.value : '');
-      } else if (el.type === 'checkbox' || el.type === 'radio') {
-        setKey(rendered, field, el.defaultChecked);
-      } else if (el.type === 'number') {
-        const raw = String(el.defaultValue).trim();
-        if (raw === '') continue;
-        const n = Number(raw);
-        if (Number.isFinite(n)) setKey(rendered, field, n);
-      } else {
-        setKey(rendered, field, el.defaultValue);
+      } else if (el.type === 'text') {
+        setKey(rendered, field, String(el.defaultValue).replace(/[\r\n]/g, ''));
       }
     }
     const differs = (patch, key) => JSON.stringify(patch[key]) !== JSON.stringify(rendered[key]);

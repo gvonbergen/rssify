@@ -726,6 +726,7 @@ export async function add(
   }
   let storedSiteConfig: Record<string, unknown> = {};
   let mergedSiteConfig: Record<string, unknown> = {};
+  let sidecarSiteConfig: Record<string, unknown> | null = null;
   let savedArticlePolicy: Record<string, unknown> | null = null;
   if (existingSite) {
     try {
@@ -734,8 +735,9 @@ export async function add(
       storedSiteConfig = {};
     }
     const sidecar = sidecarConfig('sites', existingSite.site);
-    mergedSiteConfig = sidecar
-      ? mergeConfigDefaults(withoutArticlePolicyKeys(sidecar.config), storedSiteConfig)
+    sidecarSiteConfig = sidecar ? withoutArticlePolicyKeys(sidecar.config) : null;
+    mergedSiteConfig = sidecarSiteConfig
+      ? mergeConfigDefaults(sidecarSiteConfig, storedSiteConfig)
       : storedSiteConfig;
     savedArticlePolicy = articlePolicySnapshot(storedSiteConfig);
   }
@@ -891,6 +893,19 @@ export async function add(
     emit?.({ stage: 'registration' });
     db.transaction(() => {
       assertSectionArticlePolicyUnchanged(db, existingSite.site, sectionArticlePolicy);
+      const currentRow = getSite(db, existingSite.site);
+      let currentConfig: Record<string, unknown> = {};
+      try {
+        currentConfig = JSON.parse(currentRow?.config_json ?? '{}');
+      } catch {
+        currentConfig = {};
+      }
+      const nextConfig = withAdvertisedSitemaps(
+        sidecarSiteConfig
+          ? mergeConfigDefaults(sidecarSiteConfig, currentConfig)
+          : currentConfig,
+        advertisedSitemaps,
+      );
       insertSection(db, {
         site: existingSite.site,
         section,
@@ -899,7 +914,7 @@ export async function add(
         description: '',
         created_at: nowMs(),
       });
-      updateSiteConfig(db, existingSite.site, JSON.stringify(configInputs));
+      updateSiteConfig(db, existingSite.site, JSON.stringify(nextConfig));
       replaceSitemapSources(db, existingSite.site, inventory);
     })();
     log.push(`Registered section '${section}' on existing site '${existingSite.site}' (index: ${indexUrl})`);
