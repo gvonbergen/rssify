@@ -173,7 +173,7 @@ function removeGeneratedSite(site: string | undefined): void {
 
 after(() => {
   // Belt-and-braces: no generated file from this suite survives the run.
-  for (const host of ['oksite', 'gated', 'denied', 'forced', 'overlap']) {
+  for (const host of ['oksite', 'gated', 'denied', 'forced', 'overlap', 'coindesk']) {
     for (const suffix of ['', '-2', '-3']) {
       rmSync(join(ROOT, `sites/${host}${suffix}.ts`), { force: true });
       rmSync(join(ROOT, `sites/${host}${suffix}.config.json`), { force: true });
@@ -369,7 +369,8 @@ test('server-only YAML: Admin add and runtime scrape never dispatch to optional 
           assert.ok(stub.fetched.some((u) => articles.includes(u)));
           assertNoProviders();
         } else {
-          assert.equal(getSite(fx.db, 'coindesk'), undefined);
+          assert.deepEqual(fx.db.prepare('SELECT site FROM sites').all(), []);
+          assert.deepEqual(fx.db.prepare('SELECT section FROM sections').all(), []);
         }
       } finally {
         stub.restore();

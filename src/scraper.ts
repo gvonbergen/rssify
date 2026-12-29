@@ -399,12 +399,15 @@ export async function runSiteScrape(
     // pages need a rendered browser keep working; Google News feed discovery
     // is hardcoded plain HTTP in its module.
     const youtubeChannel = siteCfg.template === YOUTUBE_CHANNEL_TEMPLATE;
-    const engines = youtubeChannel
+    const requestedEngines = youtubeChannel
       ? (['plain'] as ReturnType<typeof resolveEnginePriority>)
-      : filterConfiguredEngines(resolveEnginePriority(config, siteCfg), config);
+      : resolveEnginePriority(config, siteCfg);
+    const engines = youtubeChannel
+      ? requestedEngines
+      : filterConfiguredEngines(requestedEngines, config);
     log.info({ engines }, 'fetch cascade: engine priority for article pages');
     if (engines.length === 0) {
-      const message = 'No configured article engine: set backends.camofox.base_url or select another engine';
+      const message = `No configured article engine: priority [${requestedEngines.join(', ')}] has no available backend (configure backends.firecrawl.api_key or a self-hosted base_url, backends.camofox.base_url, or select plain)`;
       log.error({ engines }, message);
       status = 'error';
       errors.push(message);

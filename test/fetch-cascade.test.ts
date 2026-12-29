@@ -81,11 +81,10 @@ test('filterConfiguredEngines: firecrawl is skipped without an API key, kept wit
   assert.deepEqual(filterConfiguredEngines([], cfg), []);
 });
 
-test('filterConfiguredEngines: preserves the legacy Firecrawl-only error path', () => {
+test('filterConfiguredEngines: an explicit priority with no eligible backend yields no engine', () => {
   const cfg = structuredClone(DEFAULT_CONFIG) as AppConfig;
-  // A priority list naming ONLY unconfigured firecrawl still fetches (the
-  // attempt fails exactly like legacy single-engine firecrawl), instead of
-  // erroring out without ever fetching.
+  assert.deepEqual(filterConfiguredEngines(['firecrawl'], cfg), []);
+  cfg.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
   assert.deepEqual(filterConfiguredEngines(['firecrawl'], cfg), ['firecrawl']);
 });
 
@@ -805,6 +804,50 @@ export default { site, discover, parse };
     assert.equal(result?.newItems, 1);
     assert.deepEqual(fake.attempts, ['firecrawl']);
     assert.deepEqual(requests, [{ url: 'http://firecrawl.test:3002/v2/scrape', auth: null }]);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: persisted Firecrawl-only feed override fails before any outbound request', async (t) => {
+  const path = 'sites/fm-cascade-fake-firecrawl-override.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  config.defaults.engine = 'plain';
+  const requested: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    requested.push(url);
+    throw new Error('unexpected outbound request');
+  });
+  const source = `import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export const attempts: string[] = [];
+export async function discover(ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  attempts.push('discover:' + ctx.engine);
+  return [{ url: 'https://example.test/news/firecrawl-only', hintTitle: 'Never' }];
+}
+export async function parse(_ctx: ScraperContext, _backends: Backends, item: DiscoveredItem): Promise<Article> {
+  attempts.push('parse');
+  return { url: item.url, title: 'Never', html: '<p>stub</p>' };
+}
+export default { site, discover, parse };
+`;
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    db.prepare('UPDATE sites SET module_path=?, config_json=? WHERE site=?').run(
+      path,
+      JSON.stringify({ extract: { enginePriority: ['firecrawl'] } }),
+      'example',
+    );
+    const result = await runSiteScrape(db, config, 'example');
+    const fake = (await import(`../${path}`)) as { attempts: string[] };
+    assert.equal(result?.status, 'error');
+    assert.match(result?.error ?? '', /No configured article engine/);
+    assert.match(result?.error ?? '', /configured/i);
+    assert.deepEqual(fake.attempts, []);
+    assert.deepEqual(requested, []);
   } finally {
     await rm(path, { force: true });
     await removeTempDir(dir);

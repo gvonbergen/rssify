@@ -96,7 +96,9 @@ its access key is optional. An existing URL in `config.yaml` is explicit
 configuration, including a URL from an older generated config. Clear it to
 disable Camofox, and change `defaults.engine` if that setting still names it.
 Firecrawl is skipped in the cascade unless an API key or an explicit
-non-default endpoint is configured. Set
+non-default endpoint is configured. If the resolved priority has no eligible
+backend, the scrape fails with a configuration error before any external
+request is made. Set
 `engine_priority: []` to select a single engine via `engine`, or override per site with
 `{"extract": {"enginePriority": ["plain", "camofox"]}}` in the site's
 config_json. Feed discovery (index/listing pages) is not part of the cascade —

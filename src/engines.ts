@@ -54,19 +54,17 @@ export function resolveEnginePriority(
 }
 
 /**
- * Never select Camofox without an explicit endpoint. Preserve legacy
- * Firecrawl-only error reporting when no usable engine remains.
+ * Never select an unconfigured backend. Returns an empty list when the
+ * resolved priority has no eligible engine, so callers fail before dispatch.
  */
 export function filterConfiguredEngines(
   engines: EngineName[],
   config: AppConfig,
 ): EngineName[] {
   const candidates = engines.filter((e) => e !== 'camofox' || camofoxConfigured(config.backends.camofox));
-  const usable = candidates.filter(
+  return candidates.filter(
     (e) => e !== 'firecrawl' || firecrawlConfigured(config.backends.firecrawl),
   );
-  if (usable.length > 0) return usable;
-  return engines.length === 1 && engines[0] === 'firecrawl' ? engines : [];
 }
 
 /** The primary engine for a site — the head of its resolved priority list. */
