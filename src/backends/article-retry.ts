@@ -4,20 +4,30 @@ import { normalizeUrl } from '../util.ts';
 export const ARTICLE_RETRY_DEFAULT_MS = 5_000;
 export const ARTICLE_RETRY_MAX_WAIT_MS = 30_000;
 
+export type ArticleDeferralReason = 'cooldown' | 'throttle';
+
 export class ArticleDeferredError extends Error {
   status = 429;
   retryAfterMs: number;
   engine?: string;
   dispatched?: boolean;
-  constructor(url: string, retryAfterMs: number, dispatched: boolean) {
+  reason: ArticleDeferralReason;
+  storageError?: string;
+  constructor(
+    url: string,
+    retryAfterMs: number,
+    dispatched: boolean,
+    reason: ArticleDeferralReason,
+  ) {
     super(
-      dispatched
+      reason === 'throttle'
         ? `article fetch ${url} -> 429 (deferred; retry after ${Math.ceil(retryAfterMs / 1000)}s)`
-        : `article fetch ${url} skipped — host cooldown active (retry after ${Math.ceil(retryAfterMs / 1000)}s)`,
+        : `article fetch ${url} deferred — host cooldown active (retry after ${Math.ceil(retryAfterMs / 1000)}s)`,
     );
     this.name = 'ArticleDeferredError';
     this.retryAfterMs = retryAfterMs;
     this.dispatched = dispatched;
+    this.reason = reason;
   }
 }
 
@@ -71,7 +81,7 @@ export async function awaitHostCooldown(
     const remaining = notBefore - now;
     if (remaining <= 0) return;
     if (notBefore > ensureWaitBudget(budget, now)) {
-      throw new ArticleDeferredError(url, remaining, budget.dispatched === true);
+      throw new ArticleDeferredError(url, remaining, budget.dispatched === true, 'cooldown');
     }
     await new Promise<void>((resolve) => setTimeout(resolve, remaining));
   }
@@ -150,17 +160,36 @@ export function withArticleRetry(
                 : ARTICLE_RETRY_DEFAULT_MS;
             const host = hostnameOf(url);
             budget.dispatched = true;
-            await cooldown.setNotBefore(host, Date.now() + delay);
-            const effective = await cooldown.notBefore(host);
+            let effective: number;
+            try {
+              await cooldown.setNotBefore(host, Date.now() + delay);
+              effective = await cooldown.notBefore(host);
+            } catch (storageError) {
+              const deferred = new ArticleDeferredError(url, delay, true, 'throttle');
+              deferred.storageError = String(storageError);
+              throw deferred;
+            }
             const evaluatedAt = Date.now();
             if (effective > evaluatedAt) {
               const cutoff = ensureWaitBudget(budget, evaluatedAt);
               if (effective > cutoff || retried) {
-                throw new ArticleDeferredError(url, effective - evaluatedAt, true);
+                throw new ArticleDeferredError(
+                  url,
+                  effective - evaluatedAt,
+                  true,
+                  'throttle',
+                );
               }
               retried = true;
-              await awaitHostCooldown(url, cooldown, budget);
-              continue;
+              try {
+                await awaitHostCooldown(url, cooldown, budget);
+                continue;
+              } catch (waitError) {
+                if (isArticleDeferredError(waitError)) throw waitError;
+                const deferred = new ArticleDeferredError(url, delay, true, 'throttle');
+                deferred.storageError = String(waitError);
+                throw deferred;
+              }
             }
             if (retried) throw error;
             retried = true;

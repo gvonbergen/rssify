@@ -284,11 +284,7 @@ export function withRateLimit(
         after(url, ms, true, { latencyMs: Date.now() - t0, bytes: res.body?.length ?? 0 });
         return res;
       } catch (e) {
-        after(url, ms, false, {
-          latencyMs: Date.now() - t0,
-          err: String((e as Error)?.message ?? e),
-          ...(isArticleDeferredError(e) ? { deferred: true } : {}),
-        });
+        after(url, ms, false, { latencyMs: Date.now() - t0, err: String((e as Error)?.message ?? e) });
         throw e;
       }
     };
@@ -562,6 +558,12 @@ export async function runSiteScrape(
           else if (cand.sitemapPriorEmittedAt !== undefined) {
             blockedUrls.set(cand.url, cand.sitemapPriorEmittedAt);
           }
+          if (err.storageError) {
+            secLog.warn(
+              { idx: i + 1, total, url: cand.url, err: err.storageError },
+              'parse: article cooldown storage failed',
+            );
+          }
           secLog.info(
             {
               idx: i + 1,
@@ -570,9 +572,9 @@ export async function runSiteScrape(
               engine: err.engine ?? 'article',
               retryAfterMs: err.retryAfterMs,
             },
-            dispatched
+            err.reason === 'throttle'
               ? 'parse: article fetch throttled — deferred to a later run'
-              : 'parse: article fetch skipped — host cooldown active',
+              : 'parse: article deferred — host cooldown active',
           );
           return {
             cand: cand.url,
