@@ -1053,9 +1053,12 @@ channel feed.
    keys; nested objects merge) so the dry run validates the same config the
    runtime uses, overlay this add's advertised sitemap hints (an empty capture
    preserves the stored `discovery.sitemaps`), dry-run the module, then commit
-   the section, merge non-article config keys back, and refresh the site's
-   `config_json` plus sitemap inventory in one transaction. The stored
-   article-policy keys (`extract.{enginePriority,urlBlacklist,url_blacklist,
+   the section and refresh the site's `config_json` plus sitemap inventory in
+   one transaction. At commit it re-reads the live site row and inventory:
+   concurrent non-article config edits, live selections, index hints and newer
+   live sitemap verifications are preserved, with the dry run filling gaps
+   (and the result reports the inventory as persisted, after the source cap).
+   The stored article-policy keys (`extract.{enginePriority,urlBlacklist,url_blacklist,
    skipUrlPatterns,skip_url_patterns}`) are never overwritten by a section
    add: they are snapshotted before the dry run, checked at each article
    dispatch and before commit, and a concurrent change aborts the add before
@@ -1080,7 +1083,7 @@ gate and the Mode-A snapshot fetch keep their own (unpaced) one-shot fetches.
 | `addFailureDetails` | `(error) → AddFailureDetails` | Projects a thrown add failure to telemetry-safe fields: allowlisted provider/status/reason, validation phase/reason, and (for exhausted sample parsing) the bounded `lastSample` failure; folds `DryRunDeferredError` to the deferred reason |
 | `dryRun` | `(opts) → Promise<{ candidates; article }>` | Discovers + parses the first valid candidate (up to 3 tries). It writes no site/section/content state and no module files, but a sample that receives a publisher `429` persists the shared per-host article cooldown in the DB (Retry-After or the 5 s default). Discovery candidates are filtered by the effective URL blacklist/skip patterns before sampling; `opts.minCandidates` is checked against all discovered candidates BEFORE any article parse (new-site adds require 3, so under-count failures never spend provider credits on sampling). Each candidate is tried across `opts.articleEngines` in configured order. A module-declared deferral (`Article.skip`) moves on to the next candidate; when every inspected candidate was module-deferred it throws `DryRunDeferredError` (registration still succeeds, logged as "indexed once playable"). A publisher article deferral (`ArticleDeferredError`) emits `candidate-parse-failed` with its projected failure fields, moves to the next candidate, and — if no candidate validates — ends in `SampleParseError` (never `DryRunDeferredError`). For `youtube-channel` it resolves transcript + LLM calls (the add-time best-effort check), so AI calls may occur. `opts.onEvent` receives redacted progress events. |
 | `DryRunDeferredError` | class | Thrown by `parseFirstValid` when every inspected dry-run candidate was deferred by the source module itself via `Article.skip` (an upcoming premiere/stream) — not a configuration error, so `youtubeChannelAdd` reports it without a failure warning; publisher `429` deferrals instead end in `SampleParseError` with the bounded `lastSample` failure |
-| `AddResult` | interface | `{ site; section; newDomain; log }` |
+| `AddResult` | interface | `{ site; section; newDomain; log; sitemapSources? }` — `sitemapSources` is the persisted add-time inventory after the source cap |
 | `add` | `(db, config, url, name?, opts?: { force?: boolean; onLog?: (line: string) => void; onEvent?: (event: AddEvent) => void }) → Promise<AddResult>` | Main registration entry; `opts.force` is the explicit add-time robots override (never persisted); `opts.onLog` receives every progress line as it is produced (the admin "Add feed" launch reports them while the add runs; the CLI passes nothing and keeps the live stderr echo); `opts.onEvent` receives structured progress events for telemetry sinks (the Admin dashboard logs them redacted through the application logger); thrown failures are reduced to `addFailureDetails` before telemetry |
 | `YOUTUBE_CHANNEL_MODULE` | const | `'sites/youtube-channel.ts'` — module for every channel site |
 | `detectYouTubeChannelUrl` | `(url) → { channelId: string \| null; handle: string \| null } \| null` | Known channel parts for a `youtube.com` channel page (`/channel/UC…`, `/@handle`, …); null otherwise |
