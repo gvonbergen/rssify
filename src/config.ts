@@ -225,16 +225,27 @@ export function hasFirecrawlApiKey(config: BackendFirecrawlConfig): boolean {
   return typeof config.api_key === 'string' && config.api_key.trim() !== '';
 }
 
-export function firecrawlConfigured(config: BackendFirecrawlConfig): boolean {
-  if (typeof config.base_url !== 'string') return false;
+export function firecrawlEndpoint(config: BackendFirecrawlConfig, path = '/v2/scrape'): string | null {
+  if (typeof config.base_url !== 'string') return null;
+  let url: URL;
   try {
-    const url = new URL(config.base_url.trim());
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
-    if (hasFirecrawlApiKey(config)) return true;
-    return url.origin !== 'https://api.firecrawl.dev';
+    url = new URL(config.base_url.trim());
   } catch {
-    return false;
+    return null;
   }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+  if (url.username !== '' || url.password !== '') return null;
+  const basePath = url.pathname.replace(/\/+$/, '');
+  url.pathname = `${basePath}${path.startsWith('/') ? path : `/${path}`}`;
+  url.hash = '';
+  return url.toString();
+}
+
+export function firecrawlConfigured(config: BackendFirecrawlConfig): boolean {
+  const endpoint = firecrawlEndpoint(config);
+  if (!endpoint) return false;
+  if (hasFirecrawlApiKey(config)) return true;
+  return new URL(endpoint).origin !== 'https://api.firecrawl.dev';
 }
 
 /** Effective sitemap recommendation languages, defensively normalized. */
@@ -323,6 +334,7 @@ export function loadConfig(paths: ConfigPaths = {}): AppConfig {
     disk = YAML.parse(readFileSync(resolved.configPath, 'utf8')) ?? {};
   }
   const merged = deepMerge(structuredClone(DEFAULT_CONFIG) as unknown, disk);
+  preserveExplicitNullConfig(merged, disk);
   const config = walk(merged, env) as AppConfig;
   const diskEngine = (disk as { defaults?: { engine?: unknown } }).defaults?.engine;
   // Keep explicit selections and the legacy default for configured Firecrawl.
@@ -367,6 +379,24 @@ export function resolveBoilerplateMarkers(
   if (Array.isArray(perSite)) return perSite.map(String).filter((s) => s.trim() !== '');
   const global = config.defaults.boilerplate_markers;
   return Array.isArray(global) ? global : [];
+}
+
+function preserveExplicitNullConfig(merged: unknown, disk: unknown): void {
+  const isObj = (v: unknown): v is Record<string, unknown> =>
+    !!v && typeof v === 'object' && !Array.isArray(v);
+  if (!isObj(merged) || !isObj(disk)) return;
+  const diskDefaults = disk['defaults'];
+  if (isObj(diskDefaults) && Object.prototype.hasOwnProperty.call(diskDefaults, 'engine_priority') && diskDefaults['engine_priority'] === null) {
+    const mergedDefaults = merged['defaults'];
+    if (isObj(mergedDefaults)) mergedDefaults['engine_priority'] = null;
+  }
+  const diskBackends = disk['backends'];
+  const diskFirecrawl = isObj(diskBackends) ? diskBackends['firecrawl'] : undefined;
+  if (isObj(diskFirecrawl) && Object.prototype.hasOwnProperty.call(diskFirecrawl, 'base_url') && diskFirecrawl['base_url'] === null) {
+    const mergedBackends = merged['backends'];
+    const mergedFirecrawl = isObj(mergedBackends) ? mergedBackends['firecrawl'] : undefined;
+    if (isObj(mergedFirecrawl)) mergedFirecrawl['base_url'] = null;
+  }
 }
 
 function deepMerge(base: unknown, override: unknown): unknown {

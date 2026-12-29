@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { readdirSync, rmSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { loadConfig } from '../src/config.ts';
 import { ROOT } from '../src/logger.ts';
-import { getSite, listSections } from '../src/db.ts';
+import { getSite, listSections, openDb } from '../src/db.ts';
 import { makeTempDir, openTempDb, removeTempDir } from './helpers.ts';
 
 /**
@@ -486,6 +488,122 @@ test('add classifies an off-origin persisted sitemap verdict', async () => {
     stub.restore();
     db.close();
     await removeTempDir(dir);
+  }
+});
+
+test('YAML null engine priority and Firecrawl base URL fail before any outbound request', async () => {
+  const cases = [
+    {
+      label: 'null engine priority',
+      yaml: 'defaults:\n  engine: plain\n  engine_priority: null\n',
+      checkConfig: (config: ReturnType<typeof loadConfig>) => {
+        assert.equal(config.defaults.engine_priority as unknown, null);
+      },
+      setting: /defaults\.engine_priority/,
+    },
+    {
+      label: 'null Firecrawl base URL with a key',
+      yaml: 'backends:\n  firecrawl:\n    api_key: test-key\n    base_url: null\ndefaults:\n  engine: firecrawl\n  engine_priority:\n    - firecrawl\n',
+      checkConfig: (config: ReturnType<typeof loadConfig>) => {
+        assert.equal(config.backends.firecrawl.base_url as unknown, null);
+      },
+      setting: /No configured article engine/,
+    },
+  ];
+  for (const entry of cases) {
+    const host = `yaml-null-${randomUUID().slice(0, 8)}.test`;
+    const dir = await makeTempDir();
+    const configPath = join(dir, 'config.yaml');
+    const envPath = join(dir, '.env');
+    await writeFile(
+      configPath,
+      `${entry.yaml}storage:\n  db_path: ${JSON.stringify(join(dir, 'state.sqlite'))}\n  data_dir: ${JSON.stringify(join(dir, 'data'))}\n`,
+      'utf8',
+    );
+    const config = loadConfig({ configPath, envPath });
+    entry.checkConfig(config);
+    const db = openDb(config);
+    const stub = stubFetch(() => {
+      throw new Error('unexpected outbound request');
+    });
+    try {
+      await assert.rejects(
+        add(db, config, `https://${host}/news`, 'YAML Null'),
+        (e: unknown) => {
+          assert.match(String((e as Error).message), entry.setting);
+          return true;
+        },
+      );
+      assert.deepEqual(stub.fetched, []);
+      assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+    } finally {
+      stub.restore();
+      db.close();
+      await removeTempDir(dir);
+    }
+  }
+});
+
+test('add skips excluded candidates before plain fetch or provider fallback', async () => {
+  const host = `excluded-add-${randomUUID().slice(0, 8)}.test`;
+  const origin = `https://${host}`;
+  const excludedUrl = `${origin}/news/excluded-story?token=secret`;
+  const articleLinks = ['alpha', 'beta', 'gamma'].map((slug) => `${origin}/news/2026-08-12/${slug}-story`);
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['plain', 'firecrawl'] });
+  config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+  config.backends.firecrawl.api_key = '';
+  config.defaults.skip_url_patterns = [`${host}/news/excluded-*`];
+  const homepage = `<html><head><title>Excluded Add</title></head><body>
+<a href="${excludedUrl}">A substantial headline about payment technology</a>
+${articleLinks.map((u) => `<a href="${u}">A substantial headline about markets today</a>`).join('')}
+</body></html>`;
+  const articleHtml = '<html><head><title>Alpha Story</title></head><body><article><p>Full article body text for the dry-run validation parse.</p></article></body></html>';
+  const plainArticleFetches: string[] = [];
+  const firecrawlTargets: string[] = [];
+  const stub = stubFetch((url, target) => {
+    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    if (url === origin || url === `${origin}/` || url === `${origin}/news`) {
+      return new Response(homepage, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (
+      url === `${origin}/sitemap.xml` ||
+      url === `${origin}/sitemap_index.xml` ||
+      url === `${origin}/wp-sitemap.xml`
+    ) {
+      return new Response('', { status: 404 });
+    }
+    if (url === 'http://firecrawl.test:3002/v2/scrape') {
+      firecrawlTargets.push(String(target));
+      return Response.json({ data: { html: articleHtml, metadata: {} } });
+    }
+    if (articleLinks.includes(url)) {
+      plainArticleFetches.push(url);
+      return new Response('', { status: 403 });
+    }
+    if (url === excludedUrl) {
+      plainArticleFetches.push(url);
+      return new Response('', { status: 403 });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  let site = '';
+  try {
+    const result = await add(db, config, `${origin}/news`, 'Excluded Add');
+    site = result.site;
+    assert.match(result.site, /^excluded-add-/);
+    assert.ok(!plainArticleFetches.includes(excludedUrl));
+    assert.ok(!firecrawlTargets.includes(excludedUrl));
+    assert.ok(!stub.fetched.includes(excludedUrl));
+    assert.deepEqual(firecrawlTargets, [articleLinks[0]]);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+    if (site) {
+      rmSync(join(ROOT, `sites/${site}.ts`), { force: true });
+      rmSync(join(ROOT, `sites/${site}.config.json`), { force: true });
+    }
   }
 });
 

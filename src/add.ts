@@ -36,6 +36,7 @@ import {
   withAdvertisedSitemaps,
 } from './extract/sitemap.ts';
 import { articleBackendsForCandidate, isArticleDeferredError } from './backends/article-retry.ts';
+import { matchSkipPatterns, matchUrlBlacklist, resolveSkipUrlPatterns, resolveUrlBlacklist } from './skip.ts';
 import { withRateLimit, delayBandMs } from './scraper.ts';
 import { resolveLlmEndpoints, type LlmEndpointConfig } from './llm.ts';
 import {
@@ -330,7 +331,9 @@ export async function dryRun(opts: {
   followDepth?: number;
   followUntil404?: boolean;
   llm?: { endpoints: LlmEndpointConfig[]; language: string };
-  articleEngines?: EngineName[];
+  articleEngines: EngineName[];
+  urlBlacklist: string[];
+  skipUrlPatterns: string[];
   sitemapStore?: SitemapStore;
   sitemapProbeCache?: Map<string, SitemapProbeRecord>;
   sitemapLanguages?: string[];
@@ -355,19 +358,34 @@ export async function dryRun(opts: {
       backoff: opts.sitemapBackoff,
     },
   );
-  const candidates = await scraper.discover(ctx, opts.backends, opts.section);
-  if (!candidates || candidates.length === 0) {
+  const discovered = await scraper.discover(ctx, opts.backends, opts.section);
+  if (!discovered || discovered.length === 0) {
     throw new Error('discover returned no candidates for the index URL');
   }
+  const candidates = discovered.filter((cand) => {
+    const blEntry = matchUrlBlacklist(cand.url, opts.urlBlacklist);
+    if (blEntry) {
+      opts.logBuf.push(`dry-run skip candidate ${cand.url}: matches blacklist entry '${blEntry}'`);
+      return false;
+    }
+    const skipPattern = matchSkipPatterns(cand.url, opts.skipUrlPatterns);
+    if (skipPattern) {
+      opts.logBuf.push(`dry-run skip candidate ${cand.url}: matches skip pattern '${skipPattern}'`);
+      return false;
+    }
+    return true;
+  });
+  if (candidates.length === 0) {
+    throw new Error('discover returned no usable candidates for the index URL');
+  }
   const articleBackendsFor = opts.articleBackendsFor ?? (() => opts.backends);
-  const articleEngines = opts.articleEngines ?? [opts.engine as EngineName];
   const article = await parseFirstValid(
     scraper,
     ctx,
     candidates,
     opts.logBuf,
     articleBackendsFor,
-    articleEngines,
+    opts.articleEngines,
   );
   return { candidates, article };
 }
@@ -571,6 +589,8 @@ export async function add(
     const sitemapStore = createMemorySitemapStore(existingSources, 'setup');
     const sitemapProbeCache = new Map<string, SitemapProbeRecord>();
     const sitemapLanguages = resolveSitemapLanguages(config);
+    const urlBlacklist = resolveUrlBlacklist(config, configInputs);
+    const skipUrlPatterns = resolveSkipUrlPatterns(config, configInputs);
     await dryRun({
       site: existingSite.site,
       modulePath,
@@ -581,6 +601,8 @@ export async function add(
       logBuf: log,
       engine,
       articleEngines,
+      urlBlacklist,
+      skipUrlPatterns,
       discoverMax: config.defaults.discover_max,
       follow: config.defaults.follow,
       followDepth: config.defaults.follow_depth,
@@ -729,6 +751,8 @@ async function tryGenericAdd(
   const sitemapStore = createMemorySitemapStore([], 'setup');
   const sitemapProbeCache = new Map<string, SitemapProbeRecord>();
   const sitemapLanguages = resolveSitemapLanguages(config);
+  const urlBlacklist = resolveUrlBlacklist(config, configJson);
+  const skipUrlPatterns = resolveSkipUrlPatterns(config, configJson);
   let dry: { candidates: DiscoveredItem[]; article: Article };
   try {
     dry = await dryRun({
@@ -741,6 +765,8 @@ async function tryGenericAdd(
       logBuf: log,
       engine,
       articleEngines,
+      urlBlacklist,
+      skipUrlPatterns,
       discoverMax: config.defaults.discover_max,
       follow: config.defaults.follow,
       followDepth: config.defaults.follow_depth,
@@ -1067,6 +1093,9 @@ async function youtubeChannelAdd(
       backends,
       logBuf: log,
       engine: config.defaults.engine,
+      articleEngines: ['plain'],
+      urlBlacklist: [],
+      skipUrlPatterns: [],
       discoverMax: config.defaults.discover_max,
       follow: config.defaults.follow,
       followDepth: config.defaults.follow_depth,
