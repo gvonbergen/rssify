@@ -9,8 +9,10 @@
 # read-only at runtime. Edit them on the host, then `docker compose restart`.
 #
 # Two things to change when deploying on ANOTHER machine (not your Mac):
-#   * server.host in config.yaml must be 0.0.0.0 — 127.0.0.1 binds only the
-#     container loopback, so the published port would not answer.
+#   * Bind to 0.0.0.0 via server.host in config.yaml or RSSIFY_HOST in .env
+#     or the container environment. 127.0.0.1 is container loopback only.
+#     If you override the bind port, match the container-side port mapping,
+#     health check and any reverse-proxy target port to it.
 #   * config.example.yaml selects defaults.engine: plain and leaves Camofox
 #     disabled. On a remote box use plain (or firecrawl with
 #     FIRECRAWL_API_KEY), or set backends.camofox.base_url to a reachable host
