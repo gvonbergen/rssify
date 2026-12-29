@@ -404,7 +404,10 @@ export async function runSiteScrape(
     // default that pre-dates the cascade), so existing sites whose listing
     // pages need a rendered browser keep working; Google News feed discovery
     // is hardcoded plain HTTP in its module.
-    const engines = filterConfiguredEngines(resolveEnginePriority(config, siteCfg), config);
+    const youtubeChannel = siteCfg.template === YOUTUBE_CHANNEL_TEMPLATE;
+    const engines = youtubeChannel
+      ? (['plain'] as ReturnType<typeof resolveEnginePriority>)
+      : filterConfiguredEngines(resolveEnginePriority(config, siteCfg), config);
     log.info({ engines }, 'fetch cascade: engine priority for article pages');
     if (engines.length === 0) {
       const message = 'No configured article engine: set backends.camofox.base_url or select another engine';
@@ -432,7 +435,6 @@ export async function runSiteScrape(
     const paceArticle = (b: Backends): Backends => withRateLimit(b, band, site, log);
     const backends: Backends = paceArticle(rawBackends);
     const runtimeSitemapStore = sitemapStore(db, site);
-    const youtubeChannel = siteCfg.template === YOUTUBE_CHANNEL_TEMPLATE;
 
     const sections = section
       ? [getSection(db, site, section)].filter((x): x is NonNullable<typeof x> => !!x)
@@ -457,7 +459,7 @@ export async function runSiteScrape(
       const emissionSnapshot = await snapshotEmissionMarkers(runtimeSitemapStore);
       let candidates: DiscoveredItem[];
       try {
-        const ctx = makeContext(db, site, config, sec.section);
+        const ctx = makeContext(db, site, config, sec.section, youtubeChannel ? 'plain' : undefined);
         candidates = await scraper.discover(ctx, backends, {
           section: sec.section,
           indexUrl: sec.index_url,

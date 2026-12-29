@@ -715,13 +715,13 @@ export default { site, discover, parse };
   }
 });
 
-test('runSiteScrape: youtube-channel skips the publisher cooldown wrapper', async (t) => {
+test('runSiteScrape: youtube-channel bypasses cooldown and inherited empty publisher engines', async (t) => {
   const BASE = 1_700_000_000_000;
   t.mock.timers.enable({ apis: ['Date'] });
   t.mock.timers.setTime(BASE);
   const path = 'sites/fm-cascade-fake-youtube-cooldown.ts';
   const dir = await makeTempDir();
-  const { db, config } = openTempDb(dir, { engine_priority: ['plain'] });
+  const { db, config } = openTempDb(dir, { engine_priority: ['camofox'] });
   const watchUrl = 'https://youtube.test/watch?v=cooldown';
   await articleCooldownStore(db).setNotBefore('youtube.test', BASE + 60_000);
   const fetches: string[] = [];
