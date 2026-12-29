@@ -144,7 +144,8 @@ test('process password works without a file and shadows blank or conflicting fil
 
   process.env.ADMIN_PASSWORD = '';
   const unavailable = await (await fx.app.request(`${BASE}/admin/login`)).text();
-  assert.match(unavailable, /No admin password configured.*managed by the process environment/);
+  assert.match(unavailable, /Admin sign-in is unavailable/);
+  assert.doesNotMatch(unavailable, /ADMIN_PASSWORD|process environment/);
   for (const password of [OLD_PW, '']) {
     const rejected = await postLogin(password);
     assert.equal(rejected.status, 401);

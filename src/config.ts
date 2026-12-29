@@ -318,7 +318,7 @@ export function loadEnvFile(path = ENV_PATH): Record<string, string> {
 
 export const ADMIN_PASSWORD_ENV = 'ADMIN_PASSWORD';
 export const ADMIN_PASSWORD_MANAGED_MESSAGE =
-  'The admin password is managed by the process environment (ADMIN_PASSWORD). Change it there and restart RSSify.';
+  'The admin password is managed by the process environment (ADMIN_PASSWORD). Change it there and redeploy or recreate the container with the updated environment.';
 
 export function isAdminPasswordEnvironmentManaged(): boolean {
   return process.env[ADMIN_PASSWORD_ENV] !== undefined;

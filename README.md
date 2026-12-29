@@ -319,8 +319,9 @@ rewrites saved per-feed selections.
 ## Admin dashboard (`/admin`)
 
 `rssify serve` mounts a password-protected settings dashboard. To manage the
-password in Dokploy, set `ADMIN_PASSWORD` in the service's process environment
-and restart RSSify after adding, changing, or removing it. A defined process
+password in Dokploy, set `ADMIN_PASSWORD` in the service's process environment;
+after adding, changing, or removing it, recreate or redeploy the container with
+the updated environment. A defined process
 value overrides `ADMIN_PASSWORD` in `.env`; an empty process value disables
 sign-in rather than falling back to the file. Settings and the CLI cannot
 change an environment-managed password.

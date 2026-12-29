@@ -134,7 +134,7 @@ export function createAdminApp(
     const hint = auth.hasPassword()
       ? undefined
       : isAdminPasswordEnvironmentManaged()
-        ? `No admin password configured. ${ADMIN_PASSWORD_MANAGED_MESSAGE}`
+        ? 'Admin sign-in is unavailable: no admin password is configured.'
         : 'No admin password configured yet. Set one: <code>rssify config set admin.password &lt;password&gt;</code> (stored in .env, never shown here).';
     return c.html(loginPage(undefined, hint));
   });
