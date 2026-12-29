@@ -510,7 +510,6 @@ export async function runSiteScrape(
                   title: cand.hintTitle || '',
                   html: raw,
                   publishedAt: choosePublishedDate(rawMeta.publishedAt, cand.hintDate),
-                  publishedAtDerived: true,
                 };
                 const res = await persistArticle(
                   db,
@@ -874,7 +873,6 @@ export async function persistArticle(
           ...attempt,
           html: raw,
           publishedAt: moduleDate ?? choosePublishedDate(recoveredMeta.publishedAt, cand.hintDate),
-          publishedAtDerived: moduleDate === undefined,
         };
         content = cleaned.content;
         text = cleaned.text;
