@@ -179,7 +179,7 @@ export function withArticleRetry(
             let effective: number;
             try {
               await cooldown.setNotBefore(host, Date.now() + delay);
-              effective = await cooldown.notBefore(host);
+              effective = cooldown.notBeforeSync(host);
             } catch (storageError) {
               const deferred = new ArticleDeferredError(url, delay, true, 'throttle');
               deferred.storageError = String(storageError);

@@ -71,10 +71,8 @@ test('filterConfiguredEngines: firecrawl is skipped without an API key, kept wit
   assert.deepEqual(filterConfiguredEngines(['plain', 'camofox', 'firecrawl'], cfg), ['plain']);
   assert.deepEqual(filterConfiguredEngines(['camofox'], cfg), []);
   assert.deepEqual(filterConfiguredEngines(['camofox', 'firecrawl'], cfg), []);
-  cfg.backends.firecrawl.mode = 'selfhosted';
   cfg.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
   assert.deepEqual(filterConfiguredEngines(['camofox', 'firecrawl'], cfg), ['firecrawl']);
-  cfg.backends.firecrawl.mode = 'cloud';
   cfg.backends.firecrawl.base_url = 'https://api.firecrawl.dev';
   cfg.backends.camofox.base_url = 'http://browser.test:9377';
   assert.deepEqual(filterConfiguredEngines(['plain', 'camofox', 'firecrawl'], cfg), ['plain', 'camofox']);
@@ -766,11 +764,10 @@ export default { site, discover, parse };
   }
 });
 
-test('runSiteScrape: keyless self-hosted firecrawl works after unconfigured camofox is skipped', async (t) => {
+test('runSiteScrape: keyless explicit firecrawl endpoint works after unconfigured camofox is skipped', async (t) => {
   const path = 'sites/fm-cascade-fake-selfhosted-firecrawl.ts';
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine_priority: ['camofox', 'firecrawl'] });
-  config.backends.firecrawl.mode = 'selfhosted';
   config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
   config.backends.firecrawl.api_key = '';
   const requests: { url: string; auth: string | null }[] = [];

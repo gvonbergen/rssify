@@ -411,16 +411,16 @@ test('a concurrent longer cooldown written during a zero-delay 429 defers with t
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   t.mock.timers.setTime(BASE);
   const cooldown = createMemoryCooldownStore();
+  let storedDeadline = 0;
   const racingStore: SyncCooldownStore = {
-    async notBefore(host) {
-      return cooldown.notBefore(host);
+    async notBefore() {
+      return 0;
     },
-    notBeforeSync(host) {
-      return cooldown.notBeforeSync(host);
+    notBeforeSync() {
+      return storedDeadline;
     },
-    async setNotBefore(host, notBeforeMs) {
-      const concurrent = BASE + 60_000;
-      await cooldown.setNotBefore(host, Math.max(notBeforeMs, concurrent));
+    async setNotBefore(_host, notBeforeMs) {
+      storedDeadline = Math.max(BASE + 60_000, notBeforeMs);
     },
   };
   let calls = 0;

@@ -222,7 +222,6 @@ export function camofoxConfigured(config: BackendCamofoxConfig): boolean {
 
 export function firecrawlConfigured(config: BackendFirecrawlConfig): boolean {
   if (typeof config.api_key === 'string' && config.api_key.trim() !== '') return true;
-  if (config.mode !== 'selfhosted') return false;
   if (typeof config.base_url !== 'string') return false;
   try {
     const url = new URL(config.base_url.trim());
