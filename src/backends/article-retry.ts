@@ -222,7 +222,9 @@ export function withArticleRetry(
             throw deferred;
           }
         }
-        if (retried) throw error;
+        if (retried) {
+          throw new ArticleDeferredError(url, remaining, true, 'throttle');
+        }
         retried = true;
       }
     }

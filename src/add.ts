@@ -6,6 +6,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { ROOT } from './logger.ts';
 import { resolveSitemapLanguages, type AppConfig } from './config.ts';
 import { buildBackends, type EngineName } from './backends/index.ts';
@@ -216,6 +217,35 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+function articlePolicySnapshot(config: Record<string, unknown> | undefined): Record<string, unknown> {
+  const ext = isPlainObject(config?.['extract']) ? (config['extract'] as Record<string, unknown>) : {};
+  return {
+    enginePriority: ext['enginePriority'],
+    urlBlacklist: ext['urlBlacklist'],
+    url_blacklist: ext['url_blacklist'],
+    skipUrlPatterns: ext['skipUrlPatterns'],
+    skip_url_patterns: ext['skip_url_patterns'],
+  };
+}
+
+function assertSectionArticlePolicyUnchanged(
+  db: Db,
+  site: string,
+  expected: Record<string, unknown>,
+): void {
+  const row = getSite(db, site);
+  if (!row) throw new Error(`site '${site}' no longer exists — section add aborted`);
+  let cfg: Record<string, unknown> = {};
+  try {
+    cfg = JSON.parse(row.config_json);
+  } catch {
+    cfg = {};
+  }
+  if (!isDeepStrictEqual(articlePolicySnapshot(cfg), expected)) {
+    throw new Error(`article policy for site '${site}' changed while adding the section — retry the add`);
+  }
+}
+
 function withoutArticlePolicyKeys(config: Record<string, unknown>): Record<string, unknown> {
   const out = { ...config };
   const ext = out['extract'];
@@ -354,6 +384,7 @@ export async function dryRun(opts: {
   sitemapLanguages?: string[];
   sitemapBackoff?: ScraperContext['sitemapBackoff'];
   articleBackendsFor?: (url: string) => Backends;
+  beforeArticleSample?: () => void;
 }): Promise<{ candidates: DiscoveredItem[]; article: Article }> {
   const scraper = await loadScraperFor(opts.site, opts.modulePath);
   const ctx = dryRunContext(
@@ -384,6 +415,7 @@ export async function dryRun(opts: {
   if (allowedCandidates.length === 0) {
     throw new Error('discover returned no usable candidates for the index URL');
   }
+  opts.beforeArticleSample?.();
   const articleBackendsFor = opts.articleBackendsFor ?? (() => opts.backends);
   const article = await parseFirstValid(
     scraper,
@@ -515,6 +547,7 @@ export async function add(
   }
   let storedSiteConfig: Record<string, unknown> = {};
   let mergedSiteConfig: Record<string, unknown> = {};
+  let savedArticlePolicy: Record<string, unknown> | null = null;
   if (existingSite) {
     try {
       storedSiteConfig = JSON.parse(existingSite.config_json);
@@ -525,6 +558,7 @@ export async function add(
     mergedSiteConfig = sidecar
       ? mergeConfigDefaults(withoutArticlePolicyKeys(sidecar.config), storedSiteConfig)
       : storedSiteConfig;
+    savedArticlePolicy = articlePolicySnapshot(storedSiteConfig);
   }
   const resolvedArticle = resolveArticleEngines(config, existingSite ? storedSiteConfig : {});
   if (resolvedArticle.error) throw new Error(resolvedArticle.error);
@@ -595,6 +629,7 @@ export async function add(
     const sitemapStore = createMemorySitemapStore(existingSources, 'setup');
     const sitemapProbeCache = new Map<string, SitemapProbeRecord>();
     const sitemapLanguages = resolveSitemapLanguages(config);
+    if (savedArticlePolicy) assertSectionArticlePolicyUnchanged(db, existingSite.site, savedArticlePolicy);
     const urlBlacklist = resolveUrlBlacklist(config, storedSiteConfig);
     const skipUrlPatterns = resolveSkipUrlPatterns(config, storedSiteConfig);
     await dryRun({
@@ -609,6 +644,9 @@ export async function add(
       articleEngines,
       urlBlacklist,
       skipUrlPatterns,
+      beforeArticleSample: savedArticlePolicy
+        ? () => assertSectionArticlePolicyUnchanged(db, existingSite.site, savedArticlePolicy!)
+        : undefined,
       discoverMax: config.defaults.discover_max,
       follow: config.defaults.follow,
       followDepth: config.defaults.follow_depth,
@@ -657,6 +695,7 @@ export async function add(
       inventory = await sitemapStore.listSources();
     }
     sitemapSetupSummary(log, inventory, sitemapLanguages, existingSelected);
+    if (savedArticlePolicy) assertSectionArticlePolicyUnchanged(db, existingSite.site, savedArticlePolicy);
     insertSection(db, {
       site: existingSite.site,
       section,

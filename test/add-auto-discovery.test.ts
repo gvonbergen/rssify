@@ -7,7 +7,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.ts';
 import { ROOT } from '../src/logger.ts';
-import { getSite, insertSection, insertSite, listSections, openDb } from '../src/db.ts';
+import { getSite, insertSection, insertSite, listSections, openDb, updateSiteConfig } from '../src/db.ts';
 import { runSiteScrape } from '../src/scraper.ts';
 import { makeTempDir, openTempDb, removeTempDir, sectionRow, siteRow } from './helpers.ts';
 
@@ -791,53 +791,171 @@ test('add rejects invalid explicit article priorities without leaking values or 
 });
 
 test('add stops article engine fallback when a publisher 429 defers the candidate', async () => {
-  const host = `defer-add-${randomUUID().slice(0, 8)}.test`;
-  const origin = `https://${host}`;
-  const articleUrl = `${origin}/news/2026-08-12/alpha-story`;
-  const dir = await makeTempDir();
-  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['plain', 'firecrawl'] });
-  config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
-  config.backends.firecrawl.api_key = '';
-  const homepage = `<html><head><title>Deferred Add</title></head><body>
+  for (const retryAfter of ['1', '0']) {
+    const host = `defer-add-${retryAfter}-${randomUUID().slice(0, 8)}.test`;
+    const origin = `https://${host}`;
+    const articleUrl = `${origin}/news/2026-08-12/alpha-story`;
+    const dir = await makeTempDir();
+    const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['plain', 'firecrawl'] });
+    config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+    config.backends.firecrawl.api_key = '';
+    const homepage = `<html><head><title>Deferred Add</title></head><body>
 <a href="${articleUrl}">A substantial headline about payment technology</a>
 </body></html>`;
-  const articleHtml = '<html><head><title>Alpha Story</title></head><body><article><p>Full article body text for the dry-run validation parse.</p></article></body></html>';
-  const plainArticleRequests: string[] = [];
-  const firecrawlTargets: string[] = [];
-  const stub = stubFetch((url, target) => {
-    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
-    if (url === origin || url === `${origin}/` || url === `${origin}/news`) {
-      return new Response(homepage, { status: 200, headers: { 'content-type': 'text/html' } });
+    const articleHtml = '<html><head><title>Alpha Story</title></head><body><article><p>Full article body text for the dry-run validation parse.</p></article></body></html>';
+    const plainArticleRequests: string[] = [];
+    const firecrawlTargets: string[] = [];
+    const stub = stubFetch((url, target) => {
+      if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+      if (url === origin || url === `${origin}/` || url === `${origin}/news`) {
+        return new Response(homepage, { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      if (
+        url === `${origin}/sitemap.xml` ||
+        url === `${origin}/sitemap_index.xml` ||
+        url === `${origin}/wp-sitemap.xml`
+      ) {
+        return new Response('', { status: 404 });
+      }
+      if (url === articleUrl) {
+        plainArticleRequests.push(url);
+        return new Response('', { status: 429, headers: { 'retry-after': retryAfter } });
+      }
+      if (url === 'http://firecrawl.test:3002/v2/scrape') {
+        firecrawlTargets.push(String(target));
+        return Response.json({ data: { html: articleHtml, metadata: {} } });
+      }
+      throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+    });
+    try {
+      await assert.rejects(
+        add(db, config, `${origin}/news`, 'Deferred Add'),
+        /parse failed for the first candidates/,
+      );
+      assert.equal(plainArticleRequests.length, 2, retryAfter);
+      assert.deepEqual(firecrawlTargets, []);
+      assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+    } finally {
+      stub.restore();
+      db.close();
+      await removeTempDir(dir);
     }
-    if (
-      url === `${origin}/sitemap.xml` ||
-      url === `${origin}/sitemap_index.xml` ||
-      url === `${origin}/wp-sitemap.xml`
-    ) {
-      return new Response('', { status: 404 });
+  }
+});
+
+test('section add stops on conflicting article policy edits in flight', async () => {
+  const cases: Array<{
+    label: string;
+    initialExtract: Record<string, unknown>;
+    editedExtract: Record<string, unknown>;
+    setupConfig: (config: ReturnType<typeof openTempDb>['config']) => void;
+    candidate: (origin: string) => string;
+  }> = [
+    {
+      label: 'engine priority reset during add',
+      initialExtract: { mode: 'auto', enginePriority: ['firecrawl'] },
+      editedExtract: { mode: 'auto' },
+      setupConfig: (config: ReturnType<typeof openTempDb>['config']) => {
+        config.defaults.engine = 'plain';
+        config.defaults.engine_priority = ['plain'];
+        config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+        config.backends.firecrawl.api_key = '';
+      },
+      candidate: (origin: string) => `${origin}/news/2026-08-12/alpha-story`,
+    },
+    {
+      label: 'URL block added during add',
+      initialExtract: { mode: 'auto' },
+      editedExtract: { mode: 'auto', skipUrlPatterns: [] },
+      setupConfig: (config: ReturnType<typeof openTempDb>['config']) => {
+        config.defaults.engine = 'plain';
+        config.defaults.engine_priority = ['plain'];
+      },
+      candidate: (origin: string) => `${origin}/news/2026-08-12/excluded-story?token=secret`,
+    },
+  ];
+  for (const entry of cases) {
+    const id = randomUUID().slice(0, 8);
+    const host = `in-flight-policy-${id}.test`;
+    const origin = `https://${host}`;
+    const candidateUrl = entry.candidate(origin);
+    if (entry.label === 'URL block added during add') {
+      entry.editedExtract.skipUrlPatterns = [`${host}/news/2026-08-12/excluded-*`];
     }
-    if (url === articleUrl) {
-      plainArticleRequests.push(url);
-      return new Response('', { status: 429, headers: { 'retry-after': '1' } });
+    const ident = `fm-inflight-policy-${id}`;
+    const modulePath = `sites/${ident}.ts`;
+    const articleHtml = `<html><head><title>Story</title><meta property="article:published_time" content="2026-08-12T00:00:00Z"></head><body><article><p>${'A substantial report about payment technology and markets today. '.repeat(12)}</p></article></body></html>`;
+    const dir = await makeTempDir();
+    const { db, config } = openTempDb(dir);
+    entry.setupConfig(config);
+    const source = `import { fetchHtml } from '../src/extract/generic.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = '${ident}';
+export async function discover(_ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  return [{ url: '${candidateUrl}', hintTitle: 'Story' }];
+}
+export async function parse(ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: item.hintTitle || '', html: await fetchHtml(backends, ctx.engine ?? 'plain', item.url) };
+}
+export default { site, discover, parse };
+`;
+    let releaseRobots!: () => void;
+    const robotsGate = new Promise<void>((resolve) => { releaseRobots = resolve; });
+    let markRobotsStarted!: () => void;
+    const robotsStarted = new Promise<void>((resolve) => { markRobotsStarted = resolve; });
+    const articleFetches: string[] = [];
+    const firecrawlTargets: string[] = [];
+    const stub = stubFetch(async (url, target) => {
+      if (url === `${origin}/robots.txt`) {
+        markRobotsStarted();
+        await robotsGate;
+        return new Response('', { status: 404 });
+      }
+      if (url === 'http://firecrawl.test:3002/v2/scrape') {
+        firecrawlTargets.push(String(target));
+        return Response.json({ data: { html: articleHtml, metadata: {} } });
+      }
+      if (url === candidateUrl) {
+        articleFetches.push(url);
+        return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      if (
+        url === `${origin}/sitemap.xml` ||
+        url === `${origin}/sitemap_index.xml` ||
+        url === `${origin}/wp-sitemap.xml`
+      ) {
+        return new Response('', { status: 404 });
+      }
+      throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+    });
+    let created = false;
+    try {
+      await writeFile(modulePath, source, { encoding: 'utf8', flag: 'wx' });
+      created = true;
+      insertSite(db, {
+        ...siteRow(ident),
+        url: origin,
+        config_json: JSON.stringify({ template: 'generic', extract: entry.initialExtract }),
+        module_path: modulePath,
+      });
+      insertSection(db, sectionRow(ident, 'news'));
+      const pending = add(db, config, `${origin}/extra`);
+      await robotsStarted;
+      updateSiteConfig(db, ident, JSON.stringify({ template: 'generic', extract: entry.editedExtract }));
+      releaseRobots();
+      await assert.rejects(pending, /article policy for site .* changed while adding the section/);
+      assert.deepEqual(articleFetches, []);
+      assert.deepEqual(firecrawlTargets, []);
+      const saved = JSON.parse(getSite(db, ident)!.config_json) as { extract: Record<string, unknown> };
+      assert.deepEqual(saved.extract, entry.editedExtract);
+      assert.deepEqual(listSections(db, ident).map((s) => s.section), ['news']);
+    } finally {
+      releaseRobots();
+      stub.restore();
+      db.close();
+      await removeTempDir(dir);
+      if (created) rmSync(join(ROOT, modulePath), { force: true });
     }
-    if (url === 'http://firecrawl.test:3002/v2/scrape') {
-      firecrawlTargets.push(String(target));
-      return Response.json({ data: { html: articleHtml, metadata: {} } });
-    }
-    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
-  });
-  try {
-    await assert.rejects(
-      add(db, config, `${origin}/news`, 'Deferred Add'),
-      /parse failed for the first candidates/,
-    );
-    assert.equal(plainArticleRequests.length, 2);
-    assert.deepEqual(firecrawlTargets, []);
-    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
-  } finally {
-    stub.restore();
-    db.close();
-    await removeTempDir(dir);
   }
 });
 
