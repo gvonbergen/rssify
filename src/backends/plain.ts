@@ -1,5 +1,6 @@
 import type { BackendPlainConfig } from '../config.ts';
 import type { PlainConditionalResult, PlainFetchConditionalOpts } from '../contract.ts';
+import { attachFailureDiagnostic, bodyReadFailureReason, transportFailureReason } from './diagnostics.ts';
 import { parseRetryAfterMs } from './retry-after.ts';
 
 /** Built-in User-Agent the plain engine sends when no custom
@@ -45,17 +46,24 @@ export class PlainBackend {
       'upgrade-insecure-requests': '1',
       ...(opts?.headers ?? {}),
     };
-    const res = await fetch(url, {
-      headers,
-      redirect: 'follow',
-      signal: AbortSignal.timeout(this.cfg.request_timeout_ms),
-    });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        headers,
+        redirect: 'follow',
+        signal: AbortSignal.timeout(this.cfg.request_timeout_ms),
+      });
+    } catch (e) {
+      throw attachFailureDiagnostic(e, { provider: 'plain', reason: transportFailureReason(e) });
+    }
     if (!res.ok && !(allowNotModified && res.status === 304)) {
       const err = new Error(`plain fetch ${url} -> ${res.status}`) as Error & {
         status?: number;
+        provider?: string;
         retryAfterMs?: number;
       };
       err.status = res.status;
+      err.provider = 'plain';
       if (res.status === 429) {
         // Surface the server's Retry-After so throttle-aware callers (the
         // sitemap backoff) can honour it instead of guessing a cooldown.
@@ -73,7 +81,11 @@ export class PlainBackend {
     if (!ct.includes('html') && !ct.includes('text')) {
       // Not HTML; still return whatever text we can.
     }
-    return res.text();
+    try {
+      return await res.text();
+    } catch (e) {
+      throw attachFailureDiagnostic(e, { provider: 'plain', reason: bodyReadFailureReason(e) });
+    }
   }
 
   /**

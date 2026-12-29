@@ -15,7 +15,7 @@
  * The in-flight window is deterministic: the stub parks the robots.txt
  * fetch on a gate the test controls.
  */
-import { test, after } from 'node:test';
+import { test, after, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
@@ -23,24 +23,24 @@ import { join } from 'node:path';
 import YAML from 'yaml';
 import { createApp } from '../src/server.ts';
 import { DEFAULT_CONFIG, type AppConfig } from '../src/config.ts';
-import { ROOT } from '../src/logger.ts';
+import { logger, ROOT } from '../src/logger.ts';
 import { getSite, listSections, openDb, type Db } from '../src/db.ts';
 import { makeTempDir, removeTempDir } from './helpers.ts';
 
 /** Stub globalThis.fetch (the boundary the add-auto-discovery tests use):
  *  records every requested URL and delegates to `routes`. A route may
  *  return a Response or a promise of one (the gate parks on a promise). */
-function stubFetch(routes: (url: string) => Response | Promise<Response>): {
+function stubFetch(routes: (url: string, init?: RequestInit) => Response | Promise<Response>): {
   fetched: string[];
   restore: () => void;
 } {
   const original = globalThis.fetch;
   const fetched: string[] = [];
-  globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const url =
       typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
     fetched.push(url);
-    return routes(url);
+    return routes(url, init);
   }) as typeof fetch;
   return { fetched, restore: () => void (globalThis.fetch = original) };
 }
@@ -93,13 +93,11 @@ interface Fixture {
   app: ReturnType<typeof createApp>;
 }
 
-async function addFixture(): Promise<Fixture> {
+async function addFixture(engine: AppConfig['defaults']['engine'] = 'plain'): Promise<Fixture> {
   const dir = await makeTempDir();
   const config: AppConfig = structuredClone(DEFAULT_CONFIG);
   config.storage.db_path = join(dir, 'state.sqlite');
-  // The synthetic fixtures are served through stubbed plain fetches (the
-  // add-auto-discovery pattern): no browser/firecrawl backend in the loop.
-  config.defaults.engine = 'plain';
+  config.defaults.engine = engine;
   // Tests never wait on the production delay band (testConfig defaults it to
   // zero): add-time pacing adds a multi-second sleep per probe otherwise.
   config.defaults.scrape_delay = { lower_sec: 0, upper_sec: 0 };
@@ -267,7 +265,34 @@ test('input shape: non-JSON, missing url and non-http(s) URLs are 400 field erro
   }
 });
 
-test('launch: the shared add() service runs in the background; the job reports the registered feed', async () => {
+function captureAddLogs(t: TestContext) {
+  const records: Array<Record<string, unknown>> = [];
+  const output: string[] = [];
+  const previousLevel = logger.level;
+  logger.level = 'info';
+  t.after(() => { logger.level = previousLevel; });
+  const write = process.stdout.write.bind(process.stdout);
+  t.mock.method(process.stdout, 'write', (...args: Parameters<typeof write>) => {
+    const text = String(args[0]);
+    output.push(text);
+    if (!text.startsWith('{')) return write(...args);
+    const record = JSON.parse(text);
+    if (record.operation !== 'admin-add') return write(...args);
+    records.push(record);
+    return true;
+  });
+  return { records, output };
+}
+
+function assertAddLogSequence(records: Array<Record<string, unknown>>, terminal: string) {
+  assert.equal(records[0]?.event, 'started');
+  assert.equal(records.at(-1)?.event, terminal);
+  assert.equal(typeof records[0]?.jobId, 'string');
+  assert.ok(records.every((record) => record.jobId === records[0].jobId));
+}
+
+test('launch: the shared add() service runs in the background; the job reports the registered feed', async (t) => {
+  const { records, output } = captureAddLogs(t);
   const fx = await addFixture();
   const stub = stubFetch(siteRoutes('oksite.test'));
   let site: string | undefined;
@@ -294,6 +319,9 @@ test('launch: the shared add() service runs in the background; the job reports t
     // The job's progress log is the add service's own log (honest reporting).
     assert.ok(job.log.some((l) => l.includes('robots:')), 'the robots.txt verdict must be reported');
     assert.ok(job.log.some((l) => l.includes('Registered site')));
+    assertAddLogSequence(records, 'succeeded');
+    assert.ok(records.some((r) => r.event === 'progress' && r.stage === 'robots'));
+    assert.doesNotMatch(output.join(''), /oksite\.test|Ok Site/);
 
     // The registration really happened — same rows `rssify add` commits.
     assert.ok(getSite(fx.db, job.result.site));
@@ -301,6 +329,256 @@ test('launch: the shared add() service runs in the background; the job reports t
   } finally {
     stub.restore();
     removeGeneratedSite(site);
+    fx.db.close();
+    await removeTempDir(fx.dir);
+  }
+});
+
+for (const final of [
+  { outcome: 'http', apiStatus: 429, status: undefined, retryReason: undefined, message: /firecrawl API returned HTTP 429 \(rate limited\)/ },
+  { outcome: 'empty-metadata', apiStatus: undefined, status: 403, retryReason: 'firecrawl returned no HTML', message: /Publisher returned HTTP 403 \(access denied\)/ },
+  { outcome: 'empty-metadata', apiStatus: undefined, status: 200, retryReason: 'firecrawl returned no HTML', message: /firecrawl returned no HTML \(Publisher returned HTTP 200\)/ },
+  { outcome: 'empty', apiStatus: undefined, status: undefined, retryReason: 'firecrawl returned no HTML', message: /firecrawl returned no HTML/ },
+  { outcome: 'network', apiStatus: undefined, status: undefined, retryReason: 'request failed', message: /request failed$/ },
+  { outcome: 'invalid-json', apiStatus: undefined, status: undefined, retryReason: 'firecrawl response could not be decoded', message: /firecrawl response could not be decoded/ },
+  { outcome: 'body-read-failure', apiStatus: undefined, status: undefined, retryReason: 'response body could not be read', message: /response body could not be read/ },
+  { outcome: 'body-timeout', apiStatus: undefined, status: undefined, retryReason: 'request timed out', message: /request timed out/ },
+  { outcome: 'http-body-timeout', apiStatus: 503, status: undefined, retryReason: 'request timed out', message: /request timed out \(firecrawl API returned HTTP 503 \(service unavailable or failing\)\)/ },
+]) {
+  test(`listing fetch logs a retry and the terminal outcome ${final.message.source}`, async (t) => {
+    const { records, output } = captureAddLogs(t);
+    const fx = await addFixture('firecrawl');
+    const origin = `https://retry-${final.outcome}-${final.apiStatus ?? final.status ?? 'none'}.test`;
+    const url = `${origin}/private-index?token=query-secret#private-fragment`;
+    const body = 'provider-secret https://signup.test/private';
+    const waitSeconds = final.apiStatus === 429 ? 1 : 0;
+    let attempts = 0;
+    const stub = stubFetch((requestUrl, init) => {
+      if (requestUrl === `${origin}/robots.txt`) return new Response('', { status: 404 });
+      assert.equal(requestUrl, 'https://api.firecrawl.dev/v2/scrape');
+      assert.equal(JSON.parse(String(init?.body)).url, url);
+      if (++attempts === 1) {
+        return new Response(body, { status: 429, headers: { 'Retry-After': String(waitSeconds) } });
+      }
+      if (final.outcome === 'http') return new Response(body, { status: final.apiStatus });
+      if (final.outcome === 'network') throw new TypeError(`fetch failed ${url} ${body}`);
+      if (final.outcome === 'invalid-json') {
+        return new Response(`<html>${body}</html>`, { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      if (final.outcome === 'body-read-failure') {
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers(),
+          async json(): Promise<never> { throw new TypeError(`terminated provider-secret ${url}`); },
+        } as unknown as Response;
+      }
+      if (final.outcome === 'body-timeout') {
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers(),
+          async json(): Promise<never> { throw new DOMException(`provider-secret ${url}`, 'TimeoutError'); },
+        } as unknown as Response;
+      }
+      if (final.outcome === 'http-body-timeout') {
+        return {
+          status: 503,
+          ok: false,
+          headers: new Headers(),
+          async text(): Promise<never> { throw new DOMException(`provider-secret ${url}`, 'TimeoutError'); },
+        } as unknown as Response;
+      }
+      return final.status !== undefined
+        ? Response.json({ data: { html: '', metadata: { statusCode: final.status } } })
+        : Response.json({ data: { html: '' } });
+    });
+    try {
+      const cookie = await login(fx.app);
+      const res = await fx.app.request(`${BASE}/admin/add`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', cookie },
+        body: JSON.stringify({ url, name: 'Sensitive feed name' }),
+      });
+      assert.deepEqual(await res.json(), { ok: true, status: 'started' });
+      const job = await waitForTerminalJob(fx.app, cookie, url);
+      assert.equal(job.state, 'failed');
+      assert.equal(attempts, 2);
+      assertAddLogSequence(records, 'failed');
+      assert.match(String(records.find((r) => r.stage === 'robots')?.msg), /robots\.txt/);
+      assert.match(String(records.find((r) => r.stage === 'index-fetch')?.msg), /Fetching the publisher listing page/);
+      const retries = records.filter((r) => r.stage === 'provider-retry');
+      assert.equal(retries.length, 1);
+      assert.equal(retries[0]?.waitSeconds, waitSeconds);
+      assert.match(String(retries[0]?.msg), new RegExp(`firecrawl API.*429.*retrying in ${waitSeconds}s`));
+      const retryFailures = records.filter((r) => r.stage === 'provider-retry-failed');
+      assert.equal(retryFailures.length, 1);
+      assert.equal(retryFailures[0]?.event, 'progress');
+      assert.equal(retryFailures[0]?.provider, 'firecrawl');
+      assert.equal(retryFailures[0]?.apiStatus, final.apiStatus);
+      assert.equal(retryFailures[0]?.status, final.status);
+      assert.equal(retryFailures[0]?.reason, final.retryReason);
+      assert.match(String(retryFailures[0]?.msg), /^firecrawl request failed after retry/);
+      if (final.retryReason !== undefined) {
+        assert.ok(String(retryFailures[0]?.msg).startsWith(`firecrawl request failed after retry: ${final.retryReason}`));
+      }
+      assert.match(String(retryFailures[0]?.msg), final.message);
+      const terminal = records.at(-1);
+      assert.equal(terminal?.stage, 'index-fetch');
+      assert.equal(terminal?.provider, 'firecrawl');
+      assert.equal(terminal?.apiStatus, final.apiStatus);
+      assert.equal(terminal?.status, final.status);
+      assert.match(String(terminal?.msg), /failed during listing page fetch/);
+      assert.match(String(terminal?.msg), final.message);
+      assert.match(String(terminal?.reason), final.message);
+      assert.doesNotMatch(output.join(''), /retry-[a-z0-9-]+\.test|private-index|query-secret|private-fragment|Sensitive feed name|provider-secret|signup\.test|dashboard|Admin add progress/);
+    } finally {
+      stub.restore();
+      fx.db.close();
+      await removeTempDir(fx.dir);
+    }
+  });
+}
+
+test('sitemap discovery followed by Firecrawl candidate failures is visible in Admin and redacted on stdout', async (t) => {
+  const { records, output } = captureAddLogs(t);
+  const fx = await addFixture('firecrawl');
+  const origin = 'https://add-log-failure.test';
+  const url = `${origin}/news/private-path?token=query-secret#private-fragment`;
+  const providerBody = 'Keyless free-tier limit; credential=provider-secret; sign up at https://signup.test/private';
+  const sitemap = `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${origin}/news/private-path/2026-08-12/private-story</loc></url><url><loc>${origin}/news/private-path/2026-08-13/private-target-story</loc></url><url><loc>${origin}/news/private-path/2026-08-14/private-second-story</loc></url></urlset>`;
+  let privateStoryAttempts = 0;
+  const stub = stubFetch((requestUrl, init) => {
+    if (requestUrl === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    assert.equal(requestUrl, 'https://api.firecrawl.dev/v2/scrape');
+    const target = new URL(JSON.parse(String(init?.body)).url);
+    if (target.pathname === '/sitemap.xml') return Response.json({ data: { html: sitemap } });
+    if (target.pathname === '/news/private-path') return Response.json({ data: { html: '<html><title>News</title></html>' } });
+    if (target.pathname.endsWith('/private-story')) {
+      privateStoryAttempts++;
+      if (privateStoryAttempts === 1) {
+        return new Response(providerBody, { status: 429, headers: { 'Retry-After': '0' } });
+      }
+      return new Response(providerBody, { status: 503 });
+    }
+    if (target.pathname.endsWith('/private-target-story')) {
+      return Response.json({ data: { html: '', metadata: { statusCode: 429 } } });
+    }
+    assert.match(target.pathname, /private-second-story$/);
+    throw new DOMException(`provider-secret ${url}`, 'TimeoutError');
+  });
+  try {
+    const cookie = await login(fx.app);
+    const res = await fx.app.request(`${BASE}/admin/add`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', cookie },
+      body: JSON.stringify({ url, name: 'Sensitive feed name' }),
+    });
+    assert.deepEqual(await res.json(), { ok: true, status: 'started' });
+    const job = await waitForTerminalJob(fx.app, cookie, url);
+    assert.equal(job.state, 'failed');
+    assert.equal(job.result, null);
+    assert.ok(job.log.some((l) => l.includes('sitemap: discovered candidates')));
+    assert.ok(job.log.some((l) => l.includes('Keyless free-tier')));
+    assert.ok(job.log.some((l) => l.includes('provider-secret')));
+    assert.match(String(job.error), /parse failed for the first candidates/);
+    assert.match(String(job.error), /TimeoutError/);
+    assert.doesNotMatch(String(job.error), /Keyless free-tier/);
+    assert.ok(job.error?.includes(url));
+
+    assertAddLogSequence(records, 'failed');
+    assert.ok(records.some((r) => r.event === 'progress' && r.stage === 'sitemap-candidates'));
+    const providerRetries = records.filter(
+      (r) => r.event === 'progress' && r.stage === 'provider-retry',
+    );
+    assert.deepEqual(
+      providerRetries.map((r) => [r.provider, r.apiStatus, r.status]),
+      [['firecrawl', 429, undefined]],
+    );
+    const candidateFailures = records.filter(
+      (r) => r.event === 'progress' && r.stage === 'candidate-parse-failed',
+    );
+    assert.deepEqual(
+      candidateFailures.map((r) => [r.provider, r.apiStatus, r.status, r.reason]),
+      [
+        ['firecrawl', 503, undefined, undefined],
+        ['firecrawl', undefined, 429, 'firecrawl returned no HTML'],
+        ['firecrawl', undefined, undefined, 'request timed out'],
+      ],
+    );
+    const terminal = records.at(-1);
+    assert.equal(terminal?.event, 'failed');
+    assert.equal(terminal?.level, 50);
+    assert.equal(terminal?.stage, 'dry-run-parse');
+    assert.equal(terminal?.provider, undefined);
+    assert.equal(terminal?.apiStatus, undefined);
+    assert.equal(terminal?.status, undefined);
+    assert.deepEqual(terminal?.lastSample, { provider: 'firecrawl', reason: 'request timed out' });
+    assert.match(String(terminal?.reason), /^could not parse the sampled articles \(last sample: request timed out\)$/);
+    assert.match(String(terminal?.msg), /dry-run article parsing: could not parse the sampled articles \(last sample: request timed out\)/i);
+    assert.doesNotMatch(output.join(''), /add-log-failure\.test|private-path|query-secret|private-fragment|private-story|private-target-story|private-second-story|Sensitive feed name|provider-secret|signup\.test|Keyless free-tier/);
+  } finally {
+    stub.restore();
+    fx.db.close();
+    await removeTempDir(fx.dir);
+  }
+});
+
+test('a failed optional sitemap probe retry is logged with bounded diagnostics', async (t) => {
+  const { records, output } = captureAddLogs(t);
+  const fx = await addFixture('firecrawl');
+  const origin = 'https://sitemap-retry-failure.test';
+  const url = `${origin}/news/private-path`;
+  let sitemapAttempts = 0;
+  const stub = stubFetch((requestUrl, init) => {
+    if (requestUrl === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    assert.equal(requestUrl, 'https://api.firecrawl.dev/v2/scrape');
+    const target = new URL(JSON.parse(String(init?.body)).url);
+    if (target.pathname === '/news/private-path') {
+      return Response.json({ data: { html: '<html><title>News</title></html>' } });
+    }
+    if (target.pathname === '/sitemap.xml') {
+      sitemapAttempts++;
+      if (sitemapAttempts === 1) {
+        return new Response('provider-secret https://signup.test/private', {
+          status: 429,
+          headers: { 'Retry-After': '0' },
+        });
+      }
+      return Response.json({ data: { html: '', metadata: { statusCode: 429.5 } } });
+    }
+    if (target.pathname === '/sitemap_index.xml' || target.pathname === '/wp-sitemap.xml') {
+      return Response.json({ data: { html: '', metadata: { statusCode: 404 } } });
+    }
+    throw new Error(`unexpected fetch ${requestUrl}`);
+  });
+  try {
+    const cookie = await login(fx.app);
+    const res = await fx.app.request(`${BASE}/admin/add`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', cookie },
+      body: JSON.stringify({ url, name: 'Sitemap Retry' }),
+    });
+    assert.deepEqual(await res.json(), { ok: true, status: 'started' });
+    const job = await waitForTerminalJob(fx.app, cookie, url);
+    assert.equal(job.state, 'failed');
+    assertAddLogSequence(records, 'failed');
+    const retryFailure = records.find((r) => r.event === 'progress' && r.stage === 'provider-retry-failed');
+    assert.ok(retryFailure);
+    assert.equal(retryFailure?.provider, 'firecrawl');
+    assert.equal(retryFailure?.apiStatus, undefined);
+    assert.equal(retryFailure?.status, undefined);
+    assert.equal(retryFailure?.reason, 'firecrawl returned no HTML');
+    assert.match(String(retryFailure?.msg), /firecrawl request failed after retry: firecrawl returned no HTML/);
+    const terminal = records.at(-1);
+    assert.equal(terminal?.event, 'failed');
+    assert.equal(terminal?.stage, 'dry-run-discover');
+    assert.equal(terminal?.provider, undefined);
+    assert.equal(terminal?.apiStatus, undefined);
+    assert.match(String(terminal?.msg), /no candidate articles found/);
+    assert.doesNotMatch(output.join(''), /sitemap-retry-failure\.test|private-path|provider-secret|signup\.test/);
+  } finally {
+    stub.restore();
     fx.db.close();
     await removeTempDir(fx.dir);
   }
