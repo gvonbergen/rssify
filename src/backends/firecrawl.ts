@@ -116,7 +116,7 @@ export class FirecrawlBackend {
       }
       throw new Error('firecrawl returned no HTML for ' + url);
     }
-    if (statusCode === 429) {
+    if (dispatchGate && statusCode === 429) {
       const err = new Error(`firecrawl target ${url} -> 429`) as Error & { status?: number };
       err.status = 429;
       throw err;

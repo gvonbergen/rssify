@@ -119,10 +119,26 @@ export function withArticleCooldown(
       await new Promise<void>((resolve) => setTimeout(resolve, remaining));
     }
   };
+  const publishThrottle = async (requestedUrl: string): Promise<boolean> => {
+    if (!sameDestination(requestedUrl, targetUrl)) return false;
+    try {
+      await cooldown.setNotBefore(
+        hostnameOf(requestedUrl),
+        Date.now() + ARTICLE_RETRY_DEFAULT_MS,
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  };
   const camofox: Backends['camofox'] = {
     ...backends.camofox,
     async fetch(url, fetchOpts) {
-      return backends.camofox.fetch(url, { ...(fetchOpts ?? {}), dispatchGate: gateFor(url) });
+      return backends.camofox.fetch(url, {
+        ...(fetchOpts ?? {}),
+        dispatchGate: gateFor(url),
+        onPublisherThrottle: publishThrottle,
+      });
     },
   };
   return {
@@ -169,9 +185,10 @@ export function withArticleRetry(
             : ARTICLE_RETRY_DEFAULT_MS;
         const host = hostnameOf(url);
         budget.dispatched = true;
+        const published = (throttle as { cooldownPublished?: boolean }).cooldownPublished === true;
         let effective: number;
         try {
-          await cooldown.setNotBefore(host, Date.now() + delay);
+          if (!published) await cooldown.setNotBefore(host, Date.now() + delay);
           effective = cooldown.notBeforeSync(host);
         } catch (storageError) {
           const deferred = new ArticleDeferredError(url, delay, true, 'throttle');

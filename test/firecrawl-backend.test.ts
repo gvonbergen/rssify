@@ -108,6 +108,26 @@ test('scrape preserves metadata target status when HTML is empty', async () => {
   }
 });
 
+test('scrape returns target 429 metadata to non-article callers and throws for article dispatch gates', async () => {
+  const stub = stubFetch([
+    {
+      status: 200,
+      body: JSON.stringify({ data: { html: '<p>429 page</p>', metadata: { statusCode: 429 } } }),
+    },
+  ]);
+  try {
+    const r = await backend.scrape('https://firecrawl.dev/x');
+    assert.equal(r.html, '<p>429 page</p>');
+    assert.equal(r.metadata.statusCode, 429);
+    await assert.rejects(
+      backend.scrape('https://firecrawl.dev/x', { dispatchGate: async (start) => start() }),
+      (err: unknown) => (err as { status?: number }).status === 429,
+    );
+  } finally {
+    stub.restore();
+  }
+});
+
 test('scrape honors Retry-After and retries once on a 429', async () => {
   const stub = stubFetch([
     { status: 429, body: '{"error":"rate limited"}', headers: { 'retry-after': '0' } },

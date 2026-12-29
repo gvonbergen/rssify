@@ -59,14 +59,21 @@ export class CamofoxBackend {
     }
     let lastErr: unknown;
     const runDispatch = opts?.dispatchGate ?? (<T>(start: () => Promise<T>) => start());
+    const articleCall = opts?.dispatchGate !== undefined || opts?.onPublisherThrottle !== undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const result = (await runDispatch(() =>
-          this.fetchOnce(url, opts, true) as Promise<string | { html: string; status: number | null }>,
-        )) as { html: string; status: number | null };
-        if (result.status === 429) {
-          const err = new Error(`camofox fetch ${url} -> 429`) as Error & { status?: number };
+          this.fetchOnce(url, opts, true) as Promise<
+            string | { html: string; status: number | null; throttlePublished?: boolean }
+          >,
+        )) as { html: string; status: number | null; throttlePublished?: boolean };
+        if (articleCall && result.status === 429) {
+          const err = new Error(`camofox fetch ${url} -> 429`) as Error & {
+            status?: number;
+            cooldownPublished?: boolean;
+          };
           err.status = 429;
+          err.cooldownPublished = result.throttlePublished === true;
           throw err;
         }
         return result;
@@ -87,7 +94,7 @@ export class CamofoxBackend {
     url: string,
     opts?: CamofoxFetchOpts,
     wantStatus = false,
-  ): Promise<string | { html: string; status: number | null }> {
+  ): Promise<string | { html: string; status: number | null; throttlePublished?: boolean }> {
     // camofox-browser v1.13+ requires sessionKey (a tab-group identifier; any
     // label works) alongside userId — we reuse user_id as the group label.
     const tab = (await this.request('POST', '/tabs', {
@@ -123,10 +130,15 @@ export class CamofoxBackend {
       if (wantStatus) {
         if (val && typeof val === 'object') {
           const v = val as { html?: unknown; status?: unknown };
-          return {
+          const result = {
             html: typeof v.html === 'string' ? v.html : String(v.html ?? ''),
             status: typeof v.status === 'number' ? v.status : null,
           };
+          if (result.status === 429 && opts?.onPublisherThrottle) {
+            const published = await opts.onPublisherThrottle(url).catch(() => false);
+            return { ...result, throttlePublished: published };
+          }
+          return result;
         }
         return { html: String(val ?? ''), status: null };
       }

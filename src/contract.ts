@@ -281,6 +281,7 @@ export interface CamofoxFetchOpts {
   waitMs?: number;
   evaluateJs?: string;
   dispatchGate?: DispatchGate;
+  onPublisherThrottle?: (url: string) => Promise<boolean>;
 }
 
 export interface PlainFetchOpts {

@@ -290,6 +290,66 @@ test('article retry only covers the destination article URL, never caption reque
   ]);
 });
 
+
+test('Camofox article 429 publishes the host cooldown before delayed tab cleanup', async (t) => {
+  const { CamofoxBackend } = await import('../src/backends/camofox.ts');
+  const cfg = structuredClone(DEFAULT_CONFIG.backends.camofox);
+  cfg.base_url = 'http://browser.test:9377';
+  const backend = new CamofoxBackend(cfg);
+  const calls: string[] = [];
+  let releaseDelete!: () => void;
+  const deleteGate = new Promise<void>((resolve) => {
+    releaseDelete = resolve;
+  });
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    calls.push(`${init?.method ?? 'GET'} ${url}`);
+    if (String(url).endsWith('/tabs')) return Response.json({ tabId: 'tab1' });
+    if (String(url).endsWith('/evaluate')) {
+      return Response.json({ result: { html: '<html>429 page</html>', status: 429 } });
+    }
+    if (init?.method === 'DELETE') {
+      await deleteGate;
+      return new Response(null, { status: 204 });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const cooldown = createMemoryCooldownStore();
+  const gated = withArticleCooldown(
+    { ...fakeBackends({}), camofox: { fetch: (u, o) => backend.fetch(u, o) } } as Backends,
+    { cooldown, url: articleUrl, budget: createArticleWaitBudget() },
+  );
+  const request = gated.camofox.fetch(articleUrl);
+  const checked = assert.rejects(
+    request,
+    (err: unknown) => err instanceof Error && (err as { status?: number }).status === 429,
+  );
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.ok(calls.some((call) => call.startsWith('DELETE ')));
+  assert.ok((await cooldown.notBefore('publisher.test')) > Date.now());
+  releaseDelete();
+  await checked;
+  assert.equal(calls.filter((call) => call.startsWith('POST') && call.endsWith('/tabs')).length, 1);
+});
+
+test('Camofox non-article fetchWithStatus returns a publisher 429 status', async (t) => {
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    if (String(url).endsWith('/tabs')) return Response.json({ tabId: 'tab1' });
+    if (String(url).endsWith('/evaluate')) {
+      return Response.json({ result: { html: '<html>429 page</html>', status: 429 } });
+    }
+    if (init?.method === 'DELETE') return new Response(null, { status: 204 });
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const cfg = structuredClone(DEFAULT_CONFIG.backends.camofox);
+  cfg.base_url = 'http://browser.test:9377';
+  const backend = new (await import('../src/backends/camofox.ts')).CamofoxBackend(cfg);
+  assert.deepEqual(await backend.fetchWithStatus(articleUrl), {
+    html: '<html>429 page</html>',
+    status: 429,
+  });
+  assert.equal(await backend.fetch(articleUrl), '<html>429 page</html>');
+});
+
 test('Camofox makes no request without a URL and works with an explicit URL and no key', async (t) => {
   const requests: string[] = [];
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
