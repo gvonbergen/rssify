@@ -361,8 +361,10 @@ test('settings page keeps invalid stored engine priority until explicitly repair
 
       const view = readGlobalSettings(fx.paths);
       assert.equal(view.enginePriorityInvalid, true);
+      assert.equal($('.chip-list[data-field="enginePriority"]').attr('data-preserve-untouched'), '');
       const patch = fullGlobalPatch(view);
       delete (patch as Record<string, unknown>).llmPriority;
+      delete (patch as Record<string, unknown>).enginePriority;
       patch.feedItemLimit = 11;
       const saved = await post(app, cookie, '/admin/settings', JSON.stringify({ patch }));
       assert.equal(saved.status, 200);
@@ -386,9 +388,59 @@ test('settings page keeps invalid stored engine priority until explicitly repair
       const repairedView = readGlobalSettings(fx.paths);
       assert.equal(repairedView.enginePriorityInvalid, false);
       assert.deepEqual(repairedView.enginePriority, ['plain']);
+
+      const staleSave = await post(
+        app,
+        cookie,
+        '/admin/settings',
+        JSON.stringify({ patch: { feedItemLimit: 12 } }),
+      );
+      assert.equal(staleSave.status, 200);
+      const afterStale = YAML.parse(await readFile(fx.paths.configPath, 'utf8')) as {
+        defaults: { engine_priority: string[] };
+      };
+      assert.deepEqual(afterStale.defaults.engine_priority, ['plain']);
+
+      const clear = await post(
+        app,
+        cookie,
+        '/admin/settings',
+        JSON.stringify({ patch: { enginePriority: [] } }),
+      );
+      assert.equal(clear.status, 200);
+      const cleared = YAML.parse(await readFile(fx.paths.configPath, 'utf8')) as {
+        defaults: { engine_priority: string[] };
+      };
+      assert.deepEqual(cleared.defaults.engine_priority, []);
     });
   }
 });
+
+test('per-feed invalid stored engine priority is distinct from inheritance and resettable', () =>
+  withFixture(async (fx) => {
+    insertSite(fx.db, siteRow('heise'));
+    updateSiteConfig(fx.db, 'heise', JSON.stringify({ extract: { enginePriority: ['bogus'] } }));
+    const view = readSiteSettings(fx.db, 'heise', fx.config);
+    assert.equal(view.enginePriorityInvalid, true);
+    assert.equal(view.enginePriority.source, 'site');
+    assert.deepEqual(view.enginePriority.value, []);
+    const app = appFor(fx);
+    const { cookie } = await signIn(app);
+    const $ = await page(app, cookie, '/admin/sites/heise');
+    assert.match($('body').text(), /Stored per-feed priority is invalid/);
+    assert.equal($('button[data-reset-field="enginePriority"]').length, 1);
+    assert.doesNotMatch($('body').text(), /bogus/);
+    const reset = await post(
+      app,
+      cookie,
+      '/admin/sites/heise',
+      JSON.stringify({ patch: { enginePriority: null } }),
+    );
+    assert.equal(reset.status, 200);
+    const after = readSiteSettings(fx.db, 'heise', fx.config);
+    assert.equal(after.enginePriorityInvalid, false);
+    assert.equal(after.enginePriority.source, 'default');
+  }));
 
 test('controls save writes only the changed scalar and leaves inheritance intact', () =>
   withFixture(async (fx) => {

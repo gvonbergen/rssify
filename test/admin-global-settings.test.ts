@@ -211,6 +211,34 @@ test('validateGlobalPatch enforces type, range, and endpoint-name rules', async 
   }
 });
 
+test('unrelated save preserves an invalid stored Firecrawl base URL when omitted', async () => {
+  const { dir, paths } = await isolatedConfig();
+  try {
+    const disk = YAML.parse(await readFile(paths.configPath, 'utf8')) as {
+      backends: { firecrawl: Record<string, unknown> };
+      defaults: Record<string, unknown>;
+    };
+    disk.backends.firecrawl.base_url = null;
+    await writeFile(paths.configPath, YAML.stringify(disk), 'utf8');
+    const view = readGlobalSettings(paths);
+    assert.equal(view.firecrawl.baseUrl as unknown, null);
+    const changed = applyGlobalSettings({ feedItemLimit: 12 }, paths).changed;
+    assert.deepEqual(changed, ['defaults.feed_item_limit']);
+    const after = YAML.parse(await readFile(paths.configPath, 'utf8')) as {
+      backends: { firecrawl: { base_url: unknown } };
+      defaults: { feed_item_limit: number };
+    };
+    assert.equal(after.backends.firecrawl.base_url, null);
+    assert.equal(after.defaults.feed_item_limit, 12);
+    assert.throws(
+      () => applyGlobalSettings({ firecrawlBaseUrl: '' }, paths),
+      /firecrawlBaseUrl/,
+    );
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
 test('llmPriority reorders existing endpoints without touching their definitions', async () => {
   const { dir, paths, config } = await isolatedConfig();
   try {

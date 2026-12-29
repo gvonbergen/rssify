@@ -739,7 +739,6 @@ const GLOBAL_BASELINE = {
   camofoxUserId: 'rssify',
   camofoxRequestTimeoutMs: 60000,
   firecrawlMode: 'cloud',
-  firecrawlBaseUrl: 'https://api.firecrawl.dev',
   firecrawlRequestTimeoutMs: 60000,
   plainUserAgent: 'rssify/0.1 (+https://rss.example.ch)',
   plainRequestTimeoutMs: 30000,
@@ -754,6 +753,36 @@ test('global settings build the flat GlobalSettingsPatch', async () => {
   await tick();
   assert.equal(calls[0].url, 'http://localhost/admin/settings');
   assert.deepEqual(sent(calls), { patch: GLOBAL_BASELINE });
+});
+
+test('global settings: preserve-untouched fields are omitted unless edited', async () => {
+  const { win, calls } = loadAdmin('settings.html', 'http://localhost/admin/settings', {
+    restore: (doc) => {
+      doc.querySelector('.chip-list[data-field="skipUrlPatterns"]').setAttribute('data-preserve-untouched', '');
+    },
+  });
+  submit(win, win.document.querySelector('form[data-admin-form]'));
+  await tick();
+  const patch = sent(calls).patch;
+  assert.equal('firecrawlBaseUrl' in patch, false);
+  assert.equal('skipUrlPatterns' in patch, false);
+  assert.equal(patch.feedItemLimit, 10);
+
+  const edited = loadAdmin('settings.html', 'http://localhost/admin/settings', {
+    restore: (doc) => {
+      doc.querySelector('.chip-list[data-field="skipUrlPatterns"]').setAttribute('data-preserve-untouched', '');
+    },
+  });
+  const doc = edited.win.document;
+  (doc.querySelector('input[name="firecrawlBaseUrl"]') as any).value = 'http://localhost:3002';
+  const input = doc.querySelector('.chip-list[data-field="skipUrlPatterns"] .chip-input') as any;
+  input.value = 'example.com/quote/*';
+  input.dispatchEvent(new edited.win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  submit(edited.win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  const editedPatch = sent(edited.calls).patch;
+  assert.equal(editedPatch.firecrawlBaseUrl, 'http://localhost:3002');
+  assert.deepEqual(editedPatch.skipUrlPatterns, ['example.com/quote/*']);
 });
 
 test('global settings: 400 field errors are surfaced', async () => {

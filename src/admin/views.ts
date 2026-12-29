@@ -185,7 +185,7 @@ function chipList(
   label: string,
   items: string[],
   note?: string,
-  opts: { inherited?: boolean; reset?: boolean } = {},
+  opts: { inherited?: boolean; reset?: boolean; preserveUntouched?: boolean } = {},
 ): string {
   const chips = items
     .map(
@@ -201,7 +201,7 @@ function chipList(
   const reset = opts.reset ? resetButton(field) : '';
   return `<div class="admin-field${opts.inherited ? ' is-inherited' : ''}">
 ${fieldHeading(label, badge, reset)}
-<div class="chip-list" data-field="${esc(field)}" data-initial='${esc(JSON.stringify(items))}'>
+<div class="chip-list" data-field="${esc(field)}" data-initial='${esc(JSON.stringify(items))}'${opts.preserveUntouched ? ' data-preserve-untouched' : ''}>
 <input type="hidden" name="${esc(field)}" value='${esc(JSON.stringify(items))}'>
 <ul class="chip-list-items">${chips}</ul>
 <span class="chip-add-row">
@@ -259,6 +259,7 @@ function textField(
     list?: string;
     inherited?: boolean;
     reset?: boolean;
+    preserveUntouched?: boolean;
     /** Patch key the reset button clears, when it differs from `name`. */
     resetField?: string;
     /** Plain-language “what it controls” help line rendered under the input. */
@@ -275,6 +276,7 @@ function textField(
     opts.step ? `step="${opts.step}"` : '',
     opts.placeholder ? `placeholder="${esc(opts.placeholder)}"` : '',
     opts.list ? `list="${opts.list}"` : '',
+    opts.preserveUntouched ? 'data-preserve-untouched' : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -427,6 +429,7 @@ export function settingsPage(view: GlobalSettings, passwordSet: boolean): string
               'Fetch cascade order (first tries first)',
               [],
               'Stored engine priority is invalid — add engines in order to replace it; leaving this empty preserves the current setting.',
+              { preserveUntouched: true },
             )
           : reorderList(
               'enginePriority',
@@ -497,7 +500,7 @@ export function settingsPage(view: GlobalSettings, passwordSet: boolean): string
       'applies after server restart',
       [
         selectField({ id: 'g-fm', name: 'firecrawlMode', label: 'Mode', value: view.firecrawl.mode, options: ['cloud', 'selfhosted'], help: 'Declared values are cloud and selfhosted, but the adapter uses the base URL — changing mode alone does not redirect requests.' }),
-        textField({ id: 'g-fb', name: 'firecrawlBaseUrl', label: 'Base URL', value: view.firecrawl.baseUrl, help: 'Firecrawl API address. Set this to your own endpoint for a self-hosted instance.' }),
+        textField({ id: 'g-fb', name: 'firecrawlBaseUrl', label: 'Base URL', value: view.firecrawl.baseUrl, preserveUntouched: true, help: 'Firecrawl API address. Set this to your own endpoint for a self-hosted instance.' }),
         textField({ id: 'g-ft', name: 'firecrawlRequestTimeoutMs', label: 'Timeout (ms)', type: 'number', value: String(view.firecrawl.requestTimeoutMs), min: 1 }),
         `<div class="admin-field">
 <label for="g-fk">API key <span class="key-state">${view.firecrawl.apiKeySet ? 'set (in .env)' : 'not set'}</span></label>
@@ -766,7 +769,9 @@ ${radio('until404', 'until 404')}
       'enginePriority',
       'Fetch cascade (per-feed order)',
       view.enginePriority.value,
-      view.enginePriority.source === 'default' ? 'Inherited from global settings.' : 'Replaces the global cascade order for this feed.',
+      view.enginePriorityInvalid
+        ? 'Stored per-feed priority is invalid — reset to inherit the global cascade.'
+        : view.enginePriority.source === 'default' ? 'Inherited from global settings.' : 'Replaces the global cascade order for this feed.',
       { inherited: view.enginePriority.source === 'default', reset: view.enginePriority.source === 'site' },
     ),
   ].join('\n');
