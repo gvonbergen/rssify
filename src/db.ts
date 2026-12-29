@@ -49,6 +49,7 @@ export interface ItemRow {
   url: string;
   title: string;
   published_at: number | null;
+  published_at_explicit?: 0 | 1;
   first_seen: number;
   content_path: string;
   content_hash: string | null;
@@ -100,6 +101,7 @@ CREATE TABLE IF NOT EXISTS items (
   url TEXT NOT NULL,
   title TEXT NOT NULL,
   published_at INTEGER,
+  published_at_explicit INTEGER NOT NULL DEFAULT 0,
   first_seen INTEGER NOT NULL,
   content_path TEXT NOT NULL,
   content_hash TEXT,
@@ -183,6 +185,9 @@ export function openDb(config: AppConfig): Db {
   const itemCols = db.prepare('PRAGMA table_info(items)').all() as { name: string }[];
   if (!itemCols.some((c) => c.name === 'raw_path')) {
     db.exec('ALTER TABLE items ADD COLUMN raw_path TEXT');
+  }
+  if (!itemCols.some((c) => c.name === 'published_at_explicit')) {
+    db.exec('ALTER TABLE items ADD COLUMN published_at_explicit INTEGER NOT NULL DEFAULT 0');
   }
   // Remove the legacy AI-summary column once no scrape is in flight (a run
   // started under old code may still INSERT with a summary value).
@@ -313,9 +318,9 @@ export function itemBelongsToSite(db: Db, site: string, hash: string): boolean {
 }
 export function insertItem(db: Db, it: ItemRow): void {
   db.prepare(
-    `INSERT INTO items (site,hash,url,title,published_at,first_seen,content_path,content_hash,raw_path)
-     VALUES (@site,@hash,@url,@title,@published_at,@first_seen,@content_path,@content_hash,@raw_path)`,
-  ).run(it);
+    `INSERT INTO items (site,hash,url,title,published_at,published_at_explicit,first_seen,content_path,content_hash,raw_path)
+     VALUES (@site,@hash,@url,@title,@published_at,@published_at_explicit,@first_seen,@content_path,@content_hash,@raw_path)`,
+  ).run({ ...it, published_at_explicit: it.published_at_explicit ?? 0 });
 }
 /** Delete one exact item; item_sections rows cascade through the foreign key. */
 export function deleteItem(db: Db, site: string, hash: string): number {

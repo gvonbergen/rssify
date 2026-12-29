@@ -31,6 +31,8 @@ export interface DiscoveredItem {
   url: string;
   hintTitle?: string;
   hintDate?: string;
+  /** Valid source-selected publication date, not an ordinary listing hint. */
+  publishedAtOverride?: string;
   sitemapPriorEmittedAt?: number;
   /**
    * Module-owned payload passed through from discover() to parse() (the app
@@ -58,7 +60,7 @@ export interface Article {
   /** Pre-cleaned module path: pass through scrape/module metadata here. */
   metadata?: Record<string, unknown>;
   publishedAt?: string; // ISO 8601 if discoverable
-  /** Set by generic parse when publishedAt was derived from page metadata/hint. */
+  /** True for a derived page/listing date, false for an explicit source choice. */
   publishedAtDerived?: boolean;
   author?: string;
   bylineImage?: string;

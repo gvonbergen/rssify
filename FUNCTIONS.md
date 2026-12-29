@@ -86,7 +86,7 @@ All commands open the DB via `withDb()` (creates config if missing). Invoke:
 | `images <site> [action]` | View/set picture stripping: `on \| off \| none`. Applied at serve time. | |
 | `reprofile <site>` | Re-fetch index, re-detect extraction mode, update saved profile. Skips explicit `youtube-channel` sources (never rewrites their channel config). | |
 | `sitemap refresh <site>` | Read the site's robots.txt ONCE on demand and save its advertised `Sitemap:` URLs to the existing feed (`discovery.sitemaps`) — the explicit opt-in for feeds registered before the add-time capture ([§20c](#20c-srcsitemap-refreshts--explicit-sitemap-hint-refresh)). Discovery modules that cannot use hints (`youtube-channel`, googlenews) are refused before any fetch/write; failed/empty reads never erase valid persisted hints. | `--sitemap-url <url>` (repeatable; saves explicit URLs instead of reading robots.txt); `--dry-run` |
-| `reprocess <site>` | Re-clean **stored items from saved raw HTML** (no re-scrape). Updates content hash, title; page date only when plausible (`<= first_seen + 1 day`), and an implausible future `published_at` is reset to `first_seen`. For an explicit `youtube-channel` source it never re-cleans stored summaries but instead runs that module's in-place premature-item refresh (`refreshStoredItems` with `explicit: true`, §18c). | `--refetch` (re-fetch pages instead of using raw) |
+| `reprocess <site>` | Re-clean **stored items from saved raw HTML** (no re-scrape). Updates content hash, title; page date only for items without an explicit source-selected date and when plausible (`<= first_seen + 1 day`), and an implausible future `published_at` is reset to `first_seen`. For an explicit `youtube-channel` source it never re-cleans stored summaries but instead runs that module's in-place premature-item refresh (`refreshStoredItems` with `explicit: true`, §18c). | `--refetch` (re-fetch pages instead of using raw) |
 | `scrape <site> [section]` | Manual scrape; `<site>` may be `<site>/<section>`. | `--force` |
 | `serve` | Start HTTP server + scheduler. | `--port`, `--host`, `--all`, `--limit <n>` |
 | `remove <site> [section]` | Unregister site (deletes `sites/<site>.ts` + `.config.json` only when the site owns that module path; keeps `data/` unless `--purge`) or one section. | `--purge` |
@@ -651,7 +651,7 @@ Tables (all created idempotently by `openDb`):
 |---|---|---|
 | `sites` | `site PK, url, title, description, schedule, config_json, module_path, private, created_at, last_scrape_at, last_scrape_status, last_error` | `config_json` = all per-site knobs |
 | `sections` | `site FK→sites, section, index_url, title, description, created_at` | PK `(site, section)`; cascade delete |
-| `items` | `site FK→sites, hash, url, title, published_at, first_seen, content_path, content_hash, raw_path` | PK `(site, hash)`; index on `(site, first_seen DESC)` |
+| `items` | `site FK→sites, hash, url, title, published_at, published_at_explicit, first_seen, content_path, content_hash, raw_path` | PK `(site, hash)`; index on `(site, first_seen DESC)` |
 | `item_sections` | `site, section, hash` | PK `(site, section, hash)`; FKs → items + sections, cascade |
 | `scrape_runs` | `id PK AUTOINCREMENT, site, started_at, finished_at, status, discovered, new_items, error, log_excerpt, quality_json, attempts, succeeded` | quality_json, attempts and succeeded added by migrations |
 | `scratch_kv` | `site, key, value` | PK `(site, key)`; per-site module persistence |

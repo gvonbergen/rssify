@@ -55,6 +55,9 @@ export function parseGoogleAlertsFeed(xml: string): DiscoveredItem[] {
       url,
       hintTitle: title || undefined,
       hintDate: published || undefined,
+      // The Atom date describes when the result entered the alert feed, not
+      // when the publisher's page says it was published.
+      publishedAtOverride: Number.isFinite(Date.parse(published)) ? published : undefined,
     });
   });
 
@@ -90,12 +93,8 @@ export async function parse(
 ): Promise<Article> {
   const article = await generic.parse(ctx, backends, item);
 
-  // For feed-backed discovery, Google Alerts' <published> value describes when
-  // the result entered the news feed. Destination pages often contain future
-  // event/effective dates that generic metadata extraction can mistake for the
-  // publication date, so the valid Atom timestamp is authoritative here.
-  if (item.hintDate && Number.isFinite(Date.parse(item.hintDate))) {
-    article.publishedAt = item.hintDate;
+  if (item.publishedAtOverride) {
+    article.publishedAt = item.publishedAtOverride;
     article.publishedAtDerived = false;
   }
 

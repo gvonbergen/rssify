@@ -688,7 +688,8 @@ export async function runSiteScrape(
                   url: cand.url,
                   title: cand.hintTitle || '',
                   html: raw,
-                  publishedAt: choosePublishedDate(rawMeta.publishedAt, cand.hintDate),
+                  publishedAt: cand.publishedAtOverride ?? choosePublishedDate(rawMeta.publishedAt, cand.hintDate),
+                  publishedAtDerived: cand.publishedAtOverride === undefined,
                 };
                 const res = await persistArticle(
                   db,
@@ -1081,6 +1082,7 @@ export async function persistArticle(
           ...attempt,
           html: raw,
           publishedAt: moduleDate ?? choosePublishedDate(recoveredMeta.publishedAt, cand.hintDate),
+          publishedAtDerived: moduleDate == null ? true : attempt.publishedAtDerived,
         };
         sourceEngine = 'firecrawl';
         continue;
@@ -1267,6 +1269,7 @@ export async function persistArticle(
       url: canonical,
       title,
       published_at: publishedMs,
+      published_at_explicit: article.publishedAtDerived === false && publishedMs !== null ? 1 : 0,
       first_seen: nowMs(),
       content_path: contentPath,
       content_hash: sha1(content),

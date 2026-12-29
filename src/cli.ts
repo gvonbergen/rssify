@@ -762,7 +762,7 @@ program
             }
           }
           const oneDayMs = 24 * 60 * 60 * 1000;
-          if (meta.publishedAt) {
+          if (!row.published_at_explicit && meta.publishedAt) {
             const t = Date.parse(meta.publishedAt);
             // Reprocess reads the page's metadata, whose visible-text fallback
             // grabs ANY in-text date (a law's effective date, an event
