@@ -61,17 +61,35 @@ test('resolveEnginePriority: invalid/empty per-site override falls back to the g
   assert.deepEqual(resolveEnginePriority(DEFAULT_CONFIG, { extract: { enginePriority: 'plain' } }), ['plain', 'camofox', 'firecrawl']);
 });
 
-test('resolveArticleEngines: nonempty invalid explicit priorities fail instead of inheriting', () => {
+test('resolveArticleEngines: nonempty invalid explicit priorities fail without echoing values', () => {
+  const secret = 'synthetic-secret-token';
   const cfg = structuredClone(DEFAULT_CONFIG) as AppConfig;
   cfg.defaults.engine = 'plain';
-  cfg.defaults.engine_priority = ['bogus' as EngineName];
+  cfg.defaults.engine_priority = [secret as EngineName];
   const global = resolveArticleEngines(cfg, {});
   assert.deepEqual(global.engines, []);
-  assert.ok(global.error);
+  assert.match(global.error ?? '', /defaults\.engine_priority/);
+  assert.doesNotMatch(global.error ?? '', new RegExp(secret));
+  assert.deepEqual(resolveEnginePriority(cfg, {}), []);
 
   const perSite = resolveArticleEngines(DEFAULT_CONFIG, { extract: { enginePriority: ['bogus'] } });
   assert.deepEqual(perSite.engines, []);
-  assert.ok(perSite.error);
+  assert.match(perSite.error ?? '', /extract\.enginePriority/);
+  assert.doesNotMatch(perSite.error ?? '', /bogus/);
+
+  const nested = resolveArticleEngines(DEFAULT_CONFIG, {
+    extract: { enginePriority: [['firecrawl']] },
+  });
+  assert.deepEqual(nested.engines, []);
+  assert.match(nested.error ?? '', /extract\.enginePriority/);
+
+  const badSingle = structuredClone(DEFAULT_CONFIG) as AppConfig;
+  badSingle.defaults.engine_priority = [];
+  badSingle.defaults.engine = 'synthetic-single-secret' as EngineName;
+  const single = resolveArticleEngines(badSingle, {});
+  assert.deepEqual(single.engines, []);
+  assert.match(single.error ?? '', /defaults\.engine/);
+  assert.doesNotMatch(single.error ?? '', /synthetic-single-secret/);
 
   const emptyList = structuredClone(DEFAULT_CONFIG) as AppConfig;
   emptyList.defaults.engine_priority = [];
@@ -895,6 +913,55 @@ export default { site, discover, parse };
   } finally {
     if (created) await rm(path, { force: true });
     await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: invalid explicit priorities fail before dispatch without leaking values', async (t) => {
+  const secret = 'synthetic-engine-secret-123';
+  const cases = [
+    {
+      label: 'expanded secret in defaults.engine_priority',
+      setup: (config: AppConfig) => {
+        config.defaults.engine = 'plain';
+        config.defaults.engine_priority = [secret as EngineName];
+      },
+      siteConfig: '{}',
+      setting: /defaults\.engine_priority/,
+      leaked: new RegExp(secret),
+    },
+    {
+      label: 'malformed nested per-feed priority',
+      setup: (config: AppConfig) => {
+        config.defaults.engine = 'plain';
+        config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+      },
+      siteConfig: JSON.stringify({ extract: { enginePriority: [['firecrawl']] } }),
+      setting: /extract\.enginePriority/,
+      leaked: null,
+    },
+  ];
+  for (const entry of cases) {
+    await t.test(entry.label, async () => {
+      const dir = await makeTempDir();
+      const { db, config } = openTempDb(dir);
+      entry.setup(config);
+      const requested: string[] = [];
+      t.mock.method(globalThis, 'fetch', async (url: string) => {
+        requested.push(url);
+        throw new Error('unexpected outbound request');
+      });
+      try {
+        seedSite(db);
+        db.prepare('UPDATE sites SET config_json=? WHERE site=?').run(entry.siteConfig, 'example');
+        const result = await runSiteScrape(db, config, 'example');
+        assert.equal(result?.status, 'error');
+        assert.match(result?.error ?? '', entry.setting);
+        if (entry.leaked) assert.doesNotMatch(result?.error ?? '', entry.leaked);
+        assert.deepEqual(requested, []);
+      } finally {
+        await removeTempDir(dir);
+      }
+    });
   }
 });
 

@@ -489,24 +489,55 @@ test('add classifies an off-origin persisted sitemap verdict', async () => {
   }
 });
 
-test('add rejects a nonempty invalid article priority before any outbound request', async () => {
-  const host = `invalid-priority-${randomUUID().slice(0, 8)}.test`;
-  const dir = await makeTempDir();
-  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['bogus' as never] });
-  const stub = stubFetch(() => {
-    throw new Error('unexpected outbound request');
-  });
-  try {
-    await assert.rejects(
-      add(db, config, `https://${host}/news`, 'Invalid Priority'),
-      /No configured article engine/,
-    );
-    assert.deepEqual(stub.fetched, []);
-    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
-  } finally {
-    stub.restore();
-    db.close();
-    await removeTempDir(dir);
+test('add rejects invalid explicit article priorities without leaking values or dispatching', async () => {
+  const secret = 'synthetic-add-secret-456';
+  const cases = [
+    {
+      label: 'expanded secret in defaults.engine_priority',
+      setup: (config: ReturnType<typeof openTempDb>['config']) => {
+        config.defaults.engine = 'plain';
+        config.defaults.engine_priority = [secret as never];
+      },
+      setting: /defaults\.engine_priority/,
+      leaked: new RegExp(secret),
+    },
+    {
+      label: 'malformed nested priority with a configured backend',
+      setup: (config: ReturnType<typeof openTempDb>['config']) => {
+        config.defaults.engine = 'plain';
+        config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+        config.defaults.engine_priority = [['firecrawl']] as never;
+      },
+      setting: /defaults\.engine_priority/,
+      leaked: null,
+    },
+  ];
+  for (const entry of cases) {
+    const host = `invalid-priority-${randomUUID().slice(0, 8)}.test`;
+    const dir = await makeTempDir();
+    const { db, config } = openTempDb(dir);
+    entry.setup(config);
+    const stub = stubFetch(() => {
+      throw new Error('unexpected outbound request');
+    });
+    try {
+      await assert.rejects(
+        add(db, config, `https://${host}/news`, 'Invalid Priority'),
+        (e: unknown) => {
+          const msg = String((e as Error).message);
+          assert.match(msg, /No configured article engine/);
+          assert.match(msg, entry.setting);
+          if (entry.leaked) assert.doesNotMatch(msg, entry.leaked);
+          return true;
+        },
+      );
+      assert.deepEqual(stub.fetched, []);
+      assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+    } finally {
+      stub.restore();
+      db.close();
+      await removeTempDir(dir);
+    }
   }
 });
 
