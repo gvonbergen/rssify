@@ -398,7 +398,7 @@ test('runSiteScrape: plain-first cascade refetches a near-empty article through 
 });
 
 for (const configured of [false, true]) {
-  test(`runSiteScrape: persistent article 429 with Camofox ${configured ? 'configured' : 'absent'}`, async (t) => {
+  test(`runSiteScrape: persistent article 429 defers without advancing to Camofox ${configured ? 'configured' : 'absent'}`, async (t) => {
     const path = `sites/fm-cascade-fake-429-${configured}.ts`;
     const dir = await makeTempDir();
     const { db, config } = openTempDb(dir);
@@ -421,9 +421,10 @@ for (const configured of [false, true]) {
       const result = await runSiteScrape(db, config, 'example');
       const fake = (await import(`../${path}`)) as { attempts: string[] };
       assert.deepEqual(calls, Array(2).fill('https://cascadetest.test/news/a1'));
-      assert.deepEqual(fake.attempts, ['discover:firecrawl', 'parse:plain', ...(configured ? ['parse:camofox'] : [])]);
-      assert.equal(result?.newItems, configured ? 1 : 0);
-      if (!configured) assert.match(result?.error ?? '', /429/);
+      assert.deepEqual(fake.attempts, ['discover:firecrawl', 'parse:plain']);
+      assert.equal(result?.status, 'ok');
+      assert.equal(result?.newItems, 0);
+      assert.equal(sitemapBackoffGet(db, 'cascadetest.test'), 0);
     } finally {
       await rm(path, { force: true });
       await removeTempDir(dir);
