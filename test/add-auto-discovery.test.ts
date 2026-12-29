@@ -7,8 +7,9 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.ts';
 import { ROOT } from '../src/logger.ts';
-import { getSite, listSections, openDb } from '../src/db.ts';
-import { makeTempDir, openTempDb, removeTempDir } from './helpers.ts';
+import { getSite, insertSection, insertSite, listSections, openDb } from '../src/db.ts';
+import { runSiteScrape } from '../src/scraper.ts';
+import { makeTempDir, openTempDb, removeTempDir, sectionRow, siteRow } from './helpers.ts';
 
 /**
  * Regression guard for the removed Pi escalation: when auto-discovery finds
@@ -605,6 +606,126 @@ ${articleLinks.map((u) => `<a href="${u}">A substantial headline about markets t
       rmSync(join(ROOT, `sites/${site}.ts`), { force: true });
       rmSync(join(ROOT, `sites/${site}.config.json`), { force: true });
     }
+  }
+});
+
+test('section add keeps saved article policy and ignores conflicting sidecar policy', async () => {
+  const id = randomUUID().slice(0, 8);
+  const host = `section-policy-${id}.test`;
+  const origin = `https://${host}`;
+  const blockedHost = `blocked-${id}.test`;
+  const excludedSkipUrl = `${origin}/news/excluded-story?token=secret`;
+  const excludedBlacklistUrl = `https://${blockedHost}/news/blocked`;
+  const allowedUrl = `${origin}/news/allowed-story`;
+  const articleHtml = `<html><head><title>Allowed Story</title><meta property="article:published_time" content="2026-08-12T00:00:00Z"></head><body><article><p>${'A substantial report about payment technology and markets today. '.repeat(12)}</p></article></body></html>`;
+  const ident = `fm-section-policy-${id}`;
+  const modulePath = `sites/${ident}.ts`;
+  const sidecarPath = `sites/${ident}.config.json`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, {
+    engine: 'plain',
+    engine_priority: ['plain'],
+    url_blacklist: [blockedHost],
+    skip_url_patterns: [`${host}/news/excluded-*`],
+  });
+  config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+  config.backends.firecrawl.api_key = '';
+  const source = `import { fetchHtml } from '../src/extract/generic.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = '${ident}';
+export async function discover(_ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  return [
+    { url: '${excludedSkipUrl}', hintTitle: 'Excluded skip' },
+    { url: '${excludedBlacklistUrl}', hintTitle: 'Excluded blacklist' },
+    { url: '${allowedUrl}', hintTitle: 'Allowed' },
+  ];
+}
+export async function parse(ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: item.hintTitle || '', html: await fetchHtml(backends, ctx.engine ?? 'plain', item.url) };
+}
+export default { site, discover, parse };
+`;
+  const plainFetches: string[] = [];
+  const firecrawlTargets: string[] = [];
+  const stub = stubFetch((url, target) => {
+    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    if (
+      url === `${origin}/sitemap.xml` ||
+      url === `${origin}/sitemap_index.xml` ||
+      url === `${origin}/wp-sitemap.xml` ||
+      url === `${origin}/extra` ||
+      url === `${origin}/news`
+    ) {
+      return new Response('', { status: 404 });
+    }
+    if (url === 'http://firecrawl.test:3002/v2/scrape') {
+      firecrawlTargets.push(String(target));
+      return Response.json({ data: { html: articleHtml, metadata: {} } });
+    }
+    if (
+      url === excludedSkipUrl ||
+      url === excludedBlacklistUrl ||
+      url === allowedUrl
+    ) {
+      plainFetches.push(url);
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  let createdModule = false;
+  let createdSidecar = false;
+  try {
+    await writeFile(modulePath, source, { encoding: 'utf8', flag: 'wx' });
+    createdModule = true;
+    await writeFile(
+      sidecarPath,
+      JSON.stringify({
+        title: 'Saved feed',
+        template: 'generic',
+        extract: { mode: 'auto', enginePriority: ['firecrawl'], urlBlacklist: [], skipUrlPatterns: [] },
+      }),
+      { encoding: 'utf8', flag: 'wx' },
+    );
+    createdSidecar = true;
+    insertSite(db, {
+      ...siteRow(ident),
+      url: origin,
+      config_json: JSON.stringify({ template: 'generic', extract: { mode: 'auto' } }),
+      module_path: modulePath,
+    });
+    insertSection(db, sectionRow(ident, 'news'));
+    const result = await add(db, config, `${origin}/extra`, undefined);
+    assert.equal(result.section, 'extra');
+    assert.ok(!plainFetches.includes(excludedSkipUrl));
+    assert.ok(!plainFetches.includes(excludedBlacklistUrl));
+    assert.ok(!stub.fetched.includes(excludedSkipUrl));
+    assert.ok(!stub.fetched.includes(excludedBlacklistUrl));
+    assert.deepEqual(firecrawlTargets, []);
+    assert.ok(plainFetches.includes(allowedUrl));
+    const saved = getSite(db, ident)!;
+    const savedCfg = JSON.parse(saved.config_json) as { extract?: Record<string, unknown> };
+    const savedExtract = savedCfg.extract ?? {};
+    assert.equal('enginePriority' in savedExtract, false);
+    assert.equal('urlBlacklist' in savedExtract, false);
+    assert.equal('url_blacklist' in savedExtract, false);
+    assert.equal('skipUrlPatterns' in savedExtract, false);
+    assert.equal('skip_url_patterns' in savedExtract, false);
+
+    plainFetches.length = 0;
+    stub.fetched.length = 0;
+    const scrape = await runSiteScrape(db, config, ident);
+    assert.ok((scrape?.newItems ?? 0) >= 1);
+    assert.ok(!plainFetches.includes(excludedSkipUrl));
+    assert.ok(!plainFetches.includes(excludedBlacklistUrl));
+    assert.ok(!stub.fetched.includes(excludedSkipUrl));
+    assert.ok(!stub.fetched.includes(excludedBlacklistUrl));
+    assert.deepEqual(firecrawlTargets, []);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+    if (createdModule) rmSync(join(ROOT, modulePath), { force: true });
+    if (createdSidecar) rmSync(join(ROOT, sidecarPath), { force: true });
   }
 });
 

@@ -216,6 +216,21 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+function withoutArticlePolicyKeys(config: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...config };
+  const ext = out['extract'];
+  if (isPlainObject(ext)) {
+    const cleaned = { ...ext };
+    delete cleaned['enginePriority'];
+    delete cleaned['urlBlacklist'];
+    delete cleaned['url_blacklist'];
+    delete cleaned['skipUrlPatterns'];
+    delete cleaned['skip_url_patterns'];
+    out['extract'] = cleaned;
+  }
+  return out;
+}
+
 function mergeConfigDefaults(
   defaults: Record<string, unknown>,
   overrides: Record<string, unknown>,
@@ -508,10 +523,10 @@ export async function add(
     }
     const sidecar = sidecarConfig('sites', existingSite.site);
     mergedSiteConfig = sidecar
-      ? mergeConfigDefaults(sidecar.config, storedSiteConfig)
+      ? mergeConfigDefaults(withoutArticlePolicyKeys(sidecar.config), storedSiteConfig)
       : storedSiteConfig;
   }
-  const resolvedArticle = resolveArticleEngines(config, existingSite ? mergedSiteConfig : {});
+  const resolvedArticle = resolveArticleEngines(config, existingSite ? storedSiteConfig : {});
   if (resolvedArticle.error) throw new Error(resolvedArticle.error);
   const articleEngines = resolvedArticle.engines;
   // robots.txt gate (ADD-TIME ONLY) — runs before ANY discovery or
@@ -580,8 +595,8 @@ export async function add(
     const sitemapStore = createMemorySitemapStore(existingSources, 'setup');
     const sitemapProbeCache = new Map<string, SitemapProbeRecord>();
     const sitemapLanguages = resolveSitemapLanguages(config);
-    const urlBlacklist = resolveUrlBlacklist(config, configInputs);
-    const skipUrlPatterns = resolveSkipUrlPatterns(config, configInputs);
+    const urlBlacklist = resolveUrlBlacklist(config, storedSiteConfig);
+    const skipUrlPatterns = resolveSkipUrlPatterns(config, storedSiteConfig);
     await dryRun({
       site: existingSite.site,
       modulePath,
