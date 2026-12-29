@@ -17,6 +17,7 @@
  */
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -25,8 +26,8 @@ import { createApp } from '../src/server.ts';
 import { DEFAULT_CONFIG, loadConfig, type AppConfig } from '../src/config.ts';
 import { runSiteScrape } from '../src/scraper.ts';
 import { ROOT } from '../src/logger.ts';
-import { getSite, listSections, openDb, type Db } from '../src/db.ts';
-import { makeTempDir, removeTempDir } from './helpers.ts';
+import { getSite, insertSection, insertSite, listSections, openDb, type Db } from '../src/db.ts';
+import { makeTempDir, removeTempDir, sectionRow, siteRow } from './helpers.ts';
 
 /** Stub globalThis.fetch (the boundary the add-auto-discovery tests use):
  *  records every requested URL and delegates to `routes`. A route may
@@ -173,7 +174,7 @@ function removeGeneratedSite(site: string | undefined): void {
 
 after(() => {
   // Belt-and-braces: no generated file from this suite survives the run.
-  for (const host of ['oksite', 'gated', 'denied', 'forced', 'overlap', 'coindesk']) {
+  for (const host of ['oksite', 'gated', 'denied', 'forced', 'overlap']) {
     for (const suffix of ['', '-2', '-3']) {
       rmSync(join(ROOT, `sites/${host}${suffix}.ts`), { force: true });
       rmSync(join(ROOT, `sites/${host}${suffix}.config.json`), { force: true });
@@ -313,7 +314,7 @@ test('server-only YAML: Admin add and runtime scrape never dispatch to optional 
   const delay = DEFAULT_CONFIG.defaults.scrape_delay;
   DEFAULT_CONFIG.defaults.scrape_delay = { lower_sec: 0, upper_sec: 0 };
   t.after(() => { DEFAULT_CONFIG.defaults.scrape_delay = delay; });
-  const origin = 'https://www.coindesk.com';
+  const origin = `https://server-only-${randomUUID().slice(0, 8)}.test`;
   const date = new Date().toISOString().slice(0, 10);
   const articles = ['alpha', 'beta', 'gamma'].map((slug) => `${origin}/news/${date}/${slug}-story`);
   const sitemap = `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${articles.map(
@@ -347,7 +348,7 @@ test('server-only YAML: Admin add and runtime scrape never dispatch to optional 
         const res = await fx.app.request(`${BASE}/admin/add`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', cookie },
-          body: JSON.stringify({ url: origin, name: 'CoinDesk' }),
+          body: JSON.stringify({ url: origin, name: 'Server Only' }),
         });
         assert.equal(res.status, 200);
         const job = await waitForTerminalJob(fx.app, cookie, origin);
@@ -374,11 +375,73 @@ test('server-only YAML: Admin add and runtime scrape never dispatch to optional 
         }
       } finally {
         stub.restore();
+        const generated = fx.db.prepare('SELECT site FROM sites').all() as { site: string }[];
+        for (const row of generated) removeGeneratedSite(row.site);
         removeGeneratedSite(site);
         fx.db.close();
         await removeTempDir(fx.dir);
       }
     });
+  }
+});
+
+test('add rejects an exhausted article engine priority before any outbound request', async () => {
+  const origin = `https://no-engine-${randomUUID().slice(0, 8)}.test`;
+  const fx = await addFixture('defaults:\n  engine_priority:\n    - firecrawl\n');
+  const stub = stubFetch(() => {
+    throw new Error('unexpected outbound request');
+  });
+  try {
+    const cookie = await login(fx.app);
+    const res = await fx.app.request(`${BASE}/admin/add`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', cookie },
+      body: JSON.stringify({ url: origin, name: 'No Engine' }),
+    });
+    assert.equal(res.status, 200);
+    const job = await waitForTerminalJob(fx.app, cookie, origin);
+    assert.equal(job.state, 'failed');
+    assert.match(String(job.error), /No configured article engine/);
+    assert.deepEqual(stub.fetched, []);
+    assert.deepEqual(fx.db.prepare('SELECT site FROM sites').all(), []);
+    assert.deepEqual(fx.db.prepare('SELECT section FROM sections').all(), []);
+  } finally {
+    stub.restore();
+    fx.db.close();
+    await removeTempDir(fx.dir);
+  }
+});
+
+test('add to an existing feed rejects its saved Firecrawl-only priority before any outbound request', async () => {
+  const origin = `https://saved-override-${randomUUID().slice(0, 8)}.test`;
+  const fx = await addFixture('server:\n  host: 0.0.0.0\n  port: 3000\n');
+  const stub = stubFetch(() => {
+    throw new Error('unexpected outbound request');
+  });
+  try {
+    insertSite(fx.db, {
+      ...siteRow('existingfeed'),
+      url: origin,
+      config_json: JSON.stringify({ extract: { enginePriority: ['firecrawl'] } }),
+    });
+    insertSection(fx.db, sectionRow('existingfeed', 'news'));
+    const cookie = await login(fx.app);
+    const url = `${origin}/extra`;
+    const res = await fx.app.request(`${BASE}/admin/add`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', cookie },
+      body: JSON.stringify({ url }),
+    });
+    assert.equal(res.status, 200);
+    const job = await waitForTerminalJob(fx.app, cookie, url);
+    assert.equal(job.state, 'failed');
+    assert.match(String(job.error), /No configured article engine/);
+    assert.deepEqual(stub.fetched, []);
+    assert.deepEqual(listSections(fx.db, 'existingfeed').map((s) => s.section), ['news']);
+  } finally {
+    stub.restore();
+    fx.db.close();
+    await removeTempDir(fx.dir);
   }
 });
 

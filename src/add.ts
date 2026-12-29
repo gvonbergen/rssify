@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { ROOT } from './logger.ts';
 import { resolveSitemapLanguages, type AppConfig } from './config.ts';
 import { buildBackends, type EngineName } from './backends/index.ts';
+import { resolveArticleEngines } from './engines.ts';
 import {
   articleCooldownStore,
   getSection,
@@ -480,6 +481,21 @@ export async function add(
   if (!existingSite && deriveSectionId(url) === 'admin') {
     throw new Error("derived section 'admin' is invalid or reserved");
   }
+  let storedSiteConfig: Record<string, unknown> = {};
+  let mergedSiteConfig: Record<string, unknown> = {};
+  if (existingSite) {
+    try {
+      storedSiteConfig = JSON.parse(existingSite.config_json);
+    } catch {
+      storedSiteConfig = {};
+    }
+    const sidecar = sidecarConfig('sites', existingSite.site);
+    mergedSiteConfig = sidecar
+      ? mergeConfigDefaults(sidecar.config, storedSiteConfig)
+      : storedSiteConfig;
+  }
+  const articleEngine = resolveArticleEngines(config, existingSite ? mergedSiteConfig : {});
+  if (articleEngine.error) throw new Error(articleEngine.error);
   // robots.txt gate (ADD-TIME ONLY) — runs before ANY discovery or
   // registration side effect (no index fetch, no module writes, no DB rows):
   // a robots.txt that disallows the requested URL refuses the add unless
@@ -515,19 +531,9 @@ export async function add(
     if (getSection(db, existingSite.site, section)) {
       throw new Error(`section '${section}' already registered on site '${existingSite.site}'`);
     }
-    let storedConfig: Record<string, unknown> = {};
-    try {
-      storedConfig = JSON.parse(existingSite.config_json);
-    } catch {
-      /* ignore */
-    }
-    const sidecar = sidecarConfig('sites', existingSite.site);
-    const mergedConfig = sidecar
-      ? mergeConfigDefaults(sidecar.config, storedConfig)
-      : storedConfig;
     // This add's robots.txt capture feeds the registration-time dry run;
     // the persisted site config is refreshed alongside the section commit.
-    const configInputs = withAdvertisedSitemaps(mergedConfig, advertisedSitemaps);
+    const configInputs = withAdvertisedSitemaps(mergedSiteConfig, advertisedSitemaps);
     const indexUrl = optionalIndexUrl(url, section);
     const title = prettify(section);
     const sectionRef: SectionRef = { section, indexUrl };
@@ -664,7 +670,7 @@ async function tryGenericAdd(
   let base = deriveBaseIdent(url);
   if (!isValidIdentifier(base)) base = 'site';
   let ident = base;
-  for (let n = 2; getSite(db, ident) || RESERVED.has(ident) || existsSync(join(ROOT, 'sites', `${ident}.ts`)); n++) {
+  for (let n = 2; getSite(db, ident) || RESERVED.has(ident) || existsSync(join(ROOT, 'sites', `${ident}.ts`)) || existsSync(join(ROOT, 'sites', `${ident}.config.json`)); n++) {
     ident = `${base}-${n}`;
   }
 

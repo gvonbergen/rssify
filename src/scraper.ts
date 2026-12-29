@@ -46,7 +46,7 @@ import {
   articleBackendsForCandidate,
   isArticleDeferredError,
 } from './backends/article-retry.ts';
-import { resolveEnginePriority, filterConfiguredEngines } from './engines.ts';
+import { resolveArticleEngines, type EngineName } from './engines.ts';
 import { resolveLlmEndpoints } from './llm.ts';
 import { looksLikeJunkBody } from './quality.ts';
 import {
@@ -399,18 +399,15 @@ export async function runSiteScrape(
     // pages need a rendered browser keep working; Google News feed discovery
     // is hardcoded plain HTTP in its module.
     const youtubeChannel = siteCfg.template === YOUTUBE_CHANNEL_TEMPLATE;
-    const requestedEngines = youtubeChannel
-      ? (['plain'] as ReturnType<typeof resolveEnginePriority>)
-      : resolveEnginePriority(config, siteCfg);
-    const engines = youtubeChannel
-      ? requestedEngines
-      : filterConfiguredEngines(requestedEngines, config);
+    const resolvedEngines = youtubeChannel
+      ? { engines: ['plain'] as EngineName[], error: null as string | null }
+      : resolveArticleEngines(config, siteCfg);
+    const engines = resolvedEngines.engines;
     log.info({ engines }, 'fetch cascade: engine priority for article pages');
-    if (engines.length === 0) {
-      const message = `No configured article engine: priority [${requestedEngines.join(', ')}] has no available backend (configure backends.firecrawl.api_key or a self-hosted base_url, backends.camofox.base_url, or select plain)`;
-      log.error({ engines }, message);
+    if (resolvedEngines.error) {
+      log.error({ engines }, resolvedEngines.error);
       status = 'error';
-      errors.push(message);
+      errors.push(resolvedEngines.error);
       return { status, discovered, newItems, error: errors[0] ?? null };
     }
     // Configurable source-URL skip rules (checked BEFORE any fetch):

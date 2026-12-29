@@ -67,6 +67,22 @@ export function filterConfiguredEngines(
   );
 }
 
+export function resolveArticleEngines(
+  config: AppConfig,
+  siteConfig: Record<string, unknown> | undefined,
+): { requested: EngineName[]; engines: EngineName[]; error: string | null } {
+  const requested = resolveEnginePriority(config, siteConfig);
+  const engines = filterConfiguredEngines(requested, config);
+  return {
+    requested,
+    engines,
+    error:
+      engines.length === 0
+        ? `No configured article engine: priority [${requested.join(', ')}] has no available backend (configure backends.firecrawl.api_key or a self-hosted base_url, backends.camofox.base_url, or select plain)`
+        : null,
+  };
+}
+
 /** The primary engine for a site — the head of its resolved priority list. */
 export function primaryEngine(
   config: AppConfig,
