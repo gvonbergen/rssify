@@ -255,8 +255,8 @@ When updating this file, preserve this bar for all agents and keep entries conci
   `defaults.engine` is omitted and Firecrawl is unconfigured; an explicit
   setting (including an older generated `firecrawl` or `camofox`) is preserved.
   Google News feed discovery is hardcoded plain HTTP in `sites/googlenews.ts`.
-  `persistArticle` without a cascade is byte-for-byte legacy behavior;
-  `engine_priority: []` restores exact single-engine behavior.
+  `persistArticle` without a cascade does not advance through fallback
+  engines; `engine_priority: []` restores exact single-engine behavior.
 - Tests: test/fetch-cascade.test.ts (resolution rules, near-empty advance,
   picture exemption, exhaustion, end-to-end runSiteScrape via a fake module
   written into git-ignored sites/ at test time).

@@ -30,6 +30,7 @@ import {
 import { add, RESERVED } from './add.ts';
 import { refreshSiteSitemaps, type SitemapRefreshOutcome } from './sitemap-refresh.ts';
 import { runSiteScrape, withRateLimit, buildBackends, delayBandMs, makeContext, type StoredItemRefresher } from './scraper.ts';
+import { fetchRawArticle } from './articleFetch.ts';
 import { reprofileSite, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
 import { createApp } from './server.ts';
 import { Scheduler } from './scheduler.ts';
@@ -699,29 +700,32 @@ program
         let raw: string;
         if (opts.refetch) {
           const engine = config.defaults.engine;
-          if (engine === 'firecrawl') {
-            const r = await backends.firecrawl.scrape(row.url);
-            raw = r.html;
-          } else if (engine === 'plain') {
-            raw = await backends.plain.fetch(row.url);
-          } else {
-            raw = await backends.camofox.fetch(row.url);
-          }
-          // Persist the freshly fetched HTML alongside the cleaned article so
-          // later reprocess runs are local (sites scraped before
-          // defaults.store_raw was enabled have raw_path NULL). Only camofox/
-          // plain carry raw page HTML — the firecrawl path returns already-
-          // cleaned main content, so there is nothing raw to save there.
-          if (!row.raw_path && engine !== 'firecrawl') {
-            const dataDir = resolve(ROOT, config.storage.data_dir, site);
-            mkdirSync(dataDir, { recursive: true });
-            const rawFileName = `${row.hash}.raw.html`;
-            writeFileSync(join(dataDir, rawFileName), raw, 'utf8');
-            db.prepare('UPDATE items SET raw_path=? WHERE site=? AND hash=?').run(
-              join(config.storage.data_dir, site, rawFileName),
-              site,
-              row.hash,
-            );
+          try {
+            raw = await fetchRawArticle(backends, engine, row.url);
+            // Persist the freshly fetched raw HTML for raw-page engines so later
+            // reprocess runs are local (sites scraped before defaults.store_raw
+            // was enabled have raw_path NULL). Firecrawl keeps its existing
+            // no-backfill behavior.
+            if (!row.raw_path && engine !== 'firecrawl') {
+              const dataDir = resolve(ROOT, config.storage.data_dir, site);
+              mkdirSync(dataDir, { recursive: true });
+              const rawFileName = `${row.hash}.raw.html`;
+              writeFileSync(join(dataDir, rawFileName), raw, 'utf8');
+              db.prepare('UPDATE items SET raw_path=? WHERE site=? AND hash=?').run(
+                join(config.storage.data_dir, site, rawFileName),
+                site,
+                row.hash,
+              );
+            }
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            const targetError = e instanceof Error &&
+              typeof (e as Error & { status?: unknown }).status === 'number' &&
+              /^firecrawl (?:target returned|returned no HTML for)/.test(msg);
+            if (!targetError) throw e;
+            failed++;
+            console.log(`FAIL ${String(e).slice(0, 160)} ${row.url}`);
+            continue;
           }
         } else {
           const rawPath = resolve(ROOT, row.raw_path as string);
@@ -732,7 +736,7 @@ program
           }
           raw = readFileSync(rawPath, 'utf8');
         }
-          try {
+        try {
           const ext = (siteCfg['extract'] ?? {}) as Record<string, unknown>;
           const adMarkers = Array.isArray(ext['ad_markers'])
             ? (ext['ad_markers'] as unknown[]).map(String)

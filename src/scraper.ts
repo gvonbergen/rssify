@@ -25,12 +25,14 @@ import {
 import type { AppConfig } from './config.ts';
 import { firecrawlConfigured, hasFirecrawlApiKey, resolveBoilerplateMarkers, resolveSitemapLanguages } from './config.ts';
 import { buildBackends } from './backends/index.ts';
+import { fetchRawArticle } from './articleFetch.ts';
 export { buildBackends };
 import { absolutize, extractMetadata, stripAdBlocks, stripBoilerplateBlocks, textFromHtml, withHeroImage } from './clean.ts';
 import { cleanHtmlAsync } from './cleanRunner.ts';
 import { load } from 'cheerio';
 import { normalizeUrl, sha1, nowMs } from './util.ts';
 import { ROOT, siteLogger, type Logger } from './logger.ts';
+import { choosePublishedDate } from './extract/generic.ts';
 import { reprofileSite, GENERIC_TEMPLATE, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
 import type {
   Article,
@@ -679,14 +681,14 @@ export async function runSiteScrape(
           const msg = String(lastErr);
           if (hasFirecrawlApiKey(config.backends.firecrawl) && firecrawlConfigured(config.backends.firecrawl) && !engines.includes('firecrawl') && /(->|status|HTTP)\s*403/.test(msg)) {
             try {
-              const r = await articleBackends.firecrawl.scrape(cand.url, {});
-              if (r?.html) {
+              const raw = await fetchRawArticle(articleBackends, 'firecrawl', cand.url);
+              if (raw) {
+                const rawMeta = extractMetadata(raw, cand.url);
                 const fbArticle: Article = {
                   url: cand.url,
                   title: cand.hintTitle || '',
-                  html: r.html,
-                  cleaned: true,
-                  metadata: r.metadata,
+                  html: raw,
+                  publishedAt: choosePublishedDate(rawMeta.publishedAt, cand.hintDate),
                 };
                 const res = await persistArticle(
                   db,
@@ -698,7 +700,8 @@ export async function runSiteScrape(
                   articleBackends,
                   secLog,
                   undefined,
-                  engines.length,
+                  0,
+                  'firecrawl',
                 );
                 secLog.info(
                   { idx: i + 1, total, url: cand.url, inserted: res.inserted, ms: Date.now() - t0 },
@@ -752,6 +755,7 @@ export async function runSiteScrape(
             secLog,
             cascade,
             usedIdx,
+            engines[usedIdx],
           );
           secLog.info(
             { idx: i + 1, total, url: cand.url, inserted: res.inserted, paywalled: !!res.paywalled, blacklisted: !!res.blacklisted, ms: Date.now() - t0 },
@@ -947,6 +951,8 @@ export async function persistArticle(
   cascade?: FetchCascade,
   /** Index into cascade.engines of the engine that produced `article`. */
   usedEngineIndex?: number,
+  /** Engine that produced `article` (for legacy single-engine provenance). */
+  sourceEngine?: string,
 ): Promise<{ inserted: number; bodyGood: boolean; dateGood: boolean; paywalled?: boolean; pictureItem?: boolean; blacklisted?: boolean; skipped?: boolean }> {
   if (!article || typeof article.html !== 'string' || !article.html) {
     // A module-declared transient skip carries no article: it is a deliberate
@@ -997,7 +1003,7 @@ export async function persistArticle(
     let extractionError: Error | null = null;
 
     if (attempt.cleaned === true) {
-      // firecrawl path: html already cleaned; metadata comes via Article.metadata
+      // pre-cleaned module path: html already cleaned; metadata comes via Article.metadata
       aContent = absolutizeBody(attempt.html, attempt.url);
       if (boilerplateMarkers.length) {
         aContent = stripBoilerplateBlocks(aContent, boilerplateMarkers);
@@ -1009,7 +1015,7 @@ export async function persistArticle(
       aMeta = firecrawlMetadata(attempt.metadata);
       ok = true;
     } else {
-      // camofox/plain path: raw page → readability + metadata extraction
+      // raw path (Firecrawl/camofox/plain): raw page → readability + metadata extraction
       // (worker-threaded cleaner: jsdom 29's per-window retention leak is
       // recycled away by cleanHtmlAsync instead of accumulating in this
       // process)
@@ -1051,13 +1057,13 @@ export async function persistArticle(
       // firecrawl fallback exactly for the single-engine path: the fetch
       // returned a bot-protection interstitial (e.g. Cloudflare challenge)
       // with no article. Retry once through Firecrawl (headless browser) when
-      // it is configured, then store its cleaned HTML exactly like the native
-      // firecrawl path. (When a cascade is active this case is handled by
+      // it is configured, requesting raw HTML so the same Readability
+      // pipeline cleans it. (When a cascade is active this case is handled by
       // advancing to the firecrawl engine — configured engines include it.)
-      if (cascade === undefined && attempt.cleaned !== true && looksBotGated(attempt.html) && hasFirecrawlApiKey(config.backends.firecrawl) && firecrawlConfigured(config.backends.firecrawl)) {
-        let r: Awaited<ReturnType<Backends['firecrawl']['scrape']>>;
+      if (cascade === undefined && attempt.cleaned !== true && sourceEngine !== 'firecrawl' && looksBotGated(attempt.html) && hasFirecrawlApiKey(config.backends.firecrawl) && firecrawlConfigured(config.backends.firecrawl)) {
+        let raw: string;
         try {
-          r = await backends.firecrawl.scrape(attempt.url, {});
+          raw = await fetchRawArticle(backends, 'firecrawl', attempt.url);
         } catch (e) {
           if (isArticleDeferredError(e)) {
             if (!e.engine) e.engine = 'firecrawl';
@@ -1065,20 +1071,19 @@ export async function persistArticle(
           }
           throw new Error(`readability could not extract article content (firecrawl fallback failed: ${String((e as Error)?.message ?? e)})`);
         }
-        if (!r?.html) {
+        if (!raw) {
           throw new Error('readability could not extract article content (firecrawl fallback returned no html)');
         }
         log.info({ url: attempt.url }, 'bot-gated page — firecrawl fallback used');
-        content = absolutizeBody(r.html, attempt.url);
-        if (boilerplateMarkers.length) {
-          content = stripBoilerplateBlocks(content, boilerplateMarkers);
-        }
-        if (adMarkers.length) {
-          content = stripAdBlocks(content, adMarkers);
-        }
-        text = textFromHtml(content);
-        meta = firecrawlMetadata(r.metadata);
-        break;
+        const recoveredMeta = extractMetadata(raw, attempt.url);
+        const moduleDate = attempt.publishedAtDerived === true ? undefined : attempt.publishedAt;
+        attempt = {
+          ...attempt,
+          html: raw,
+          publishedAt: moduleDate ?? choosePublishedDate(recoveredMeta.publishedAt, cand.hintDate),
+        };
+        sourceEngine = 'firecrawl';
+        continue;
       }
       throw extractionError ?? new Error('readability could not extract article content');
     }
@@ -1223,8 +1228,8 @@ export async function persistArticle(
 
   // --- keep the raw scrape beside the cleaned article so later reprocessing
   // (new cleaning rules, date fixes) can re-run locally without re-scraping.
-  // Only the camofox/plain path carries raw HTML; the firecrawl path's
-  // `article.html` is already cleaned, so there is nothing raw to save. ---
+  // Raw-fetch engines carry raw page HTML in `article.html`; pre-cleaned
+  // site-module articles (`cleaned: true`) have nothing raw to save. ---
   let rawPath: string | null = null;
   if (article.cleaned !== true && config.defaults.store_raw) {
     const siteRow = getSite(db, site);
@@ -1285,7 +1290,7 @@ export async function persistArticle(
   return { inserted: 1, bodyGood, dateGood: publishedMs != null, pictureItem };
 }
 
-/** Absolutize relative src/href in already-cleaned HTML (firecrawl path). */
+/** Absolutize relative src/href in already-cleaned HTML (pre-cleaned module path). */
 function absolutizeBody(html: string, baseUrl: string): string {
   return absolutize(html, baseUrl);
 }

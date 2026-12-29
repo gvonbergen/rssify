@@ -12,6 +12,14 @@ npm test
 
 `npm test` sets `TZ=UTC` so cron and date assertions are deterministic. Tests use temporary directories and in-memory/mock HTTP boundaries. They do not read the repository's `.env`, `config.yaml`, `data/`, or logs, make external network calls, or leave state behind.
 
+## Optional live article comparison
+
+```sh
+RSSIFY_TEST=1 RSSIFY_TEST_LIVE=1 TZ=UTC node --test test/paypers-live.test.ts
+```
+
+This read-only check fetches The Paypers article and its stored RSSify view once, replays the live publisher HTML through the real Firecrawl raw-HTML ingest and article-render path with a mocked provider response (no paid calls), and compares ordered normalized editorial blocks (including link and image placement) directly against the fetched RSSify reference. Separately labeled assertions also check the same output against a frozen editorial drift baseline. It is skipped in the default offline suite. Publisher changes, access failures, and extraction regressions can all make the live check fail; inspect the difference before updating the reference. The offline Firecrawl regression uses synthetic HTML and a mocked provider response.
+
 ## Extending the suite
 
 - Add a `test/*.test.ts` file using `test()` from `node:test` and strict assertions.

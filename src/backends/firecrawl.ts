@@ -14,8 +14,7 @@ import {
 
 /**
  * firecrawl adapter — works against both cloud (api.firecrawl.dev) and
- * self-hosted base URLs. Produces cleaned main-content HTML natively
- * (`onlyMainContent`), plus passes through the scrape metadata object.
+ * self-hosted base URLs. Returns the requested HTML format and scrape metadata.
  */
 /** Seconds to wait on a 429, honoring Retry-After (header or body) — capped. */
 function retryAfterSeconds(res: Response, bodyText: string): number {
@@ -106,13 +105,11 @@ export class FirecrawlBackend {
   }
 
   async scrape(url: string, opts?: FirecrawlScrapeOpts): Promise<FirecrawlResult> {
-    const { dispatchGate, ...apiOpts } = opts ?? {};
-    const body: Record<string, unknown> = {
-      url,
-      formats: ['html'],
-      onlyMainContent: true,
-      ...apiOpts,
-    };
+    const { dispatchGate, rawHtml = false, ...apiOpts } = opts ?? {};
+    const format = rawHtml ? 'rawHtml' : 'html';
+    const body: Record<string, unknown> = rawHtml
+      ? { url, ...apiOpts, formats: ['rawHtml'], onlyMainContent: false }
+      : { url, formats: ['html'], onlyMainContent: true, ...apiOpts };
 
     let retried = false;
     try {
@@ -134,19 +131,20 @@ export class FirecrawlBackend {
         err.provider = 'firecrawl';
         throw err;
       }
-      let json: { data?: { html?: string; metadata?: Record<string, unknown> } };
+      let json: { data?: { html?: string; rawHtml?: string; metadata?: Record<string, unknown> } };
       try {
-        json = (await res.json()) as { data?: { html?: string; metadata?: Record<string, unknown> } };
+        json = (await res.json()) as { data?: { html?: string; rawHtml?: string; metadata?: Record<string, unknown> } };
       } catch (e) {
         throw attachFailureDiagnostic(e, { provider: 'firecrawl', reason: bodyReadFailureReason(e, FIRECRAWL_RESPONSE_REASON) });
       }
       const data = json.data ?? {};
       const metadata: Record<string, unknown> =
         data.metadata && typeof data.metadata === 'object' ? data.metadata : {};
-      const html = typeof data.html === 'string' ? data.html : '';
-      if (!html) {
-        const statusCode = Number(metadata.statusCode);
-        if (Number.isFinite(statusCode) && statusCode >= 100 && statusCode <= 599) {
+      const html = typeof data[format] === 'string' ? data[format] : '';
+      const statusCode = Number(metadata.statusCode);
+      const hasTargetStatus = Number.isFinite(statusCode) && statusCode >= 100 && statusCode <= 599;
+      if (rawHtml ? html.trim() === '' : !html) {
+        if (hasTargetStatus && !(rawHtml && statusCode >= 200 && statusCode < 300)) {
           const err = new Error(
             `firecrawl returned no HTML for ${url} -> ${statusCode}`,
           ) as Error & { status?: number; provider?: string; reason?: string };
@@ -162,6 +160,9 @@ export class FirecrawlBackend {
       }
       if (dispatchGate && Number(metadata.statusCode) === 429) {
         throw Object.assign(new Error(`firecrawl target ${url} -> 429`), { status: 429, provider: 'firecrawl' });
+      }
+      if (rawHtml && hasTargetStatus && (statusCode < 200 || statusCode >= 300)) {
+        throw Object.assign(new Error(`firecrawl target returned ${statusCode} for ${url}`), { status: statusCode, provider: 'firecrawl' });
       }
       return { html, metadata };
     } catch (e) {

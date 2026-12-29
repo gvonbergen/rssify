@@ -8,6 +8,7 @@ import type {
 } from '../contract.ts';
 import { normalizeUrl } from '../util.ts';
 import { extractMetadata } from '../clean.ts';
+import { fetchRawArticle } from '../articleFetch.ts';
 import {
   discoverCandidates,
   findFollowLinks,
@@ -197,32 +198,13 @@ export function createGenericScraper(site: string): SiteScraper {
       item: DiscoveredItem,
     ): Promise<Article> {
       const engine = ctx.engine ?? 'plain';
-      if (engine === 'firecrawl') {
-        const r = await backends.firecrawl.scrape(item.url, {});
-        const meta = extractMetadata(r.html, item.url);
-        return {
-          url: item.url,
-          title: item.hintTitle || '',
-          html: r.html,
-          cleaned: true,
-          metadata: r.metadata,
-          // The article page's own structured date (JSON-LD /
-          // og:article:published_time / <time datetime>) is authoritative;
-          // the discovery-page hint (date-only, e.g. "10 Aug 2026") is a
-          // fallback for pages that expose no date at all.
-          publishedAt: choosePublishedDate(meta.publishedAt, item.hintDate),
-        };
-      }
-      // camofox: raw page via stealth browser → readability (same semantics as
-      // plain, but the fetch goes through the JS-capable engine). Some sites
-      // lazy-load the article body, so honor the render wait knob.
+      // All engines fetch raw page HTML for the shared Readability pipeline;
+      // camofox goes through the JS-capable browser. Some sites lazy-load the
+      // article body, so honor the render wait knob.
       const cfg = (ctx.config ?? {}) as GenericProfile;
       const ext = cfg.extract ?? {};
       const waitMs = Number(ext.waitMs ?? ctx.waitMs ?? 0) || 0;
-      const html =
-        engine === 'camofox'
-          ? await backends.camofox.fetch(item.url, { waitMs })
-          : await backends.plain.fetch(item.url, {});
+      const html = await fetchRawArticle(backends, engine, item.url, { waitMs });
       const article: Article = {
         url: item.url,
         title: item.hintTitle || '',
@@ -232,6 +214,7 @@ export function createGenericScraper(site: string): SiteScraper {
       // usually date-only; the article page carries the full timestamp).
       const meta = extractMetadata(html, item.url);
       article.publishedAt = choosePublishedDate(meta.publishedAt, item.hintDate);
+      article.publishedAtDerived = true;
       return article;
     },
   };

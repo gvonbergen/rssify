@@ -96,6 +96,7 @@ export async function parse(
   // publication date, so the valid Atom timestamp is authoritative here.
   if (item.hintDate && Number.isFinite(Date.parse(item.hintDate))) {
     article.publishedAt = item.hintDate;
+    article.publishedAtDerived = false;
   }
 
   return article;

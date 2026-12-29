@@ -42,9 +42,8 @@ export interface DiscoveredItem {
 }
 
 /**
- * The result of parsing one article. `html` is raw page HTML for the camofox
- * path (the app cleans it with @mozilla/readability); for firecrawl it already
- * arrives cleaned (`onlyMainContent`). Metadata is filled centrally by the app;
+ * The result of parsing one article. Generic article engines return raw page
+ * HTML, which the app cleans with @mozilla/readability. Metadata is filled centrally by the app;
  * set a field here only to override the site's structured data when it is wrong.
  */
 export interface Article {
@@ -52,14 +51,15 @@ export interface Article {
   title: string;
   html: string;
   /**
-   * Set `true` when `html` is ALREADY cleaned main-content (the firecrawl
-   * path — `firecrawl.scrape()` returns cleaned HTML). Leave unset/false for
-   * raw page HTML (camofox path) which the app cleans with @mozilla/readability.
+   * Set `true` when `html` is already cleaned main content. Leave unset/false
+   * for raw page HTML, which the app cleans with @mozilla/readability.
    */
   cleaned?: boolean;
-  /** firecrawl: pass through the scrape response `metadata` object here. */
+  /** Pre-cleaned module path: pass through scrape/module metadata here. */
   metadata?: Record<string, unknown>;
   publishedAt?: string; // ISO 8601 if discoverable
+  /** Set by generic parse when publishedAt was derived from page metadata/hint. */
+  publishedAtDerived?: boolean;
   author?: string;
   bylineImage?: string;
   /**
@@ -270,7 +270,7 @@ export interface FetchCascade {
   refetch(engine: string): Promise<Article>;
 }
 
-/** firecrawl scrape result: cleaned HTML plus the scrape response metadata object. */
+/** firecrawl scrape result: requested HTML (main-content by default, raw when requested) plus the scrape response metadata object. */
 export interface FirecrawlResult {
   html: string;
   metadata: Record<string, unknown>;
@@ -305,6 +305,8 @@ export interface PlainConditionalResult {
 }
 
 export interface FirecrawlScrapeOpts {
+  /** Request rawHtml instead of the default main-content HTML. */
+  rawHtml?: boolean;
   /** Milliseconds to wait for JS rendering (the API accepts a number; some
    *  self-hosted builds also accept "6s"-style strings). */
   waitFor?: number | string;
@@ -324,7 +326,7 @@ export interface Backends {
     fetchWithStatus?(url: string): Promise<{ html: string; status: number | null }>;
   };
   firecrawl: {
-    /** Returns cleaned main-content HTML plus the scrape metadata object. */
+    /** Returns HTML (raw when requested) plus the scrape metadata object. */
     scrape(url: string, opts?: FirecrawlScrapeOpts): Promise<FirecrawlResult>;
   };
   plain: {

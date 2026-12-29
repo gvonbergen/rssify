@@ -584,7 +584,7 @@ ${articleLinks.map((u) => `<a href="${u}">A substantial headline about markets t
     }
     if (url === 'http://firecrawl.test:3002/v2/scrape') {
       firecrawlTargets.push(String(target));
-      return Response.json({ data: { html: articleHtml, metadata: {} } });
+      return Response.json({ data: { rawHtml: articleHtml, metadata: {} } });
     }
     if (articleLinks.includes(url)) {
       plainArticleFetches.push(url);
@@ -2118,7 +2118,7 @@ test('add validates articles through the resolved article priority while discove
     if (url === 'http://firecrawl.test:3002/v2/scrape') {
       if (target && articleLinks.includes(target)) {
         firecrawlTargets.push(target);
-        return Response.json({ data: { html: articleHtml, metadata: {} } });
+        return Response.json({ data: { rawHtml: articleHtml, metadata: {} } });
       }
       throw new Error(`SENTINEL_UNEXPECTED_TARGET ${target}`);
     }

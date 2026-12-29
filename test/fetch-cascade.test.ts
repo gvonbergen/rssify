@@ -397,6 +397,61 @@ test('runSiteScrape: plain-first cascade refetches a near-empty article through 
   }
 });
 
+test('runSiteScrape: legacy 403 Firecrawl fallback fetches raw HTML and cleans it locally', async (t) => {
+  const MODULE = 'sites/fm-firecrawl-403-fake.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  const articleUrl = 'https://legacy403.test/news/a1';
+  const source = `import type { Article, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+
+export const site = 'legacy403';
+export async function discover(ctx: ScraperContext, backends: unknown, section: SectionRef): Promise<DiscoveredItem[]> {
+  return [{ url: '${articleUrl}', hintDate: '2026-12-29' }];
+}
+export async function parse(ctx: ScraperContext, backends: unknown, item: DiscoveredItem): Promise<Article> {
+  throw new Error('plain fetch ' + item.url + ' -> 403');
+}
+export default { site, discover, parse };
+`;
+  await writeFile(MODULE, source, 'utf8');
+  try {
+    seedSite(db);
+    db.prepare("UPDATE sites SET module_path='sites/fm-firecrawl-403-fake.ts' WHERE site='example'").run();
+    const cfg = structuredClone(config);
+    cfg.defaults.engine_priority = [];
+    cfg.defaults.engine = 'plain';
+    cfg.backends.firecrawl.api_key = 'test-key';
+    const rawPage = `<!doctype html><html><head><title>Raw fallback headline</title>` +
+      `<meta property="og:title" content="Raw fallback headline">` +
+      `<meta property="article:published_time" content="2027-01-15T09:00:00Z"></head>` +
+      `<body><header>Provider nav clutter</header><article><h1>Raw fallback headline</h1><p>${'Real article body sentence. '.repeat(25)}</p></article></body></html>`;
+    const bodies: Record<string, unknown>[] = [];
+    t.mock.method(globalThis, 'fetch', async (endpoint: string, init: RequestInit) => {
+      assert.equal(endpoint, 'https://api.firecrawl.dev/v2/scrape');
+      bodies.push(JSON.parse(String(init.body)));
+      return Response.json({ data: {
+        rawHtml: rawPage,
+        html: '<p>provider cleaned output</p>',
+        metadata: { title: 'Provider SEO title' },
+      } });
+    });
+
+    const res = await runSiteScrape(db, cfg, 'example');
+    assert.equal(res?.status, 'ok');
+    assert.equal(res?.newItems, 1);
+    assert.deepEqual(bodies, [{ url: articleUrl, formats: ['rawHtml'], onlyMainContent: false }]);
+    const stored = (await import('../src/db.ts')).recentItems(db, 'example', null, 10);
+    assert.equal(stored[0].title, 'Raw fallback headline');
+    assert.equal(stored[0].published_at, Date.parse('2026-12-29'));
+    const content = readFileSync(stored[0].content_path, 'utf8');
+    assert.match(content, /Real article body sentence/);
+    assert.doesNotMatch(content, /Provider nav clutter|provider cleaned output/);
+  } finally {
+    await rm(MODULE, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
 for (const configured of [false, true]) {
   test(`runSiteScrape: persistent article 429 defers without advancing to Camofox ${configured ? 'configured' : 'absent'}`, async (t) => {
     const path = `sites/fm-cascade-fake-429-${configured}.ts`;

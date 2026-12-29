@@ -46,6 +46,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | `src/sitemap-refresh.ts` | `rssify sitemap refresh` — explicit per-feed robots.txt read + `discovery.sitemaps` save and unselected inventory sync for feeds that already exist ([§20c](#20c-srcsitemap-refreshts--explicit-sitemap-hint-refresh)) |
 | `src/delete-article.ts` | `rssify delete-article` — deletes one item row + its own artifacts (tombstone staging, DB-commit rollback) |
 | `src/scraper.ts` | Scrape engine: discovery loop, parse phase, persist, paywall/ad filters, quality tracking, rate limiting |
+| `src/articleFetch.ts` | Shared raw article fetch boundary (`fetchRawArticle`): Firecrawl requests `rawHtml`, camofox uses `fetch`, else plain |
 | `src/clean.ts` | Readability cleaning, ad-block stripping, metadata extraction, image stripping |
 | `src/extract/generic.ts` | Generic scraper used by the generic `sites/<site>.ts` modules |
 | `src/extract/discover.ts` | Layout-agnostic candidate discovery + follow-link crawling |
@@ -198,14 +199,14 @@ adapters — network access only via the injected `backends`.
 | `Logger` | interface | pino-shaped logger (`info/warn/error/debug`, optional `child`) |
 | `SectionRef` | interface | `{ section: string; indexUrl: string }` |
 | `DiscoveredItem` | interface | `{ url; hintTitle?; hintDate?; sitemapPriorEmittedAt?; payload? }` — `payload` carries source-specific data (e.g. the full Atom feed entry) into `parse`; `sitemapPriorEmittedAt` preserves a sitemap candidate's prior emission marker so a pre-dispatch cooldown block can restore it |
-| `Article` | interface | `{ url; title; html; cleaned?; metadata?; publishedAt?; author?; bylineImage?; skip? }` — `cleaned: true` = firecrawl path (html already main-content), unset = raw page for readability; `skip` = a module-declared transient deferral (the candidate is not indexed now and the module retries it later — `html` may be empty) |
+| `Article` | interface | `{ url; title; html; cleaned?; metadata?; publishedAt?; publishedAtDerived?; author?; bylineImage?; skip? }` — `cleaned: true` = pre-cleaned main content, unset = raw page for Readability; `publishedAtDerived: true` marks a generic-parse page/hint date (module date overrides clear it); `skip` = a module-declared transient deferral (the candidate is not indexed now and the module retries it later — `html` may be empty) |
 | `ScraperKV` | interface | per-site kv: `get/set/del` (backed by `scratch_kv` table) |
 | `SitemapBackoffStore` | interface | `{ notBefore(host) → Promise<number>; setNotBefore(host, ms) → Promise<void> }` — per-host 429 cooldown over the `sitemap_backoff` table (sitemap discovery and article fetches use separate key namespaces); app-wired, optional on `ScraperContext` (dry-run/test contexts omit it) |
 | `ScraperContext` | interface | `{ logger, config, kv, sitemapStore?, sitemapBackoff?, isKnownUrl?, isExhaustedUrl?, engine, discoverMax, follow, followDepth, followUntil404, waitMs, llm? }` — `isExhaustedUrl` is the run-local slash-insensitive exhausted-article predicate applied before discovery caps; `llm` is the app-resolved `{ endpoints, language, fetch? }` for summarization |
 | `FirecrawlResult` | interface | `{ html; metadata }` |
 | `CamofoxFetchOpts` | interface | `{ waitMs?; evaluateJs?; dispatchGate?; onPublisherThrottle? }` |
 | `PlainFetchOpts` | interface | `{ headers? }` |
-| `FirecrawlScrapeOpts` | interface | `{ waitFor?; maxDepth?; dispatchGate?; … }` |
+| `FirecrawlScrapeOpts` | interface | `{ rawHtml?; waitFor?; maxDepth?; dispatchGate?; … }` |
 | `DispatchGate` | type | `<T>(start: () => Promise<T>) => Promise<T>` — article-call dispatch gate used to enforce/record the shared per-host cooldown |
 | `SITEMAP_EMIT_RETRY_MS` | const `24h` | Shared emission-retry window (re-exported by `src/extract/sitemap.ts`) |
 | `Backends` | interface | `{ camofox: { fetch, fetchWithStatus? }, firecrawl: { scrape }, plain: { fetch } }` |
@@ -233,7 +234,7 @@ export default { site, discover, parse };
 Rules (scraper-module contract):
 - Type-strippable TS only (no enums/namespaces/parameter properties); relative imports use explicit `.ts`.
 - `discover` is called once per registered section and must only return article URLs reachable from `section.indexUrl` — never crawl the whole site.
-- For camofox/plain: return **raw** page HTML in `Article.html` (app cleans it). For firecrawl: return already-cleaned html + `cleaned: true` + `metadata`.
+- Return **raw** page HTML in `Article.html` for local cleaning. With Firecrawl, request `{ rawHtml: true }` for the raw page (the shared raw article-fetch boundary does this for parse, fallback retries, and `reprocess --refetch`).
 - Only override `title/author/publishedAt` when the site's structured data is wrong.
 
 ---
@@ -264,7 +265,7 @@ from `extractMetadata` of the article page, falling back to the discovery hint).
 `title` is the discovery hint when present and empty otherwise — it is NOT
 pre-filled with `Untitled`, so `persistArticle` can still pick up the real page
 metadata title (`Untitled` remains only the final save-time fallback).
-firecrawl path passes through `metadata` and marks `cleaned: true`.
+All Firecrawl article fetches (parse, fallback retries, `reprocess --refetch`) request `rawHtml` and use page metadata and Readability, just like plain fetches; discovery requests stay unchanged.
 
 ---
 
@@ -437,7 +438,7 @@ isolation and the video-only guard), `test/firecrawl-backend.test.ts` (the
 | `blockMarkerHit` | `(text, marker) → boolean` | Marker matcher for the block strippers: phrase markers substring-match, single-token markers match on word boundaries (so `advt` never bites into `adventure`) |
 | `stripBoilerplateBlocks` | `(html, markers) → string` | Removes short (< 600 chars, < half the document text) boilerplate blocks matching `defaults.boilerplate_markers` / `extract.boilerplateMarkers` — consent banners, "Preferred Sources" widgets, "Advt" labels, app promos, © footer plates, related-content tails; long article text is never touched |
 | `withHeroImage` | `(content, imageUrl, baseUrl) → string` | Restores the source-declared hero (og:image/JSON-LD) as a `<figure>` right after `<body>` when the cleaned article has no in-body image; http(s) URLs only, relative URLs absolutized; fragments get the figure prepended |
-| `textFromHtml` | `(html) → string` | Plain-text extraction (firecrawl-cleaned path) |
+| `textFromHtml` | `(html) → string` | Plain-text extraction from cleaned HTML |
 | `extractMetadata` | `(rawHtml, url) → ParsedMetadata` | JSON-LD (prefers Article/NewsArticle/BlogPosting over BreadcrumbList; parsed leniently — raw control characters inside string literals are repaired in one bounded pass instead of discarding the block) → OG/Twitter (incl. `og:article:published_time`) → `<time>` → visible-text date fallback; canonical + og:url |
 | `parseJsonLdLenient` | `(txt) → unknown \| undefined` | Strict `JSON.parse` first; on failure, ONE bounded repair pass escaping raw control characters inside JSON string literals (string-boundary aware; short escapes for `\n\r\t\b\f`, `\uXXXX` otherwise), then re-parse; any other malformation stays discarded (undefined) |
 
@@ -594,7 +595,7 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
 
 ### `persistArticle`
 
-`(db, config, site, section, cand, article, backends, log, cascade?, usedEngineIndex?) → { inserted; bodyGood; dateGood; paywalled?; pictureItem?; blacklisted? }`
+`(db, config, site, section, cand, article, backends, log, cascade?, usedEngineIndex?, sourceEngine?) → { inserted; bodyGood; dateGood; paywalled?; pictureItem?; blacklisted? }`
 
 `cascade?: FetchCascade` (`{ engines, startIndex, refetch }` from
 `src/contract.ts`) enables the quality-triggered fetch cascade: when cleaning
@@ -605,12 +606,14 @@ content), the next engine in `cascade.engines` is re-fetched via `refetch`
 and the attempt repeats; the last attempt is stored (flagged weak) when the
 list is exhausted, and the winning attempt feeds title/date/metadata
 downstream.
-Without a cascade the path is byte-for-byte legacy (including the bot-gate
-firecrawl fallback inside step 2).
+Without a cascade the junk gate does not advance; the legacy bot-gate
+Firecrawl fallback still runs inside step 2, fetching raw HTML through the
+same Readability pipeline (preserving a module's explicit date override and
+re-deriving a generic-parsed date).
 
 1. Normalizes URL/title; reads site config for `ad_markers` + `boilerplateMarkers`.
-2. Cleans: firecrawl path (`article.cleaned`) → `absolutizeBody` + `stripBoilerplateBlocks`
-   + `stripAdBlocks` + `textFromHtml`; camofox/plain path → `cleanHtmlAsync(raw, url, { adMarkers,
+2. Cleans: pre-cleaned module path (`article.cleaned`) → `absolutizeBody` + `stripBoilerplateBlocks`
+   + `stripAdBlocks` + `textFromHtml`; raw path (Firecrawl/camofox/plain) → `cleanHtmlAsync(raw, url, { adMarkers,
    boilerplateMarkers, log })` (worker-threaded, §10c; jsdom CSS warnings
    attributed to the URL). Near-empty OR junk-classified cleaned bodies advance
    the cascade (step 2 repeats through `refetch`).
@@ -842,7 +845,7 @@ Internal: `esc`, `cdata` (safe `]]>` splitting).
 | Class | Key methods | Notes |
 |---|---|---|
 | `CamofoxBackend` (`camofox.ts`) | `fetch(url, opts?: CamofoxFetchOpts) → html`; `fetchWithStatus(url, opts?) → { html, status \| null }`; internals `base`, `authHeaders`, `request`, `fetchOnce` | Stealth Firefox REST API: POST `/tabs` → POST `/tabs/:id/evaluate` (`document.documentElement.outerHTML`; status via `performance.getEntriesByType('navigation')[0].responseStatus`) → DELETE tab. Throws when `backends.camofox.base_url` is not a valid HTTP(S) URL. One retry on 5xx. Provider errors include bounded diagnostic fields. For article calls (`dispatchGate` set), a target 429 becomes a structured error with `status: 429` (and `cooldownPublished` when the throttle callback persisted a cooldown); non-article calls keep their existing response behavior. |
-| `FirecrawlBackend` (`firecrawl.ts`) | `scrape(url, opts?) → { html, metadata }` | Shared `postJson` resolves the target via `firecrawlEndpoint` (appends `/v2/scrape`, rejects an unusable base URL before fetch) and sends the auth header only with a non-empty API key, timeout, dispatch gate, one Retry-After retry on provider 429 (`onlyMainContent: true`; `dispatchGate` is stripped from the API body). A still-429 response throws a transport error (`firecrawl /v2/scrape -> 429: <body>`) with no target status — provider-level throttling, not a target-site sitemap throttle (§8b). An empty HTML body preserves `metadata.statusCode` as a structured `status` on the thrown error (target 404/410/429 classification); for article calls (`dispatchGate` set) a non-empty HTML response with `metadata.statusCode === 429` also throws a structured `status: 429`. Provider failures include bounded diagnostics; optional retry callbacks report provider retry progress. Cloud or self-hosted |
+| `FirecrawlBackend` (`firecrawl.ts`) | `scrape(url, opts?) → { html, metadata }` | Shared `postJson` resolves the target via `firecrawlEndpoint` (appends `/v2/scrape`, rejects an unusable base URL before fetch) and sends the auth header only with a non-empty API key, timeout, dispatch gate, one Retry-After retry on provider 429 (defaults to `html` with `onlyMainContent: true`; `rawHtml: true` forces `formats: ['rawHtml']` and `onlyMainContent: false`; dispatch options never enter the body). A still-429 response throws a transport error (`firecrawl /v2/scrape -> 429: <body>`) with no target status — provider-level throttling, not a target-site sitemap throttle (§8b). An empty HTML body preserves `metadata.statusCode` as a structured `status` on the thrown error (target 404/410/429 classification); for article calls (`dispatchGate` set) a non-empty HTML response with `metadata.statusCode === 429` also throws a structured `status: 429`. Raw responses reject known non-2xx target statuses even when HTML is present; blank raw HTML on a 2xx target has no target status. Provider failures include bounded diagnostics; optional retry callbacks report provider retry progress. Cloud or self-hosted |
 | `PlainBackend` (`plain.ts`) | `fetch(url, {headers?}) → html`; `fetchConditional(url, {etag?, lastModified?}) → { status, body, etag?, lastModified? }` (304 resolves, never throws); `DEFAULT_PLAIN_USER_AGENT` const | Plain `fetch` with browser-like headers, redirect follow, timeout. The built-in UA is shared with the add-time robots gate ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) so the politeness check evaluates the identity the crawler actually sends. A 429 error carries `status` + `retryAfterMs` (used by both sitemap backoff and article retry) and cancels the unused body. Failures include bounded provider/status/reason diagnostics. Conditional fetching is the incremental-sitemap revalidation seam (§8b); backends without it force bounded refresh scheduling instead of a silent backend switch. |
 
 `src/backends/retry-after.ts`: `parseRetryAfterMs(header) → number | null` —
