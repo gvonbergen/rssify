@@ -14,9 +14,10 @@
  *   per-feed schedule    → stored; scheduler timers re-arm on server restart
  *   scrape now (POST)    → launches a background run immediately; the
  *                          response reports the launch state, not the outcome
- *   admin password       → applies immediately (.env is read on every
- *   (POST /admin/password)  sign-in); the caller's session stays, all other
- *                          sessions are revoked
+ *   admin password       → file mode only (403 when process ADMIN_PASSWORD is
+ *   (POST /admin/password)  defined); applies immediately (.env is read on
+ *                          every sign-in); the caller's session stays, all
+ *                          other sessions are revoked
  *   delete article (POST)→ removes the item row + its stored artifacts right
  *                          away; the body must carry {"confirm": "<hash>"} —
  *                          a missing or mismatched confirm is a cancel
@@ -38,7 +39,15 @@ import {
   type SiteSettingsPatch,
 } from './siteSettings.ts';
 import { getAddJob, startAdd } from './addJobs.ts';
-import { loadConfig, configSet, resolveSitemapLanguages, type AppConfig, type ConfigPaths } from '../config.ts';
+import {
+  ADMIN_PASSWORD_MANAGED_MESSAGE,
+  configSet,
+  isAdminPasswordEnvironmentManaged,
+  loadConfig,
+  resolveSitemapLanguages,
+  type AppConfig,
+  type ConfigPaths,
+} from '../config.ts';
 import {
   getSite,
   listSections,
@@ -125,7 +134,9 @@ export function createAdminApp(
   app.get('/login', (c) => {
     const hint = auth.hasPassword()
       ? undefined
-      : 'No admin password configured yet. Set one: <code>rssify config set admin.password &lt;password&gt;</code> (stored in .env, never shown here).';
+      : isAdminPasswordEnvironmentManaged()
+        ? 'Admin sign-in is unavailable: no admin password is configured.'
+        : 'No admin password configured yet. Set one: <code>rssify config set admin.password &lt;password&gt;</code> (stored in .env, never shown here).';
     return c.html(loginPage(undefined, hint));
   });
 
@@ -134,7 +145,7 @@ export function createAdminApp(
     const isForm = /^application\/x-www-form-urlencoded/i.test(c.req.header('content-type') ?? '');
     const body: Record<string, unknown> | null = isForm ? await c.req.parseBody() : await readJson(c);
     const password = typeof body?.['password'] === 'string' ? (body['password'] as string) : '';
-    if (!auth.hasPassword() || !auth.checkPassword(password)) {
+    if (!auth.checkPassword(password)) {
       // 401 + page so the JS can show the alert; browsers on manual form
       // posts see the rendered page with the error.
       return c.html(loginPage(undefined, 'Incorrect password.'), 401);
@@ -155,7 +166,8 @@ export function createAdminApp(
   });
 
   // ---- admin password change (signed-in operator) ------------------------
-  // POST /admin/password — rotate the .env ADMIN_PASSWORD. The current
+  // POST /admin/password — rotate the .env ADMIN_PASSWORD in file mode only
+  // (403 when the process environment manages ADMIN_PASSWORD). The current
   // password is required (constant-time check through the same auth
   // primitive as login) and the new password must be confirmed; the write
   // reuses the CLI's secret writer (configSet → ADMIN_PASSWORD in .env),
@@ -169,6 +181,9 @@ export function createAdminApp(
   // a native form post (the no-JS fallback). CSRF posture is the project's
   // existing one: SameSite=Lax cookie + POST-only route + this middleware.
   app.post('/password', async (c) => {
+    if (isAdminPasswordEnvironmentManaged()) {
+      return c.json({ error: ADMIN_PASSWORD_MANAGED_MESSAGE }, 403);
+    }
     const isForm = /^application\/x-www-form-urlencoded/i.test(c.req.header('content-type') ?? '');
     const body: Record<string, unknown> | null = isForm ? await c.req.parseBody() : await readJson(c);
     if (!body) return c.json(BAD_PASSWORD_BODY, 400);
@@ -231,7 +246,7 @@ export function createAdminApp(
   // everything else below works normally under /admin/*.
 
   app.get('/settings', (c) =>
-    c.html(settingsPage(readGlobalSettings(opts.paths), auth.hasPassword())),
+    c.html(settingsPage(readGlobalSettings(opts.paths), auth.hasPassword(), isAdminPasswordEnvironmentManaged())),
   );
   app.post('/settings', async (c) => {
     const patch = await readPatch(c);

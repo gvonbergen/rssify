@@ -225,7 +225,7 @@ controlled separately by `defaults.feed_item_limit`.
 | `rssify sitemap refresh <site> [--sitemap-url <url>]... [--dry-run]` | Read the site's robots.txt once on demand and add its advertised `Sitemap:` URLs to the existing feed's sitemap inventory as unselected candidates for Admin selection — the explicit opt-in for feeds registered before the add-time robots capture; `--sitemap-url` saves explicit URLs instead, `--dry-run` previews without writing |
 | `rssify reprocess <site>` | Re-clean stored items from saved raw HTML (no re-scrape) — refreshes content/date after extraction fixes; for a YouTube channel it instead refreshes premature video items in place from their transcripts (see [YouTube channels](#youtube-channels-transcript--llm-summary)) |
 | `rssify logs <site> [--tail N]` | Recent scrape runs + log lines |
-| `rssify config show / config set <key> <value>` | Edit config; secret values (`*.api_key`, `admin.password`) write to `.env` |
+| `rssify config show / config set <key> <value>` | Edit config; secret values (`*.api_key`, `admin.password`) write to `.env` (writing `admin.password` is refused while process `ADMIN_PASSWORD` is defined) |
 
 To delete one article, copy its 40-character `<hash>` from the `cleaned` link
 on `/` or `/feed/<site>/articles`, then run:
@@ -318,11 +318,19 @@ rewrites saved per-feed selections.
 
 ## Admin dashboard (`/admin`)
 
-`rssify serve` mounts a password-protected settings dashboard. Set the initial
-password with `rssify config set admin.password <password>` (stored in `.env`).
-A signed-in operator can change it on the Settings page by entering the current
-password and a confirmed new one; the change applies immediately, keeps the
-current sign-in, and signs out every other session. Sessions are in memory and
+`rssify serve` mounts a password-protected settings dashboard. To manage the
+password in Dokploy, set `ADMIN_PASSWORD` in the service's process environment;
+after adding, changing, or removing it, recreate or redeploy the container with
+the updated environment. A defined process
+value overrides `ADMIN_PASSWORD` in `.env`; an empty process value disables
+sign-in rather than falling back to the file. Settings and the CLI cannot
+change an environment-managed password.
+
+If `ADMIN_PASSWORD` is unset in the process environment, set the initial file
+password with `rssify config set admin.password <password>`. A signed-in
+operator can change it on the Settings page by entering the current password
+and a confirmed new one; the change applies immediately, keeps the current
+sign-in, and signs out every other session. Sessions are in memory and
 expire after 12 h without activity. The session cookie is
 marked `Secure` on https requests and whenever `server.public_url` is https
 (`X-Forwarded-Proto` is not trusted). v1 ships without login-attempt
@@ -369,7 +377,9 @@ per-feed settings (applied at the next scrape; schedules re-arm on restart).
 `server.host`, `server.port`, `server.domain`, `storage.data_dir` and
 `storage.db_path` have no admin controls or endpoints in v1: change them in
 `config.yaml` or with `rssify config set` (host and port can also be overridden
-at startup as described above). Credentials stay in `.env`; the dashboard can *replace* the
+at startup as described above). Credentials stay in `.env`, except that process
+`ADMIN_PASSWORD` overrides the admin password and disables Admin and CLI
+password changes; the dashboard can *replace* the
 camofox access key and the Firecrawl API key (masked inputs — stored in
 `.env` with a `${CAMOFOX_ACCESS_KEY}` / `${FIRECRAWL_API_KEY}` reference kept
 in `config.yaml`, never echoed back or logged; leaving them blank keeps the

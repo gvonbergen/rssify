@@ -36,8 +36,9 @@
  *   rendered for every per-feed field that currently holds an explicit
  *   site-level value (lists included: an explicit [] IS an override)
  * - logout: button[data-admin-logout]
- * - password change: form[data-admin-form][data-admin-password] — its OWN
- *   form (never part of the settings {patch} form), posting a flat
+ * - password change: form[data-admin-form][data-admin-password] (file mode
+ *   only; process-managed passwords render an explanatory note instead) — its
+ *   OWN form (never part of the settings {patch} form), posting a flat
  *   {currentPassword, newPassword, confirmPassword} body to its action
  *   (/admin/password). Success clears the fields and announces in the
  *   status slot (no reload); 400 fills .field-error spans + the alert; a
@@ -77,7 +78,7 @@ import { countItems, listSites, recentItems, runsForSite, type Db } from '../db.
 import { ENGINE_NAMES } from '../engines.ts';
 import { LOG_FILE } from '../logger.ts';
 import { siteItemHref } from '../server.ts';
-import type { AppConfig } from '../config.ts';
+import { ADMIN_PASSWORD_MANAGED_MESSAGE, type AppConfig } from '../config.ts';
 import type { GlobalSettings, LlmEndpointView } from './globalSettings.ts';
 import type { SiteSetting, SiteSettings } from './siteSettings.ts';
 
@@ -402,7 +403,7 @@ ${rows || '<tr><td colspan="5" class="muted">No feeds yet.</td></tr>'}
   return shell({ title: 'Feeds', h1: 'Feeds', current: 'dashboard', content });
 }
 
-export function settingsPage(view: GlobalSettings, passwordSet: boolean): string {
+export function settingsPage(view: GlobalSettings, passwordSet: boolean, passwordManaged: boolean): string {
   const groups = [
     group(
       'Schedule & storage',
@@ -548,7 +549,10 @@ export function settingsPage(view: GlobalSettings, passwordSet: boolean): string
 ${groups}
 <button type="submit" class="save-btn">Save settings</button>
 </form>
-${passwordGroup(passwordSet)}`;
+${passwordManaged ? `<section class="admin-group">
+<h2>Admin password</h2>
+<p>${ADMIN_PASSWORD_MANAGED_MESSAGE}</p>
+</section>` : passwordGroup(passwordSet)}`;
   return shell({ title: 'Settings', h1: 'Global settings', current: 'settings', content });
 }
 

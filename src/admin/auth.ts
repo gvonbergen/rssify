@@ -1,10 +1,8 @@
 /**
  * Admin authentication — single-operator password sessions.
  *
- * - Password comes from .env `ADMIN_PASSWORD` (set via
- *   `rssify config set admin.password <pw>`, which the secret map in
- *   config.ts routes to .env). Read fresh from the .env file on every
- *   check, so a password change needs no restart.
+ * - Process `ADMIN_PASSWORD` takes precedence, including when empty.
+ *   Otherwise read .env fresh on every check so file rotation needs no restart.
  * - Sessions are an in-memory token map (single-process server, 12 h TTL,
  *   sliding on activity). No user accounts — one operator.
  * - The session cookie is HttpOnly + SameSite=Lax + Path=/admin, and
@@ -12,7 +10,7 @@
  *   re-sent on every authenticated response so its Max-Age slides too.
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { loadEnvFile, resolveConfigPaths, type ConfigPaths } from '../config.ts';
+import { ADMIN_PASSWORD_ENV, loadEnvFile, resolveConfigPaths, type ConfigPaths } from '../config.ts';
 import type { Context } from 'hono';
 
 export const ADMIN_COOKIE = 'rssify_admin';
@@ -55,9 +53,8 @@ export function createAdminAuth(paths: ConfigPaths = {}, publicUrl?: string): Ad
   const publicHttps = /^https:/i.test(publicUrl?.trim() ?? '');
 
   const currentPassword = (): string | undefined => {
-    const env = loadEnvFile(envPath);
-    const pw = env['ADMIN_PASSWORD'];
-    return pw && pw.length > 0 ? pw : undefined;
+    const pw = process.env[ADMIN_PASSWORD_ENV] ?? loadEnvFile(envPath)[ADMIN_PASSWORD_ENV];
+    return pw || undefined;
   };
 
   const checkPassword = (password: string): boolean => {
