@@ -268,7 +268,9 @@ function dryRunContext(
       onEvent({ stage: 'sitemap-candidates' });
     } else if (
       msg ===
-      'sitemap: HTTP 429 — per-host backoff recorded; no further sitemap probes and no listing fallback this run'
+        'sitemap: HTTP 429 — per-host backoff recorded; no further sitemap probes and no listing fallback this run' ||
+      msg ===
+        'sitemap: host is in a throttle backoff from an earlier run — skipping sitemap probes and listing fallback'
     ) {
       onEvent({ stage: 'sitemap-throttled' });
     }
@@ -346,6 +348,8 @@ export interface AddEvent {
   status?: number;
 }
 
+const KNOWN_PROVIDERS = new Set(['plain', 'camofox', 'firecrawl']);
+
 function candidateFailureFields(err: unknown): {
   provider?: string;
   apiStatus?: number;
@@ -354,7 +358,9 @@ function candidateFailureFields(err: unknown): {
   if (!err || typeof err !== 'object') return {};
   const e = err as Record<string, unknown>;
   const out: { provider?: string; apiStatus?: number; status?: number } = {};
-  if (typeof e['provider'] === 'string') out.provider = e['provider'];
+  if (typeof e['provider'] === 'string' && KNOWN_PROVIDERS.has(e['provider'])) {
+    out.provider = e['provider'];
+  }
   if (typeof e['apiStatus'] === 'number' && Number.isFinite(e['apiStatus'])) {
     out.apiStatus = e['apiStatus'];
   }
