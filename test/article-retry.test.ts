@@ -57,14 +57,21 @@ for (const scenario of [
   });
 }
 
+type DispatchOpts = { beforeDispatch?: () => Promise<void> };
+
 function fakeBackends(overrides: {
-  plain?: (url: string) => Promise<string>;
-  camofox?: (url: string) => Promise<string>;
-  firecrawl?: (url: string) => Promise<{ html: string; metadata?: Record<string, unknown> }>;
+  plain?: (url: string, opts?: DispatchOpts) => Promise<string>;
+  camofox?: (url: string, opts?: DispatchOpts) => Promise<string>;
+  firecrawl?: (
+    url: string,
+    opts?: DispatchOpts,
+  ) => Promise<{ html: string; metadata?: Record<string, unknown> }>;
 }): Backends {
   return {
     plain: { fetch: overrides.plain ?? (async () => { throw new Error('unused plain'); }) },
-    camofox: { fetch: overrides.camofox ?? (async () => { throw new Error('unused camofox'); }) },
+    camofox: {
+      fetch: overrides.camofox ?? (async () => { throw new Error('unused camofox'); }),
+    },
     firecrawl: {
       scrape: overrides.firecrawl ?? (async () => { throw new Error('unused firecrawl'); }),
     },
@@ -137,11 +144,13 @@ test('all article engines observe the cooldown gate after pacing', async (t) => 
   await cooldown.setNotBefore('publisher.test', BASE + 10_000);
   const dispatches: { engine: string; at: number }[] = [];
   const base = fakeBackends({
-    camofox: async () => {
+    camofox: async (_url, opts) => {
+      await opts?.beforeDispatch?.();
       dispatches.push({ engine: 'camofox', at: Date.now() });
       return 'camo';
     },
-    firecrawl: async () => {
+    firecrawl: async (_url, opts) => {
+      await opts?.beforeDispatch?.();
       dispatches.push({ engine: 'firecrawl', at: Date.now() });
       return { html: 'fc' };
     },
@@ -281,7 +290,8 @@ test('article cooldown gate matches normalized destination URLs', async (t) => {
   await cooldown.setNotBefore('publisher.test', BASE + 10_000);
   const dispatches: number[] = [];
   const base = fakeBackends({
-    firecrawl: async () => {
+    firecrawl: async (_url, opts) => {
+      await opts?.beforeDispatch?.();
       dispatches.push(Date.now());
       return { html: 'cleaned' };
     },
@@ -330,6 +340,48 @@ test('article inline wait budget is absolute across later cooldown extensions', 
   assert.equal(await cooldown.notBefore('publisher.test'), BASE + 45_000);
 });
 
+
+test('a 30-second Retry-After after pacing still retries inline', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.timers.setTime(BASE);
+  const cooldown = createMemoryCooldownStore();
+  let calls = 0;
+  const base = fakeBackends({
+    plain: async (url) => {
+      calls += 1;
+      if (calls === 1) {
+        throw Object.assign(new Error(`plain fetch ${url} -> 429`), {
+          status: 429,
+          retryAfterMs: 30_000,
+        });
+      }
+      return 'article html';
+    },
+  });
+  const budget = createArticleWaitBudget();
+  const paced = withRateLimit(
+    withArticleCooldown(base, { cooldown, url: articleUrl, budget }),
+    { lowerMs: 5_000, upperMs: 5_000 },
+    'site',
+    noopLogger,
+  );
+  const wrapped = withArticleRetry(paced, { cooldown, url: articleUrl, budget });
+  const request = wrapped.plain.fetch(articleUrl);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(5_000);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.equal(await cooldown.notBefore('publisher.test'), BASE + 35_000);
+  t.mock.timers.tick(29_999);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(calls, 1);
+  t.mock.timers.tick(1);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(5_000);
+  assert.equal(await request, 'article html');
+  assert.equal(calls, 2);
+});
+
 test('firecrawl adapter retry observes an article cooldown recorded during its backoff', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   t.mock.timers.setTime(BASE);
@@ -352,7 +404,7 @@ test('firecrawl adapter retry observes an article cooldown recorded during its b
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(requests, 1);
   t.mock.timers.tick(10_000);
-  await cooldown.setNotBefore('publisher.test', BASE + 50_000);
+  await cooldown.setNotBefore('publisher.test', BASE + 80_000);
   t.mock.timers.tick(15_000);
   await assert.rejects(pending, (err: unknown) => err instanceof ArticleDeferredError);
   assert.equal(requests, 1);

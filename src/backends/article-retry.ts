@@ -54,11 +54,16 @@ export function createMemoryCooldownStore(): SitemapBackoffStore {
 }
 
 export interface ArticleWaitBudget {
-  cutoff: number;
+  cutoff?: number;
 }
 
 export function createArticleWaitBudget(): ArticleWaitBudget {
-  return { cutoff: Date.now() + ARTICLE_RETRY_MAX_WAIT_MS };
+  return {};
+}
+
+function ensureWaitBudget(budget: ArticleWaitBudget, now: number): number {
+  if (budget.cutoff === undefined) budget.cutoff = now + ARTICLE_RETRY_MAX_WAIT_MS;
+  return budget.cutoff;
 }
 
 export async function awaitHostCooldown(
@@ -69,9 +74,10 @@ export async function awaitHostCooldown(
   const host = hostnameOf(url);
   for (;;) {
     const notBefore = await cooldown.notBefore(host);
-    const remaining = notBefore - Date.now();
+    const now = Date.now();
+    const remaining = notBefore - now;
     if (remaining <= 0) return;
-    if (notBefore > budget.cutoff) {
+    if (notBefore > ensureWaitBudget(budget, now)) {
       throw new ArticleDeferredError(url, remaining);
     }
     await new Promise<void>((resolve) => setTimeout(resolve, remaining));
@@ -98,7 +104,6 @@ export function withArticleCooldown(
     ...backends.camofox,
     async fetch(url, fetchOpts) {
       const beforeDispatch = gateFor(url);
-      await beforeDispatch();
       return backends.camofox.fetch(url, { ...(fetchOpts ?? {}), beforeDispatch });
     },
   };
@@ -109,7 +114,6 @@ export function withArticleCooldown(
       ...backends.firecrawl,
       async scrape(url, scrapeOpts) {
         const beforeDispatch = gateFor(url);
-        await beforeDispatch();
         return backends.firecrawl.scrape(url, { ...(scrapeOpts ?? {}), beforeDispatch });
       },
     },
@@ -151,15 +155,21 @@ export function withArticleRetry(
                 ? requested
                 : ARTICLE_RETRY_DEFAULT_MS;
             const host = hostnameOf(url);
+            const now = Date.now();
             const previous = await cooldown.notBefore(host);
-            const notBefore = Math.max(previous, Date.now() + delay);
+            const notBefore = Math.max(previous, now + delay);
             await cooldown.setNotBefore(host, notBefore);
-            if (notBefore > budget.cutoff || (retried && delay > 0)) {
-              throw new ArticleDeferredError(url, Math.max(0, notBefore - Date.now()));
+            if (notBefore > now) {
+              const cutoff = ensureWaitBudget(budget, now);
+              if (notBefore > cutoff || retried) {
+                throw new ArticleDeferredError(url, Math.max(0, notBefore - Date.now()));
+              }
+              retried = true;
+              await awaitHostCooldown(url, cooldown, budget);
+              continue;
             }
             if (retried) throw error;
             retried = true;
-            await awaitHostCooldown(url, cooldown, budget);
           }
         }
       },

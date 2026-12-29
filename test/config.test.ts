@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { configGet, configSet, DEFAULT_CONFIG, loadConfig, loadEnvFile } from '../src/config.ts';
+import { configGet, configSet, DEFAULT_CONFIG, ensureConfig, loadConfig, loadEnvFile } from '../src/config.ts';
 import { makeTempDir, removeTempDir } from './helpers.ts';
 
 test('loadEnvFile parses comments, whitespace, quoted values, and malformed lines', async () => {
@@ -71,6 +71,25 @@ test('loadConfig surfaces malformed YAML instead of silently using unsafe defaul
     const configPath = join(dir, 'config.yaml');
     await writeFile(configPath, 'server: [unclosed\n', 'utf8');
     assert.throws(() => loadConfig({ configPath, envPath: join(dir, '.env') }));
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
+test('ensureConfig writes plain explicitly while an omitted engine keeps the firecrawl fallback', async () => {
+  const dir = await makeTempDir();
+  try {
+    const paths = {
+      configPath: join(dir, 'fresh', 'config.yaml'),
+      envPath: join(dir, 'fresh', '.env'),
+    };
+    ensureConfig(paths);
+    assert.equal(loadConfig(paths).defaults.engine, 'plain');
+
+    const legacyPath = join(dir, 'legacy.yaml');
+    await writeFile(legacyPath, 'defaults:\n  follow: false\n', 'utf8');
+    const legacy = loadConfig({ configPath: legacyPath, envPath: join(dir, '.env') });
+    assert.equal(legacy.defaults.engine, 'firecrawl');
   } finally {
     await removeTempDir(dir);
   }

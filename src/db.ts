@@ -710,7 +710,7 @@ export function sitemapStore(db: Db, site: string, mode: 'runtime' | 'setup' = '
         let changed = false;
         for (const e of entries) {
           if (wanted.has(norm(e.url)) && e.lastEmittedAt) {
-            delete e.lastEmittedAt;
+            e.lastEmittedAt = 1;
             changed = true;
           }
         }

@@ -77,9 +77,10 @@ use `firecrawl` there unless a tunnel/VPN to the camofox host exists.
 ## Quick start (works offline against a local/simple site)
 
 Scraping backends are pluggable (see `config.yaml` → `backends`). The `engine`
-setting (`plain` by default; `firecrawl` and configured `camofox` are opt-in)
-drives feed discovery and is the single-engine fallback; article pages use the
-cascade below.
+setting (`firecrawl` by default, plain-fetch `plain` also built in for static,
+fetch-friendly sites with no API key needed) drives feed discovery and is the
+single-engine fallback; article pages use the cascade below. Newly generated
+configs and `config.example.yaml` explicitly select `plain`.
 
 Article pages are fetched through a **config-driven engine cascade**
 (`defaults.engine_priority`, default `[plain, camofox, firecrawl]`): plain HTTP

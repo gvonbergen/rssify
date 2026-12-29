@@ -296,12 +296,12 @@ test('runSiteScrape: plain-first cascade refetches a near-empty article through 
     const res = await runSiteScrape(db, config, 'example');
     assert.equal(res?.status, 'ok');
     assert.equal(res?.newItems, 1);
-    // Discovery stays on the legacy defaults.engine ('plain' in the
+    // Discovery stays on the legacy defaults.engine ('firecrawl' in the
     // default config — the article-page priority list does not steer it);
     // parse advanced plain → camofox (firecrawl filtered out, no API key).
     const fake = (await import(`../${FAKE_MODULE}`)) as { attempts: string[] };
     assert.deepEqual((fake as { attempts: string[] }).attempts, [
-      'discover:plain',
+      'discover:firecrawl',
       'parse:plain', // near-empty body
       'parse:camofox', // cascade advance → good body
     ]);
@@ -338,7 +338,7 @@ for (const configured of [false, true]) {
       const result = await runSiteScrape(db, config, 'example');
       const fake = (await import(`../${path}`)) as { attempts: string[] };
       assert.deepEqual(calls, Array(2).fill('https://cascadetest.test/news/a1'));
-      assert.deepEqual(fake.attempts, ['discover:plain', 'parse:plain', ...(configured ? ['parse:camofox'] : [])]);
+      assert.deepEqual(fake.attempts, ['discover:firecrawl', 'parse:plain', ...(configured ? ['parse:camofox'] : [])]);
       assert.equal(result?.newItems, configured ? 1 : 0);
       if (!configured) assert.match(result?.error ?? '', /429/);
     } finally {
@@ -371,7 +371,7 @@ test('runSiteScrape: long Retry-After defers the article without camofox fallbac
     const result = await runSiteScrape(db, config, 'example');
     const fake = (await import(`../${path}`)) as { attempts: string[] };
     assert.deepEqual(calls, ['https://cascadetest.test/news/a1']);
-    assert.deepEqual(fake.attempts, ['discover:plain', 'parse:plain']);
+    assert.deepEqual(fake.attempts, ['discover:firecrawl', 'parse:plain']);
     assert.equal(result?.status, 'ok');
     assert.equal(result?.newItems, 0);
     assert.ok((await articleCooldownStore(db).notBefore('cascadetest.test')) > Date.now());
@@ -418,7 +418,7 @@ export default { site, discover, parse };
     const result = await runSiteScrape(db, config, 'example');
     const fake = (await import(`../${path}`)) as { attempts: string[] };
     assert.deepEqual(calls, ['https://cascadetest.test/news/a1']);
-    assert.deepEqual(fake.attempts, ['discover:plain', 'parse:camofox', 'parse:plain']);
+    assert.deepEqual(fake.attempts, ['discover:firecrawl', 'parse:camofox', 'parse:plain']);
     assert.equal(result?.status, 'ok');
     assert.equal(result?.newItems, 0);
     assert.ok((await articleCooldownStore(db).notBefore('cascadetest.test')) > Date.now());
@@ -462,7 +462,7 @@ import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } fr
 export const site = 'example';
 export const attempts: string[] = [];
 export async function discover(ctx: ScraperContext, backends: Backends, section: SectionRef): Promise<DiscoveredItem[]> {
-  const items = await discoverFromSitemap(ctx, backends, section, 100);
+  const items = await discoverFromSitemap(ctx, backends, section, ctx.discoverMax);
   return items ?? [];
 }
 export async function parse(ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
@@ -512,7 +512,7 @@ export default { site, discover, parse };
     assert.equal(first?.status, 'ok');
     assert.equal(first?.newItems, 0);
     assert.deepEqual(articleUrls.map((u) => articleFetches.get(u)), [1, 1]);
-    assert.deepEqual(await emitted(), [undefined, undefined]);
+    assert.deepEqual(await emitted(), [1, 1]);
     assert.equal(await articleCooldownStore(db).notBefore('example.test'), BASE + 60_000);
     assert.equal(sitemapBackoffGet(db, 'example.test'), 0);
 
@@ -521,13 +521,112 @@ export default { site, discover, parse };
     assert.equal(second?.status, 'ok');
     assert.equal(second?.newItems, 0);
     assert.deepEqual(articleUrls.map((u) => articleFetches.get(u)), [1, 1]);
-    assert.deepEqual(await emitted(), [undefined, undefined]);
+    assert.deepEqual(await emitted(), [1, 1]);
 
     t.mock.timers.setTime(BASE + 61_000);
     const third = await runSiteScrape(db, config, 'example');
     assert.equal(third?.status, 'ok');
     assert.equal(third?.newItems, 2);
     assert.deepEqual(articleUrls.map((u) => articleFetches.get(u)), [2, 2]);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: a deferred article does not starve an untried older article under cap one', async (t) => {
+  const BASE = 1_700_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.setTime(BASE);
+  const path = 'sites/fm-cascade-fake-deferred-cap1.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  config.defaults.discover_max = 1;
+  const sourceUrl = 'https://example.test/sitemap.xml';
+  const newestUrl = 'https://example.test/news/2026/11/20/newest';
+  const olderUrl = 'https://example.test/news/2026/11/19/older';
+  const articleHtml =
+    '<article><p>' +
+    'Real article body sentence. '.repeat(12) +
+    '</p></article>';
+  const articleFetches = new Map<string, number>();
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === newestUrl || url === olderUrl) {
+      const count = (articleFetches.get(url) ?? 0) + 1;
+      articleFetches.set(url, count);
+      if (url === newestUrl && count === 1) {
+        return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
+      }
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const source = `import { discoverFromSitemap } from '../src/extract/sitemap.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export async function discover(ctx: ScraperContext, backends: Backends, section: SectionRef): Promise<DiscoveredItem[]> {
+  const items = await discoverFromSitemap(ctx, backends, section, ctx.discoverMax);
+  return items ?? [];
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: 'Retried', html: await backends.plain.fetch(item.url), cleaned: true };
+}
+export default { site, discover, parse };
+`;
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    upsertSitemapSources(db, 'example', [
+      {
+        url: sourceUrl,
+        origin: 'advertised',
+        state: 'verified',
+        kind: 'urlset',
+        languages: ['en'],
+        content: 'article',
+        selected: true,
+        selectionSource: 'user',
+        entryCount: 2,
+        sampleCount: 2,
+        lastVerifiedAt: BASE,
+        firstSeenAt: BASE,
+        lastSeenAt: BASE,
+      },
+    ]);
+    const store = sitemapStore(db, 'example');
+    await store.replaceEntries(sourceUrl, [
+      { url: newestUrl, position: 0 },
+      { url: olderUrl, position: 1 },
+    ]);
+    await store.setScan(sourceUrl, {
+      url: sourceUrl,
+      lastScanAt: BASE,
+      nextScanAt: BASE + 10_000_000,
+      lastStatus: 'ok',
+      entryCount: 2,
+      unchangedCount: 0,
+    });
+
+    const first = await runSiteScrape(db, config, 'example');
+    assert.equal(first?.newItems, 0);
+    assert.equal(articleFetches.get(newestUrl), 1);
+    assert.equal(articleFetches.get(olderUrl), undefined);
+    assert.equal(
+      (await store.getEntries(sourceUrl)).find((e) => e.url === newestUrl)?.lastEmittedAt,
+      1,
+    );
+
+    t.mock.timers.setTime(BASE + 61_000);
+    const second = await runSiteScrape(db, config, 'example');
+    assert.equal(second?.newItems, 1);
+    assert.equal(articleFetches.get(newestUrl), 1);
+    assert.equal(articleFetches.get(olderUrl), 1);
+
+    t.mock.timers.setTime(BASE + 62_000);
+    const third = await runSiteScrape(db, config, 'example');
+    assert.equal(third?.newItems, 1);
+    assert.equal(articleFetches.get(newestUrl), 2);
   } finally {
     await rm(path, { force: true });
     await removeTempDir(dir);
