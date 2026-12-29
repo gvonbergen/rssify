@@ -36,10 +36,10 @@ export class CamofoxBackend {
     if (!res.ok) {
       const text = await res.text();
       const err = new Error(`camofox ${method} ${path} -> ${res.status}: ${text.slice(0, 300)}`) as Error & {
-        status?: number;
+        apiStatus?: number;
         provider?: string;
       };
-      err.status = res.status;
+      err.apiStatus = res.status;
       err.provider = 'camofox';
       throw err;
     }

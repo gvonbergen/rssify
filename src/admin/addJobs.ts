@@ -44,16 +44,6 @@ const MAX_JOBS = 50;
 
 const jobs = new Map<string, AddJob>();
 
-function failureFields(err: unknown): { stage?: string; provider?: string; status?: number } {
-  if (!err || typeof err !== 'object') return {};
-  const e = err as Record<string, unknown>;
-  const out: { stage?: string; provider?: string; status?: number } = {};
-  if (typeof e['stage'] === 'string') out.stage = e['stage'];
-  if (typeof e['provider'] === 'string') out.provider = e['provider'];
-  if (typeof e['status'] === 'number' && Number.isFinite(e['status'])) out.status = e['status'];
-  return out;
-}
-
 function createBestEffortLogger(jobId: string): {
   info: (fields: Record<string, unknown>, msg: string) => void;
   error: (fields: Record<string, unknown>, msg: string) => void;
@@ -159,10 +149,7 @@ export function startAdd(
       job.state = 'failed';
       job.error = e instanceof Error ? e.message : String(e);
       job.finishedAt = Date.now();
-      log.error(
-        { event: 'failed', ...failureFields(e) },
-        'Admin add failed; see dashboard for details',
-      );
+      log.error({ event: 'failed' }, 'Admin add failed; see dashboard for details');
     },
   );
   return { status: 'started' };

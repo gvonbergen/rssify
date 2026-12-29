@@ -264,9 +264,12 @@ function dryRunContext(
   const emitSitemapEvent = (args: unknown[]): void => {
     if (!onEvent || args.length < 2 || typeof args[0] !== 'object' || typeof args[1] !== 'string') return;
     const msg = args[1];
-    if (msg === 'sitemap: discovered candidates' || msg === 'sitemap: discovered candidates from selected sources') {
+    if (msg === 'sitemap: discovered candidates') {
       onEvent({ stage: 'sitemap-candidates' });
-    } else if (msg.startsWith('sitemap: HTTP 429 — per-host backoff recorded')) {
+    } else if (
+      msg ===
+      'sitemap: HTTP 429 — per-host backoff recorded; no further sitemap probes and no listing fallback this run'
+    ) {
       onEvent({ stage: 'sitemap-throttled' });
     }
   };
@@ -342,30 +345,17 @@ export interface AddEvent {
   status?: number;
 }
 
-type FailureFields = { stage?: string; provider?: string; status?: number };
-
-function failureFieldsFromError(err: unknown): FailureFields {
+function candidateFailureFields(err: unknown): { provider?: string; status?: number } {
   if (!err || typeof err !== 'object') return {};
   const e = err as Record<string, unknown>;
-  const out: FailureFields = {};
-  if (typeof e['stage'] === 'string') out.stage = e['stage'];
-  if (typeof e['provider'] === 'string') out.provider = e['provider'];
-  if (typeof e['status'] === 'number' && Number.isFinite(e['status'])) out.status = e['status'];
-  return out;
-}
-
-function candidateFailureFields(fields: FailureFields): { provider?: string; status?: number } {
   const out: { provider?: string; status?: number } = {};
-  if (fields.provider !== undefined) out.provider = fields.provider;
-  if (fields.status !== undefined) out.status = fields.status;
-  return out;
-}
-
-function attachFailureFields(err: Error, fields: FailureFields): Error {
-  for (const [key, value] of Object.entries(fields)) {
-    if (value !== undefined) (err as unknown as Record<string, unknown>)[key] = value;
+  if (typeof e['provider'] === 'string') out.provider = e['provider'];
+  if (typeof e['status'] === 'number' && Number.isFinite(e['status'])) {
+    out.status = e['status'];
+  } else if (typeof e['apiStatus'] === 'number' && Number.isFinite(e['apiStatus'])) {
+    out.status = e['apiStatus'];
   }
-  return err;
+  return out;
 }
 
 /**
@@ -471,7 +461,7 @@ async function parseFirstValid(
       logBuf.push(`dry-run parse of ${cand.url} failed: ${String(e).slice(0, 160)}`);
       onEvent?.({
         stage: 'candidate-parse-failed',
-        ...candidateFailureFields(failureFieldsFromError(e)),
+        ...candidateFailureFields(e),
       });
     }
   }
@@ -480,12 +470,7 @@ async function parseFirstValid(
     // configuration error, so the caller must not report a failure.
     throw new DryRunDeferredError(`parse deferred the first candidates: ${String(lastErr)}`);
   }
-  const lastFields = failureFieldsFromError(lastErr);
-  const err = new Error(`parse failed for the first candidates: ${String(lastErr)}`);
-  throw attachFailureFields(err, {
-    stage: 'article-parse',
-    ...candidateFailureFields(lastFields),
-  });
+  throw new Error(`parse failed for the first candidates: ${String(lastErr)}`);
 }
 
 export interface AddResult {
@@ -663,7 +648,6 @@ export async function add(
         languages: sitemapLanguages,
         backoff: sitemapBackoffStore(db),
       },
-      emit,
     );
     const existingSelected = existingSources.some((s) => s.selected);
     let inventory: SitemapSourceRecord[] = [];
@@ -716,17 +700,13 @@ export async function add(
     emit,
   );
   if (auto.ok) return auto.result;
-  const err = new Error(auto.detail);
-  if (auto.failure) attachFailureFields(err, auto.failure);
-  throw err;
+  throw new Error(auto.detail);
 }
 
 /** Outcome of the generic auto-extraction attempt: the registered site, or
  *  the actionable reason it could not be registered (a failed attempt writes
  *  nothing back: the generated module/sidecar are removed again). */
-type GenericAddOutcome =
-  | { ok: true; result: AddResult }
-  | { ok: false; detail: string; failure?: FailureFields };
+type GenericAddOutcome = { ok: true; result: AddResult } | { ok: false; detail: string };
 
 /**
  * App-authored site: probe the fetched page, generate a thin generic
@@ -815,11 +795,9 @@ async function tryGenericAdd(
     onEvent?.({ stage: 'dry-run-failed' });
     rmSync(join(ROOT, modulePath), { force: true });
     rmSync(configFile, { force: true });
-    const failure = failureFieldsFromError(e);
     return {
       ok: false,
       detail: discoveryFailureDetail(url, log, String(e).replace(/^Error:\s*/, '')),
-      ...(Object.keys(failure).length ? { failure } : {}),
     };
   }
   if (dry.candidates.length < 3) {
@@ -854,7 +832,6 @@ async function tryGenericAdd(
       languages: sitemapLanguages,
       backoff: sitemapBackoffStore(db),
     },
-    onEvent,
   );
   let inventory: SitemapSourceRecord[] = [];
   try {

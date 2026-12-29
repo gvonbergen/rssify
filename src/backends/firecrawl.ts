@@ -92,8 +92,8 @@ export class FirecrawlBackend {
       const text = await res.text();
       const err = new Error(
         `firecrawl /v2/scrape -> ${res.status}: ${text.slice(0, 300)}`,
-      ) as Error & { status?: number; provider?: string };
-      err.status = res.status;
+      ) as Error & { apiStatus?: number; provider?: string };
+      err.apiStatus = res.status;
       err.provider = 'firecrawl';
       throw err;
     }
