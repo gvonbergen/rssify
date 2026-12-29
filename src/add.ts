@@ -10,6 +10,7 @@ import { ROOT } from './logger.ts';
 import { resolveSitemapLanguages, type AppConfig } from './config.ts';
 import { buildBackends, type EngineName } from './backends/index.ts';
 import {
+  articleCooldownStore,
   getSection,
   getSite,
   insertSection,
@@ -36,6 +37,7 @@ import {
 import {
   createMemoryCooldownStore,
   isArticleDeferredError,
+  withArticleCooldown,
   withArticleRetry,
 } from './backends/article-retry.ts';
 import { withRateLimit, delayBandMs } from './scraper.ts';
@@ -55,7 +57,6 @@ import type {
   ScraperKV,
   SectionRef,
   SiteScraper,
-  SitemapBackoffStore,
   SitemapProbeRecord,
   SitemapSourceRecord,
   SitemapStore,
@@ -337,6 +338,7 @@ export async function dryRun(opts: {
   sitemapProbeCache?: Map<string, SitemapProbeRecord>;
   sitemapLanguages?: string[];
   sitemapBackoff?: ScraperContext['sitemapBackoff'];
+  articleBackendsFor?: (url: string) => Backends;
 }): Promise<{ candidates: DiscoveredItem[]; article: Article }> {
   const scraper = await loadScraperFor(opts.site, opts.modulePath);
   const ctx = dryRunContext(
@@ -360,13 +362,20 @@ export async function dryRun(opts: {
   if (!candidates || candidates.length === 0) {
     throw new Error('discover returned no candidates for the index URL');
   }
+  const fallbackCooldown = createMemoryCooldownStore();
+  const articleBackendsFor =
+    opts.articleBackendsFor ??
+    ((url: string) =>
+      withArticleRetry(
+        withArticleCooldown(opts.backends, { cooldown: fallbackCooldown, url }),
+        { cooldown: fallbackCooldown, url },
+      ));
   const article = await parseFirstValid(
     scraper,
     ctx,
-    opts.backends,
     candidates,
     opts.logBuf,
-    opts.sitemapBackoff ?? createMemoryCooldownStore(),
+    articleBackendsFor,
   );
   return { candidates, article };
 }
@@ -375,17 +384,16 @@ export async function dryRun(opts: {
 async function parseFirstValid(
   scraper: SiteScraper,
   ctx: ScraperContext,
-  backends: Backends,
   candidates: DiscoveredItem[],
   logBuf: string[],
-  cooldown: SitemapBackoffStore,
+  articleBackendsFor: (url: string) => Backends,
 ): Promise<Article> {
   let lastErr: unknown = null;
   let attempted = 0;
   let deferred = 0;
   for (const cand of candidates.slice(0, 3)) {
     attempted++;
-    const articleBackends = withArticleRetry(backends, { cooldown, url: cand.url });
+    const articleBackends = articleBackendsFor(cand.url);
     try {
       const article = await scraper.parse(ctx, articleBackends, cand);
       if (article?.skip) {
@@ -547,16 +555,24 @@ export async function add(
     // Every sitemap request (and the dry run's other backend fetches) sleeps
     // in the band first; the wrapper is the only pacer — no second sleep
     // anywhere in the discovery path.
-    const cooldown = sitemapBackoffStore(db);
-    const pacedBackends = withRateLimit(
-      backends,
-      delayBandMs(configInputs, config.defaults.scrape_delay),
-      existingSite.site,
-      // The wrapper logs through the pino-shaped Logger; the add path logs
-      // into a string buffer, so the adapter above stands in for it.
-      rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
-      cooldown,
-    );
+    const sitemapBackoff = sitemapBackoffStore(db);
+    const articleCooldown = articleCooldownStore(db);
+    const band = delayBandMs(configInputs, config.defaults.scrape_delay);
+    const makePaced = (b: Backends): Backends =>
+      withRateLimit(
+        b,
+        band,
+        existingSite.site,
+        // The wrapper logs through the pino-shaped Logger; the add path logs
+        // into a string buffer, so the adapter above stands in for it.
+        rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
+      );
+    const pacedBackends = makePaced(backends);
+    const articleBackendsFor = (targetUrl: string): Backends =>
+      withArticleRetry(
+        makePaced(withArticleCooldown(backends, { cooldown: articleCooldown, url: targetUrl })),
+        { cooldown: articleCooldown, url: targetUrl },
+      );
     const existingSources = listSitemapSources(db, existingSite.site);
     const sitemapStore = createMemorySitemapStore(existingSources, 'setup');
     const sitemapProbeCache = new Map<string, SitemapProbeRecord>();
@@ -567,6 +583,7 @@ export async function add(
       section: sectionRef,
       configInputs,
       backends: pacedBackends,
+      articleBackendsFor,
       logBuf: log,
       engine,
       discoverMax: config.defaults.discover_max,
@@ -576,7 +593,7 @@ export async function add(
       sitemapStore,
       sitemapProbeCache,
       sitemapLanguages,
-      sitemapBackoff: cooldown,
+      sitemapBackoff,
     });
     // Inventory: an existing feed with saved sources may auto-select newly
     // discovered QUALIFIED ones (verified article sources with credible
@@ -597,7 +614,7 @@ export async function add(
         store: sitemapStore,
         probeCache: sitemapProbeCache,
         languages: sitemapLanguages,
-        backoff: cooldown,
+        backoff: sitemapBackoff,
       },
     );
     const existingSelected = existingSources.some((s) => s.selected);
@@ -698,14 +715,22 @@ async function tryGenericAdd(
   // Same pacing rule as Mode B: the shared rate-limit wrapper over the
   // effective delay band (a new site has no stored override yet, so the
   // global `defaults.scrape_delay` applies). The wrapper is the only pacer.
-  const cooldown = sitemapBackoffStore(db);
-  const pacedBackends = withRateLimit(
-    backends,
-    delayBandMs(configJson, config.defaults.scrape_delay),
-    ident,
-    rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
-    cooldown,
-  );
+  const sitemapBackoff = sitemapBackoffStore(db);
+  const articleCooldown = articleCooldownStore(db);
+  const band = delayBandMs(configJson, config.defaults.scrape_delay);
+  const makePaced = (b: Backends): Backends =>
+    withRateLimit(
+      b,
+      band,
+      ident,
+      rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
+    );
+  const pacedBackends = makePaced(backends);
+  const articleBackendsFor = (targetUrl: string): Backends =>
+    withArticleRetry(
+      makePaced(withArticleCooldown(backends, { cooldown: articleCooldown, url: targetUrl })),
+      { cooldown: articleCooldown, url: targetUrl },
+    );
 
   const sectionRef: SectionRef = { section, indexUrl };
   const sitemapStore = createMemorySitemapStore([], 'setup');
@@ -719,6 +744,7 @@ async function tryGenericAdd(
       section: sectionRef,
       configInputs: configJson,
       backends: pacedBackends,
+      articleBackendsFor,
       logBuf: log,
       engine,
       discoverMax: config.defaults.discover_max,
@@ -728,7 +754,7 @@ async function tryGenericAdd(
       sitemapStore,
       sitemapProbeCache,
       sitemapLanguages,
-      sitemapBackoff: cooldown,
+      sitemapBackoff,
     });
   } catch (e) {
     log.push(`auto-extraction dry-run failed: ${String(e)}`);
@@ -769,7 +795,7 @@ async function tryGenericAdd(
       store: sitemapStore,
       probeCache: sitemapProbeCache,
       languages: sitemapLanguages,
-      backoff: cooldown,
+      backoff: sitemapBackoff,
     },
   );
   let inventory: SitemapSourceRecord[] = [];

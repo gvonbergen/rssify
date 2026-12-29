@@ -429,6 +429,18 @@ export function sitemapBackoffStore(db: Db): SitemapBackoffStore {
   };
 }
 
+export function articleCooldownStore(db: Db): SitemapBackoffStore {
+  const key = (host: string) => `article:${host}`;
+  return {
+    async notBefore(host) {
+      return sitemapBackoffGet(db, key(host));
+    },
+    async setNotBefore(host, notBeforeMs) {
+      sitemapBackoffSet(db, key(host), notBeforeMs);
+    },
+  };
+}
+
 // ---- sitemap_sources (per-feed sitemap inventory + selection) ----
 
 interface SitemapSourceRow {
@@ -673,6 +685,28 @@ export function sitemapStore(db: Db, site: string, mode: 'runtime' | 'setup' = '
         }
       }
       if (changed) await this.replaceEntries(sourceUrl, entries);
+    },
+    async clearEmitted(urls) {
+      if (!urls.length) return;
+      const norm = (u: string): string => {
+        try {
+          return normalizeUrl(u);
+        } catch {
+          return u;
+        }
+      };
+      const wanted = new Set(urls.map(norm));
+      for (const source of listSitemapSources(db, site)) {
+        const entries = await this.getEntries(source.url);
+        let changed = false;
+        for (const e of entries) {
+          if (wanted.has(norm(e.url)) && e.lastEmittedAt) {
+            delete e.lastEmittedAt;
+            changed = true;
+          }
+        }
+        if (changed) kvSet(db, site, entriesKey(source.url), JSON.stringify(entries));
+      }
     },
   };
 }

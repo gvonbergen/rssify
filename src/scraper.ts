@@ -3,6 +3,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   addItemSection,
+  articleCooldownStore,
   finishRun,
   getSection,
   getSite,
@@ -38,9 +39,13 @@ import type {
   FetchCascade,
   ScraperContext,
   SiteScraper,
-  SitemapBackoffStore,
+  SitemapStore,
 } from './contract.ts';
-import { awaitHostCooldown, isArticleDeferredError, withArticleRetry } from './backends/article-retry.ts';
+import {
+  isArticleDeferredError,
+  withArticleCooldown,
+  withArticleRetry,
+} from './backends/article-retry.ts';
 import { resolveEnginePriority, filterConfiguredEngines } from './engines.ts';
 import { resolveLlmEndpoints } from './llm.ts';
 import { looksLikeJunkBody } from './quality.ts';
@@ -199,9 +204,8 @@ export function withRateLimit(
   band: DelayBand,
   site: string,
   log: Logger,
-  cooldown?: SitemapBackoffStore,
 ): Backends {
-  if (band.lowerMs <= 0 && band.upperMs <= 0 && !cooldown) return backends;
+  if (band.lowerMs <= 0 && band.upperMs <= 0) return backends;
 
   const before = async (url: string) => {
     const ms = randomMs(band.lowerMs, band.upperMs);
@@ -227,14 +231,10 @@ export function withRateLimit(
     }
   };
 
-  const gate = cooldown
-    ? (url: string) => awaitHostCooldown(url, cooldown)
-    : undefined;
   const wrapFetch =
-    (inner: (url: string, opts?: unknown) => Promise<string>, checkCooldown = false) =>
+    (inner: (url: string, opts?: unknown) => Promise<string>) =>
     async (url: string, opts?: unknown): Promise<string> => {
       const ms = await before(url);
-      if (checkCooldown && gate) await gate(url);
       const t0 = Date.now();
       try {
         const res = await inner(url, opts);
@@ -262,12 +262,11 @@ export function withRateLimit(
     };
 
   const plain: Backends['plain'] = {
-    fetch: wrapFetch((u, o) => backends.plain.fetch(u, o as never), true),
+    fetch: wrapFetch((u, o) => backends.plain.fetch(u, o as never)),
   };
   if (typeof backends.plain.fetchConditional === 'function') {
     plain.fetchConditional = async (url, opts) => {
       const ms = await before(url);
-      if (gate) await gate(url);
       const t0 = Date.now();
       try {
         const res = await backends.plain.fetchConditional!(url, opts);
@@ -286,6 +285,37 @@ export function withRateLimit(
     },
     plain,
   } as Backends;
+}
+
+async function clearDeferredEmission(
+  store: SitemapStore | undefined,
+  url: string,
+  log: Logger,
+): Promise<void> {
+  if (!store) return;
+  try {
+    if (store.clearEmitted) {
+      await store.clearEmitted([url]);
+      return;
+    }
+    if (!store.markEmitted) return;
+    const norm = (u: string): string => {
+      try {
+        return normalizeUrl(u);
+      } catch {
+        return u;
+      }
+    };
+    const wanted = norm(url);
+    for (const source of await store.listSources()) {
+      const entries = await store.getEntries(source.url);
+      if (entries.some((e) => norm(e.url) === wanted && e.lastEmittedAt)) {
+        await store.markEmitted(source.url, [url], 0);
+      }
+    }
+  } catch (e) {
+    log.warn({ url, err: String(e) }, 'parse: could not release deferred sitemap emission');
+  }
 }
 
 interface ScrapeResult {
@@ -372,8 +402,10 @@ export async function runSiteScrape(
         'rate-limit: random scrape delay enabled',
       );
     }
-    const cooldown = sitemapBackoffStore(db);
-    const backends: Backends = withRateLimit(buildBackends(config, log), band, site, log, cooldown);
+    const cooldown = articleCooldownStore(db);
+    const rawBackends = buildBackends(config, log);
+    const backends: Backends = withRateLimit(rawBackends, band, site, log);
+    const runtimeSitemapStore = sitemapStore(db, site);
 
     const sections = section
       ? [getSection(db, site, section)].filter((x): x is NonNullable<typeof x> => !!x)
@@ -492,7 +524,28 @@ export async function runSiteScrape(
         // via the FetchCascade seam below. ---
         let article: Article | null = null;
         let usedIdx = -1;
-        const articleBackends = withArticleRetry(backends, { cooldown, url: cand.url });
+        const gatedBackends = withArticleCooldown(rawBackends, { cooldown, url: cand.url });
+        const articleBackends = withArticleRetry(
+          withRateLimit(gatedBackends, band, site, log),
+          { cooldown, url: cand.url },
+        );
+        const defer = async (engine: string, err: InstanceType<typeof Error> & { retryAfterMs?: number }) => {
+          await clearDeferredEmission(runtimeSitemapStore, cand.url, secLog);
+          secLog.info(
+            { idx: i + 1, total, url: cand.url, engine, retryAfterMs: err.retryAfterMs },
+            'parse: article fetch throttled — deferred to a later run',
+          );
+          return {
+            cand: cand.url,
+            ok: true,
+            inserted: 0,
+            bodyGood: false,
+            dateGood: false,
+            paywalled: false,
+            picture: false,
+            deferred: true,
+          } as const;
+        };
         let lastErr: unknown = engines.length === 0
           ? new Error('No configured article engine: set backends.camofox.base_url or select another engine')
           : null;
@@ -504,20 +557,7 @@ export async function runSiteScrape(
             break;
           } catch (err) {
             if (isArticleDeferredError(err)) {
-              secLog.info(
-                { idx: i + 1, total, url: cand.url, engine: engines[e], retryAfterMs: err.retryAfterMs },
-                'parse: article fetch throttled — deferred to a later run',
-              );
-              return {
-                cand: cand.url,
-                ok: true,
-                inserted: 0,
-                bodyGood: false,
-                dateGood: false,
-                paywalled: false,
-                picture: false,
-                deferred: true,
-              } as const;
+              return await defer(engines[e], err);
             }
             lastErr = err;
             secLog.warn(
@@ -533,7 +573,7 @@ export async function runSiteScrape(
           const msg = String(lastErr);
           if (config.backends.firecrawl.api_key && !engines.includes('firecrawl') && /(->|status|HTTP)\s*403/.test(msg)) {
             try {
-              const r = await backends.firecrawl.scrape(cand.url, {});
+              const r = await articleBackends.firecrawl.scrape(cand.url, {});
               if (r?.html) {
                 const fbArticle: Article = {
                   url: cand.url,
@@ -549,7 +589,7 @@ export async function runSiteScrape(
                   sec.section,
                   cand,
                   fbArticle,
-                  backends,
+                  articleBackends,
                   secLog,
                   undefined,
                   engines.length,
@@ -561,6 +601,7 @@ export async function runSiteScrape(
                 return { cand: cand.url, ok: true, inserted: res.inserted, bodyGood: res.bodyGood, dateGood: res.dateGood, paywalled: !!res.paywalled, picture: !!res.pictureItem } as const;
               }
             } catch (e2) {
+              if (isArticleDeferredError(e2)) return await defer('firecrawl', e2);
               secLog.warn({ url: cand.url, err: String(e2) }, 'firecrawl fallback failed');
             }
           }
@@ -593,7 +634,7 @@ export async function runSiteScrape(
             sec.section,
             cand,
             article,
-            backends,
+            articleBackends,
             secLog,
             cascade,
             usedIdx,
@@ -612,6 +653,9 @@ export async function runSiteScrape(
           );
           return { cand: cand.url, ok: true, inserted: res.inserted, bodyGood: res.bodyGood, dateGood: res.dateGood, paywalled: !!res.paywalled, picture: !!res.pictureItem, deferred: !!res.skipped } as const;
         } catch (e) {
+          if (isArticleDeferredError(e)) {
+            return await defer(engines[usedIdx] ?? engines[0] ?? 'article', e);
+          }
           secLog.error(
             { idx: i + 1, total, url: cand.url, err: String(e), ms: Date.now() - t0 },
             'parse failed',
@@ -884,6 +928,7 @@ export async function persistArticle(
         try {
           r = await backends.firecrawl.scrape(attempt.url, {});
         } catch (e) {
+          if (isArticleDeferredError(e)) throw e;
           throw new Error(`readability could not extract article content (firecrawl fallback failed: ${String((e as Error)?.message ?? e)})`);
         }
         if (!r?.html) {
@@ -925,6 +970,7 @@ export async function persistArticle(
       next.title = next.title || attempt.title;
       attempt = next;
     } catch (e) {
+      if (isArticleDeferredError(e)) throw e;
       log.warn(
         { url: attempt.url, engine: nextEngine, err: String(e) },
         `fetch cascade: '${nextEngine}' refetch failed — advancing`,

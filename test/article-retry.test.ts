@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   ArticleDeferredError,
   createMemoryCooldownStore,
+  withArticleCooldown,
   withArticleRetry,
 } from '../src/backends/article-retry.ts';
 import { buildBackends } from '../src/backends/index.ts';
@@ -34,7 +35,10 @@ for (const scenario of [
         headers: scenario.header ? { 'Retry-After': scenario.header } : {},
       });
     });
-    const backends = withArticleRetry(buildBackends(DEFAULT_CONFIG));
+    const backends = withArticleRetry(buildBackends(DEFAULT_CONFIG), {
+      cooldown: createMemoryCooldownStore(),
+      url: articleUrl,
+    });
     const request = backends.plain.fetch(articleUrl);
     const checked = scenario.final === 200
       ? request.then((html) => assert.equal(html, 'article html'))
@@ -51,13 +55,17 @@ for (const scenario of [
   });
 }
 
-function fakeBackends(
-  fetchImpl: (url: string) => Promise<string>,
-): Backends {
+function fakeBackends(overrides: {
+  plain?: (url: string) => Promise<string>;
+  camofox?: (url: string) => Promise<string>;
+  firecrawl?: (url: string) => Promise<{ html: string; metadata?: Record<string, unknown> }>;
+}): Backends {
   return {
-    plain: { fetch: fetchImpl },
-    camofox: { async fetch() { throw new Error('unused'); } },
-    firecrawl: { async scrape() { throw new Error('unused'); } },
+    plain: { fetch: overrides.plain ?? (async () => { throw new Error('unused plain'); }) },
+    camofox: { fetch: overrides.camofox ?? (async () => { throw new Error('unused camofox'); }) },
+    firecrawl: {
+      scrape: overrides.firecrawl ?? (async () => { throw new Error('unused firecrawl'); }),
+    },
   } as unknown as Backends;
 }
 
@@ -66,18 +74,25 @@ test('article 429 cooldown is rechecked after pacing for a concurrent same-host 
   t.mock.timers.setTime(BASE);
   const cooldown = createMemoryCooldownStore();
   const dispatches: { url: string; at: number }[] = [];
-  const base = fakeBackends(async (url) => {
-    dispatches.push({ url, at: Date.now() });
-    if (url === articleUrl && dispatches.length === 1) {
-      throw Object.assign(new Error(`plain fetch ${url} -> 429`), {
-        status: 429,
-        retryAfterMs: 10_000,
-      });
-    }
-    return 'article html';
+  const base = fakeBackends({
+    plain: async (url) => {
+      dispatches.push({ url, at: Date.now() });
+      if (url === articleUrl && dispatches.length === 1) {
+        throw Object.assign(new Error(`plain fetch ${url} -> 429`), {
+          status: 429,
+          retryAfterMs: 10_000,
+        });
+      }
+      return 'article html';
+    },
   });
 
-  const paced = withRateLimit(base, { lowerMs: 5_000, upperMs: 5_000 }, 'site', noopLogger, cooldown);
+  const paced = withRateLimit(
+    withArticleCooldown(base, { cooldown, url: articleUrl }),
+    { lowerMs: 5_000, upperMs: 5_000 },
+    'site',
+    noopLogger,
+  );
   const pacedArticle = withArticleRetry(paced, { cooldown, url: articleUrl });
   const unpacedArticle = withArticleRetry(base, { cooldown, url: articleUrl });
 
@@ -104,37 +119,77 @@ test('article 429 cooldown is rechecked after pacing for a concurrent same-host 
   );
 });
 
+test('all article engines observe the cooldown gate after pacing', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.timers.setTime(BASE);
+  const cooldown = createMemoryCooldownStore();
+  await cooldown.setNotBefore('publisher.test', BASE + 10_000);
+  const dispatches: { engine: string; at: number }[] = [];
+  const base = fakeBackends({
+    camofox: async () => {
+      dispatches.push({ engine: 'camofox', at: Date.now() });
+      return 'camo';
+    },
+    firecrawl: async () => {
+      dispatches.push({ engine: 'firecrawl', at: Date.now() });
+      return { html: 'fc' };
+    },
+  });
+  const paced = withRateLimit(
+    withArticleCooldown(base, { cooldown, url: articleUrl }),
+    { lowerMs: 5_000, upperMs: 5_000 },
+    'site',
+    noopLogger,
+  );
+  const camo = paced.camofox.fetch(articleUrl);
+  const fire = paced.firecrawl.scrape(articleUrl);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(dispatches.length, 0);
+  t.mock.timers.tick(5_000);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(dispatches.length, 0, 'non-plain engines must wait past their pacing delay');
+  t.mock.timers.tick(5_000);
+  await Promise.all([camo, fire]);
+  assert.deepEqual(dispatches, [
+    { engine: 'camofox', at: BASE + 10_000 },
+    { engine: 'firecrawl', at: BASE + 10_000 },
+  ]);
+});
+
 test('article cooldown is per destination host and long delay defers without dispatch', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   t.mock.timers.setTime(BASE);
   const cooldown = createMemoryCooldownStore();
   const calls: string[] = [];
-  const base = fakeBackends(async (url) => {
-    calls.push(url);
-    if (url === 'https://throttled.test/a') {
-      throw Object.assign(new Error(`plain fetch ${url} -> 429`), {
-        status: 429,
-        retryAfterMs: 60_000,
-      });
-    }
-    return 'other html';
+  const base = fakeBackends({
+    plain: async (url) => {
+      calls.push(url);
+      if (url === 'https://throttled.test/a') {
+        throw Object.assign(new Error(`plain fetch ${url} -> 429`), {
+          status: 429,
+          retryAfterMs: 60_000,
+        });
+      }
+      return 'other html';
+    },
   });
-  const wrapped = withArticleRetry(base, { cooldown });
+  const wrappedA = withArticleRetry(base, { cooldown, url: 'https://throttled.test/a' });
+  const wrappedB = withArticleRetry(base, { cooldown, url: 'https://independent.test/b' });
 
   await assert.rejects(
-    wrapped.plain.fetch('https://throttled.test/a'),
+    wrappedA.plain.fetch('https://throttled.test/a'),
     (err: unknown) => err instanceof ArticleDeferredError && err.status === 429,
   );
   assert.deepEqual(calls, ['https://throttled.test/a']);
   assert.equal(await cooldown.notBefore('throttled.test'), BASE + 60_000);
 
   await assert.rejects(
-    wrapped.plain.fetch('https://throttled.test/a'),
+    wrappedA.plain.fetch('https://throttled.test/a'),
     (err: unknown) => err instanceof ArticleDeferredError,
   );
   assert.deepEqual(calls, ['https://throttled.test/a'], 'deferred request must not dispatch again');
 
-  assert.equal(await wrapped.plain.fetch('https://independent.test/b'), 'other html');
+  assert.equal(await wrappedB.plain.fetch('https://independent.test/b'), 'other html');
   assert.deepEqual(calls, ['https://throttled.test/a', 'https://independent.test/b']);
 });
 
@@ -143,15 +198,17 @@ test('article retry only covers the destination article URL, never caption reque
   t.mock.timers.setTime(BASE);
   const cooldown = createMemoryCooldownStore();
   const calls: string[] = [];
-  const base = fakeBackends(async (url) => {
-    calls.push(url);
-    if (url === 'https://www.youtube.com/api/timedtext?v=abc') {
-      throw Object.assign(new Error(`plain fetch ${url} -> 429`), {
-        status: 429,
-        retryAfterMs: 5_000,
-      });
-    }
-    return 'article html';
+  const base = fakeBackends({
+    plain: async (url) => {
+      calls.push(url);
+      if (url === 'https://www.youtube.com/api/timedtext?v=abc') {
+        throw Object.assign(new Error(`plain fetch ${url} -> 429`), {
+          status: 429,
+          retryAfterMs: 5_000,
+        });
+      }
+      return 'article html';
+    },
   });
   const wrapped = withArticleRetry(base, {
     cooldown,

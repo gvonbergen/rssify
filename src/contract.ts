@@ -170,6 +170,7 @@ export interface SitemapStore {
   getEntries(url: string): Promise<SitemapEntryRecord[]>;
   replaceEntries(url: string, entries: SitemapEntryRecord[]): Promise<void>;
   markEmitted?(sourceUrl: string, urls: string[], at: number): Promise<void>;
+  clearEmitted?(urls: string[]): Promise<void>;
 }
 
 /** Per-site key/value persistence scoped to the module's own site. */

@@ -1212,6 +1212,22 @@ export function createMemorySitemapStore(
       if (!list) return;
       for (const e of list) if (wanted.has(norm(e.url))) e.lastEmittedAt = at;
     },
+    async clearEmitted(urls) {
+      if (!urls.length) return;
+      const norm = (u: string): string => {
+        try {
+          return normalizeUrl(u);
+        } catch {
+          return u;
+        }
+      };
+      const wanted = new Set(urls.map(norm));
+      for (const list of entries.values()) {
+        for (const e of list) {
+          if (wanted.has(norm(e.url))) delete e.lastEmittedAt;
+        }
+      }
+    },
   };
 }
 
