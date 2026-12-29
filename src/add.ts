@@ -286,8 +286,21 @@ function mergeConfigDefaults(
   return out;
 }
 
-function observationTime(rec: SitemapSourceRecord): number {
-  return Math.max(rec.lastSeenAt ?? 0, rec.lastVerifiedAt ?? 0);
+function sameSitemapObservation(a: SitemapSourceRecord, b: SitemapSourceRecord): boolean {
+  return (
+    a.origin === b.origin &&
+    (a.parentUrl ?? null) === (b.parentUrl ?? null) &&
+    a.state === b.state &&
+    a.kind === b.kind &&
+    a.languages.join('\0') === b.languages.join('\0') &&
+    a.content === b.content &&
+    a.entryCount === b.entryCount &&
+    a.sampleCount === b.sampleCount &&
+    a.lastVerifiedAt === b.lastVerifiedAt &&
+    (a.lastmod ?? null) === (b.lastmod ?? null) &&
+    (a.note ?? null) === (b.note ?? null) &&
+    a.lastSeenAt === b.lastSeenAt
+  );
 }
 
 function reconcileSitemapInventory(
@@ -297,12 +310,15 @@ function reconcileSitemapInventory(
   liveHasSelection: boolean,
 ): SitemapSourceRecord[] {
   const setupByUrl = new Map(setup.map((r) => [r.url, r]));
+  const snapshotByUrl = new Map(snapshot.map((r) => [r.url, r]));
   const snapshotUrls = new Set(snapshot.map((r) => r.url));
   const currentUrls = new Set(current.map((r) => r.url));
   const merged: SitemapSourceRecord[] = [];
   for (const row of current) {
     const incoming = setupByUrl.get(row.url);
-    if (!incoming || observationTime(row) > observationTime(incoming)) {
+    const prior = snapshotByUrl.get(row.url);
+    const liveChanged = !prior || !sameSitemapObservation(row, prior);
+    if (!incoming || liveChanged) {
       merged.push({ ...row });
       continue;
     }
@@ -946,14 +962,12 @@ export async function add(
       );
       const currentSources = listSitemapSources(db, existingSite.site);
       const liveHasSelection = currentSources.some((s) => s.selected);
-      committedInventory = reconcileSitemapInventory(
+      const reconciled = reconcileSitemapInventory(
         currentSources,
         inventory,
         existingSources,
         liveHasSelection,
       );
-      sitemapSetupSummary(log, committedInventory, sitemapLanguages, liveHasSelection, emit, inventoryState);
-      emit?.({ stage: 'registration' });
       insertSection(db, {
         site: existingSite.site,
         section,
@@ -963,7 +977,10 @@ export async function add(
         created_at: nowMs(),
       });
       updateSiteConfig(db, existingSite.site, JSON.stringify(nextConfig));
-      replaceSitemapSources(db, existingSite.site, committedInventory);
+      replaceSitemapSources(db, existingSite.site, reconciled);
+      committedInventory = listSitemapSources(db, existingSite.site);
+      sitemapSetupSummary(log, committedInventory, sitemapLanguages, liveHasSelection, emit, inventoryState);
+      emit?.({ stage: 'registration' });
     })();
     log.push(`Registered section '${section}' on existing site '${existingSite.site}' (index: ${indexUrl})`);
     return { site: existingSite.site, section, newDomain: false, log, sitemapSources: committedInventory };

@@ -1170,7 +1170,6 @@ export function createMemorySitemapStore(
         }
         const userOwned = prev.selectionSource === 'user';
         sources.set(incoming.url, {
-          ...prev,
           ...incoming,
           selected: userOwned ? prev.selected : incoming.selected,
           selectionSource: userOwned ? prev.selectionSource : incoming.selectionSource,

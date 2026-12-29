@@ -1398,6 +1398,265 @@ export default { site, discover, parse };
   }
 });
 
+test('section add does not let a cached dry-run probe overwrite a newer live sitemap observation', async () => {
+  const id = randomUUID().slice(0, 8);
+  const host = `cached-probe-${id}.test`;
+  const origin = `https://${host}`;
+  const sourceUrl = `${origin}/extra-sitemap.xml`;
+  const candidateUrl = `${origin}/extra/2026-08-12/alpha-story`;
+  const ident = `fm-cached-probe-${id}`;
+  const modulePath = `sites/${ident}.ts`;
+  const articleHtml = `<html><head><title>Story</title><meta property="article:published_time" content="2026-08-12T00:00:00Z"></head><body><article><p>${'A substantial report about payment technology and markets today. '.repeat(12)}</p></article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['plain'] });
+  const source = `import { discoverFromSitemap } from '../src/extract/sitemap.ts';
+import { fetchHtml } from '../src/extract/generic.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = '${ident}';
+export async function discover(ctx: ScraperContext, backends: Backends, section: SectionRef): Promise<DiscoveredItem[]> {
+  const items = await discoverFromSitemap(ctx, backends, section, ctx.discoverMax);
+  return items ?? [];
+}
+export async function parse(ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: item.hintTitle || '', html: await fetchHtml(backends, ctx.engine ?? 'plain', item.url) };
+}
+export default { site, discover, parse };
+`;
+  const urlset = `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${candidateUrl}</loc><lastmod>2026-08-12</lastmod></url></urlset>`;
+  let liveSeenAt = 0;
+  let updated = false;
+  const stub = stubFetch(async (url) => {
+    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    if (url === sourceUrl) {
+      return new Response(urlset, { status: 200, headers: { 'content-type': 'application/xml' } });
+    }
+    if (url === candidateUrl) {
+      if (!updated) {
+        updated = true;
+        liveSeenAt = Date.now();
+        upsertSitemapSources(db, ident, [
+          {
+            url: sourceUrl,
+            origin: 'advertised',
+            state: 'verified',
+            kind: 'urlset',
+            languages: ['en'],
+            content: 'article',
+            selected: true,
+            selectionSource: 'user',
+            entryCount: 7,
+            sampleCount: 7,
+            lastVerifiedAt: liveSeenAt,
+            firstSeenAt: 1,
+            lastSeenAt: liveSeenAt,
+          },
+        ]);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (url === `${origin}/sitemap.xml` || url === `${origin}/sitemap_index.xml` || url === `${origin}/wp-sitemap.xml`) {
+      return new Response('', { status: 404 });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  let created = false;
+  try {
+    await writeFile(modulePath, source, { encoding: 'utf8', flag: 'wx' });
+    created = true;
+    insertSite(db, {
+      ...siteRow(ident),
+      url: origin,
+      config_json: JSON.stringify({
+        template: 'generic',
+        extract: { mode: 'auto' },
+        discovery: { sitemaps: [sourceUrl] },
+      }),
+      module_path: modulePath,
+    });
+    insertSection(db, sectionRow(ident, 'news'));
+    upsertSitemapSources(db, ident, [
+      {
+        url: sourceUrl,
+        origin: 'advertised',
+        state: 'verified',
+        kind: 'urlset',
+        languages: ['en'],
+        content: 'article',
+        selected: true,
+        selectionSource: 'user',
+        entryCount: 1,
+        sampleCount: 1,
+        lastVerifiedAt: 1,
+        firstSeenAt: 1,
+        lastSeenAt: 1,
+      },
+    ]);
+    const result = await add(db, config, `${origin}/extra`);
+    const saved = listSitemapSources(db, ident).find((r) => r.url === sourceUrl);
+    assert.equal(saved?.entryCount, 7);
+    assert.equal(saved?.lastVerifiedAt, liveSeenAt);
+    assert.equal(result.sitemapSources?.find((r) => r.url === sourceUrl)?.entryCount, 7);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+    if (created) rmSync(join(ROOT, modulePath), { force: true });
+  }
+});
+
+test('section add partial throttled inventory keeps accepted observation without superseded optional fields', async () => {
+  const id = randomUUID().slice(0, 8);
+  const host = `partial-inventory-${id}.test`;
+  const origin = `https://${host}`;
+  const candidateUrl = `${origin}/news/2026-08-12/alpha-story`;
+  const recoveredUrl = `${origin}/recovered-sitemap.xml`;
+  const throttledUrl = `${origin}/throttled-sitemap.xml`;
+  const ident = `fm-partial-inventory-${id}`;
+  const modulePath = `sites/${ident}.ts`;
+  const articleHtml = `<html><head><title>Story</title><meta property="article:published_time" content="2026-08-12T00:00:00Z"></head><body><article><p>${'A substantial report about payment technology and markets today. '.repeat(12)}</p></article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['plain'] });
+  const source = `import { fetchHtml } from '../src/extract/generic.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = '${ident}';
+export async function discover(_ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  return [{ url: '${candidateUrl}', hintTitle: 'Story' }];
+}
+export async function parse(ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: item.hintTitle || '', html: await fetchHtml(backends, ctx.engine ?? 'plain', item.url) };
+}
+export default { site, discover, parse };
+`;
+  const urlset = `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${origin}/news/2026-08-12/beta-story</loc></url></urlset>`;
+  const stub = stubFetch(async (url) => {
+    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    if (url === candidateUrl) return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    if (url === recoveredUrl) return new Response(urlset, { status: 200, headers: { 'content-type': 'application/xml' } });
+    if (url === throttledUrl) return new Response('', { status: 429, headers: { 'Retry-After': '60' } });
+    if (url === `${origin}/sitemap.xml` || url === `${origin}/sitemap_index.xml` || url === `${origin}/wp-sitemap.xml`) {
+      return new Response('', { status: 404 });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  let created = false;
+  try {
+    await writeFile(modulePath, source, { encoding: 'utf8', flag: 'wx' });
+    created = true;
+    insertSite(db, {
+      ...siteRow(ident),
+      url: origin,
+      config_json: JSON.stringify({
+        template: 'generic',
+        extract: { mode: 'auto' },
+        discovery: { sitemaps: [recoveredUrl, throttledUrl] },
+      }),
+      module_path: modulePath,
+    });
+    insertSection(db, sectionRow(ident, 'news'));
+    upsertSitemapSources(db, ident, [
+      {
+        url: recoveredUrl,
+        origin: 'advertised',
+        state: 'failed',
+        kind: 'unknown',
+        languages: ['en'],
+        content: 'article',
+        selected: true,
+        selectionSource: 'user',
+        entryCount: 0,
+        sampleCount: 0,
+        lastVerifiedAt: 1,
+        note: 'legacy failure note',
+        firstSeenAt: 1,
+        lastSeenAt: 1,
+      },
+    ]);
+    const result = await add(db, config, `${origin}/extra`);
+    const saved = listSitemapSources(db, ident).find((r) => r.url === recoveredUrl);
+    assert.equal(saved?.state, 'verified');
+    assert.equal(saved?.note, undefined);
+    assert.equal(result.sitemapSources?.find((r) => r.url === recoveredUrl)?.state, 'verified');
+    assert.equal(result.sitemapSources?.find((r) => r.url === recoveredUrl)?.note, undefined);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+    if (created) rmSync(join(ROOT, modulePath), { force: true });
+  }
+});
+
+test('section add reports the stored sitemap inventory after the storage cap', async () => {
+  const id = randomUUID().slice(0, 8);
+  const host = `stored-cap-${id}.test`;
+  const origin = `https://${host}`;
+  const candidateUrl = `${origin}/news/2026-08-12/alpha-story`;
+  const ident = `fm-stored-cap-${id}`;
+  const modulePath = `sites/${ident}.ts`;
+  const articleHtml = `<html><head><title>Story</title><meta property="article:published_time" content="2026-08-12T00:00:00Z"></head><body><article><p>${'A substantial report about payment technology and markets today. '.repeat(12)}</p></article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['plain'] });
+  const source = `import { fetchHtml } from '../src/extract/generic.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = '${ident}';
+export async function discover(_ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  return [{ url: '${candidateUrl}', hintTitle: 'Story' }];
+}
+export async function parse(ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: item.hintTitle || '', html: await fetchHtml(backends, ctx.engine ?? 'plain', item.url) };
+}
+export default { site, discover, parse };
+`;
+  const urlset = `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${origin}/news/2026-08-12/beta-story</loc></url></urlset>`;
+  const stub = stubFetch(async (url) => {
+    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    if (url === candidateUrl) return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    if (url === `${origin}/sitemap.xml`) return new Response(urlset, { status: 200, headers: { 'content-type': 'application/xml' } });
+    return new Response('', { status: 404 });
+  });
+  let created = false;
+  try {
+    await writeFile(modulePath, source, { encoding: 'utf8', flag: 'wx' });
+    created = true;
+    insertSite(db, {
+      ...siteRow(ident),
+      url: origin,
+      config_json: JSON.stringify({ template: 'generic', extract: { mode: 'auto' } }),
+      module_path: modulePath,
+    });
+    insertSection(db, sectionRow(ident, 'news'));
+    upsertSitemapSources(
+      db,
+      ident,
+      Array.from({ length: 100 }, (_, i) => ({
+        url: `${origin}/old-${i}-sitemap.xml`,
+        origin: 'advertised' as const,
+        state: 'failed' as const,
+        kind: 'unknown' as const,
+        languages: ['en'],
+        content: 'unknown' as const,
+        selected: false,
+        selectionSource: 'auto' as const,
+        entryCount: 0,
+        sampleCount: 0,
+        lastVerifiedAt: 1,
+        firstSeenAt: 1,
+        lastSeenAt: 1,
+      })),
+    );
+    const result = await add(db, config, `${origin}/extra`);
+    const stored = listSitemapSources(db, ident);
+    assert.equal(stored.length, 100);
+    assert.equal(result.sitemapSources?.length, 100);
+    assert.equal(result.log.some((line) => /sitemap sources: 100 discovered/.test(line)), true);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+    if (created) rmSync(join(ROOT, modulePath), { force: true });
+  }
+});
+
 test('section add stops before fallback when article policy changes during plain fetch', async () => {
   const id = randomUUID().slice(0, 8);
   const host = `inflight-fallback-${id}.test`;
