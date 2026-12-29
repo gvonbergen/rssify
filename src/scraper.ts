@@ -306,6 +306,14 @@ function normalizeEmissionUrl(url: string): string {
   }
 }
 
+function exhaustedUrlKey(url: string): string {
+  try {
+    return normalizeUrl(url).replace(/\/+$/, '');
+  } catch {
+    return url.replace(/\/+$/, '');
+  }
+}
+
 async function restoreBlockedEmissions(
   store: SitemapStore,
   blocked: Map<string, number>,
@@ -456,6 +464,7 @@ export async function runSiteScrape(
       let candidates: DiscoveredItem[];
       try {
         const ctx = makeContext(db, site, config, sec.section);
+        ctx.isExhaustedUrl = (url: string) => exhaustedUrls.has(exhaustedUrlKey(url));
         candidates = await scraper.discover(ctx, backends, {
           section: sec.section,
           indexUrl: sec.index_url,
@@ -519,8 +528,8 @@ export async function runSiteScrape(
             secLog.info({ url: cand.url, pattern: skipPattern }, 'non-article URL pattern — skipped before fetch');
             return;
           }
-          const normalizedUrl = normalizeEmissionUrl(cand.url);
-          if (exhaustedUrls.has(normalizedUrl)) {
+          const normalizedKey = exhaustedUrlKey(cand.url);
+          if (exhaustedUrls.has(normalizedKey)) {
             skippedDeferred++;
             if (cand.sitemapPriorEmittedAt !== undefined) {
               blockedUrls.set(cand.url, cand.sitemapPriorEmittedAt);
@@ -565,7 +574,7 @@ export async function runSiteScrape(
         const defer = (err: InstanceType<typeof ArticleDeferredError>) => {
           const dispatched = err.dispatched === true;
           if (dispatched) {
-            exhaustedUrls.add(normalizeEmissionUrl(cand.url));
+            exhaustedUrls.add(exhaustedUrlKey(cand.url));
             deferredEmissionUrls.add(cand.url);
           } else if (cand.sitemapPriorEmittedAt !== undefined) {
             blockedUrls.set(cand.url, cand.sitemapPriorEmittedAt);

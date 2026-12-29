@@ -164,7 +164,11 @@ export function createGenericScraper(site: string): SiteScraper {
         // Pass a large per-page cap so a single busy page doesn't mask the
         // follow pages; we trim to `max` at the end.
         const perPageMax = followEnabled ? 100000 : max;
-        const cands = discoverCandidates(html, url, { mode, max: perPageMax });
+        const cands = discoverCandidates(html, url, {
+          mode,
+          max: perPageMax,
+          ...(ctx.isExhaustedUrl ? { isExhaustedUrl: ctx.isExhaustedUrl } : {}),
+        });
         for (const c of cands) {
           const norm = normalizeUrl(c.url);
           if (!merged.has(norm)) {

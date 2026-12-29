@@ -28,6 +28,8 @@ export interface DiscoverHints {
   /** Preferred source when set, else auto-pick by which source dominates. */
   mode?: DiscoveryMode;
   max?: number;
+  /** Run-local exhausted-article predicate; applied before the candidate cap. */
+  isExhaustedUrl?: (url: string) => boolean;
 }
 
 interface Raw {
@@ -442,6 +444,7 @@ export function discoverCandidates(
     if (mode === 'anchors' && r.source !== 'anchor' && !r.date) continue;
 
     const norm = normalizeUrl(u.href);
+    if (hints.isExhaustedUrl?.(norm)) continue;
     // Structured date wins; otherwise a date in the URL path, then a leading
     // date phrase in the anchor text, then a trailing date phrase (e.g. the
     // Paypers: "… Visa Direct clients10 Aug 2026 / 5 min read / News").

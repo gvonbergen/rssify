@@ -201,7 +201,7 @@ adapters — network access only via the injected `backends`.
 | `Article` | interface | `{ url; title; html; cleaned?; metadata?; publishedAt?; author?; bylineImage?; skip? }` — `cleaned: true` = firecrawl path (html already main-content), unset = raw page for readability; `skip` = a module-declared transient deferral (the candidate is not indexed now and the module retries it later — `html` may be empty) |
 | `ScraperKV` | interface | per-site kv: `get/set/del` (backed by `scratch_kv` table) |
 | `SitemapBackoffStore` | interface | `{ notBefore(host) → Promise<number>; setNotBefore(host, ms) → Promise<void> }` — per-host 429 cooldown over the `sitemap_backoff` table (sitemap discovery and article fetches use separate key namespaces); app-wired, optional on `ScraperContext` (dry-run/test contexts omit it) |
-| `ScraperContext` | interface | `{ logger, config, kv, sitemapBackoff?, engine, discoverMax, follow, followDepth, followUntil404, waitMs, llm? }` — `llm` is the app-resolved `{ endpoints, language, fetch? }` for summarization |
+| `ScraperContext` | interface | `{ logger, config, kv, sitemapStore?, sitemapBackoff?, isKnownUrl?, isExhaustedUrl?, engine, discoverMax, follow, followDepth, followUntil404, waitMs, llm? }` — `isExhaustedUrl` is the run-local slash-insensitive exhausted-article predicate applied before discovery caps; `llm` is the app-resolved `{ endpoints, language, fetch? }` for summarization |
 | `FirecrawlResult` | interface | `{ html; metadata }` |
 | `CamofoxFetchOpts` | interface | `{ waitMs?; evaluateJs?; dispatchGate?; onPublisherThrottle? }` |
 | `PlainFetchOpts` | interface | `{ headers? }` |
@@ -274,11 +274,11 @@ firecrawl path passes through `metadata` and marks `cleaned: true`.
 |---|---|---|
 | `DiscoveryMode` | type | `'auto' \| 'anchors' \| 'embedded-json' \| 'jsonld-list'` |
 | `Candidate` | interface | `{ url; title?; date?; source: 'anchor'\|'json'\|'jsonld'\|'uri-regex'; score }` |
-| `DiscoverHints` | interface | `{ mode?; max? }` |
+| `DiscoverHints` | interface | `{ mode?; max?; isExhaustedUrl? }` — optional run-local exhausted-article predicate applied before the cap |
 | `FollowLink` | interface | `{ url; label }` |
 | `findFollowLinks` | `(html, sectionUrl, max = 6) → FollowLink[]` | Finds "See All News"/pagination links **within the same category subtree**, sequential-next-page only, never article pages |
 | `isArticleCandidateUrl` | `(u: URL) → boolean` | The shared article-URL shape filter (binary assets, non-article path shapes, single-segment nav roots); used by `discoverCandidates` AND sitemap discovery (§8b) so every discovery surface applies the same filter |
-| `discoverCandidates` | `(html, indexUrl, hints?) → Candidate[]` | Collects anchors + embedded JSON + JSON-LD, scores by article-likeness (year-in-path, headline text, date presence, source bonus), dedupes, sorts best-first, caps at `max` |
+| `discoverCandidates` | `(html, indexUrl, hints?) → Candidate[]` | Collects anchors + embedded JSON + JSON-LD, scores by article-likeness (year-in-path, headline text, date presence, source bonus), drops `hints.isExhaustedUrl` matches, dedupes, sorts best-first, caps at `max` |
 | `detectMode` | `(cands) → DiscoveryMode` | Picks the dominant source ("page personality") for the site profile |
 
 Internal helpers (not exported): `collectAnchors`, `collectJson`,
@@ -558,8 +558,9 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
    body). Pre-dispatch blocked emissions are restored after each section's
    workers finish; dispatched deferred emissions are released after the
    section loop so an exhausted sitemap URL cannot consume a later section's
-   slot, and a run-scoped guard skips only dispatched-exhausted URLs in later
-   sections of the same run (§8b).
+   slot, and a run-scoped guard (applied before discovery candidate caps,
+   including sitemap and listing caps) skips only dispatched-exhausted URLs
+   in later sections of the same run (§8b).
 4. **quality tracking** (via `summarizeParseResults`): `bodyGood` = cleaned text
    ≥ `MIN_QUALITY_BODY` (200); `dateGood` = parsed `published_at`. Picture items
    (`looksLikePictureItem`: ≥1 img + text < 500 + substantial-paragraph ratio

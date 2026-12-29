@@ -970,13 +970,14 @@ function filterSitemapEntries(
   entries: SitemapEntry[],
   section: SectionRef,
   max: number,
+  isExcluded?: (url: string) => boolean,
 ): SitemapEntry[] {
   const scope = sectionScope(section);
   if (!scope) return [];
   const byUrl = new Map<string, SitemapEntry>();
   for (const e of entries) {
     const entry = matchSectionEntry(e, scope);
-    if (!entry || byUrl.has(entry.url)) continue;
+    if (!entry || byUrl.has(entry.url) || isExcluded?.(entry.url)) continue;
     byUrl.set(entry.url, entry);
   }
   return sortByLastmodDesc([...byUrl.values()]).slice(0, max);
@@ -1037,7 +1038,7 @@ async function discoverFromSitemapLocation(
     }
     entries = collected;
   }
-  const kept = filterSitemapEntries(entries, section, max);
+  const kept = filterSitemapEntries(entries, section, max, ctx.isExhaustedUrl);
   if (kept.length === 0) {
     ctx.logger.info(
       { url: result.url, kind: result.doc.kind, entries: entries.length },
@@ -2218,6 +2219,7 @@ async function discoverFromSelectedSources(
   for (const e of all) if (!byUrl.has(e.url)) byUrl.set(e.url, e);
   const candidates: CandidateEntry[] = [];
   for (const e of byUrl.values()) {
+    if (ctx.isExhaustedUrl?.(e.url)) continue;
     if (ctx.isKnownUrl && (await ctx.isKnownUrl(e.url))) continue;
     if (
       ctx.isKnownUrl &&

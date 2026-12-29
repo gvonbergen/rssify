@@ -210,6 +210,9 @@ export interface ScraperContext {
   /** App-wired known-URL check (normalized URL or its slash twin). Lets
    *  discovery rotate past already-stored entries to unseen ones. */
   isKnownUrl?: (url: string) => boolean | Promise<boolean>;
+  /** App-wired run-local exhausted-article check (slash-insensitive). Lets
+   *  discovery exclude already-deferred URLs before candidate caps. */
+  isExhaustedUrl?: (url: string) => boolean;
   /** App-wired per-host sitemap throttle backoff (see SitemapBackoffStore);
    *  absent in dry-run/test contexts, which never persist a cooldown. */
   sitemapBackoff?: SitemapBackoffStore;

@@ -204,12 +204,12 @@ export function withArticleRetry(
         }
         const evaluatedAt = Date.now();
         const remaining = Math.max(0, effective - evaluatedAt);
-        if (retried && delay > 0) {
+        if (retried) {
           throw new ArticleDeferredError(url, remaining, true, 'throttle');
         }
         if (effective > evaluatedAt) {
           const cutoff = ensureWaitBudget(budget, evaluatedAt);
-          if (effective > cutoff || retried) {
+          if (effective > cutoff) {
             throw new ArticleDeferredError(url, remaining, true, 'throttle');
           }
           retried = true;
@@ -222,9 +222,6 @@ export function withArticleRetry(
             deferred.storageError = String(waitError);
             throw deferred;
           }
-        }
-        if (retried) {
-          throw new ArticleDeferredError(url, remaining, true, 'throttle');
         }
         retried = true;
       }
