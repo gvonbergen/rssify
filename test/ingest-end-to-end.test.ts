@@ -304,3 +304,34 @@ test('Firecrawl requests raw article HTML and extracts the same result as plain'
   }, backend);
   assert.equal(request.mock.callCount(), 1);
 });
+
+test('Firecrawl raw target failure rejects the target error page instead of publishing it', async (t) => {
+  const url = 'https://example.test/news/2026/11/14/firecrawl-basics';
+  const routes = {
+    'https://example.test/sitemap.xml': fixture('sitemap-firecrawl.xml'),
+  };
+  const backend = new FirecrawlBackend({
+    mode: 'cloud', base_url: 'https://firecrawl.test', api_key: 'test-key', request_timeout_ms: 5000,
+  });
+  const targetErrorPage = '<!doctype html><html><head><title>Page not found</title></head><body>' +
+    '<article><h1>Page not found</h1><p>' + 'The page you requested could not be found. '.repeat(12) +
+    '</p></article></body></html>';
+  const request = t.mock.method(globalThis, 'fetch', async (endpoint: string) => {
+    assert.equal(endpoint, 'https://firecrawl.test/v2/scrape');
+    return Response.json({ data: {
+      rawHtml: targetErrorPage,
+      metadata: { statusCode: 404, title: 'Provider SEO title' },
+    } });
+  });
+
+  await assert.rejects(
+    withPipeline('firecrawl', routes, async () => {}, backend),
+    (err: unknown) => {
+      const e = err as Error & { status?: number };
+      assert.equal(e.status, 404);
+      assert.match(e.message, new RegExp(`firecrawl target returned 404 for ${url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+      return true;
+    },
+  );
+  assert.equal(request.mock.callCount(), 1);
+});

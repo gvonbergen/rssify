@@ -3,13 +3,75 @@ import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { load } from 'cheerio';
 import { PlainBackend } from '../src/backends/plain.ts';
-import { cleanHtmlAsync } from '../src/cleanRunner.ts';
-import { extractMetadata, withHeroImage } from '../src/clean.ts';
+import { createGenericScraper } from '../src/extract/generic.ts';
+import { persistArticle } from '../src/scraper.ts';
+import { recentItems } from '../src/db.ts';
+import { createApp } from '../src/server.ts';
 import { DEFAULT_CONFIG } from '../src/config.ts';
+import type { Backends, ScraperContext } from '../src/contract.ts';
+import type { Logger } from '../src/logger.ts';
+import { makeTempDir, openTempDb, removeTempDir, seedSite } from './helpers.ts';
 
 const source = 'https://thepaypers.com/regulations/news/brazils-senate-approves-new-legal-framework-for-payment-system';
 const reference = 'https://rssify.v7n.ch/thepaypers/item/7e51f59c4f96e8e0a0f90dfaea4dfc4cee7dc7fc';
 const headline = "Brazil's Senate approves new legal framework for payment system";
+const site = 'thepaypers';
+const live = { skip: process.env.RSSIFY_TEST_LIVE !== '1' };
+
+const noopLogger = { info() {}, warn() {}, error() {}, debug() {} } as unknown as Logger;
+
+const ctx = (): ScraperContext => ({
+  logger: noopLogger,
+  config: { extract: { follow: false } },
+  kv: { async get() { return null; }, async set() {}, async del() {} },
+  engine: 'firecrawl',
+  discoverMax: 10,
+  follow: false,
+  followDepth: 0,
+  followUntil404: false,
+  waitMs: 0,
+});
+
+async function fetchLive(): Promise<{ raw: string; stored: string }> {
+  const plain = new PlainBackend({ ...DEFAULT_CONFIG.backends.plain, request_timeout_ms: 15000 });
+  const [raw, stored] = await Promise.all([plain.fetch(source), plain.fetch(reference)]);
+  return { raw, stored };
+}
+
+async function ingestRendered(raw: string): Promise<string> {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db, site);
+    let usedRawHtml = false;
+    const backends = {
+      plain: { async fetch() { throw new Error('plain must not be used'); } },
+      camofox: { async fetch() { throw new Error('camofox must not be used'); } },
+      firecrawl: {
+        async scrape(url: string, opts?: { rawHtml?: boolean }) {
+          assert.equal(url, source);
+          assert.equal(opts?.rawHtml, true, 'ingest must request raw HTML from Firecrawl');
+          usedRawHtml = true;
+          return { html: raw, metadata: {} };
+        },
+      },
+    } as unknown as Backends;
+    const scraper = createGenericScraper(site);
+    const cand = { url: source };
+    const article = await scraper.parse(ctx(), backends, cand);
+    const res = await persistArticle(db, config, site, 'news', cand, article, backends, noopLogger);
+    assert.equal(res.inserted, 1);
+    assert.equal(usedRawHtml, true);
+    const row = recentItems(db, site, null, 10)[0];
+    const app = createApp(db, config);
+    const response = await app.request(`http://internal.test/${site}/item/${row.hash}`);
+    assert.equal(response.status, 200);
+    return await response.text();
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+}
 
 // Frozen from the stored reference on 2026-12-29. Hash normalized editorial
 // blocks in order, not wrappers, so neither full article text nor a live
@@ -32,16 +94,33 @@ function assertEditorialBody(html: string, selector: string, label: string): voi
     'cea0b3ae43b486e01d438b2b2099e90be80e3e08c7ed701fa1c1a51a400e57d3', `${label}: normalized editorial text`);
 }
 
-test('live Paypers extraction and stored RSSify article match the frozen editorial reference', {
-  skip: process.env.RSSIFY_TEST_LIVE !== '1',
-}, async () => {
-  const plain = new PlainBackend({ ...DEFAULT_CONFIG.backends.plain, request_timeout_ms: 15000 });
-  const [raw, stored] = await Promise.all([plain.fetch(source), plain.fetch(reference)]);
-  const meta = extractMetadata(raw, source);
-  assert.equal(meta.title, headline, 'publisher response: headline');
+function editorialContent(html: string, selector: string, label: string) {
+  const $ = load(html);
+  const article = $(selector);
+  assert.equal(article.length, 1, `${label}: article root`);
+  return {
+    headings: article.find('h2,h3').map((_, e) => $(e).text().replace(/\s+/g, ' ').trim()).get(),
+    links: article.find('a').map((_, e) => $(e).attr('href')).get(),
+    images: article.find('img').map((_, e) => $(e).attr('src')).get(),
+    blocks: article.find('h2,h3,p').map((_, e) =>
+      `${e.tagName}:${$(e).text().replace(/\s+/g, ' ').trim()}`).get(),
+  };
+}
+
+test('live Paypers ingest matches the frozen editorial drift baseline', live, async () => {
+  const { raw, stored } = await fetchLive();
+  const rendered = await ingestRendered(raw);
+  assert.equal(load(rendered)('h1').first().text().trim(), headline, 'ingested article: headline');
   assert.equal(load(stored)('h1').first().text().trim(), headline, 'stored reference: headline');
-  const extracted = await cleanHtmlAsync(raw, source);
-  assert.ok(extracted, 'publisher response: Readability extracted an article');
-  assertEditorialBody(withHeroImage(extracted.content, meta.image, source), 'body', 'new extraction');
+  assertEditorialBody(rendered, 'article', 'ingested article');
   assertEditorialBody(stored, 'article', 'stored reference');
+});
+
+test('live Paypers ingest matches the fetched RSSify reference editorial content', live, async () => {
+  const { raw, stored } = await fetchLive();
+  const rendered = await ingestRendered(raw);
+  assert.deepEqual(
+    editorialContent(rendered, 'article', 'ingested article'),
+    editorialContent(stored, 'article', 'stored reference'),
+  );
 });

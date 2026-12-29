@@ -8,6 +8,7 @@ import type {
 } from '../contract.ts';
 import { normalizeUrl } from '../util.ts';
 import { extractMetadata } from '../clean.ts';
+import { fetchRawArticle } from '../articleFetch.ts';
 import {
   discoverCandidates,
   findFollowLinks,
@@ -199,12 +200,7 @@ export function createGenericScraper(site: string): SiteScraper {
       const cfg = (ctx.config ?? {}) as GenericProfile;
       const ext = cfg.extract ?? {};
       const waitMs = Number(ext.waitMs ?? ctx.waitMs ?? 0) || 0;
-      const html =
-        engine === 'firecrawl'
-          ? (await backends.firecrawl.scrape(item.url, { rawHtml: true })).html
-          : engine === 'camofox'
-            ? await backends.camofox.fetch(item.url, { waitMs })
-            : await backends.plain.fetch(item.url, {});
+      const html = await fetchRawArticle(backends, engine, item.url, { waitMs });
       const article: Article = {
         url: item.url,
         title: item.hintTitle || '',

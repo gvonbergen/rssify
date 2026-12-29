@@ -30,6 +30,7 @@ import {
 import { add, RESERVED } from './add.ts';
 import { refreshSiteSitemaps, type SitemapRefreshOutcome } from './sitemap-refresh.ts';
 import { runSiteScrape, withRateLimit, buildBackends, delayBandMs, makeContext, type StoredItemRefresher } from './scraper.ts';
+import { fetchRawArticle } from './articleFetch.ts';
 import { reprofileSite, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
 import { createApp } from './server.ts';
 import { Scheduler } from './scheduler.ts';
@@ -699,20 +700,11 @@ program
         let raw: string;
         if (opts.refetch) {
           const engine = config.defaults.engine;
-          if (engine === 'firecrawl') {
-            const r = await backends.firecrawl.scrape(row.url);
-            raw = r.html;
-          } else if (engine === 'plain') {
-            raw = await backends.plain.fetch(row.url);
-          } else {
-            raw = await backends.camofox.fetch(row.url);
-          }
-          // Persist the freshly fetched HTML alongside the cleaned article so
-          // later reprocess runs are local (sites scraped before
-          // defaults.store_raw was enabled have raw_path NULL). Only camofox/
-          // plain carry raw page HTML — the firecrawl path returns already-
-          // cleaned main content, so there is nothing raw to save there.
-          if (!row.raw_path && engine !== 'firecrawl') {
+          raw = await fetchRawArticle(backends, engine, row.url);
+          // Persist the freshly fetched raw HTML alongside the cleaned article
+          // so later reprocess runs are local (sites scraped before
+          // defaults.store_raw was enabled have raw_path NULL).
+          if (!row.raw_path) {
             const dataDir = resolve(ROOT, config.storage.data_dir, site);
             mkdirSync(dataDir, { recursive: true });
             const rawFileName = `${row.hash}.raw.html`;

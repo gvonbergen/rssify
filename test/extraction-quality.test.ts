@@ -171,13 +171,14 @@ test('persistArticle routes a DataDome interstitial to the firecrawl bot-gate fa
   config.backends.firecrawl.api_key = 'test-key';
   try {
     seedSite(db);
-    const scrapeCalls: string[] = [];
-    const longBody = `<p>${'Real article body sentence. '.repeat(12)}</p>`;
+    const scrapeCalls: Array<{ url: string; opts: unknown }> = [];
+    const rawPage = `<!doctype html><html><head><title>Reuters fallback headline</title></head>` +
+      `<body><header>Provider nav clutter</header><article><h1>Reuters fallback headline</h1><p>${'Real article body sentence. '.repeat(25)}</p></article></body></html>`;
     const backends = {
       firecrawl: {
-        async scrape(url: string) {
-          scrapeCalls.push(url);
-          return { html: longBody, metadata: {} };
+        async scrape(url: string, opts?: unknown) {
+          scrapeCalls.push({ url, opts });
+          return { html: rawPage, metadata: { title: 'Provider SEO title' } };
         },
       },
     } as unknown as Backends;
@@ -189,7 +190,12 @@ test('persistArticle routes a DataDome interstitial to the firecrawl bot-gate fa
     );
     assert.equal(res.inserted, 1);
     assert.equal(res.bodyGood, true);
-    assert.deepEqual(scrapeCalls, [cand.url]);
+    assert.deepEqual(scrapeCalls, [{ url: cand.url, opts: { rawHtml: true } }]);
+    const stored = recentItems(db, 'example', null, 10);
+    assert.equal(stored[0].title, 'Reuters fallback headline');
+    const content = readFileSync(stored[0].content_path, 'utf8');
+    assert.match(content, /Real article body sentence/);
+    assert.doesNotMatch(content, /Provider nav clutter/);
   } finally {
     await removeTempDir(dir);
   }

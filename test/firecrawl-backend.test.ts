@@ -108,6 +108,52 @@ test('scrape preserves metadata target status when HTML is empty', async () => {
   }
 });
 
+test('scrape rejects a non-success target status even when HTML is present', async () => {
+  for (const statusCode of [403, 404, 410, 429, 500]) {
+    for (const rawHtml of [false, true]) {
+      const stub = stubFetch([
+        {
+          status: 200,
+          body: JSON.stringify({
+            data: {
+              rawHtml: '<html><body><article><p>Branded error page body.</p></article></body></html>',
+              html: '<p>Branded error page body.</p>',
+              metadata: { statusCode },
+            },
+          }),
+        },
+      ]);
+      try {
+        await assert.rejects(backend.scrape('https://firecrawl.dev/x', { rawHtml }), (e: unknown) => {
+          const err = e as Error & { status?: number };
+          assert.equal(err.status, statusCode);
+          assert.match(err.message, new RegExp(`firecrawl target returned ${statusCode}`));
+          return true;
+        });
+      } finally {
+        stub.restore();
+      }
+    }
+  }
+});
+
+test('scrape accepts a 2xx target status with HTML', async () => {
+  const stub = stubFetch([
+    {
+      status: 200,
+      body: JSON.stringify({
+        data: { rawHtml: '<html><body>ok</body></html>', metadata: { statusCode: 200 } },
+      }),
+    },
+  ]);
+  try {
+    const r = await backend.scrape('https://firecrawl.dev/x', { rawHtml: true });
+    assert.equal(r.html, '<html><body>ok</body></html>');
+  } finally {
+    stub.restore();
+  }
+});
+
 test('scrape honors Retry-After and retries once on a 429', async () => {
   const stub = stubFetch([
     { status: 429, body: '{"error":"rate limited"}', headers: { 'retry-after': '0' } },

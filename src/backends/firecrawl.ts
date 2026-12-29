@@ -100,9 +100,11 @@ export class FirecrawlBackend {
     const metadata: Record<string, unknown> =
       data.metadata && typeof data.metadata === 'object' ? data.metadata : {};
     const html = typeof data[format] === 'string' ? data[format] : '';
+    const statusCode = Number(metadata.statusCode);
+    const hasTargetStatus =
+      Number.isFinite(statusCode) && statusCode >= 100 && statusCode <= 599;
     if (!html) {
-      const statusCode = Number(metadata.statusCode);
-      if (Number.isFinite(statusCode) && statusCode >= 100 && statusCode <= 599) {
+      if (hasTargetStatus) {
         const err = new Error(
           `firecrawl returned no HTML for ${url} -> ${statusCode}`,
         ) as Error & { status?: number };
@@ -110,6 +112,13 @@ export class FirecrawlBackend {
         throw err;
       }
       throw new Error('firecrawl returned no HTML for ' + url);
+    }
+    if (hasTargetStatus && (statusCode < 200 || statusCode >= 300)) {
+      const err = new Error(
+        `firecrawl target returned ${statusCode} for ${url}`,
+      ) as Error & { status?: number };
+      err.status = statusCode;
+      throw err;
     }
     return { html, metadata };
   }
