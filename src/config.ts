@@ -48,10 +48,11 @@ export interface AppConfig {
      * article pages are fetched through the first engine; on fetch failure,
      * bot gate, or an empty/near-empty cleaned extraction the next engine in
      * the list advances. Plain fetch is tried first by default; camofox and
-     * firecrawl are fallbacks (firecrawl is skipped entirely when no API key
-     * is configured). An empty list disables the cascade and restores exact
-     * single-engine behavior via `engine`. Per-site override: config_json
-     * `extract.enginePriority`. */
+     * firecrawl are fallbacks (camofox is skipped unless its base_url is an
+     * explicit HTTP(S) URL, and firecrawl is skipped unless an API key or an
+     * explicit non-default endpoint is configured). An empty list disables the
+     * cascade and restores exact single-engine behavior via `engine`. Per-site
+     * override: config_json `extract.enginePriority`. */
     engine_priority: Array<'camofox' | 'firecrawl' | 'plain'>;
     /** Source-URL blacklist (host patterns): candidates whose URL — or
      *  canonical URL after a redirect — matches an entry are skipped BEFORE

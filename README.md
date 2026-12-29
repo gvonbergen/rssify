@@ -70,9 +70,9 @@ bind-mounted read-only, edit them on the host and `docker compose restart`.
 as volumes. Feed URLs are unchanged: `/health`, `/<site>`, `/<site>/<section>`.
 
 When moving the container to another machine, also check the two `docker-compose.yml`
-comments: `server.host` must be `0.0.0.0`, and the `defaults.engine` camofox
-`base_url` (`192.168.1.110:9377` example) must be reachable from that box —
-use `firecrawl` there unless a tunnel/VPN to the camofox host exists.
+comments: `server.host` must be `0.0.0.0`, and if you enable Camofox its
+`backends.camofox.base_url` must be reachable from that box — the example
+config leaves Camofox disabled and selects `plain`.
 
 ## Quick start (works offline against a local/simple site)
 
@@ -85,12 +85,13 @@ configs and `config.example.yaml` explicitly select `plain`.
 Article pages are fetched through a **config-driven engine cascade**
 (`defaults.engine_priority`, default `[plain, camofox, firecrawl]`): plain HTTP
 first, then the next configured engine when the fetch fails (bot gate, timeout,
-network error) or the cleaned body comes back empty/near-empty. A plain article
+network error) or the cleaned body comes back empty/near-empty. An article
 request that gets HTTP 429 shares a per-host cooldown taken from `Retry-After`
 (or 5 seconds without one), waits and retries once inline when the delay fits
 the 30-second inline budget, and otherwise defers the candidate (retaining the
-cooldown) instead of falling back to another engine immediately. Camofox is skipped unless `backends.camofox.base_url`
-is set; its access key is optional. An existing URL in `config.yaml` is explicit
+cooldown) instead of falling back to another engine immediately. Camofox is
+skipped unless `backends.camofox.base_url` is set to an explicit HTTP(S) URL;
+its access key is optional. An existing URL in `config.yaml` is explicit
 configuration, including a URL from an older generated config. Clear it to
 disable Camofox, and change `defaults.engine` if that setting still names it.
 Firecrawl is skipped in the cascade unless an API key or an explicit

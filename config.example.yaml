@@ -40,8 +40,9 @@ defaults:
   # Fetch-cascade engine priority for article pages: plain fetch is tried
   # first; on fetch failure, a bot gate, or a junk/near-empty cleaned body
   # (empty, too short, or gate/error/consent/offer/footer junk per
-  # src/quality.ts) the next engine in the list advances. Firecrawl is skipped
-  # entirely while neither an API key nor an explicit non-default endpoint is
+  # src/quality.ts) the next engine in the list advances. Camofox is skipped
+  # unless backends.camofox.base_url is set; Firecrawl is skipped entirely
+  # while neither an API key nor an explicit non-default endpoint is
   # configured. `engine` (above) still drives
   # feed discovery and is the single-engine fallback when this list is empty
   # or invalid. Set this to an empty list ([]) to restore exact single-engine
