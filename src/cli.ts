@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Command } from 'commander';
 import { serve } from '@hono/node-server';
-import { ensureConfig, loadConfig, configSet, resolveBoilerplateMarkers } from './config.ts';
+import { ensureConfig, loadConfig, configSet, resolveBoilerplateMarkers, resolveServeBind } from './config.ts';
 import {
   countItems,
   deleteOrphanItems,
@@ -872,8 +872,7 @@ program
   .action(async (opts: { port?: string; host?: string; all?: boolean; limit?: string }) => {
     ensureConfig();
     const config = loadConfig();
-    const port = Number(opts.port ?? config.server.port);
-    const host = opts.host ?? config.server.host;
+    const { host, port } = resolveServeBind(config.server, opts);
     if (opts.all && opts.limit !== undefined) {
       console.error('pass either --all or --limit, not both');
       process.exit(1);
@@ -896,7 +895,7 @@ program
     scheduler.start();
 
     const feedNote = feedLimit === 0 ? 'all articles' : feedLimit !== undefined ? `${feedLimit} articles/feed` : `${config.defaults.feed_item_limit} articles/feed (default)`;
-    serve({ fetch: app.fetch, port: Number(port), hostname: host } as never, (info) => {
+    serve({ fetch: app.fetch, port, hostname: host } as never, (info) => {
       logger.info({ host, port }, `rssify serving — feeds at http://${host}:${port}/<site> (${feedNote})`);
     });
 

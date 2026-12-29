@@ -61,6 +61,19 @@ server:
   public_url: https://rssify.example.com
 ```
 
+For Dokploy, set these in the app's environment:
+
+```dotenv
+RSSIFY_HOST=0.0.0.0
+RSSIFY_PORT=3000
+```
+
+Each bind setting is resolved independently: `rssify serve --host` / `--port`,
+then the process environment, then the RSSify `.env` file, then `config.yaml`,
+then the defaults (`127.0.0.1:3000`). Restart RSSify after changing bind
+settings (recreate the container if its environment changed), and keep
+Dokploy's internal routing port aligned with `RSSIFY_PORT`.
+
 With Traefik on the same host, label-based discovery works without a custom
 compose file — see the commented `traefik` block in `docker-compose.example.yml`.
 
@@ -70,7 +83,7 @@ bind-mounted read-only, edit them on the host and `docker compose restart`.
 as volumes. Feed URLs are unchanged: `/health`, `/<site>`, `/<site>/<section>`.
 
 When moving the container to another machine, also check the two `docker-compose.yml`
-comments: `server.host` must be `0.0.0.0`, and if you enable Camofox its
+comments: RSSify must bind to `0.0.0.0`, and if you enable Camofox its
 `backends.camofox.base_url` must be reachable from that box — the example
 config leaves Camofox disabled and selects `plain`.
 
@@ -352,8 +365,8 @@ It edits non-secret global settings (applied after a server restart) and
 per-feed settings (applied at the next scrape; schedules re-arm on restart).
 `server.host`, `server.port`, `server.domain`, `storage.data_dir` and
 `storage.db_path` have no admin controls or endpoints in v1: change them in
-`config.yaml` or with `rssify config set` (`rssify serve --host/--port` override
-the first two). Credentials stay in `.env`; the dashboard can *replace* the
+`config.yaml` or with `rssify config set` (host and port can also be overridden
+at startup as described above). Credentials stay in `.env`; the dashboard can *replace* the
 camofox access key and the Firecrawl API key (masked inputs — stored in
 `.env` with a `${CAMOFOX_ACCESS_KEY}` / `${FIRECRAWL_API_KEY}` reference kept
 in `config.yaml`, never echoed back or logged; leaving them blank keeps the

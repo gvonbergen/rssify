@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { isIP } from 'node:net';
 import YAML from 'yaml';
 import { ROOT } from './logger.ts';
 import type { LlmEndpointConfig } from './llm.ts';
@@ -313,6 +314,34 @@ export function loadEnvFile(path = ENV_PATH): Record<string, string> {
     out[key] = val;
   }
   return out;
+}
+
+/** Resolve startup-only bind settings without modifying the loaded config. */
+export function resolveServeBind(
+  server: AppConfig['server'],
+  flags: { host?: string; port?: string },
+  paths: ConfigPaths = {},
+): { host: string; port: number } {
+  const env = loadEnvFile(resolveConfigPaths(paths).envPath);
+  function select(key: 'host' | 'port', variable: 'RSSIFY_HOST' | 'RSSIFY_PORT') {
+    if (flags[key] !== undefined) return { value: flags[key], source: `--${key}` };
+    if (process.env[variable] !== undefined) return { value: process.env[variable], source: `process environment ${variable}` };
+    if (env[variable] !== undefined) return { value: env[variable], source: `.env ${variable}` };
+    return { value: server[key], source: `server.${key}` };
+  }
+
+  const selectedHost = select('host', 'RSSIFY_HOST');
+  const host = typeof selectedHost.value === 'string' ? selectedHost.value.trim() : '';
+  if (!isIP(host) && !/^[a-z\d_](?:[a-z\d_.-]*[a-z\d_])?\.?$/i.test(host)) {
+    throw new Error(`${selectedHost.source} must be a hostname or IP address`);
+  }
+  const selectedPort = select('port', 'RSSIFY_PORT');
+  const rawPort = String(selectedPort.value).trim();
+  const port = Number(rawPort);
+  if (!/^\d+$/.test(rawPort) || port < 1 || port > 65535) {
+    throw new Error(`${selectedPort.source} must be an integer from 1 to 65535`);
+  }
+  return { host, port };
 }
 
 /** Expand `${VAR}` references in a string against the env map + process.env. */
