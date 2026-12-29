@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeFile, rm } from 'node:fs/promises';
@@ -7,13 +8,16 @@ import { DEFAULT_CONFIG, type AppConfig } from '../src/config.ts';
 import {
   filterConfiguredEngines,
   primaryEngine,
+  resolveArticleEngines,
   resolveEnginePriority,
   validateEnginePriority,
+  type EngineName,
 } from '../src/engines.ts';
 import { persistArticle, runSiteScrape } from '../src/scraper.ts';
+import { articleCooldownStore, insertSection, runsForSite, sitemapBackoffGet, sitemapStore, upsertSitemapSources } from '../src/db.ts';
 import type { Backends } from '../src/contract.ts';
 import type { Logger } from '../src/logger.ts';
-import { makeTempDir, openTempDb, removeTempDir, seedSite } from './helpers.ts';
+import { makeTempDir, openTempDb, removeTempDir, sectionRow, seedSite } from './helpers.ts';
 
 const noopLogger = { info() {}, warn() {}, error() {}, debug() {} } as unknown as Logger;
 
@@ -52,9 +56,59 @@ test('resolveEnginePriority: per-site extract.enginePriority wins over the globa
   assert.deepEqual(resolveEnginePriority(DEFAULT_CONFIG, siteCfg), ['camofox', 'plain']);
 });
 
-test('resolveEnginePriority: invalid/empty per-site override falls back to the global list', () => {
+test('resolveEnginePriority: empty per-site override inherits; non-array override is rejected', () => {
   assert.deepEqual(resolveEnginePriority(DEFAULT_CONFIG, { extract: { enginePriority: [] } }), ['plain', 'camofox', 'firecrawl']);
-  assert.deepEqual(resolveEnginePriority(DEFAULT_CONFIG, { extract: { enginePriority: 'plain' } }), ['plain', 'camofox', 'firecrawl']);
+  assert.deepEqual(resolveEnginePriority(DEFAULT_CONFIG, { extract: { enginePriority: 'plain' } }), []);
+  const scalar = resolveArticleEngines(DEFAULT_CONFIG, { extract: { enginePriority: 'synthetic-site-scalar' } });
+  assert.deepEqual(scalar.engines, []);
+  assert.match(scalar.error ?? '', /extract\.enginePriority/);
+  assert.doesNotMatch(scalar.error ?? '', /synthetic-site-scalar/);
+});
+
+test('resolveArticleEngines: nonempty invalid explicit priorities fail without echoing values', () => {
+  const secret = 'synthetic-secret-token';
+  const cfg = structuredClone(DEFAULT_CONFIG) as AppConfig;
+  cfg.defaults.engine = 'plain';
+  cfg.defaults.engine_priority = [secret as EngineName];
+  const global = resolveArticleEngines(cfg, {});
+  assert.deepEqual(global.engines, []);
+  assert.match(global.error ?? '', /defaults\.engine_priority/);
+  assert.doesNotMatch(global.error ?? '', new RegExp(secret));
+  assert.deepEqual(resolveEnginePriority(cfg, {}), []);
+
+  const perSite = resolveArticleEngines(DEFAULT_CONFIG, { extract: { enginePriority: ['bogus'] } });
+  assert.deepEqual(perSite.engines, []);
+  assert.match(perSite.error ?? '', /extract\.enginePriority/);
+  assert.doesNotMatch(perSite.error ?? '', /bogus/);
+
+  const nested = resolveArticleEngines(DEFAULT_CONFIG, {
+    extract: { enginePriority: [['firecrawl']] },
+  });
+  assert.deepEqual(nested.engines, []);
+  assert.match(nested.error ?? '', /extract\.enginePriority/);
+
+  const globalScalar = structuredClone(DEFAULT_CONFIG) as AppConfig;
+  globalScalar.defaults.engine = 'plain';
+  globalScalar.defaults.engine_priority = 'synthetic-global-scalar' as unknown as EngineName[];
+  const scalar = resolveArticleEngines(globalScalar, {});
+  assert.deepEqual(scalar.engines, []);
+  assert.match(scalar.error ?? '', /defaults\.engine_priority/);
+  assert.doesNotMatch(scalar.error ?? '', /synthetic-global-scalar/);
+
+  const badSingle = structuredClone(DEFAULT_CONFIG) as AppConfig;
+  badSingle.defaults.engine_priority = [];
+  badSingle.defaults.engine = 'synthetic-single-secret' as EngineName;
+  const single = resolveArticleEngines(badSingle, {});
+  assert.deepEqual(single.engines, []);
+  assert.match(single.error ?? '', /defaults\.engine/);
+  assert.doesNotMatch(single.error ?? '', /synthetic-single-secret/);
+
+  const emptyList = structuredClone(DEFAULT_CONFIG) as AppConfig;
+  emptyList.defaults.engine_priority = [];
+  emptyList.defaults.engine = 'plain';
+  const fallback = resolveArticleEngines(emptyList, {});
+  assert.deepEqual(fallback.engines, ['plain']);
+  assert.equal(fallback.error, null);
 });
 
 test('resolveEnginePriority: no priority list configured → exact legacy single-engine behavior', () => {
@@ -67,17 +121,29 @@ test('resolveEnginePriority: no priority list configured → exact legacy single
 
 test('filterConfiguredEngines: firecrawl is skipped without an API key, kept with one', () => {
   const cfg = structuredClone(DEFAULT_CONFIG) as AppConfig;
+  assert.deepEqual(filterConfiguredEngines(['plain', 'camofox', 'firecrawl'], cfg), ['plain']);
+  assert.deepEqual(filterConfiguredEngines(['camofox'], cfg), []);
+  assert.deepEqual(filterConfiguredEngines(['camofox', 'firecrawl'], cfg), []);
+  cfg.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+  assert.deepEqual(filterConfiguredEngines(['camofox', 'firecrawl'], cfg), ['firecrawl']);
+  cfg.backends.firecrawl.base_url = 'https://api.firecrawl.dev';
+  cfg.backends.camofox.base_url = 'http://browser.test:9377';
   assert.deepEqual(filterConfiguredEngines(['plain', 'camofox', 'firecrawl'], cfg), ['plain', 'camofox']);
   cfg.backends.firecrawl.api_key = 'test-key';
   assert.deepEqual(filterConfiguredEngines(['plain', 'camofox', 'firecrawl'], cfg), ['plain', 'camofox', 'firecrawl']);
+  cfg.backends.firecrawl.base_url = '';
+  assert.deepEqual(filterConfiguredEngines(['plain', 'firecrawl'], cfg), ['plain']);
+  cfg.backends.firecrawl.base_url = 'ftp://firecrawl.test';
+  assert.deepEqual(filterConfiguredEngines(['firecrawl'], cfg), []);
+  cfg.backends.firecrawl.base_url = ' https://api.firecrawl.dev ';
+  assert.deepEqual(filterConfiguredEngines(['plain', 'firecrawl'], cfg), ['plain', 'firecrawl']);
   assert.deepEqual(filterConfiguredEngines([], cfg), []);
 });
 
-test('filterConfiguredEngines: never returns an empty list — degenerate config degrades to attempting engines', () => {
+test('filterConfiguredEngines: an explicit priority with no eligible backend yields no engine', () => {
   const cfg = structuredClone(DEFAULT_CONFIG) as AppConfig;
-  // A priority list naming ONLY unconfigured firecrawl still fetches (the
-  // attempt fails exactly like legacy single-engine firecrawl), instead of
-  // erroring out without ever fetching.
+  assert.deepEqual(filterConfiguredEngines(['firecrawl'], cfg), []);
+  cfg.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
   assert.deepEqual(filterConfiguredEngines(['firecrawl'], cfg), ['firecrawl']);
 });
 
@@ -209,6 +275,27 @@ test('persistArticle advances to the next engine when cleaning fails (bot-gated 
   }
 });
 
+test('persistArticle does not use the legacy Firecrawl fallback for a whitespace-only API key', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  config.backends.firecrawl.api_key = '   ';
+  try {
+    seedSite(db);
+    let scrapeCalls = 0;
+    const backends = {
+      firecrawl: { async scrape() { scrapeCalls += 1; return { html: goodBody('https://www.example.test/news/a6'), metadata: {} }; } },
+    } as unknown as Backends;
+    const cand = { url: 'https://www.example.test/news/a6' };
+    await assert.rejects(
+      persistArticle(db, config, 'example', 'news', cand, { url: cand.url, title: 'Reuters item', html: datadomeFixture() }, backends, noopLogger),
+      /readability could not extract article content/,
+    );
+    assert.equal(scrapeCalls, 0);
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
 test('persistArticle without a cascade keeps exact legacy behavior (no refetch, weak body stored)', async () => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir);
@@ -281,6 +368,7 @@ export default { site, discover, parse };
 test('runSiteScrape: plain-first cascade refetches a near-empty article through camofox', async () => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir);
+  config.backends.camofox.base_url = 'http://browser.test:9377';
   // No firecrawl API key → cascade is [plain, camofox] end to end.
   await writeFile(FAKE_MODULE, FAKE_SOURCE, 'utf8');
   try {
@@ -364,10 +452,1454 @@ export default { site, discover, parse };
   }
 });
 
+for (const configured of [false, true]) {
+  test(`runSiteScrape: persistent article 429 defers without advancing to Camofox ${configured ? 'configured' : 'absent'}`, async (t) => {
+    const path = `sites/fm-cascade-fake-429-${configured}.ts`;
+    const dir = await makeTempDir();
+    const { db, config } = openTempDb(dir);
+    if (configured) config.backends.camofox.base_url = 'http://browser.test:9377';
+    const calls: string[] = [];
+    t.mock.method(globalThis, 'fetch', async (url: string) => {
+      calls.push(url);
+      if (url === 'https://cascadetest.test/news/a1') {
+        return new Response(null, { status: 429, headers: { 'Retry-After': '0' } });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    });
+    try {
+      await writeFile(path, FAKE_SOURCE.replace(
+        "return { url: item.url, title: item.hintTitle || 'Untitled', html: '<p>stub</p>' };",
+        "return { url: item.url, title: item.hintTitle || 'Untitled', html: await backends.plain.fetch(item.url) };",
+      ), 'utf8');
+      seedSite(db);
+      db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+      const result = await runSiteScrape(db, config, 'example');
+      const fake = (await import(`../${path}`)) as { attempts: string[] };
+      assert.deepEqual(calls, Array(2).fill('https://cascadetest.test/news/a1'));
+      assert.deepEqual(fake.attempts, ['discover:firecrawl', 'parse:plain']);
+      assert.equal(result?.status, 'ok');
+      assert.equal(result?.newItems, 0);
+      assert.equal(sitemapBackoffGet(db, 'cascadetest.test'), 0);
+    } finally {
+      await rm(path, { force: true });
+      await removeTempDir(dir);
+    }
+  });
+}
+
+test('runSiteScrape: long Retry-After defers the article without camofox fallback', async (t) => {
+  const path = 'sites/fm-cascade-fake-429-long.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  config.backends.camofox.base_url = 'http://browser.test:9377';
+  const calls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    calls.push(url);
+    if (url === 'https://cascadetest.test/news/a1') {
+      return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  try {
+    await writeFile(path, FAKE_SOURCE.replace(
+      "return { url: item.url, title: item.hintTitle || 'Untitled', html: '<p>stub</p>' };",
+      "return { url: item.url, title: item.hintTitle || 'Untitled', html: await backends.plain.fetch(item.url) };",
+    ), 'utf8');
+    seedSite(db);
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    const result = await runSiteScrape(db, config, 'example');
+    const fake = (await import(`../${path}`)) as { attempts: string[] };
+    assert.deepEqual(calls, ['https://cascadetest.test/news/a1']);
+    assert.deepEqual(fake.attempts, ['discover:firecrawl', 'parse:plain']);
+    assert.equal(result?.status, 'ok');
+    assert.equal(result?.newItems, 0);
+    assert.ok((await articleCooldownStore(db).notBefore('cascadetest.test')) > Date.now());
+    assert.equal(sitemapBackoffGet(db, 'cascadetest.test'), 0);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: quality cascade propagates a plain 429 deferral without firecrawl fallback', async (t) => {
+  const path = 'sites/fm-cascade-fake-quality-429.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine_priority: ['camofox', 'plain', 'firecrawl'] });
+  config.backends.camofox.base_url = 'http://browser.test:9377';
+  config.backends.firecrawl.api_key = 'test-key';
+  const calls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    calls.push(url);
+    if (url === 'https://cascadetest.test/news/a1') {
+      return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const source = `import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'cascadetest';
+export const attempts: string[] = [];
+export async function discover(ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  attempts.push('discover:' + ctx.engine);
+  return [{ url: 'https://cascadetest.test/news/a1', hintTitle: 'A1' }];
+}
+export async function parse(ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  attempts.push('parse:' + ctx.engine);
+  if (ctx.engine === 'camofox') return { url: item.url, title: 'Camofox stub', html: '<p>stub</p>' };
+  if (ctx.engine === 'plain') return { url: item.url, title: 'Plain', html: await backends.plain.fetch(item.url) };
+  return { url: item.url, title: 'Firecrawl', html: '<html><head><title>Firecrawl</title></head><body><article><p>Real article body sentence. Real article body sentence.</p></article></body></html>', cleaned: true };
+}
+export default { site, discover, parse };
+`;
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    const result = await runSiteScrape(db, config, 'example');
+    const fake = (await import(`../${path}`)) as { attempts: string[] };
+    assert.deepEqual(calls, ['https://cascadetest.test/news/a1']);
+    assert.deepEqual(fake.attempts, ['discover:firecrawl', 'parse:camofox', 'parse:plain']);
+    assert.equal(result?.status, 'ok');
+    assert.equal(result?.newItems, 0);
+    assert.ok((await articleCooldownStore(db).notBefore('cascadetest.test')) > Date.now());
+    assert.equal(sitemapBackoffGet(db, 'cascadetest.test'), 0);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: overlapping sections skip a deferred sitemap article until the host cooldown expires', async (t) => {
+  const BASE = 1_700_000_000_000;
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.setTime(BASE);
+  const path = 'sites/fm-cascade-fake-deferred-emission.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  const sourceUrl = 'https://example.test/sitemap.xml';
+  const articleUrls = [
+    'https://example.test/news/markets/retry-me-one',
+    'https://example.test/news/markets/retry-me-two',
+  ];
+  const articleHtml =
+    '<article><p>' +
+    'Real article body sentence. '.repeat(12) +
+    '</p></article>';
+  const articleFetches = new Map<string, number>();
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (articleUrls.includes(url)) {
+      const count = (articleFetches.get(url) ?? 0) + 1;
+      articleFetches.set(url, count);
+      if (count === 1) {
+        return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
+      }
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const source = `import { discoverFromSitemap } from '../src/extract/sitemap.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export async function discover(ctx: ScraperContext, backends: Backends, section: SectionRef): Promise<DiscoveredItem[]> {
+  const items = await discoverFromSitemap(ctx, backends, section, ctx.discoverMax);
+  return items ?? [];
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: 'Retried', html: await backends.plain.fetch(item.url), cleaned: true };
+}
+export default { site, discover, parse };
+`;
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    insertSection(db, {
+      ...sectionRow('example', 'markets'),
+      index_url: 'https://example.test/news/markets',
+      created_at: BASE + 2,
+    });
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    upsertSitemapSources(db, 'example', [
+      {
+        url: sourceUrl,
+        origin: 'advertised',
+        state: 'verified',
+        kind: 'urlset',
+        languages: ['en'],
+        content: 'article',
+        selected: true,
+        selectionSource: 'user',
+        entryCount: articleUrls.length,
+        sampleCount: articleUrls.length,
+        lastVerifiedAt: BASE,
+        firstSeenAt: BASE,
+        lastSeenAt: BASE,
+      },
+    ]);
+    const store = sitemapStore(db, 'example');
+    await store.replaceEntries(
+      sourceUrl,
+      articleUrls.map((url, position) => ({ url, position })),
+    );
+    await store.setScan(sourceUrl, {
+      url: sourceUrl,
+      lastScanAt: BASE,
+      nextScanAt: BASE + 2 * DAY_MS,
+      lastStatus: 'ok',
+      entryCount: articleUrls.length,
+      unchangedCount: 0,
+    });
+    const first = await runSiteScrape(db, config, 'example');
+    assert.equal(first?.status, 'ok');
+    assert.equal(first?.newItems, 0);
+    assert.deepEqual(articleUrls.map((u) => articleFetches.get(u)), [1, 1]);
+    assert.deepEqual((await store.getEntries(sourceUrl)).map((e) => e.lastEmittedAt), [BASE - DAY_MS, BASE - DAY_MS]);
+    assert.equal(await articleCooldownStore(db).notBefore('example.test'), BASE + 60_000);
+
+    t.mock.timers.setTime(BASE + 1_000);
+    const second = await runSiteScrape(db, config, 'example');
+    assert.equal(second?.status, 'ok');
+    assert.equal(second?.newItems, 0);
+    assert.deepEqual(articleUrls.map((u) => articleFetches.get(u)), [1, 1]);
+
+    t.mock.timers.setTime(BASE + 180_000);
+    const third = await runSiteScrape(db, config, 'example');
+    assert.equal(third?.status, 'ok');
+    assert.equal(third?.newItems, 2);
+    assert.deepEqual(articleUrls.map((u) => articleFetches.get(u)), [2, 2]);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: a pre-dispatch cooldown block preserves rotation and deferred articles recover after cooldown', async (t) => {
+  const BASE = 1_700_000_000_000;
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.setTime(BASE);
+  const path = 'sites/fm-cascade-fake-deferred-blocked.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  config.defaults.scrape_concurrency = 1;
+  const sourceUrl = 'https://example.test/sitemap.xml';
+  const newestUrl = 'https://example.test/news/2026/11/20/newest';
+  const olderUrl = 'https://example.test/news/2026/11/19/older';
+  const articleHtml =
+    '<article><p>' +
+    'Real article body sentence. '.repeat(12) +
+    '</p></article>';
+  const articleFetches = new Map<string, number>();
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === newestUrl || url === olderUrl) {
+      const count = (articleFetches.get(url) ?? 0) + 1;
+      articleFetches.set(url, count);
+      if (url === newestUrl && count === 1) {
+        return new Response(null, { status: 429, headers: { 'Retry-After': '120' } });
+      }
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const source = `import { discoverFromSitemap } from '../src/extract/sitemap.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export async function discover(ctx: ScraperContext, backends: Backends, section: SectionRef): Promise<DiscoveredItem[]> {
+  const items = await discoverFromSitemap(ctx, backends, section, ctx.discoverMax);
+  return items ?? [];
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: 'Retried', html: await backends.plain.fetch(item.url), cleaned: true };
+}
+export default { site, discover, parse };
+`;
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    upsertSitemapSources(db, 'example', [
+      {
+        url: sourceUrl,
+        origin: 'advertised',
+        state: 'verified',
+        kind: 'urlset',
+        languages: ['en'],
+        content: 'article',
+        selected: true,
+        selectionSource: 'user',
+        entryCount: 2,
+        sampleCount: 2,
+        lastVerifiedAt: BASE,
+        firstSeenAt: BASE,
+        lastSeenAt: BASE,
+      },
+    ]);
+    const store = sitemapStore(db, 'example');
+    await store.replaceEntries(sourceUrl, [
+      { url: newestUrl, position: 0 },
+      { url: olderUrl, position: 1 },
+    ]);
+    await store.setScan(sourceUrl, {
+      url: sourceUrl,
+      lastScanAt: BASE,
+      nextScanAt: BASE + 10_000_000,
+      lastStatus: 'ok',
+      entryCount: 2,
+      unchangedCount: 0,
+    });
+
+    const first = await runSiteScrape(db, config, 'example');
+    assert.equal(first?.newItems, 0);
+    assert.equal(articleFetches.get(newestUrl), 1);
+    assert.equal(articleFetches.get(olderUrl), undefined);
+    const markers = new Map((await store.getEntries(sourceUrl)).map((e) => [e.url, e.lastEmittedAt]));
+    assert.equal(markers.get(newestUrl), BASE - DAY_MS);
+    assert.equal(markers.get(olderUrl), 0);
+
+    t.mock.timers.setTime(BASE + 180_000);
+    const second = await runSiteScrape(db, config, 'example');
+    assert.equal(second?.newItems, 2);
+    assert.equal(articleFetches.get(newestUrl), 2);
+    assert.equal(articleFetches.get(olderUrl), 1);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: releasing an exhausted sitemap URL waits until all sections finish', async (t) => {
+  const BASE = 1_700_000_000_000;
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.setTime(BASE);
+  const path = 'sites/fm-cascade-fake-deferred-release.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  config.defaults.discover_max = 1;
+  const sourceUrl = 'https://example.test/sitemap.xml';
+  const exhaustedUrl = 'https://example.test/news/markets/a-exhausted';
+  const expiringUrl = 'https://example.test/news/markets/b-expiring';
+  const articleHtml =
+    '<article><p>' +
+    'Real article body sentence. '.repeat(12) +
+    '</p></article>';
+  let aFetches = 0;
+  let bFetches = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === exhaustedUrl) {
+      aFetches++;
+      if (aFetches === 2) t.mock.timers.setTime(BASE + 2_000);
+      return new Response(null, { status: 429, headers: { 'Retry-After': '0' } });
+    }
+    if (url === expiringUrl) {
+      bFetches++;
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const source = `import { discoverFromSitemap } from '../src/extract/sitemap.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export async function discover(ctx: ScraperContext, backends: Backends, section: SectionRef): Promise<DiscoveredItem[]> {
+  const items = await discoverFromSitemap(ctx, backends, section, ctx.discoverMax);
+  return items ?? [];
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: 'Retried', html: await backends.plain.fetch(item.url), cleaned: true };
+}
+export default { site, discover, parse };
+`;
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    insertSection(db, {
+      ...sectionRow('example', 'markets'),
+      index_url: 'https://example.test/news/markets',
+      created_at: BASE + 2,
+    });
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    upsertSitemapSources(db, 'example', [
+      {
+        url: sourceUrl,
+        origin: 'advertised',
+        state: 'verified',
+        kind: 'urlset',
+        languages: ['en'],
+        content: 'article',
+        selected: true,
+        selectionSource: 'user',
+        entryCount: 2,
+        sampleCount: 2,
+        lastVerifiedAt: BASE,
+        firstSeenAt: BASE,
+        lastSeenAt: BASE,
+      },
+    ]);
+    const store = sitemapStore(db, 'example');
+    await store.replaceEntries(sourceUrl, [
+      { url: exhaustedUrl, position: 0 },
+      { url: expiringUrl, position: 1, lastEmittedAt: BASE - DAY_MS + 1_000 },
+    ]);
+    await store.setScan(sourceUrl, {
+      url: sourceUrl,
+      lastScanAt: BASE,
+      nextScanAt: BASE + 2 * DAY_MS,
+      lastStatus: 'ok',
+      entryCount: 2,
+      unchangedCount: 0,
+    });
+
+    const result = await runSiteScrape(db, config, 'example');
+    assert.equal(result?.status, 'ok');
+    assert.equal(result?.newItems, 1);
+    assert.equal(aFetches, 2);
+    assert.equal(bFetches, 1);
+    const markers = new Map((await store.getEntries(sourceUrl)).map((e) => [e.url, e.lastEmittedAt]));
+    assert.equal(markers.get(exhaustedUrl), BASE - DAY_MS);
+    assert.equal(markers.get(expiringUrl), BASE + 2_000);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: a pre-dispatch cooldown block does not mark a listing article exhausted', async (t) => {
+  const BASE = 1_700_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.setTime(BASE);
+  const path = 'sites/fm-cascade-fake-blocked-listing.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  config.defaults.scrape_concurrency = 1;
+  const blockedUrl = 'https://example.test/news/markets/blocked-article';
+  const throttledUrl = 'https://example.test/news/markets/throttled-article';
+  const articleHtml =
+    '<article><p>' +
+    'Real article body sentence. '.repeat(12) +
+    '</p></article>';
+  let aFetches = 0;
+  let bFetches = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === throttledUrl) {
+      aFetches++;
+      return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
+    }
+    if (url === blockedUrl) {
+      bFetches++;
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const source = `import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export async function discover(_ctx: ScraperContext, _backends: Backends, section: SectionRef): Promise<DiscoveredItem[]> {
+  if (section.section === 'markets') (globalThis as any).__rssifyAdvanceAfterCooldown?.();
+  return [{ url: '${throttledUrl}', hintTitle: 'A' }, { url: '${blockedUrl}', hintTitle: 'B' }];
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: 'Listed', html: await backends.plain.fetch(item.url), cleaned: true };
+}
+export default { site, discover, parse };
+`;
+  const hook = globalThis as typeof globalThis & { __rssifyAdvanceAfterCooldown?: () => void };
+  hook.__rssifyAdvanceAfterCooldown = () => t.mock.timers.setTime(BASE + 61_000);
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    insertSection(db, {
+      ...sectionRow('example', 'markets'),
+      index_url: 'https://example.test/news/markets',
+      created_at: BASE + 2,
+    });
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    const result = await runSiteScrape(db, config, 'example');
+    assert.equal(result?.status, 'ok');
+    assert.equal(result?.newItems, 1);
+    assert.equal(aFetches, 1);
+    assert.equal(bFetches, 1);
+  } finally {
+    delete hook.__rssifyAdvanceAfterCooldown;
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: overlapping listing sections suppress an exhausted article within the same run', async (t) => {
+  const BASE = 1_700_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.setTime(BASE);
+  const path = 'sites/fm-cascade-fake-deferred-listing.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  const articleUrl = 'https://example.test/news/markets/listed-article';
+  const articleUrlAlt = 'https://example.test/news/markets/listed-article/';
+  const articleHtml =
+    '<article><p>' +
+    'Real article body sentence. '.repeat(12) +
+    '</p></article>';
+  let throttled = true;
+  let fetches = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === articleUrl || url === articleUrlAlt) {
+      fetches++;
+      if (throttled) {
+        return new Response(null, { status: 429, headers: { 'Retry-After': '0' } });
+      }
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const source = `import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export async function discover(_ctx: ScraperContext, _backends: Backends, section: SectionRef): Promise<DiscoveredItem[]> {
+  const url = section.section === 'markets' ? '${articleUrlAlt}' : '${articleUrl}';
+  return [{ url, hintTitle: 'Listed' }];
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: 'Listed', html: await backends.plain.fetch(item.url), cleaned: true };
+}
+export default { site, discover, parse };
+`;
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    insertSection(db, {
+      ...sectionRow('example', 'markets'),
+      index_url: 'https://example.test/news/markets',
+      created_at: BASE + 2,
+    });
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    const first = await runSiteScrape(db, config, 'example');
+    assert.equal(first?.status, 'ok');
+    assert.equal(first?.newItems, 0);
+    assert.equal(fetches, 2);
+
+    throttled = false;
+    t.mock.timers.setTime(BASE + 1_000);
+    const second = await runSiteScrape(db, config, 'example');
+    assert.equal(second?.status, 'ok');
+    assert.equal(second?.newItems, 1);
+    assert.equal(fetches, 3);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: a listing-exhausted URL does not consume a later sitemap section cap', async (t) => {
+  const BASE = 1_700_000_000_000;
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.setTime(BASE);
+  const path = 'sites/fm-cascade-fake-listing-starves-sitemap.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { discover_max: 1, follow: false, engine: 'plain' });
+  const sourceUrl = 'https://example.test/news-sitemap.xml';
+  const aUrl = 'https://example.test/news/2026/11/20/a-story';
+  const bUrl = 'https://example.test/news/2026/11/19/b-story';
+  const articleHtml =
+    '<article><p>' +
+    'Real article body sentence. '.repeat(12) +
+    '</p></article>';
+  let aFetches = 0;
+  let bFetches = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === 'https://example.test/latest') {
+      return new Response(
+        `<html><body>
+<a href="${aUrl}">Alpha Story Headline About Payments Today</a>
+<a href="${bUrl}">Beta Story Headline About Markets Today</a>
+</body></html>`,
+        { status: 200, headers: { 'content-type': 'text/html' } },
+      );
+    }
+    if (url === aUrl) {
+      aFetches++;
+      return new Response(null, { status: 429, headers: { 'Retry-After': '0' } });
+    }
+    if (url === bUrl) {
+      bFetches++;
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const source = `import { createGenericScraper } from '../src/extract/generic.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+const generic = createGenericScraper('example');
+export const site = 'example';
+export async function discover(ctx: ScraperContext, backends: Backends, section: SectionRef): Promise<DiscoveredItem[]> {
+  return generic.discover(ctx, backends, section);
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: 'Listed', html: await backends.plain.fetch(item.url), cleaned: true };
+}
+export default { site, discover, parse };
+`;
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    insertSection(db, {
+      ...sectionRow('example', 'latest'),
+      index_url: 'https://example.test/latest',
+      created_at: BASE - 10,
+    });
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    upsertSitemapSources(db, 'example', [
+      {
+        url: sourceUrl,
+        origin: 'advertised',
+        state: 'verified',
+        kind: 'urlset',
+        languages: ['en'],
+        content: 'article',
+        selected: true,
+        selectionSource: 'user',
+        entryCount: 2,
+        sampleCount: 2,
+        lastVerifiedAt: BASE,
+        firstSeenAt: BASE,
+        lastSeenAt: BASE,
+      },
+    ]);
+    const store = sitemapStore(db, 'example');
+    await store.replaceEntries(sourceUrl, [
+      { url: aUrl, position: 0 },
+      { url: bUrl, position: 1 },
+    ]);
+    await store.setScan(sourceUrl, {
+      url: sourceUrl,
+      lastScanAt: BASE,
+      nextScanAt: BASE + DAY_MS,
+      lastStatus: 'ok',
+      entryCount: 2,
+      unchangedCount: 0,
+    });
+
+    const result = await runSiteScrape(db, config, 'example');
+    assert.equal(result?.status, 'ok');
+    assert.equal(result?.newItems, 1);
+    assert.equal(aFetches, 2);
+    assert.equal(bFetches, 1);
+    const markers = new Map((await store.getEntries(sourceUrl)).map((e) => [e.url, e.lastEmittedAt]));
+    assert.equal(markers.get(aUrl), undefined);
+    assert.equal(markers.get(bUrl), BASE);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: distinct query strings are not collapsed by the trailing-slash guard', async (t) => {
+  const BASE = 1_700_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.setTime(BASE);
+  const path = 'sites/fm-cascade-fake-query-identity.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  const throttledUrl = 'https://example.test/news/markets/story?edition=us/';
+  const healthyUrl = 'https://example.test/news/markets/story?edition=us';
+  const articleHtml =
+    '<article><p>' +
+    'Real article body sentence. '.repeat(12) +
+    '</p></article>';
+  let throttledFetches = 0;
+  let healthyFetches = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === throttledUrl) {
+      throttledFetches++;
+      return new Response(null, { status: 429, headers: { 'Retry-After': '0' } });
+    }
+    if (url === healthyUrl) {
+      healthyFetches++;
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const source = `import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export async function discover(_ctx: ScraperContext, _backends: Backends, section: SectionRef): Promise<DiscoveredItem[]> {
+  const url = section.section === 'markets' ? '${healthyUrl}' : '${throttledUrl}';
+  return [{ url, hintTitle: 'Listed' }];
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: 'Listed', html: await backends.plain.fetch(item.url), cleaned: true };
+}
+export default { site, discover, parse };
+`;
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    insertSection(db, {
+      ...sectionRow('example', 'markets'),
+      index_url: 'https://example.test/news/markets',
+      created_at: BASE + 2,
+    });
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    const result = await runSiteScrape(db, config, 'example');
+    assert.equal(result?.status, 'ok');
+    assert.equal(result?.newItems, 1);
+    assert.equal(throttledFetches, 2);
+    assert.equal(healthyFetches, 1);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: the trailing-slash guard matches path slashes with a query preserved', async (t) => {
+  const BASE = 1_700_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.setTime(BASE);
+  const path = 'sites/fm-cascade-fake-query-path-slash.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  const slashedUrl = 'https://example.test/news/markets/story/?edition=us';
+  const plainUrl = 'https://example.test/news/markets/story?edition=us';
+  let fetches = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === slashedUrl || url === plainUrl) {
+      fetches++;
+      return new Response(null, { status: 429, headers: { 'Retry-After': '0' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const source = `import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export async function discover(_ctx: ScraperContext, _backends: Backends, section: SectionRef): Promise<DiscoveredItem[]> {
+  const url = section.section === 'markets' ? '${plainUrl}' : '${slashedUrl}';
+  return [{ url, hintTitle: 'Listed' }];
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: 'Listed', html: await backends.plain.fetch(item.url), cleaned: true };
+}
+export default { site, discover, parse };
+`;
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    insertSection(db, {
+      ...sectionRow('example', 'markets'),
+      index_url: 'https://example.test/news/markets',
+      created_at: BASE + 2,
+    });
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    const result = await runSiteScrape(db, config, 'example');
+    assert.equal(result?.status, 'ok');
+    assert.equal(result?.newItems, 0);
+    assert.equal(fetches, 2);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: a queued trailing-slash twin rechecks the exhaustion guard before dispatch', async (t) => {
+  const BASE = 1_700_000_000_000;
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.setTime(BASE);
+  const path = 'sites/fm-cascade-fake-queued-twin.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  config.defaults.scrape_concurrency = 1;
+  const sourceUrl = 'https://example.test/sitemap.xml';
+  const articleUrl = 'https://example.test/news/2026/11/20/story';
+  const twinUrl = 'https://example.test/news/2026/11/20/story/';
+  const articleHtml =
+    '<article><p>' +
+    'Real article body sentence. '.repeat(12) +
+    '</p></article>';
+  let fetches = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === articleUrl || url === twinUrl) {
+      fetches++;
+      return new Response(null, { status: 429, headers: { 'Retry-After': '0' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const source = `import { discoverFromSitemap } from '../src/extract/sitemap.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export async function discover(ctx: ScraperContext, backends: Backends, section: SectionRef): Promise<DiscoveredItem[]> {
+  const items = await discoverFromSitemap(ctx, backends, section, ctx.discoverMax);
+  return items ?? [];
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: 'Story', html: await backends.plain.fetch(item.url), cleaned: true };
+}
+export default { site, discover, parse };
+`;
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    upsertSitemapSources(db, 'example', [
+      {
+        url: sourceUrl,
+        origin: 'advertised',
+        state: 'verified',
+        kind: 'urlset',
+        languages: ['en'],
+        content: 'article',
+        selected: true,
+        selectionSource: 'user',
+        entryCount: 2,
+        sampleCount: 2,
+        lastVerifiedAt: BASE,
+        firstSeenAt: BASE,
+        lastSeenAt: BASE,
+      },
+    ]);
+    const store = sitemapStore(db, 'example');
+    await store.replaceEntries(sourceUrl, [
+      { url: articleUrl, position: 0 },
+      { url: twinUrl, position: 1 },
+    ]);
+    await store.setScan(sourceUrl, {
+      url: sourceUrl,
+      lastScanAt: BASE,
+      nextScanAt: BASE + 2 * DAY_MS,
+      lastStatus: 'ok',
+      entryCount: 2,
+      unchangedCount: 0,
+    });
+
+    const result = await runSiteScrape(db, config, 'example');
+    assert.equal(result?.status, 'ok');
+    assert.equal(result?.newItems, 0);
+    assert.equal(fetches, 2);
+    const run = runsForSite(db, 'example', 1)[0];
+    assert.equal(run.attempts, 1);
+    const markers = new Map((await store.getEntries(sourceUrl)).map((e) => [e.url, e.lastEmittedAt]));
+    assert.equal(markers.get(articleUrl), BASE - DAY_MS);
+    assert.equal(markers.get(twinUrl), 0);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: a paced trailing-slash twin is skipped at dispatch after its twin exhausts', async (t) => {
+  const BASE = 1_700_000_000_000;
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.timers.setTime(BASE);
+  let randomCalls = 0;
+  t.mock.method(Math, 'random', () => {
+    randomCalls++;
+    return randomCalls === 2 ? 0.999999 : 0;
+  });
+  const path = 'sites/fm-cascade-fake-paced-twin.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, {
+    scrape_concurrency: 2,
+    scrape_delay: { lower_sec: 2, upper_sec: 5 },
+  });
+  const sourceUrl = 'https://example.test/sitemap.xml';
+  const articleUrl = 'https://example.test/news/2026/11/20/story';
+  const twinUrl = 'https://example.test/news/2026/11/20/story/';
+  const requests: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === articleUrl || url === twinUrl) {
+      requests.push(url);
+      return new Response(null, { status: 429, headers: { 'Retry-After': '0' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const source = `import { discoverFromSitemap } from '../src/extract/sitemap.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export async function discover(ctx: ScraperContext, backends: Backends, section: SectionRef): Promise<DiscoveredItem[]> {
+  const items = await discoverFromSitemap(ctx, backends, section, ctx.discoverMax);
+  return items ?? [];
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: 'Story', html: await backends.plain.fetch(item.url), cleaned: true };
+}
+export default { site, discover, parse };
+`;
+  const flush = async (): Promise<void> => {
+    for (let i = 0; i < 8; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    upsertSitemapSources(db, 'example', [
+      {
+        url: sourceUrl,
+        origin: 'advertised',
+        state: 'verified',
+        kind: 'urlset',
+        languages: ['en'],
+        content: 'article',
+        selected: true,
+        selectionSource: 'user',
+        entryCount: 2,
+        sampleCount: 2,
+        lastVerifiedAt: BASE,
+        firstSeenAt: BASE,
+        lastSeenAt: BASE,
+      },
+    ]);
+    const store = sitemapStore(db, 'example');
+    await store.replaceEntries(sourceUrl, [
+      { url: articleUrl, position: 0 },
+      { url: twinUrl, position: 1 },
+    ]);
+    await store.setScan(sourceUrl, {
+      url: sourceUrl,
+      lastScanAt: BASE,
+      nextScanAt: BASE + 2 * DAY_MS,
+      lastStatus: 'ok',
+      entryCount: 2,
+      unchangedCount: 0,
+    });
+
+    const run = runSiteScrape(db, config, 'example');
+    await flush();
+    t.mock.timers.tick(2_000);
+    await flush();
+    t.mock.timers.tick(2_000);
+    await flush();
+    t.mock.timers.tick(1_000);
+    await flush();
+    const result = await run;
+    assert.equal(result?.status, 'ok');
+    assert.equal(result?.newItems, 0);
+    assert.deepEqual(requests, [articleUrl, articleUrl]);
+    const markers = new Map((await store.getEntries(sourceUrl)).map((e) => [e.url, e.lastEmittedAt]));
+    assert.equal(markers.get(articleUrl), BASE - DAY_MS);
+    assert.equal(markers.get(twinUrl), 0);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: a Google Alerts topic excludes an exhausted article before its cap', async (t) => {
+  const BASE = 1_700_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.setTime(BASE);
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { discover_max: 1, engine: 'plain' });
+  const aUrl = 'https://example.test/news/a-story';
+  const bUrl = 'https://example.test/news/b-story';
+  const atom = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+<entry><title>A Story Headline</title><link href="${aUrl}"/><published>2026-11-20T00:00:00Z</published></entry>
+<entry><title>B Story Headline</title><link href="${bUrl}"/><published>2026-11-19T00:00:00Z</published></entry>
+</feed>`;
+  const articleHtml =
+    `<html><head><title>B Story</title></head><body><article><p>${'Real article body sentence. '.repeat(12)}</p></article></body></html>`;
+  let aFetches = 0;
+  let bFetches = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === 'https://example.test/latest' || url === 'https://example.test/markets') {
+      return new Response(atom, { status: 200, headers: { 'content-type': 'application/atom+xml' } });
+    }
+    if (url === aUrl) {
+      aFetches++;
+      return new Response(null, { status: 429, headers: { 'Retry-After': '0' } });
+    }
+    if (url === bUrl) {
+      bFetches++;
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  try {
+    seedSite(db, 'example', 'latest');
+    insertSection(db, {
+      ...sectionRow('example', 'markets'),
+      created_at: BASE + 2,
+    });
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run('sites/googlenews.ts', 'example');
+    const result = await runSiteScrape(db, config, 'example');
+    assert.equal(result?.status, 'ok');
+    assert.equal(result?.newItems, 1);
+    assert.equal(aFetches, 2);
+    assert.equal(bFetches, 1);
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: a deferred article does not starve an untried older article under cap one', async (t) => {
+  const BASE = 1_700_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.setTime(BASE);
+  const path = 'sites/fm-cascade-fake-deferred-cap1.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  config.defaults.discover_max = 1;
+  const sourceUrl = 'https://example.test/sitemap.xml';
+  const newestUrl = 'https://example.test/news/2026/11/20/newest';
+  const olderUrl = 'https://example.test/news/2026/11/19/older';
+  const articleHtml =
+    '<article><p>' +
+    'Real article body sentence. '.repeat(12) +
+    '</p></article>';
+  const articleFetches = new Map<string, number>();
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === newestUrl || url === olderUrl) {
+      const count = (articleFetches.get(url) ?? 0) + 1;
+      articleFetches.set(url, count);
+      if (url === newestUrl) {
+        return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
+      }
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const source = `import { discoverFromSitemap } from '../src/extract/sitemap.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export async function discover(ctx: ScraperContext, backends: Backends, section: SectionRef): Promise<DiscoveredItem[]> {
+  const items = await discoverFromSitemap(ctx, backends, section, ctx.discoverMax);
+  return items ?? [];
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: 'Retried', html: await backends.plain.fetch(item.url), cleaned: true };
+}
+export default { site, discover, parse };
+`;
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    upsertSitemapSources(db, 'example', [
+      {
+        url: sourceUrl,
+        origin: 'advertised',
+        state: 'verified',
+        kind: 'urlset',
+        languages: ['en'],
+        content: 'article',
+        selected: true,
+        selectionSource: 'user',
+        entryCount: 2,
+        sampleCount: 2,
+        lastVerifiedAt: BASE,
+        firstSeenAt: BASE,
+        lastSeenAt: BASE,
+      },
+    ]);
+    const store = sitemapStore(db, 'example');
+    await store.replaceEntries(sourceUrl, [
+      { url: newestUrl, position: 0 },
+      { url: olderUrl, position: 1 },
+    ]);
+    await store.setScan(sourceUrl, {
+      url: sourceUrl,
+      lastScanAt: BASE,
+      nextScanAt: BASE + 10_000_000,
+      lastStatus: 'ok',
+      entryCount: 2,
+      unchangedCount: 0,
+    });
+
+    const first = await runSiteScrape(db, config, 'example');
+    assert.equal(first?.newItems, 0);
+    assert.equal(articleFetches.get(newestUrl), 1);
+    assert.equal(articleFetches.get(olderUrl), undefined);
+
+    t.mock.timers.setTime(BASE + 1_000);
+    const second = await runSiteScrape(db, config, 'example');
+    assert.equal(second?.newItems, 0);
+    assert.equal(articleFetches.get(newestUrl), 1);
+    assert.equal(articleFetches.get(olderUrl), undefined);
+
+    t.mock.timers.setTime(BASE + 180_000);
+    const third = await runSiteScrape(db, config, 'example');
+    assert.equal(third?.newItems, 1);
+    assert.equal(articleFetches.get(newestUrl), 1);
+    assert.equal(articleFetches.get(olderUrl), 1);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: cap one picks a never-emitted article over a deferred article after expiry', async (t) => {
+  const BASE = 1_700_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.setTime(BASE);
+  const path = 'sites/fm-cascade-fake-deferred-cap1-direct.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  config.defaults.discover_max = 1;
+  const sourceUrl = 'https://example.test/sitemap.xml';
+  const newestUrl = 'https://example.test/news/2026/11/20/newest';
+  const olderUrl = 'https://example.test/news/2026/11/19/older';
+  const articleHtml =
+    '<article><p>' +
+    'Real article body sentence. '.repeat(12) +
+    '</p></article>';
+  const articleFetches = new Map<string, number>();
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === newestUrl || url === olderUrl) {
+      const count = (articleFetches.get(url) ?? 0) + 1;
+      articleFetches.set(url, count);
+      if (url === newestUrl) {
+        return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
+      }
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const source = `import { discoverFromSitemap } from '../src/extract/sitemap.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export async function discover(ctx: ScraperContext, backends: Backends, section: SectionRef): Promise<DiscoveredItem[]> {
+  const items = await discoverFromSitemap(ctx, backends, section, ctx.discoverMax);
+  return items ?? [];
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: 'Retried', html: await backends.plain.fetch(item.url), cleaned: true };
+}
+export default { site, discover, parse };
+`;
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    upsertSitemapSources(db, 'example', [
+      {
+        url: sourceUrl,
+        origin: 'advertised',
+        state: 'verified',
+        kind: 'urlset',
+        languages: ['en'],
+        content: 'article',
+        selected: true,
+        selectionSource: 'user',
+        entryCount: 2,
+        sampleCount: 2,
+        lastVerifiedAt: BASE,
+        firstSeenAt: BASE,
+        lastSeenAt: BASE,
+      },
+    ]);
+    const store = sitemapStore(db, 'example');
+    await store.replaceEntries(sourceUrl, [
+      { url: newestUrl, position: 0 },
+      { url: olderUrl, position: 1 },
+    ]);
+    await store.setScan(sourceUrl, {
+      url: sourceUrl,
+      lastScanAt: BASE,
+      nextScanAt: BASE + 10_000_000,
+      lastStatus: 'ok',
+      entryCount: 2,
+      unchangedCount: 0,
+    });
+
+    const first = await runSiteScrape(db, config, 'example');
+    assert.equal(first?.newItems, 0);
+    assert.equal(articleFetches.get(newestUrl), 1);
+    assert.equal(articleFetches.get(olderUrl), undefined);
+
+    t.mock.timers.setTime(BASE + 180_000);
+    const second = await runSiteScrape(db, config, 'example');
+    assert.equal(second?.newItems, 1);
+    assert.equal(articleFetches.get(newestUrl), 1);
+    assert.equal(articleFetches.get(olderUrl), 1);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: youtube-channel bypasses cooldown and inherited empty publisher engines', async (t) => {
+  const BASE = 1_700_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.setTime(BASE);
+  const path = 'sites/fm-cascade-fake-youtube-cooldown.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine_priority: ['camofox'] });
+  const watchUrl = 'https://youtube.test/watch?v=cooldown';
+  await articleCooldownStore(db).setNotBefore('youtube.test', BASE + 60_000);
+  const fetches: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    fetches.push(url);
+    return new Response(
+      '<article><p>' + 'Real article body sentence. '.repeat(12) + '</p></article>',
+      { status: 200, headers: { 'content-type': 'text/html' } },
+    );
+  });
+  const source = `import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'youtube-test';
+export async function discover(_ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  return [{ url: '${watchUrl}', hintTitle: 'Watch' }];
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: 'Watch', html: await backends.plain.fetch(item.url), cleaned: true };
+}
+export default { site, discover, parse };
+`;
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    db.prepare('UPDATE sites SET module_path=?, config_json=? WHERE site=?').run(
+      path,
+      JSON.stringify({ template: 'youtube-channel' }),
+      'example',
+    );
+    const result = await runSiteScrape(db, config, 'example');
+    assert.equal(result?.status, 'ok');
+    assert.equal(result?.newItems, 1);
+    assert.deepEqual(fetches, [watchUrl]);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: keyless explicit firecrawl endpoint works after unconfigured camofox is skipped', async (t) => {
+  const path = 'sites/fm-cascade-fake-selfhosted-firecrawl.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine_priority: ['camofox', 'firecrawl'] });
+  config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+  config.backends.firecrawl.api_key = '';
+  const requests: { url: string; auth: string | null }[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    requests.push({ url, auth: headers.get('authorization') });
+    return Response.json({
+      data: {
+        html: '<article><p>' + 'Real article body sentence. '.repeat(12) + '</p></article>',
+        metadata: {},
+      },
+    });
+  });
+  const source = `import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export const attempts: string[] = [];
+export async function discover(_ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  return [{ url: 'https://example.test/news/selfhosted', hintTitle: 'SelfHosted' }];
+}
+export async function parse(ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  attempts.push(ctx.engine);
+  if (ctx.engine !== 'firecrawl') throw new Error('unexpected engine ' + ctx.engine);
+  const r = await backends.firecrawl.scrape(item.url, {});
+  return { url: item.url, title: 'SelfHosted', html: r.html, cleaned: true, metadata: r.metadata };
+}
+export default { site, discover, parse };
+`;
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    const result = await runSiteScrape(db, config, 'example');
+    const fake = (await import(`../${path}`)) as { attempts: string[] };
+    assert.equal(result?.status, 'ok');
+    assert.equal(result?.newItems, 1);
+    assert.deepEqual(fake.attempts, ['firecrawl']);
+    assert.deepEqual(requests, [{ url: 'http://firecrawl.test:3002/v2/scrape', auth: null }]);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: legacy 403 Firecrawl retry skips a whitespace-only API key', async (t) => {
+  const path = `sites/fm-cascade-fake-blank-key-${randomUUID()}.ts`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['plain'] });
+  config.backends.firecrawl.api_key = '   ';
+  const articleUrl = 'https://example.test/news/blank-key';
+  const requested: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    requested.push(url);
+    if (url === articleUrl) return new Response('', { status: 403 });
+    throw new Error('unexpected outbound request');
+  });
+  const source = `import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export const attempts: string[] = [];
+export async function discover(ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  attempts.push('discover:' + ctx.engine);
+  return [{ url: '${articleUrl}', hintTitle: 'Blank' }];
+}
+export async function parse(ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  attempts.push('parse:' + ctx.engine);
+  return { url: item.url, title: 'Blank', html: await backends.plain.fetch(item.url) };
+}
+export default { site, discover, parse };
+`;
+  let created = false;
+  try {
+    await writeFile(path, source, { encoding: 'utf8', flag: 'wx' });
+    created = true;
+    seedSite(db);
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    const result = await runSiteScrape(db, config, 'example');
+    const fake = (await import(`../${path}`)) as { attempts: string[] };
+    assert.equal(result?.status, 'partial');
+    assert.match(result?.error ?? '', /parse https:\/\/example\.test\/news\/blank-key: .*-> 403/);
+    assert.deepEqual(fake.attempts, ['discover:plain', 'parse:plain']);
+    assert.deepEqual(requested, [articleUrl]);
+  } finally {
+    if (created) await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: invalid explicit priorities fail before dispatch without leaking values', async (t) => {
+  const secret = 'synthetic-engine-secret-123';
+  const cases = [
+    {
+      label: 'expanded secret in defaults.engine_priority',
+      setup: (config: AppConfig) => {
+        config.defaults.engine = 'plain';
+        config.defaults.engine_priority = [secret as EngineName];
+      },
+      siteConfig: '{}',
+      setting: /defaults\.engine_priority/,
+      leaked: new RegExp(secret),
+    },
+    {
+      label: 'malformed nested per-feed priority',
+      setup: (config: AppConfig) => {
+        config.defaults.engine = 'plain';
+        config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+      },
+      siteConfig: JSON.stringify({ extract: { enginePriority: [['firecrawl']] } }),
+      setting: /extract\.enginePriority/,
+      leaked: null,
+    },
+    {
+      label: 'scalar defaults.engine_priority',
+      setup: (config: AppConfig) => {
+        config.defaults.engine = 'plain';
+        config.defaults.engine_priority = 'synthetic-global-scalar-secret' as unknown as EngineName[];
+      },
+      siteConfig: '{}',
+      setting: /defaults\.engine_priority/,
+      leaked: /synthetic-global-scalar-secret/,
+    },
+    {
+      label: 'scalar saved per-feed priority',
+      setup: (config: AppConfig) => {
+        config.defaults.engine = 'plain';
+      },
+      siteConfig: JSON.stringify({ extract: { enginePriority: 'synthetic-site-scalar-secret' } }),
+      setting: /extract\.enginePriority/,
+      leaked: /synthetic-site-scalar-secret/,
+    },
+  ];
+  for (const entry of cases) {
+    await t.test(entry.label, async () => {
+      const dir = await makeTempDir();
+      const { db, config } = openTempDb(dir);
+      entry.setup(config);
+      const requested: string[] = [];
+      t.mock.method(globalThis, 'fetch', async (url: string) => {
+        requested.push(url);
+        throw new Error('unexpected outbound request');
+      });
+      try {
+        seedSite(db);
+        db.prepare('UPDATE sites SET config_json=? WHERE site=?').run(entry.siteConfig, 'example');
+        const result = await runSiteScrape(db, config, 'example');
+        assert.equal(result?.status, 'error');
+        assert.match(result?.error ?? '', entry.setting);
+        if (entry.leaked) assert.doesNotMatch(result?.error ?? '', entry.leaked);
+        assert.deepEqual(requested, []);
+      } finally {
+        await removeTempDir(dir);
+      }
+    });
+  }
+});
+
+test('runSiteScrape: persisted Firecrawl-only feed override fails before any outbound request', async (t) => {
+  const path = `sites/fm-cascade-fake-firecrawl-override-${randomUUID()}.ts`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  config.defaults.engine = 'plain';
+  const requested: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    requested.push(url);
+    throw new Error('unexpected outbound request');
+  });
+  const source = `import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export const attempts: string[] = [];
+export async function discover(ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  attempts.push('discover:' + ctx.engine);
+  return [{ url: 'https://example.test/news/firecrawl-only', hintTitle: 'Never' }];
+}
+export async function parse(_ctx: ScraperContext, _backends: Backends, item: DiscoveredItem): Promise<Article> {
+  attempts.push('parse');
+  return { url: item.url, title: 'Never', html: '<p>stub</p>' };
+}
+export default { site, discover, parse };
+`;
+  let created = false;
+  try {
+    await writeFile(path, source, { encoding: 'utf8', flag: 'wx' });
+    created = true;
+    seedSite(db);
+    db.prepare('UPDATE sites SET module_path=?, config_json=? WHERE site=?').run(
+      path,
+      JSON.stringify({ extract: { enginePriority: ['firecrawl'] } }),
+      'example',
+    );
+    const result = await runSiteScrape(db, config, 'example');
+    const fake = (await import(`../${path}`)) as { attempts: string[] };
+    assert.equal(result?.status, 'error');
+    assert.match(result?.error ?? '', /No configured article engine/);
+    assert.match(result?.error ?? '', /configured/i);
+    assert.deepEqual(fake.attempts, []);
+    assert.deepEqual(requested, []);
+  } finally {
+    if (created) await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: no configured article engine fails before discovery consumes emissions', async (t) => {
+  const path = 'sites/fm-cascade-fake-empty-engines.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  config.defaults.engine_priority = ['camofox', 'firecrawl'];
+  t.mock.method(globalThis, 'fetch', async () => {
+    throw new Error('unexpected outbound request');
+  });
+  const source = `import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export const attempts: string[] = [];
+export async function discover(ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  attempts.push('discover:' + ctx.engine);
+  return [{ url: 'https://example.test/news/never-emitted', hintTitle: 'Never' }];
+}
+export async function parse(_ctx: ScraperContext, _backends: Backends, item: DiscoveredItem): Promise<Article> {
+  attempts.push('parse');
+  return { url: item.url, title: 'Never', html: '<p>stub</p>' };
+}
+export default { site, discover, parse };
+`;
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    const result = await runSiteScrape(db, config, 'example');
+    const fake = (await import(`../${path}`)) as { attempts: string[] };
+    assert.equal(result?.status, 'error');
+    assert.match(result?.error ?? '', /No configured article engine/);
+    assert.deepEqual(fake.attempts, []);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
 test('runSiteScrape: discovery follows legacy defaults.engine, not the plain priority head', async () => {
   const LEGACY_MODULE = 'sites/fm-cascade-fake-legacy.ts';
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine: 'camofox' });
+  config.backends.camofox.base_url = 'http://browser.test:9377';
   await writeFile(LEGACY_MODULE, FAKE_SOURCE, 'utf8');
   try {
     seedSite(db);

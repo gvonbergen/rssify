@@ -3,6 +3,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   addItemSection,
+  articleCooldownStore,
   finishRun,
   getSection,
   getSite,
@@ -22,7 +23,7 @@ import {
   type SiteRow,
 } from './db.ts';
 import type { AppConfig } from './config.ts';
-import { resolveBoilerplateMarkers, resolveSitemapLanguages } from './config.ts';
+import { firecrawlConfigured, hasFirecrawlApiKey, resolveBoilerplateMarkers, resolveSitemapLanguages } from './config.ts';
 import { buildBackends } from './backends/index.ts';
 import { fetchRawArticle } from './articleFetch.ts';
 export { buildBackends };
@@ -31,8 +32,8 @@ import { cleanHtmlAsync } from './cleanRunner.ts';
 import { load } from 'cheerio';
 import { normalizeUrl, sha1, nowMs } from './util.ts';
 import { ROOT, siteLogger, type Logger } from './logger.ts';
-import { reprofileSite, GENERIC_TEMPLATE } from './extract/profile.ts';
 import { choosePublishedDate } from './extract/generic.ts';
+import { reprofileSite, GENERIC_TEMPLATE, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
 import type {
   Article,
   Backends,
@@ -40,8 +41,14 @@ import type {
   FetchCascade,
   ScraperContext,
   SiteScraper,
+  SitemapStore,
 } from './contract.ts';
-import { resolveEnginePriority, filterConfiguredEngines } from './engines.ts';
+import {
+  ArticleDeferredError,
+  articleBackendsForCandidate,
+  isArticleDeferredError,
+} from './backends/article-retry.ts';
+import { resolveArticleEngines, type EngineName } from './engines.ts';
 import { resolveLlmEndpoints } from './llm.ts';
 import { looksLikeJunkBody } from './quality.ts';
 import {
@@ -194,7 +201,12 @@ function extractStatus(msg: string): string | undefined {
  * sleep in the site's band and each outcome is logged (delay, latency, bytes,
  * status). Throttling responses surface as warnings so you can tune the band.
  */
-export function withRateLimit(backends: Backends, band: DelayBand, site: string, log: Logger): Backends {
+export function withRateLimit(
+  backends: Backends,
+  band: DelayBand,
+  site: string,
+  log: Logger,
+): Backends {
   if (band.lowerMs <= 0 && band.upperMs <= 0) return backends;
 
   const before = async (url: string) => {
@@ -211,7 +223,15 @@ export function withRateLimit(backends: Backends, band: DelayBand, site: string,
   const after = (url: string, ms: number, ok: boolean, extra: Record<string, unknown>) => {
     const msg = String(extra.err ?? '');
     const status = extractStatus(msg);
-    if (!ok && isThrottle(msg)) {
+    if (extra.deferred === true) {
+      const { deferred: _deferred, deferredReason, ...rest } = extra;
+      log.info(
+        { url, delayMs: ms, ...rest },
+        deferredReason === 'exhausted'
+          ? 'rate-limit: request skipped — already exhausted in this run'
+          : 'rate-limit: request deferred — host cooldown active',
+      );
+    } else if (!ok && isThrottle(msg)) {
       log.warn(
         { url, status, delayMs: ms, ...extra },
         'rate-limit: likely throttled — consider raising the scrape_delay band',
@@ -231,7 +251,13 @@ export function withRateLimit(backends: Backends, band: DelayBand, site: string,
         after(url, ms, true, { latencyMs: Date.now() - t0, bytes: res.length });
         return res;
       } catch (e) {
-        after(url, ms, false, { latencyMs: Date.now() - t0, err: String((e as Error)?.message ?? e) });
+        after(url, ms, false, {
+          latencyMs: Date.now() - t0,
+          err: String((e as Error)?.message ?? e),
+          ...(isArticleDeferredError(e)
+            ? { deferred: true, ...(e.reason === 'exhausted' ? { deferredReason: 'exhausted' } : {}) }
+            : {}),
+        });
         throw e;
       }
     };
@@ -246,7 +272,13 @@ export function withRateLimit(backends: Backends, band: DelayBand, site: string,
         after(url, ms, true, { latencyMs: Date.now() - t0, bytes: res.html?.length ?? 0 });
         return res;
       } catch (e) {
-        after(url, ms, false, { latencyMs: Date.now() - t0, err: String((e as Error)?.message ?? e) });
+        after(url, ms, false, {
+          latencyMs: Date.now() - t0,
+          err: String((e as Error)?.message ?? e),
+          ...(isArticleDeferredError(e)
+            ? { deferred: true, ...(e.reason === 'exhausted' ? { deferredReason: 'exhausted' } : {}) }
+            : {}),
+        });
         throw e;
       }
     };
@@ -275,6 +307,54 @@ export function withRateLimit(backends: Backends, band: DelayBand, site: string,
     },
     plain,
   } as Backends;
+}
+
+function normalizeEmissionUrl(url: string): string {
+  try {
+    return normalizeUrl(url);
+  } catch {
+    return url;
+  }
+}
+
+function exhaustedUrlKey(url: string): string {
+  let normalized: string;
+  try {
+    normalized = normalizeUrl(url);
+  } catch {
+    return url;
+  }
+  try {
+    const parsed = new URL(normalized);
+    parsed.pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+    return parsed.toString();
+  } catch {
+    return normalized;
+  }
+}
+
+async function restoreBlockedEmissions(
+  store: SitemapStore,
+  blocked: Map<string, number>,
+): Promise<void> {
+  if (blocked.size === 0) return;
+  const wanted = new Map<string, number>();
+  for (const [url, prior] of blocked) wanted.set(normalizeEmissionUrl(url), prior);
+  for (const source of await store.listSources()) {
+    if (!source.selected) continue;
+    const entries = await store.getEntries(source.url);
+    let changed = false;
+    for (const entry of entries) {
+      const key = normalizeEmissionUrl(entry.url);
+      if (!wanted.has(key)) continue;
+      const target = wanted.get(key) ?? 0;
+      if (entry.lastEmittedAt !== target) {
+        entry.lastEmittedAt = target;
+        changed = true;
+      }
+    }
+    if (changed) await store.replaceEntries(source.url, entries);
+  }
 }
 
 interface ScrapeResult {
@@ -345,8 +425,18 @@ export async function runSiteScrape(
     // default that pre-dates the cascade), so existing sites whose listing
     // pages need a rendered browser keep working; Google News feed discovery
     // is hardcoded plain HTTP in its module.
-    const engines = filterConfiguredEngines(resolveEnginePriority(config, siteCfg), config);
+    const youtubeChannel = siteCfg.template === YOUTUBE_CHANNEL_TEMPLATE;
+    const resolvedEngines = youtubeChannel
+      ? { engines: ['plain'] as EngineName[], error: null as string | null }
+      : resolveArticleEngines(config, siteCfg);
+    const engines = resolvedEngines.engines;
     log.info({ engines }, 'fetch cascade: engine priority for article pages');
+    if (resolvedEngines.error) {
+      log.error({ engines }, resolvedEngines.error);
+      status = 'error';
+      errors.push(resolvedEngines.error);
+      return { status, discovered, newItems, error: errors[0] ?? null };
+    }
     // Configurable source-URL skip rules (checked BEFORE any fetch):
     //  - url_blacklist — host-pattern skip list (YouTube by default);
     //  - skip_url_patterns — narrow non-article destination filter.
@@ -361,7 +451,11 @@ export async function runSiteScrape(
         'rate-limit: random scrape delay enabled',
       );
     }
-    const backends: Backends = withRateLimit(buildBackends(config, log), band, site, log);
+    const cooldown = articleCooldownStore(db);
+    const rawBackends = buildBackends(config, log);
+    const paceArticle = (b: Backends): Backends => withRateLimit(b, band, site, log);
+    const backends: Backends = paceArticle(rawBackends);
+    const runtimeSitemapStore = sitemapStore(db, site);
 
     const sections = section
       ? [getSection(db, site, section)].filter((x): x is NonNullable<typeof x> => !!x)
@@ -381,11 +475,15 @@ export async function runSiteScrape(
       return { status, discovered, newItems, error: errors[0] ?? null };
     }
 
+    const exhaustedUrls = new Set<string>();
+    const deferredEmissionUrls = new Set<string>();
     for (const sec of sections) {
       const secLog = siteLogger(site).child({ section: sec.section });
+      const blockedUrls = new Map<string, number>();
       let candidates: DiscoveredItem[];
       try {
         const ctx = makeContext(db, site, config, sec.section);
+        ctx.isExhaustedUrl = (url: string) => exhaustedUrls.has(exhaustedUrlKey(url));
         candidates = await scraper.discover(ctx, backends, {
           section: sec.section,
           indexUrl: sec.index_url,
@@ -414,6 +512,7 @@ export async function runSiteScrape(
       let skippedListing = 0;
       let skippedBlacklisted = 0;
       let skippedFiltered = 0;
+      let skippedDeferred = 0;
       // Safety net on top of discovery's per-section isListing(): a URL whose
       // pathname matches ANY registered section index of this site (same or
       // another section, incl. ?page= variants) is a listing page — it must
@@ -448,6 +547,14 @@ export async function runSiteScrape(
             secLog.info({ url: cand.url, pattern: skipPattern }, 'non-article URL pattern — skipped before fetch');
             return;
           }
+          const normalizedKey = exhaustedUrlKey(cand.url);
+          if (exhaustedUrls.has(normalizedKey)) {
+            skippedDeferred++;
+            if (cand.sitemapPriorEmittedAt !== undefined) {
+              blockedUrls.set(cand.url, cand.sitemapPriorEmittedAt);
+            }
+            return;
+          }
           // Slash-insensitive: sites sometimes link the same article with and
           // without a trailing slash — either form counts as known. Both
           // spellings are checked: a listing may link "/slug" while the
@@ -462,16 +569,33 @@ export async function runSiteScrape(
         }
         fresh.push({ cand, i });
       });
-      if (skippedKnown > 0 || skippedListing > 0 || skippedBlacklisted > 0 || skippedFiltered > 0) {
+      if (skippedKnown > 0 || skippedListing > 0 || skippedBlacklisted > 0 || skippedFiltered > 0 || skippedDeferred > 0) {
         secLog.info(
-          { skippedKnown, skippedListing, skippedBlacklisted, skippedFiltered, total: candidates.length },
-          'parse: skipping already-known, listing, blacklisted or non-article candidates',
+          { skippedKnown, skippedListing, skippedBlacklisted, skippedFiltered, skippedDeferred, total: candidates.length },
+          'parse: skipping already-known, listing, blacklisted, non-article or already-deferred candidates',
         );
       }
       const indexed = fresh.map(({ cand, i }) => ({ cand, i }));
       const results = await mapLimit(indexed, config.defaults.scrape_concurrency, async ({ cand, i }) => {
         const total = fresh.length;
         const t0 = Date.now();
+        if (exhaustedUrls.has(exhaustedUrlKey(cand.url))) {
+          if (cand.sitemapPriorEmittedAt !== undefined) {
+            blockedUrls.set(cand.url, cand.sitemapPriorEmittedAt);
+          }
+          secLog.info({ idx: i + 1, total, url: cand.url }, 'parse: already exhausted earlier in this run — skipped');
+          return {
+            cand: cand.url,
+            ok: false,
+            inserted: 0,
+            bodyGood: false,
+            dateGood: false,
+            paywalled: false,
+            picture: false,
+            deferred: true,
+            dispatched: false,
+          } as const;
+        }
         secLog.info({ idx: i + 1, total, url: cand.url }, 'parse: fetching article');
         // --- fetch cascade, part 1 (fetch errors): try the primary engine,
         // then advance through the next configured engines on fetch failure
@@ -480,14 +604,69 @@ export async function runSiteScrape(
         // via the FetchCascade seam below. ---
         let article: Article | null = null;
         let usedIdx = -1;
+        const articleBackends = youtubeChannel
+          ? backends
+          : articleBackendsForCandidate(
+              rawBackends,
+              {
+                cooldown,
+                url: cand.url,
+                isExhaustedUrl: (url: string) => exhaustedUrls.has(exhaustedUrlKey(url)),
+              },
+              paceArticle,
+            );
+        const defer = (err: InstanceType<typeof ArticleDeferredError>) => {
+          const dispatched = err.dispatched === true;
+          if (dispatched) {
+            exhaustedUrls.add(exhaustedUrlKey(cand.url));
+            deferredEmissionUrls.add(cand.url);
+          } else if (cand.sitemapPriorEmittedAt !== undefined) {
+            blockedUrls.set(cand.url, cand.sitemapPriorEmittedAt);
+          }
+          if (err.storageError) {
+            secLog.warn(
+              { idx: i + 1, total, url: cand.url, err: err.storageError },
+              'parse: article cooldown storage failed',
+            );
+          }
+          secLog.info(
+            {
+              idx: i + 1,
+              total,
+              url: cand.url,
+              engine: err.engine ?? 'article',
+              ...(err.reason === 'exhausted' ? {} : { retryAfterMs: err.retryAfterMs }),
+            },
+            err.reason === 'throttle'
+              ? 'parse: article fetch throttled — deferred to a later run'
+              : err.reason === 'exhausted'
+                ? 'parse: article skipped — already exhausted in this run'
+                : 'parse: article deferred — host cooldown active',
+          );
+          return {
+            cand: cand.url,
+            ok: false,
+            inserted: 0,
+            bodyGood: false,
+            dateGood: false,
+            paywalled: false,
+            picture: false,
+            deferred: true,
+            dispatched: err.dispatched === true,
+          } as const;
+        };
         let lastErr: unknown = null;
         for (let e = 0; e < engines.length; e++) {
           try {
             const ctx = makeContext(db, site, config, sec.section, engines[e]);
-            article = await scraper.parse(ctx, backends, cand);
+            article = await scraper.parse(ctx, articleBackends, cand);
             usedIdx = e;
             break;
           } catch (err) {
+            if (isArticleDeferredError(err)) {
+              if (!err.engine) err.engine = engines[e];
+              return defer(err);
+            }
             lastErr = err;
             secLog.warn(
               { idx: i + 1, total, url: cand.url, engine: engines[e], err: String(err) },
@@ -500,9 +679,9 @@ export async function runSiteScrape(
           // when firecrawl was NOT already tried by the cascade above (when
           // configured it is part of the engine list and already ran).
           const msg = String(lastErr);
-          if (config.backends.firecrawl.api_key && !engines.includes('firecrawl') && /(->|status|HTTP)\s*403/.test(msg)) {
+          if (hasFirecrawlApiKey(config.backends.firecrawl) && firecrawlConfigured(config.backends.firecrawl) && !engines.includes('firecrawl') && /(->|status|HTTP)\s*403/.test(msg)) {
             try {
-              const raw = await fetchRawArticle(backends, 'firecrawl', cand.url);
+              const raw = await fetchRawArticle(articleBackends, 'firecrawl', cand.url);
               if (raw) {
                 const rawMeta = extractMetadata(raw, cand.url);
                 const fbArticle: Article = {
@@ -518,7 +697,7 @@ export async function runSiteScrape(
                   sec.section,
                   cand,
                   fbArticle,
-                  backends,
+                  articleBackends,
                   secLog,
                   undefined,
                   0,
@@ -528,9 +707,13 @@ export async function runSiteScrape(
                   { idx: i + 1, total, url: cand.url, inserted: res.inserted, ms: Date.now() - t0 },
                   res.inserted ? 'parse: firecrawl fallback ok — new item' : 'parse: firecrawl fallback ok — duplicate',
                 );
-                return { cand: cand.url, ok: true, inserted: res.inserted, bodyGood: res.bodyGood, dateGood: res.dateGood, paywalled: !!res.paywalled, picture: !!res.pictureItem } as const;
+                return { cand: cand.url, ok: true, inserted: res.inserted, bodyGood: res.bodyGood, dateGood: res.dateGood, paywalled: !!res.paywalled, picture: !!res.pictureItem, dispatched: true } as const;
               }
             } catch (e2) {
+              if (isArticleDeferredError(e2)) {
+                if (!e2.engine) e2.engine = 'firecrawl';
+                return defer(e2);
+              }
               secLog.warn({ url: cand.url, err: String(e2) }, 'firecrawl fallback failed');
             }
           }
@@ -539,7 +722,7 @@ export async function runSiteScrape(
             'parse failed',
           );
           errors.push(`parse ${cand.url}: ${String(lastErr)}`);
-          return { cand: cand.url, ok: false, inserted: 0, bodyGood: false, dateGood: false, paywalled: false, picture: false } as const;
+          return { cand: cand.url, ok: false, inserted: 0, bodyGood: false, dateGood: false, paywalled: false, picture: false, dispatched: true } as const;
         }
         // --- fetch cascade, part 2 (quality): persistArticle advances through
         // the remaining engines when the cleaned body comes back empty or
@@ -551,7 +734,12 @@ export async function runSiteScrape(
               startIndex: usedIdx,
               refetch: async (engine: string) => {
                 const ctx = makeContext(db, site, config, sec.section, engine);
-                return scraper.parse(ctx, backends, cand);
+                try {
+                  return await scraper.parse(ctx, articleBackends, cand);
+                } catch (e) {
+                  if (isArticleDeferredError(e) && !e.engine) e.engine = engine;
+                  throw e;
+                }
               },
             }
           : undefined;
@@ -563,7 +751,7 @@ export async function runSiteScrape(
             sec.section,
             cand,
             article,
-            backends,
+            articleBackends,
             secLog,
             cascade,
             usedIdx,
@@ -581,28 +769,48 @@ export async function runSiteScrape(
                   ? 'parse: ok — new item'
                   : 'parse: duplicate — skipped',
           );
-          return { cand: cand.url, ok: true, inserted: res.inserted, bodyGood: res.bodyGood, dateGood: res.dateGood, paywalled: !!res.paywalled, picture: !!res.pictureItem, deferred: !!res.skipped } as const;
+          return { cand: cand.url, ok: true, inserted: res.inserted, bodyGood: res.bodyGood, dateGood: res.dateGood, paywalled: !!res.paywalled, picture: !!res.pictureItem, deferred: !!res.skipped, dispatched: true } as const;
         } catch (e) {
+          if (isArticleDeferredError(e)) {
+            if (!e.engine) e.engine = engines[usedIdx] ?? engines[0];
+            return defer(e);
+          }
           secLog.error(
             { idx: i + 1, total, url: cand.url, err: String(e), ms: Date.now() - t0 },
             'parse failed',
           );
           errors.push(`parse ${cand.url}: ${String(e)}`);
-          return { cand: cand.url, ok: false, inserted: 0, bodyGood: false, dateGood: false, paywalled: false, picture: false } as const;
+          return { cand: cand.url, ok: false, inserted: 0, bodyGood: false, dateGood: false, paywalled: false, picture: false, dispatched: true } as const;
         }
       });
-      // Sum inserted counts + extraction-quality stats after all workers finish.
+      if (blockedUrls.size > 0) {
+        try {
+          await restoreBlockedEmissions(runtimeSitemapStore, blockedUrls);
+        } catch (e) {
+          secLog.warn({ urls: [...blockedUrls.keys()], err: String(e) }, 'parse: could not restore blocked sitemap emissions');
+        }
+      }
       const { newItems: secNewItems, paywalled, pictures, deferred } = summarizeParseResults(results, quality);
       newItems += secNewItems;
 
-      const failed = results.filter((r) => !r.ok).length;
-      attempts += results.length;
-      succeeded += results.length - failed;
+      const failed = results.filter((r) => !r.ok && !r.deferred).length;
+      const succeededCount = results.filter((r) => r.ok).length;
+      const attemptedCount = results.filter((r) => !(r.deferred && r.dispatched === false)).length;
+      attempts += attemptedCount;
+      succeeded += succeededCount;
       if (failed > 0 && failed < results.length) status = 'partial';
       // Only when there WERE parse attempts: all of them failed (results is
       // empty when every candidate was skipped as already-known).
       if (results.length > 0 && failed === results.length) status = 'partial';
       secLog.info({ candidates: candidates.length, failed, paywalled, pictures, deferred }, 'section scrape complete');
+    }
+
+    if (deferredEmissionUrls.size > 0) {
+      try {
+        await runtimeSitemapStore.clearEmitted?.([...deferredEmissionUrls]);
+      } catch (e) {
+        log.warn({ urls: [...deferredEmissionUrls], err: String(e) }, 'parse: could not release deferred sitemap emissions');
+      }
     }
 
     if (errors.length > 0 && status === 'ok') status = 'partial';
@@ -852,11 +1060,15 @@ export async function persistArticle(
       // it is configured, requesting raw HTML so the same Readability
       // pipeline cleans it. (When a cascade is active this case is handled by
       // advancing to the firecrawl engine — configured engines include it.)
-      if (cascade === undefined && attempt.cleaned !== true && sourceEngine !== 'firecrawl' && looksBotGated(attempt.html) && config.backends.firecrawl.api_key) {
+      if (cascade === undefined && attempt.cleaned !== true && sourceEngine !== 'firecrawl' && looksBotGated(attempt.html) && hasFirecrawlApiKey(config.backends.firecrawl) && firecrawlConfigured(config.backends.firecrawl)) {
         let raw: string;
         try {
           raw = await fetchRawArticle(backends, 'firecrawl', attempt.url);
         } catch (e) {
+          if (isArticleDeferredError(e)) {
+            if (!e.engine) e.engine = 'firecrawl';
+            throw e;
+          }
           throw new Error(`readability could not extract article content (firecrawl fallback failed: ${String((e as Error)?.message ?? e)})`);
         }
         if (!raw) {
@@ -897,6 +1109,7 @@ export async function persistArticle(
       next.title = next.title || attempt.title;
       attempt = next;
     } catch (e) {
+      if (isArticleDeferredError(e)) throw e;
       log.warn(
         { url: attempt.url, engine: nextEngine, err: String(e) },
         `fetch cascade: '${nextEngine}' refetch failed — advancing`,
@@ -1188,6 +1401,7 @@ export interface ParseOutcome {
   picture: boolean;
   /** Module-declared transient skip (deferred candidate, nothing stored). */
   deferred?: boolean;
+  dispatched?: boolean;
 }
 
 /**

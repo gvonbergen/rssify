@@ -109,6 +109,30 @@ test('scrape throws on a non-2xx response and on empty HTML', async () => {
   }
 });
 
+test('scrape preserves provider API status when reading a non-2xx body fails', async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () => ({
+    status: 503,
+    ok: false,
+    headers: new Headers(),
+    async text(): Promise<string> {
+      throw new Error('body read failed');
+    },
+  } as unknown as Response)) as typeof fetch;
+  try {
+    await assert.rejects(backend.scrape('https://firecrawl.dev/x'), (e: unknown) => {
+      const err = e as Error & { apiStatus?: number; provider?: string; status?: number };
+      assert.equal(err.message, 'body read failed');
+      assert.equal(err.provider, 'firecrawl');
+      assert.equal(err.apiStatus, 503);
+      assert.equal(err.status, undefined);
+      return true;
+    });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 test('scrape preserves metadata target status when HTML is empty', async () => {
   for (const statusCode of [404, 410, 429]) {
     const stub = stubFetch([
@@ -242,7 +266,32 @@ test('scrape keeps missing rawHtml on a 2xx target distinct from target errors',
   }
 });
 
+test('scrape returns target 429 metadata to non-article callers and throws for article dispatch gates', async () => {
+  const stub = stubFetch([
+    {
+      status: 200,
+      body: JSON.stringify({ data: { html: '<p>429 page</p>', metadata: { statusCode: 429 } } }),
+    },
+  ]);
+  try {
+    const r = await backend.scrape('https://firecrawl.dev/x');
+    assert.equal(r.html, '<p>429 page</p>');
+    assert.equal(r.metadata.statusCode, 429);
+    await assert.rejects(
+      backend.scrape('https://firecrawl.dev/x', { dispatchGate: async (start) => start() }),
+      (err: unknown) => (err as { status?: number }).status === 429,
+    );
+  } finally {
+    stub.restore();
+  }
+});
+
 test('scrape honors Retry-After and retries once on a 429', async () => {
+  let retryObservations = 0;
+  const observedBackend = new FirecrawlBackend({
+    ...cfg,
+    logger: { info() {}, onRetry: () => { retryObservations++; } },
+  });
   const stub = stubFetch([
     { status: 429, body: '{"error":"rate limited"}', headers: { 'retry-after': '0' } },
     {
@@ -251,12 +300,56 @@ test('scrape honors Retry-After and retries once on a 429', async () => {
     },
   ]);
   try {
-    const r = await backend.scrape('https://firecrawl.dev/x');
+    const r = await observedBackend.scrape('https://firecrawl.dev/x');
     assert.equal(r.html, '<p>ok</p>');
+    assert.equal(retryObservations, 1);
     assert.equal(stub.calls.length, 2);
     assert.equal(stub.calls[0].url, 'https://api.firecrawl.dev/v2/scrape');
     assert.equal(stub.calls[1].url, 'https://api.firecrawl.dev/v2/scrape');
   } finally {
     stub.restore();
+  }
+});
+
+test('non-string api_key is not sent as an Authorization header', async () => {
+  const stub = stubFetch([
+    { status: 200, body: JSON.stringify({ data: { html: '<p>ok</p>', metadata: {} } }) },
+  ]);
+  const backendWithNumericKey = new FirecrawlBackend({
+    ...cfg,
+    api_key: 123456 as unknown as string,
+    base_url: 'http://firecrawl.test:3002/proxy',
+  });
+  try {
+    await backendWithNumericKey.scrape('https://firecrawl.dev/x');
+    assert.equal(stub.calls[0].url, 'http://firecrawl.test:3002/proxy/v2/scrape');
+    assert.equal(stub.calls[0].auth, undefined);
+  } finally {
+    stub.restore();
+  }
+});
+
+test('scrape dispatches the normalized endpoint for path-prefixed base URLs', async () => {
+  const stub = stubFetch([
+    { status: 200, body: JSON.stringify({ data: { html: '<p>ok</p>', metadata: {} } }) },
+  ]);
+  const withPath = new FirecrawlBackend({ ...cfg, base_url: 'http://firecrawl.test:3002/proxy/' });
+  try {
+    const r = await withPath.scrape('https://firecrawl.dev/x');
+    assert.equal(r.html, '<p>ok</p>');
+    assert.equal(stub.calls[0].url, 'http://firecrawl.test:3002/proxy/v2/scrape');
+  } finally {
+    stub.restore();
+  }
+
+  for (const baseUrl of ['https://user:pass@firecrawl.test', 'http://firecrawl.test:3002/proxy?route=api', 'http://firecrawl.test:3002/proxy#frag']) {
+    const noFetch = stubFetch([{ status: 200, body: '{}' }]);
+    const bad = new FirecrawlBackend({ ...cfg, base_url: baseUrl });
+    try {
+      await assert.rejects(bad.scrape('https://firecrawl.dev/x'), /usable http\(s\) endpoint/);
+      assert.equal(noFetch.calls.length, 0);
+    } finally {
+      noFetch.restore();
+    }
   }
 });

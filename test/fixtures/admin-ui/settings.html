@@ -50,7 +50,7 @@
 <legend>Scraping <span class="effect-chip">applies after server restart</span></legend>
 <div class="admin-field">
 <label for="g-engine">Fallback engine (legacy single-engine)</label>
-<select id="g-engine" name="engine">
+<select id="g-engine" name="engine" data-preserve-untouched>
 <option value="plain">plain</option>
 <option value="camofox" selected>camofox</option>
 <option value="firecrawl">firecrawl</option>
@@ -59,7 +59,7 @@
 </div>
 <div class="admin-field">
 <label>Fetch cascade order (first tries first)</label>
-<ul class="reorder-list" data-field="enginePriority" data-initial='["plain","camofox","firecrawl"]'>
+<ul class="reorder-list" data-field="enginePriority" data-initial='["plain","camofox","firecrawl"]' data-preserve-untouched>
 <input type="hidden" name="enginePriority" value='["plain","camofox","firecrawl"]'>
 <li class="reorder-item" data-name="plain">
 <span class="reorder-name">plain</span>
@@ -194,7 +194,7 @@
 <legend>Camoufox browser <span class="effect-chip">applies after server restart</span></legend>
 <div class="admin-field">
 <label for="g-cb">Base URL</label>
-<input id="g-cb" name="camofoxBaseUrl" type="text" value="http://127.0.0.1:9377">
+<input id="g-cb" name="camofoxBaseUrl" type="text" value="http://127.0.0.1:9377" data-preserve-untouched>
 <p class="field-error" data-error-for="camofoxBaseUrl" hidden></p>
 </div>
 <div class="admin-field">
@@ -221,7 +221,7 @@
 </div>
 <div class="admin-field">
 <label for="g-fb">Base URL</label>
-<input id="g-fb" name="firecrawlBaseUrl" type="text" value="https://api.firecrawl.dev">
+<input id="g-fb" name="firecrawlBaseUrl" type="text" value="https://api.firecrawl.dev" data-preserve-untouched>
 <p class="field-error" data-error-for="firecrawlBaseUrl" hidden></p>
 </div>
 <div class="admin-field">

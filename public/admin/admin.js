@@ -454,6 +454,17 @@
       if (!input || input.disabled) continue;
       setKey(rendered, input.name, JSON.parse(list.dataset.initial));
     }
+    for (const el of qsa('input[data-preserve-untouched][name], select[data-preserve-untouched][name]', form)) {
+      const field = el.name;
+      if (!field || el.disabled) continue;
+      if (el.tagName === 'SELECT') {
+        if (el.multiple) continue;
+        const opt = Array.from(el.options).find((o) => o.defaultSelected) || el.options[0];
+        setKey(rendered, field, opt ? opt.value : '');
+      } else if (el.type === 'text') {
+        setKey(rendered, field, String(el.defaultValue).replace(/[\r\n]/g, ''));
+      }
+    }
     const differs = (patch, key) => JSON.stringify(patch[key]) !== JSON.stringify(rendered[key]);
     const pendingChipInputs = () =>
       qsa('.chip-list[data-field] .chip-input', form).filter((el) => el.value.trim() !== '');
@@ -546,6 +557,14 @@
         return;
       }
       const patch = collectPatch(form);
+      for (const list of qsa('.chip-list[data-preserve-untouched][data-field], .reorder-list[data-preserve-untouched][data-field]', form)) {
+        const field = list.dataset.field;
+        if (field && field in patch && !differs(patch, field)) delete patch[field];
+      }
+      for (const el of qsa('input[data-preserve-untouched][name], select[data-preserve-untouched][name]', form)) {
+        const field = el.name;
+        if (field && field in patch && !differs(patch, field)) delete patch[field];
+      }
       if (perFeed) {
         for (const key of Object.keys(patch)) {
           if (!differs(patch, key)) delete patch[key];

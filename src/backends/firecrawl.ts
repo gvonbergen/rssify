@@ -1,8 +1,16 @@
-import type { BackendFirecrawlConfig } from '../config.ts';
+import { firecrawlEndpoint, hasFirecrawlApiKey, type BackendFirecrawlConfig } from '../config.ts';
 import type {
+  DispatchGate,
   FirecrawlResult,
   FirecrawlScrapeOpts,
 } from '../contract.ts';
+import {
+  FIRECRAWL_EMPTY_HTML_REASON,
+  FIRECRAWL_RESPONSE_REASON,
+  attachFailureDiagnostic,
+  bodyReadFailureReason,
+  transportFailureReason,
+} from './diagnostics.ts';
 
 /**
  * firecrawl adapter — works against both cloud (api.firecrawl.dev) and
@@ -28,6 +36,8 @@ function sleep(ms: number): Promise<void> {
 
 export interface FirecrawlLogger {
   info(obj: Record<string, unknown>, msg: string): void;
+  onRetry?(waitSeconds: number): void;
+  onRetryFailure?(error: unknown): void;
 }
 
 export class FirecrawlBackend {
@@ -38,33 +48,42 @@ export class FirecrawlBackend {
     this.cfg = cfg;
   }
 
-  base(): string {
-    return this.cfg.base_url.replace(/\/+$/, '');
-  }
-
   /**
    * POST one JSON body to a firecrawl endpoint with the shared auth header
    * and request timeout. Free-tier burst protection: on a 429, honor
    * Retry-After / the body's "retry after Ns" and retry once instead of
    * failing the whole call.
    */
+  private notifyRetryFailure(err: unknown): void {
+    this.cfg.logger?.onRetryFailure?.(err);
+  }
+
   private async postJson(
-    path: string,
     body: Record<string, unknown>,
     logUrl: string,
-  ): Promise<Response> {
+    dispatchGate?: DispatchGate,
+  ): Promise<{ res: Response; retried: boolean }> {
     const headers: Record<string, string> = { 'content-type': 'application/json' };
-    if (this.cfg.api_key) headers['authorization'] = `Bearer ${this.cfg.api_key}`;
+    if (hasFirecrawlApiKey(this.cfg)) headers['authorization'] = `Bearer ${this.cfg.api_key}`;
 
-    const post = (): Promise<Response> =>
-      fetch(`${this.base()}${path}`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(this.cfg.request_timeout_ms),
-      });
+    const endpoint = firecrawlEndpoint(this.cfg);
+    if (!endpoint) throw new Error('firecrawl base_url is not a usable http(s) endpoint');
+
+    const post = (): Promise<Response> => {
+      const start = () =>
+        fetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(this.cfg.request_timeout_ms),
+        }).catch((e) => {
+          throw attachFailureDiagnostic(e, { provider: 'firecrawl', reason: transportFailureReason(e) });
+        });
+      return dispatchGate ? dispatchGate(start) : start();
+    };
 
     let res = await post();
+    let retried = false;
     if (res.status === 429) {
       const bodyText = await res.text().catch(() => '');
       const waitSeconds = retryAfterSeconds(res, bodyText);
@@ -72,65 +91,83 @@ export class FirecrawlBackend {
         { waitSeconds, url: logUrl },
         'firecrawl 429 — rate limited, waiting before retry',
       );
+      this.cfg.logger?.onRetry?.(waitSeconds);
       await sleep(waitSeconds * 1000);
-      res = await post();
+      retried = true;
+      try {
+        res = await post();
+      } catch (e) {
+        this.notifyRetryFailure(e);
+        throw e;
+      }
     }
-    return res;
+    return { res, retried };
   }
 
   async scrape(url: string, opts?: FirecrawlScrapeOpts): Promise<FirecrawlResult> {
-    const { rawHtml = false, ...apiOpts } = opts ?? {};
+    const { dispatchGate, rawHtml = false, ...apiOpts } = opts ?? {};
     const format = rawHtml ? 'rawHtml' : 'html';
     const body: Record<string, unknown> = rawHtml
-      ? {
-          url,
-          ...apiOpts,
-          formats: ['rawHtml'],
-          onlyMainContent: false,
-        }
-      : {
-          url,
-          formats: ['html'],
-          onlyMainContent: true,
-          ...apiOpts,
-        };
+      ? { url, ...apiOpts, formats: ['rawHtml'], onlyMainContent: false }
+      : { url, formats: ['html'], onlyMainContent: true, ...apiOpts };
 
-    const res = await this.postJson('/v2/scrape', body, url);
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(
-        `firecrawl /v2/scrape -> ${res.status}: ${text.slice(0, 300)}`,
-      );
-    }
-    const json = (await res.json()) as { data?: { html?: string; rawHtml?: string; metadata?: Record<string, unknown> } };
-    const data = json.data ?? {};
-    const metadata: Record<string, unknown> =
-      data.metadata && typeof data.metadata === 'object' ? data.metadata : {};
-    const html = typeof data[format] === 'string' ? data[format] : '';
-    const missingHtml = rawHtml ? html.trim() === '' : !html;
-    const statusCode = Number(metadata.statusCode);
-    const hasTargetStatus =
-      Number.isFinite(statusCode) && statusCode >= 100 && statusCode <= 599;
-    if (missingHtml) {
-      if (rawHtml && hasTargetStatus && statusCode >= 200 && statusCode < 300) {
-        throw new Error('firecrawl returned no HTML for ' + url);
-      }
-      if (hasTargetStatus) {
+    let retried = false;
+    try {
+      const attempt = await this.postJson(body, url, dispatchGate);
+      const { res } = attempt;
+      retried = attempt.retried;
+      if (!res.ok) {
+        const apiStatus = res.status;
+        let text: string;
+        try {
+          text = await res.text();
+        } catch (e) {
+          throw attachFailureDiagnostic(e, { provider: 'firecrawl', apiStatus, reason: bodyReadFailureReason(e) });
+        }
         const err = new Error(
-          `firecrawl returned no HTML for ${url} -> ${statusCode}`,
-        ) as Error & { status?: number };
-        err.status = statusCode;
+          `firecrawl /v2/scrape -> ${apiStatus}: ${text.slice(0, 300)}`,
+        ) as Error & { apiStatus?: number; provider?: string };
+        err.apiStatus = apiStatus;
+        err.provider = 'firecrawl';
         throw err;
       }
-      throw new Error('firecrawl returned no HTML for ' + url);
+      let json: { data?: { html?: string; rawHtml?: string; metadata?: Record<string, unknown> } };
+      try {
+        json = (await res.json()) as { data?: { html?: string; rawHtml?: string; metadata?: Record<string, unknown> } };
+      } catch (e) {
+        throw attachFailureDiagnostic(e, { provider: 'firecrawl', reason: bodyReadFailureReason(e, FIRECRAWL_RESPONSE_REASON) });
+      }
+      const data = json.data ?? {};
+      const metadata: Record<string, unknown> =
+        data.metadata && typeof data.metadata === 'object' ? data.metadata : {};
+      const html = typeof data[format] === 'string' ? data[format] : '';
+      const statusCode = Number(metadata.statusCode);
+      const hasTargetStatus = Number.isFinite(statusCode) && statusCode >= 100 && statusCode <= 599;
+      if (rawHtml ? html.trim() === '' : !html) {
+        if (hasTargetStatus && !(rawHtml && statusCode >= 200 && statusCode < 300)) {
+          const err = new Error(
+            `firecrawl returned no HTML for ${url} -> ${statusCode}`,
+          ) as Error & { status?: number; provider?: string; reason?: string };
+          err.status = statusCode;
+          err.provider = 'firecrawl';
+          err.reason = FIRECRAWL_EMPTY_HTML_REASON;
+          throw err;
+        }
+        const err = new Error('firecrawl returned no HTML for ' + url) as Error & { provider?: string; reason?: string };
+        err.provider = 'firecrawl';
+        err.reason = FIRECRAWL_EMPTY_HTML_REASON;
+        throw err;
+      }
+      if (dispatchGate && Number(metadata.statusCode) === 429) {
+        throw Object.assign(new Error(`firecrawl target ${url} -> 429`), { status: 429, provider: 'firecrawl' });
+      }
+      if (rawHtml && hasTargetStatus && (statusCode < 200 || statusCode >= 300)) {
+        throw Object.assign(new Error(`firecrawl target returned ${statusCode} for ${url}`), { status: statusCode, provider: 'firecrawl' });
+      }
+      return { html, metadata };
+    } catch (e) {
+      if (retried) this.notifyRetryFailure(e);
+      throw e;
     }
-    if (rawHtml && hasTargetStatus && (statusCode < 200 || statusCode >= 300)) {
-      const err = new Error(
-        `firecrawl target returned ${statusCode} for ${url}`,
-      ) as Error & { status?: number };
-      err.status = statusCode;
-      throw err;
-    }
-    return { html, metadata };
   }
 }

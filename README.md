@@ -70,23 +70,41 @@ bind-mounted read-only, edit them on the host and `docker compose restart`.
 as volumes. Feed URLs are unchanged: `/health`, `/<site>`, `/<site>/<section>`.
 
 When moving the container to another machine, also check the two `docker-compose.yml`
-comments: `server.host` must be `0.0.0.0`, and the `defaults.engine` camofox
-`base_url` (`192.168.1.110:9377` example) must be reachable from that box —
-use `firecrawl` there unless a tunnel/VPN to the camofox host exists.
+comments: `server.host` must be `0.0.0.0`, and if you enable Camofox its
+`backends.camofox.base_url` must be reachable from that box — the example
+config leaves Camofox disabled and selects `plain`.
 
 ## Quick start (works offline against a local/simple site)
 
-Scraping backends are pluggable (see `config.yaml` → `backends`). The `engine`
-setting (`firecrawl` by default, plain-fetch `plain` also built in for static,
-fetch-friendly sites with no API key needed) drives feed discovery and is the
-single-engine fallback; article pages use the cascade below.
+Scraping backends are pluggable (see `config.yaml` → `backends`). The
+`defaults.engine` setting drives feed discovery and is the single-engine
+fallback; article pages use the cascade below. When that setting is omitted,
+RSSify uses `plain` unless Firecrawl is configured with an API key or a custom
+endpoint. Newly generated configs and `config.example.yaml` explicitly select
+`plain`.
 
 Article pages are fetched through a **config-driven engine cascade**
 (`defaults.engine_priority`, default `[plain, camofox, firecrawl]`): plain HTTP
 first, then the next configured engine when the fetch fails (bot gate, timeout,
-network error) or the cleaned body comes back empty/near-empty. Firecrawl is
-skipped entirely while no API key is configured. Set `engine_priority: []` to
-restore exact single-engine behavior via `engine`, or override per site with
+network error) or the cleaned body comes back empty/near-empty. An article
+request that gets HTTP 429 shares a per-host cooldown taken from `Retry-After`
+(or 5 seconds without one), waits and retries once inline when the delay fits
+the 30-second inline budget, and otherwise defers the candidate (retaining the
+cooldown) instead of falling back to another engine immediately. Camofox is
+skipped unless `backends.camofox.base_url` is set to an explicit HTTP(S) URL
+with an optional path prefix (credentials, query strings and fragments are
+rejected); its access key is optional. An existing URL in `config.yaml` is
+explicit configuration, including a URL from an older generated config. Clear
+it to disable Camofox, and change `defaults.engine` if that setting still names
+it. Firecrawl is skipped in the cascade unless an API key or an explicit
+non-default endpoint is configured. An empty `engine_priority` selects a
+single engine via `engine`; that fallback `engine` value is validated only when
+selected (no non-empty priority list ahead of it). A non-empty list naming no
+recognized engine or a malformed list is a configuration error, not a silent
+fallback. If the resolved priority has no eligible backend, the scrape or add
+fails with a configuration error before any external request is made.
+Override per site
+with
 `{"extract": {"enginePriority": ["plain", "camofox"]}}` in the site's
 config_json. Feed discovery (index/listing pages) is not part of the cascade —
 it always stays on the `engine` setting (Google News feed discovery is
@@ -323,7 +341,12 @@ and a failed add reports the service's own failure message with nothing
 registered. Only one add runs at a time: any submission while an add is
 active (including another URL or alias for the same site) is reported as
 already running and starts nothing; after it finishes the next submission
-starts normally.
+starts normally. The dashboard add also emits structured progress and outcome
+records to RSSify's application logger (visible in Docker container logs and
+`logs/rssify.log`): each phase and any failure reason (including the phase and
+bounded HTTP or validation cause) is stated in the log message itself. These
+records are redacted to avoid exposing the submitted URL, feed name, provider
+response bodies, or other free-form details.
 
 It edits non-secret global settings (applied after a server restart) and
 per-feed settings (applied at the next scrape; schedules re-arm on restart).

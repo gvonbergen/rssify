@@ -26,7 +26,7 @@ import { resolveBoilerplateMarkers, type AppConfig } from '../config.ts';
 import { resolveSkipUrlPatterns, resolveUrlBlacklist } from '../skip.ts';
 import { validateCron } from '../cron.ts';
 import { llmEndpointOrder, stringList, type FieldError, type LlmOrder } from './globalSettings.ts';
-import { ENGINE_NAMES, resolveEnginePriority, type EngineName } from '../engines.ts';
+import { ENGINE_NAMES, isStoredEnginePriorityInvalid, resolveEnginePriority, type EngineName } from '../engines.ts';
 import {
   getSite,
   listSitemapSources,
@@ -66,6 +66,7 @@ export interface SiteSettings {
   followUntil404: SiteSetting<boolean>;
   ignoreImages: SiteSetting<boolean>;
   enginePriority: SiteSetting<EngineName[]>;
+  enginePriorityInvalid: boolean;
   waitMs: SiteSetting<number>;
   storeRaw: SiteSetting<boolean>;
   adMarkers: SiteSetting<string[]>;
@@ -367,8 +368,10 @@ export function siteSettingsFromRow(
   const perImages = typeof cfg.ignore_images === 'boolean' ? cfg.ignore_images : undefined;
   const perWait = typeof ext.waitMs === 'number' ? ext.waitMs : undefined;
   const perRaw = typeof ext.storeRaw === 'boolean' ? ext.storeRaw : undefined;
-  const perEngines = Array.isArray(ext.enginePriority)
-    ? (ext.enginePriority as unknown[]).filter((e): e is EngineName => ENGINE_NAMES.includes(e as EngineName))
+  const rawPerEngines = ext.enginePriority;
+  const enginePriorityInvalid = isStoredEnginePriorityInvalid(rawPerEngines);
+  const perEngines = Array.isArray(rawPerEngines)
+    ? (rawPerEngines as unknown[]).filter((e): e is EngineName => ENGINE_NAMES.includes(e as EngineName))
     : undefined;
   const perAd = stringArrayField(ext.ad_markers);
   const perPaywall = stringArrayField(ext.paywall_markers);
@@ -398,10 +401,11 @@ export function siteSettingsFromRow(
     followUntil404: pick(perUntil404, config.defaults.follow_until_404),
     ignoreImages: pick(perImages, config.defaults.ignore_images),
     enginePriority: {
-      value: perEngines && perEngines.length > 0 ? perEngines : enginesEffective,
-      source: perEngines && perEngines.length > 0 ? 'site' : 'default',
+      value: enginePriorityInvalid ? [] : perEngines && perEngines.length > 0 ? perEngines : enginesEffective,
+      source: enginePriorityInvalid || (perEngines && perEngines.length > 0) ? 'site' : 'default',
       effective: enginesEffective,
     },
+    enginePriorityInvalid,
     waitMs: pick(perWait, config.defaults.wait_ms),
     storeRaw: {
       value: perRaw ?? config.defaults.store_raw,

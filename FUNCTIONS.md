@@ -198,15 +198,17 @@ adapters — network access only via the injected `backends`.
 |---|---|---|
 | `Logger` | interface | pino-shaped logger (`info/warn/error/debug`, optional `child`) |
 | `SectionRef` | interface | `{ section: string; indexUrl: string }` |
-| `DiscoveredItem` | interface | `{ url; hintTitle?; hintDate?; payload? }` — `payload` carries source-specific data (e.g. the full Atom feed entry) into `parse` |
+| `DiscoveredItem` | interface | `{ url; hintTitle?; hintDate?; sitemapPriorEmittedAt?; payload? }` — `payload` carries source-specific data (e.g. the full Atom feed entry) into `parse`; `sitemapPriorEmittedAt` preserves a sitemap candidate's prior emission marker so a pre-dispatch cooldown block can restore it |
 | `Article` | interface | `{ url; title; html; cleaned?; metadata?; publishedAt?; publishedAtDerived?; author?; bylineImage?; skip? }` — `cleaned: true` = pre-cleaned main content, unset = raw page for Readability; `publishedAtDerived: true` marks a generic-parse page/hint date (module date overrides clear it); `skip` = a module-declared transient deferral (the candidate is not indexed now and the module retries it later — `html` may be empty) |
 | `ScraperKV` | interface | per-site kv: `get/set/del` (backed by `scratch_kv` table) |
-| `SitemapBackoffStore` | interface | `{ notBefore(host) → Promise<number>; setNotBefore(host, ms) → Promise<void> }` — per-host sitemap 429 cooldown over the `sitemap_backoff` table; app-wired, optional on `ScraperContext` (dry-run/test contexts omit it) |
-| `ScraperContext` | interface | `{ logger, config, kv, sitemapBackoff?, engine, discoverMax, follow, followDepth, followUntil404, waitMs, llm? }` — `llm` is the app-resolved `{ endpoints, language, fetch? }` for summarization |
+| `SitemapBackoffStore` | interface | `{ notBefore(host) → Promise<number>; setNotBefore(host, ms) → Promise<void> }` — per-host 429 cooldown over the `sitemap_backoff` table (sitemap discovery and article fetches use separate key namespaces); app-wired, optional on `ScraperContext` (dry-run/test contexts omit it) |
+| `ScraperContext` | interface | `{ logger, config, kv, sitemapStore?, sitemapBackoff?, isKnownUrl?, isExhaustedUrl?, engine, discoverMax, follow, followDepth, followUntil404, waitMs, llm? }` — `isExhaustedUrl` is the run-local slash-insensitive exhausted-article predicate applied before discovery caps; `llm` is the app-resolved `{ endpoints, language, fetch? }` for summarization |
 | `FirecrawlResult` | interface | `{ html; metadata }` |
-| `CamofoxFetchOpts` | interface | `{ waitMs?; evaluateJs? }` |
+| `CamofoxFetchOpts` | interface | `{ waitMs?; evaluateJs?; dispatchGate?; onPublisherThrottle? }` |
 | `PlainFetchOpts` | interface | `{ headers? }` |
-| `FirecrawlScrapeOpts` | interface | `{ rawHtml?; waitFor?; maxDepth?; … }` |
+| `FirecrawlScrapeOpts` | interface | `{ rawHtml?; waitFor?; maxDepth?; dispatchGate?; … }` |
+| `DispatchGate` | type | `<T>(start: () => Promise<T>) => Promise<T>` — article-call dispatch gate used to enforce/record the shared per-host cooldown |
+| `SITEMAP_EMIT_RETRY_MS` | const `24h` | Shared emission-retry window (re-exported by `src/extract/sitemap.ts`) |
 | `Backends` | interface | `{ camofox: { fetch, fetchWithStatus? }, firecrawl: { scrape }, plain: { fetch } }` |
 | `SiteScraper` | interface | required: `site`, `discover(ctx, backends, section) → DiscoveredItem[]`, `parse(ctx, backends, item) → Article`; extra fields allowed |
 
@@ -273,11 +275,11 @@ All Firecrawl article fetches (parse, fallback retries, `reprocess --refetch`) r
 |---|---|---|
 | `DiscoveryMode` | type | `'auto' \| 'anchors' \| 'embedded-json' \| 'jsonld-list'` |
 | `Candidate` | interface | `{ url; title?; date?; source: 'anchor'\|'json'\|'jsonld'\|'uri-regex'; score }` |
-| `DiscoverHints` | interface | `{ mode?; max? }` |
+| `DiscoverHints` | interface | `{ mode?; max?; isExhaustedUrl? }` — optional run-local exhausted-article predicate applied before the cap |
 | `FollowLink` | interface | `{ url; label }` |
 | `findFollowLinks` | `(html, sectionUrl, max = 6) → FollowLink[]` | Finds "See All News"/pagination links **within the same category subtree**, sequential-next-page only, never article pages |
 | `isArticleCandidateUrl` | `(u: URL) → boolean` | The shared article-URL shape filter (binary assets, non-article path shapes, single-segment nav roots); used by `discoverCandidates` AND sitemap discovery (§8b) so every discovery surface applies the same filter |
-| `discoverCandidates` | `(html, indexUrl, hints?) → Candidate[]` | Collects anchors + embedded JSON + JSON-LD, scores by article-likeness (year-in-path, headline text, date presence, source bonus), dedupes, sorts best-first, caps at `max` |
+| `discoverCandidates` | `(html, indexUrl, hints?) → Candidate[]` | Collects anchors + embedded JSON + JSON-LD, scores by article-likeness (year-in-path, headline text, date presence, source bonus), drops `hints.isExhaustedUrl` matches, dedupes, sorts best-first, caps at `max` |
 | `detectMode` | `(cands) → DiscoveryMode` | Picks the dominant source ("page personality") for the site profile |
 
 Internal helpers (not exported): `collectAnchors`, `collectJson`,
@@ -328,14 +330,14 @@ ordering, caps.
 | `SITEMAP_INVENTORY_MAX_PROBES` / `SITEMAP_INVENTORY_MAX_CHILDREN` / `SITEMAP_INVENTORY_SAMPLE` | const `40` / `8` / `25` | Add-time inventory bounds: root probes, children sampled per index (the FIRST and LAST `SITEMAP_INVENTORY_MAX_CHILDREN` entries in DOCUMENT order — both ends, so later shards are verified), entries sampled per source for classification |
 | `SITEMAP_INDEX_RECHECK_MS` / `SITEMAP_CURRENT_CHILD_RECHECK_MS` / `SITEMAP_OLD_CHILD_RECHECK_MS` | const `6h` / `6h` / `7d` | Bounded refresh schedule: indexes regularly, current children often, older children less often |
 | `SITEMAP_NO_VALIDATOR_RECHECK_MS` | const `24h` | Refresh interval when the backend cannot do conditional requests (never a silent backend switch) |
-| `SITEMAP_CURRENT_WINDOW_MS` / `SITEMAP_EMIT_RETRY_MS` | const `45d` / `24h` | Child "current" window / how long an attempted URL waits before re-emission |
+| `SITEMAP_CURRENT_WINDOW_MS` / `SITEMAP_EMIT_RETRY_MS` | const `45d` / `24h` | Child "current" window / how long an attempted URL waits before re-emission (the latter re-exported from `src/contract.ts`) |
 | `sitemapUrlFor` | `(indexUrl) → string \| null` | The conventional `<origin>/sitemap.xml` location |
 | `advertisedSitemapUrls` | `(config) → string[]` | Reads/defensively validates `config.discovery.sitemaps` (non-strings, unparseable, non-http dropped; deduped) |
 | `withAdvertisedSitemaps` | `(inputs, sitemaps) → inputs` | Merges the captured URLs into a site config under `discovery.sitemaps` (used by add and `rssify sitemap refresh` §20c; empty list is a no-op, existing keys preserved) |
 | `parseSitemapXml` | `(xml) → SitemapDoc \| null` | Parses `<urlset>`/`<sitemapindex>` (namespace prefixes tolerated, entities decoded); null for non-sitemap responses (e.g. soft-404 HTML) |
 | `fetchSitemap` | `(indexUrl, backends, options?, engine?) → Promise<SitemapFetchResult>` | Fetch + parse of the conventional location (optional `{ accept?, limit? }` filter for the root urlset); plain HTTP unless `engine` is `firecrawl` (then the scrape backend); classifies `ok` / `absent` (404/410) / `unavailable` (fetch error, non-2xx, unparseable); throws only the internal 429 throttle signal |
 | `fetchSitemapAtUrl` | `(url, backends, options?, engine?) → Promise<SitemapFetchResult>` | Same fetch+parse+classification for ONE specific URL (the per-source seam); same engine dispatch and 429 throttle exception |
-| `discoverFromSitemap` | `(ctx, backends, section, max) → Promise<DiscoveredItem[] \| null>` | The discovery seam used by `createGenericScraper().discover`. With a runtime `SitemapStore`: scrapes ONLY the SELECTED sources (`discoverFromSelectedSources`) with same-origin gates, incremental 304/hash revalidation, bounded child scheduling, known-URL rotation via `ctx.isKnownUrl`, and the exact listing URL as fallback. Reading a selected index is INVENTORY ONLY: newly discovered children are recorded as UNCHECKED candidates — never crawled, never auto-selected; the saved crawl list is never expanded at runtime. Membership is never reduced either: unsuitable saved auto sources stay checked but stop emitting, while any checked source is fetched directly from its saved selection. `<lastmod>` is a scheduling hint only — never a `hintDate`. Store-less contexts: the legacy source order; index children fetched newest-first (same-origin only), entries filtered with `isArticleCandidateUrl` + same-origin + section path-prefix scoping + section-index exclusion, `normalizeUrl` dedupe, newest-`<lastmod>`-first ordering, section-filtered before the raw entry cap and before the per-section `max` cap. Returns **null** when every source is exhausted or nothing is selected (the caller keeps its listing crawl); an HTTP 429 (or an active per-host cooldown at run start) returns an EMPTY list instead — the caller must skip the listing crawl too |
+| `discoverFromSitemap` | `(ctx, backends, section, max) → Promise<DiscoveredItem[] \| null>` | The discovery seam used by `createGenericScraper().discover`. With a runtime `SitemapStore`: scrapes ONLY the SELECTED sources (`discoverFromSelectedSources`) with same-origin gates, incremental 304/hash revalidation, bounded child scheduling, known-URL rotation via `ctx.isKnownUrl`, and the exact listing URL as fallback. Runtime discovery marks emitted candidates and suppresses re-emission for the shared retry window. A deferred article after dispatch releases its URL-based emission marker (URL-only, not per-sitemap identity), while a candidate blocked before dispatch by an active host cooldown restores its prior marker, so recovery happens after the publisher cooldown; a run-scoped exhausted-URL guard also prevents redispatch across overlapping sections in the same run, including listing discovery. Reading a selected index is INVENTORY ONLY: newly discovered children are recorded as UNCHECKED candidates — never crawled, never auto-selected; the saved crawl list is never expanded at runtime. Membership is never reduced either: unsuitable saved auto sources stay checked but stop emitting, while any checked source is fetched directly from its saved selection. `<lastmod>` is a scheduling hint only — never a `hintDate`. Store-less contexts: the legacy source order; index children fetched newest-first (same-origin only), entries filtered with `isArticleCandidateUrl` + same-origin + section path-prefix scoping + section-index exclusion, `normalizeUrl` dedupe, newest-`<lastmod>`-first ordering, section-filtered before the raw entry cap and before the per-section `max` cap. Returns **null** when every source is exhausted or nothing is selected (the caller keeps its listing crawl); an HTTP 429 (or an active per-host cooldown at run start) returns an EMPTY list instead — the caller must skip the listing crawl too |
 | `discoverSitemapInventory` | `(opts: { ctx, backends, section, config, store, languages, autoSelect, now? }) → Promise<SitemapSourceRecord[]>` | Bounded add-time inventory: lists advertised + conventional + remembered sources, probes a bounded number (≤ `SITEMAP_INVENTORY_MAX_PROBES` new fetches; roots + BOTH ends of each index's document order, walking cached indexes and reusing cached XML without new fetches), and records EVERY child of a probed index as an inventory row (unprobed children stay honest unverified candidates); a shared child contributes edges to every probed parent index. Automatic selection (new rows only, `autoSelect` runs) is recursive over urlset leaves: an index qualifies when any descendant leaf is verified, article-classified, carries credible same-entry date evidence (`hasCredibleArticleDates`: never `<lastmod>`, alone or in aggregate), and is language-suitable. Saved selections are sticky and never changed; existing legacy feeds stay explicitly unselected |
 | `createMemorySitemapStore` | `(initial?, mode?) → SitemapStore` | In-memory store for add-time setup and tests; same selection-stickiness and unselected-auto bound as the DB store |
 | `languageFromUrl` / `languagesSuitable` | URL language-token detection / preferred-language gate | No signal = compatible; explicit other-language signals exclude auto-selection |
@@ -351,7 +353,7 @@ Types: `SitemapEntry` (`{ url; lastmod? }`), `SitemapDoc` (`{ kind: 'urlset' | '
 lastmod scheduling hint), `SitemapScanRecord` (validators + scan history +
 `nextScanAt`), `SitemapEntryRecord` (cached entry + `lastEmittedAt` rotation),
 `SitemapStore` (`runtime` scrapes selected sources only; `setup` may probe but
-never changes a selection), `SitemapProbeRecord` (add-time probe cache),
+never changes a selection; optional `clearEmitted(urls)` releases a deferred article candidate's emission marker), `SitemapProbeRecord` (add-time probe cache),
 `SitemapDateEvidence` (`{ urlDated }` — the add-time date-evidence tally).
 
 Internal helpers (not exported): `localName`, `elementChildren`, `nodeText`,
@@ -525,11 +527,18 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
 
 `runSiteScrape(db, config, site, section?)` is the engine. Flow per section:
 
-0. **fetch cascade order**: `resolveEnginePriority(config, siteCfg)` (per-site
-   `extract.enginePriority` → `defaults.engine_priority` → legacy single
-   `defaults.engine`), filtered by `filterConfiguredEngines` (firecrawl skipped
-   without an API key; never returns an empty list). Discovery is NOT cascaded
-   and NOT priority-driven — listing/index discovery uses the legacy
+0. **fetch cascade order**: `resolveArticleEngines(config, siteCfg)` resolves
+   per-site `extract.enginePriority` → `defaults.engine_priority` → single
+   `defaults.engine` and filters the result with `filterConfiguredEngines`
+   (Camofox skipped unless `backends.camofox.base_url` is a valid HTTP(S) URL
+   without credentials/query/fragment; Firecrawl skipped unless an API key or
+   an explicit non-default endpoint is configured). A malformed/non-empty
+   invalid priority, an invalid `defaults.engine` selected because no
+   non-empty priority list is ahead of it, or an empty eligible list produces
+   a configuration error before any discovery/fetch; there is no
+   unconfigured-Firecrawl exception.
+   `youtube-channel` sites always use `plain`. Discovery is NOT cascaded
+   and NOT priority-driven — listing/index discovery uses the single
    `defaults.engine`; generic sites run sitemap-first discovery over their
    selected sitemap inventory (§8b), falling back to the registered listing
    page when no selected source is usable; setup/store-less contexts probe
@@ -542,9 +551,17 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
 2. **pre-parse skip** (no fetch): listing URLs (paths matching any registered
    section index) and already-known items (sha1 of both slash spellings).
 3. **parse phase** with bounded concurrency (`defaults.scrape_concurrency`):
-   fetch-cascade parse (`scraper.parse` through the configured engine priority,
-   advancing on fetch failure) → `persistArticle` (advances the cascade on a
-   near-empty cleaned body).
+   each non-YouTube candidate's article backends wrap the fetch cascade with a
+   shared per-host 429 cooldown (inline wait/retry within a 30 s budget, else
+   defer without advancing to the next engine) → fetch-cascade parse
+   (`scraper.parse` through the configured engine priority, advancing on fetch
+   failure) → `persistArticle` (advances the cascade on a near-empty cleaned
+   body). Pre-dispatch blocked emissions are restored after each section's
+   workers finish; dispatched deferred emissions are released after the
+   section loop so an exhausted sitemap URL cannot consume a later section's
+   slot, and a run-scoped guard (applied before discovery candidate caps,
+   including sitemap and listing caps) skips only dispatched-exhausted URLs
+   in later sections of the same run (§8b).
 4. **quality tracking** (via `summarizeParseResults`): `bodyGood` = cleaned text
    ≥ `MIN_QUALITY_BODY` (200); `dateGood` = parsed `published_at`. Picture items
    (`looksLikePictureItem`: ≥1 img + text < 500 + substantial-paragraph ratio
@@ -552,9 +569,11 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
    from the rates. If body/date rate < 0.6 on a generic site,
    auto-`reprofileSite` (cooldown `REPROFILE_COOLDOWN_MS` = 6 h).
 5. Summary: status `ok` / `partial` / `error`, run row + site last-scrape
-   update. `attempts` = parsed candidates across all sections, `succeeded` =
-   those whose parse did not throw; both are stored on the run row for the
-   dashboard's one-line run summary (per-URL errors stay on the Activity tab).
+   update. `attempts` = candidates actually dispatched or attempted across all
+   sections (excludes candidates blocked before dispatch by an active host
+   cooldown), `succeeded` = candidates whose parse succeeded; both are stored on
+   the run row for the dashboard's one-line run summary (per-URL errors stay on
+   the Activity tab).
 
 ### Exported functions
 
@@ -563,11 +582,11 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
 | `buildBackends` | re-export from `src/backends/index.ts` | |
 | `DelayBand` | interface | `{ lowerMs; upperMs }` |
 | `delayBandMs` | `(siteConfig, globalDefault) → DelayBand` | Per-site `scrape_delay` wins over `defaults.scrape_delay`; ms conversion |
-| `withRateLimit` | `(backends, band, site, log) → Backends` | Wraps every fetch with a random sleep + latency/status logging; warns on throttling (403/429/503/529, rate-limit text). Also wraps the add-time dry-run backends (§20) — the same pacing the runtime applies |
+| `withRateLimit` | `(backends, band, site, log) → Backends` | Wraps every fetch with a random sleep + latency/status logging; warns on throttling (403/429/503/529, rate-limit text), except article deferrals (`ArticleDeferredError`), which log at info as deferred or as a run-local exhausted skip (no host-cooldown/429 attribution). Also wraps the add-time dry-run backends (§20) — the same pacing the runtime applies |
 | `looksBotGated` | `(html) → boolean` | True when HTML carries a bot-protection marker (`BOT_GATE_MARKERS`: Cloudflare `cf-chl`/`challenge-platform`/etc., DataDome `captcha-delivery`/`datadome`). Only consulted when cleaning fails on the legacy single-engine path — with a cascade the fetch advances to the next engine instead |
 | `looksLikePictureItem` | `(content, text) → boolean` | Picture-item gate: ≥1 `<img>` AND text < 500 chars AND paragraphs ≥80 chars / total < 0.7 |
 | `summarizeParseResults` | `(results, quality) → { newItems; paywalled; pictures; deferred }` | Aggregates per-candidate `ParseOutcome`s into the quality tallies; duplicates, paywalls, picture items and module-declared deferrals never count |
-| `ParseOutcome` | interface | `{ ok; inserted; bodyGood; dateGood; paywalled; picture; deferred? }` — `deferred` marks an `Article.skip` candidate (nothing stored) |
+| `ParseOutcome` | interface | `{ ok; inserted; bodyGood; dateGood; paywalled; picture; deferred?; dispatched? }` — `deferred` marks an `Article.skip` or article-cooldown deferral (nothing stored); `dispatched: false` marks a candidate blocked before dispatch |
 | `StoredItemRefresher` | type | The optional module hook `refreshStoredItems(ctx, backends, { db; site; config; log; explicit? }) → { refreshed; checked }`, run after every scrape when the module implements it (`explicit` is set only by `rssify reprocess`); a hook failure is logged, never fails the run |
 | `makeContext` | `(db, site, config, section, engine?) → ScraperContext` | The context the app hands a module (exported so CLI paths build the same one); also wires `sitemapBackoff` (the per-host 429 cooldown store, §8b), `sitemapStore` (per-feed sitemap inventory + scan state, §8b), `sitemapLanguages` (`defaults.sitemap_languages`), and a lazy `isKnownUrl` check over stored item URLs |
 | `runSiteScrape` | `(db, config, site, section?) → Promise<ScrapeResult \| null>` | One full scrape run; serialized per site via `inflight` |
@@ -636,7 +655,7 @@ Tables (all created idempotently by `openDb`):
 | `item_sections` | `site, section, hash` | PK `(site, section, hash)`; FKs → items + sections, cascade |
 | `scrape_runs` | `id PK AUTOINCREMENT, site, started_at, finished_at, status, discovered, new_items, error, log_excerpt, quality_json, attempts, succeeded` | quality_json, attempts and succeeded added by migrations |
 | `scratch_kv` | `site, key, value` | PK `(site, key)`; per-site module persistence |
-| `sitemap_backoff` | `host PK, not_before` | Per-host sitemap throttle cooldown (429): `not_before` = epoch-ms expiry; discovery skips sitemap probes (and the listing fallback) while active (§8b) |
+| `sitemap_backoff` | `host PK, not_before` | Per-host 429 cooldown: sitemap discovery uses the bare `host`, article fetches use `article:<host>`; `not_before` = epoch-ms expiry. Discovery skips sitemap probes (and the listing fallback) while its cooldown is active; article fetches respect the article cooldown across runs |
 | `sitemap_sources` | `site,url PK; origin, parent_url, state, kind, languages(JSON), content, selected, selection_source, entry_count, sample_count, last_verified_at, lastmod, note, first_seen_at, last_seen_at` | Per-feed sitemap inventory: verification state + saved per-feed selection (`selected` is the only runtime approval; user selections are sticky) |
 
 ### Exported functions
@@ -669,8 +688,9 @@ Tables (all created idempotently by `openDb`):
 | `kvGet` / `kvSet` / `kvDel` | | scratch_kv upsert/read/delete |
 | `sitemapBackoffGet` / `sitemapBackoffSet` | `(db, host) → number` / `(db, host, notBefore)` | sitemap_backoff read / upsert (extends only — never shortens an existing cooldown) |
 | `sitemapBackoffStore` | `(db) → SitemapBackoffStore` | The app-wired async store `makeContext` attaches to `ScraperContext` |
+| `articleCooldownStore` | `(db) → SitemapBackoffStore & { notBeforeSync(host) }` | Article per-host 429 cooldown store over the same table under the `article:<host>` key namespace; adds synchronous read for dispatch gates |
 | `listSitemapSources` / `upsertSitemapSources` / `updateSitemapSourceSelections` / `replaceSitemapSources` | sitemap_sources CRUD | Upsert preserves an existing row's saved selection/first-seen; bounded to `SITEMAP_MAX_SOURCES` unselected auto rows while keeping all selected and explicit user rows; `updateSitemapSourceSelections` updates selected/selection_source in place for operator deltas; `replace` prunes orphaned scan/entry cache rows |
-| `sitemapStore` | `(db, site, mode?) → SitemapStore` | App-wired `SitemapStore` over `sitemap_sources` + per-site scratch_kv scan/entry caches (keys hashed) |
+| `sitemapStore` | `(db, site, mode?) → SitemapStore` | App-wired `SitemapStore` over `sitemap_sources` + per-site scratch_kv scan/entry caches (keys hashed); `clearEmitted(urls)` subtracts the emission-retry window from every matching cached entry |
 
 Row interfaces: `SiteRow`, `SectionRow`, `ItemRow`, `RunRow`, `ScrapeQuality`.
 
@@ -692,13 +712,17 @@ then `${VAR}` env expansion. Secrets (`*api_key*`) live in `.env`
 | `ConfigPaths` | interface | Optional `configPath` / `envPath` overrides accepted by the loaders and settings writers |
 | `DEFAULT_CONFIG` | const | See below |
 | `loadEnvFile` | `() → Record<string, string>` | Minimal `.env` parser |
-| `loadConfig` | `(paths?) → AppConfig` | deep-merge defaults + disk + env expansion; explicit paths or `RSSIFY_CONFIG_PATH`/`RSSIFY_ENV_PATH` overrides |
-| `ensureConfig` | `(paths?)` | Writes default `config.yaml` + `.env` if missing (honors the same path overrides) |
+| `loadConfig` | `(paths?) → AppConfig` | deep-merge defaults + disk + env expansion; explicit paths or `RSSIFY_CONFIG_PATH`/`RSSIFY_ENV_PATH` overrides. An explicit null on-disk `defaults.engine_priority`, `defaults.engine` or `backends.firecrawl.base_url` is preserved instead of being replaced by the merge default. When `defaults.engine` is omitted and Firecrawl is unconfigured, the effective engine becomes `plain`; an explicit on-disk engine (including null) is preserved |
+| `ensureConfig` | `(paths?)` | Writes default `config.yaml` + `.env` if missing (honors the same path overrides); generated configs explicitly select `defaults.engine: plain` |
 | `configGet` | `(dotted path) → unknown` | |
 | `configSet` | `(path, value) → string \| null` | Secrets → `.env` (including `admin.password` → `ADMIN_PASSWORD`); otherwise YAML write; returns env key name when secret |
 | `resolveConfigPaths` | `(paths) → Required<ConfigPaths>` | Resolves explicit paths or `RSSIFY_CONFIG_PATH` / `RSSIFY_ENV_PATH` overrides |
 | `configWriteValue` | `(dotted path, value, paths?)` | Typed/list-aware YAML writer for the admin settings backend; writes values verbatim and refuses secret paths (`api_key`, `access_key`, `*KEY*`, `admin.password`) |
 | `setEnvVar` | `(name, value, paths?)` | Sets one variable in `.env` (created if missing), keeping the others; used by `configSet` secrets and the admin LLM endpoint keys (`LLM_<NAME>_API_KEY`) |
+| `camofoxBaseUrl` / `camofoxConfigured` | `(value) → string \| null` / `(cfg) → boolean` | Canonical base URL (HTTP(S), optional path prefix; rejects credentials, query and fragment) reused by Admin validation, eligibility and dispatch; Camofox is configured only when it returns a URL |
+| `hasFirecrawlApiKey` | `(cfg) → boolean` | True with a non-empty `api_key` |
+| `firecrawlEndpoint` | `(cfg) → string \| null` | Usable `/v2/scrape` endpoint derived from `base_url`: HTTP(S), no embedded credentials/query/hash, trailing slashes trimmed before appending `/v2/scrape`; null otherwise |
+| `firecrawlConfigured` | `(cfg) → boolean` | True with a non-empty `api_key` and a usable `firecrawlEndpoint`, or a usable endpoint whose origin is not `https://api.firecrawl.dev` (keyless self-hosted/explicit endpoint) |
 | `resolveSitemapLanguages` | `(config) → string[]` | Effective `defaults.sitemap_languages` (defensively normalized; missing/malformed falls back to `['en', 'de']`) |
 
 ### `defaults` keys (with per-site override)
@@ -706,8 +730,8 @@ then `${VAR}` env expansion. Secrets (`*api_key*`) live in `.env`
 | Key | Default | Per-site override |
 |---|---|---|
 | `schedule` | `0 */6 * * *` | per-site `sites.schedule` |
-| `engine` | `firecrawl` (code default) | none (global) — **this instance overrides to `camofox`** in `config.yaml`; single-engine fallback when `engine_priority` is empty or invalid |
-| `engine_priority` | `['plain','camofox','firecrawl']` (code + `config.example.yaml`) | fetch-cascade order for article pages (`src/engines.ts`); per-site `config_json.extract.enginePriority` replaces the whole list. Empty list → exact legacy single-`engine` behavior |
+| `engine` | `firecrawl` in `DEFAULT_CONFIG` (overridden to `plain` by `loadConfig` when omitted on disk and Firecrawl is unconfigured); `plain` in `ensureConfig`-generated configs and `config.example.yaml` | none (global); single-engine fallback when `engine_priority` is empty; an invalid value is a configuration error only when that fallback is selected |
+| `engine_priority` | `['plain','camofox','firecrawl']` (code + `config.example.yaml`) | fetch-cascade order for article pages (`src/engines.ts`); unconfigured Camofox and unconfigured Firecrawl are filtered out; per-site `config_json.extract.enginePriority` replaces the whole list. Empty list → exact legacy single-`engine` behavior. A non-empty list with no recognized engine (or a non-array) is a configuration error, as is an eligible-list-empty result before dispatch |
 | `website_item_limit` | 10 | HTML index per-feed article count (the index is always a fixed overview); the dedicated `GET /feed/<site>/articles` page falls back to it when `limit` is missing/invalid (hard cap 1000) |
 | `feed_item_limit` | 10 | RSS output; `serve --limit` / `--all` |
 | `scrape_concurrency` | 2 | none |
@@ -814,19 +838,39 @@ Internal: `esc`, `cdata` (safe `]]>` splitting).
 
 | Export | Signature | Notes |
 |---|---|---|
-| `buildBackends` | `(config, logger?) → Backends` | Wires camofox/firecrawl/plain from config |
+| `buildBackends` | `(config, logger?) → Backends` | Wires camofox/firecrawl/plain from config; the optional logger is the Firecrawl backend's `{ info, onRetry?, onRetryFailure? }` observer (Admin adds observe the keyless-429 retry and a failed retry attempt as redacted provider events) |
 | `EngineName` | type `'camofox' \| 'firecrawl' \| 'plain'` | |
 | `engineName` | `(config) → EngineName` | |
 
 | Class | Key methods | Notes |
 |---|---|---|
-| `CamofoxBackend` (`camofox.ts`) | `fetch(url, {waitMs?, evaluateJs?}) → html`; `fetchWithStatus(url, opts?) → { html, status \| null }`; internals `base`, `authHeaders`, `request`, `fetchOnce` | Stealth Firefox REST API: POST `/tabs` → POST `/tabs/:id/evaluate` (`document.documentElement.outerHTML`; status via `performance.getEntriesByType('navigation')[0].responseStatus`) → DELETE tab. One retry on 5xx. |
-| `FirecrawlBackend` (`firecrawl.ts`) | `scrape(url, opts?) → { html, metadata }` | Shared `postJson` (auth header, timeout, one Retry-After retry on 429): POST `/v2/scrape` (defaults to `html` with `onlyMainContent: true`, preserving caller opts; `rawHtml: true` forces `formats: ['rawHtml']` and `onlyMainContent: false`). A still-429 response throws a transport error (`firecrawl /v2/scrape -> 429: <body>`) with no target status — provider-level throttling, not a target-site sitemap throttle (§8b). A known non-2xx target `metadata.statusCode` on a `rawHtml` request throws a structured `status` error even when HTML is present (like plain's non-2xx failure); missing/blank `rawHtml` on a 2xx target throws a plain error with no target status, while on a non-2xx target it preserves the structured status. Nonempty default `html` responses keep their existing behavior; an empty default body preserves the target status on the thrown error. Cloud or self-hosted |
-| `PlainBackend` (`plain.ts`) | `fetch(url, {headers?}) → html`; `fetchConditional(url, {etag?, lastModified?}) → { status, body, etag?, lastModified? }` (304 resolves, never throws); `DEFAULT_PLAIN_USER_AGENT` const | Plain `fetch` with browser-like headers, redirect follow, timeout. The built-in UA is shared with the add-time robots gate ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) so the politeness check evaluates the identity the crawler actually sends. A 429 error carries `status` + `retryAfterMs` (§8b). Conditional fetching is the incremental-sitemap revalidation seam (§8b); backends without it force bounded refresh scheduling instead of a silent backend switch. |
+| `CamofoxBackend` (`camofox.ts`) | `fetch(url, opts?: CamofoxFetchOpts) → html`; `fetchWithStatus(url, opts?) → { html, status \| null }`; internals `base`, `authHeaders`, `request`, `fetchOnce` | Stealth Firefox REST API: POST `/tabs` → POST `/tabs/:id/evaluate` (`document.documentElement.outerHTML`; status via `performance.getEntriesByType('navigation')[0].responseStatus`) → DELETE tab. Throws when `backends.camofox.base_url` is not a valid HTTP(S) URL. One retry on 5xx. Provider errors include bounded diagnostic fields. For article calls (`dispatchGate` set), a target 429 becomes a structured error with `status: 429` (and `cooldownPublished` when the throttle callback persisted a cooldown); non-article calls keep their existing response behavior. |
+| `FirecrawlBackend` (`firecrawl.ts`) | `scrape(url, opts?) → { html, metadata }` | Shared `postJson` resolves the target via `firecrawlEndpoint` (appends `/v2/scrape`, rejects an unusable base URL before fetch) and sends the auth header only with a non-empty API key, timeout, dispatch gate, one Retry-After retry on provider 429 (defaults to `html` with `onlyMainContent: true`; `rawHtml: true` forces `formats: ['rawHtml']` and `onlyMainContent: false`; dispatch options never enter the body). A still-429 response throws a transport error (`firecrawl /v2/scrape -> 429: <body>`) with no target status — provider-level throttling, not a target-site sitemap throttle (§8b). An empty HTML body preserves `metadata.statusCode` as a structured `status` on the thrown error (target 404/410/429 classification); for article calls (`dispatchGate` set) a non-empty HTML response with `metadata.statusCode === 429` also throws a structured `status: 429`. Raw responses reject known non-2xx target statuses even when HTML is present; blank raw HTML on a 2xx target has no target status. Provider failures include bounded diagnostics; optional retry callbacks report provider retry progress. Cloud or self-hosted |
+| `PlainBackend` (`plain.ts`) | `fetch(url, {headers?}) → html`; `fetchConditional(url, {etag?, lastModified?}) → { status, body, etag?, lastModified? }` (304 resolves, never throws); `DEFAULT_PLAIN_USER_AGENT` const | Plain `fetch` with browser-like headers, redirect follow, timeout. The built-in UA is shared with the add-time robots gate ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) so the politeness check evaluates the identity the crawler actually sends. A 429 error carries `status` + `retryAfterMs` (used by both sitemap backoff and article retry) and cancels the unused body. Failures include bounded provider/status/reason diagnostics. Conditional fetching is the incremental-sitemap revalidation seam (§8b); backends without it force bounded refresh scheduling instead of a silent backend switch. |
 
 `src/backends/retry-after.ts`: `parseRetryAfterMs(header) → number | null` —
-`Retry-After` parsing (delta-seconds or HTTP-date) the plain backend uses to
-surface target 429 delays.
+`Retry-After` parsing (delta-seconds or validated HTTP-date: IMF-fixdate,
+RFC 850, asctime with UTC weekday/calendar checks) used by sitemap backoff and
+article retry to surface target 429 delays.
+
+`src/backends/article-retry.ts`:
+
+| Export | Signature | Notes |
+|---|---|---|
+| `ARTICLE_RETRY_DEFAULT_MS` / `ARTICLE_RETRY_MAX_WAIT_MS` | const `5000` / `30000` | Default host cooldown without Retry-After / per-candidate inline wait budget |
+| `ArticleDeferredError` | class | Carries `retryAfterMs`, optional `engine`, `dispatched`, `reason` (`'cooldown' \| 'throttle' \| 'exhausted'`), optional `storageError`; `isArticleDeferredError(err)` type guard |
+| `createArticleWaitBudget` | `() → ArticleWaitBudget` | Shared per-candidate wait budget `{ cutoff?; dispatched? }` |
+| `awaitHostCooldown` | `(url, cooldown, budget) → Promise<void>` | Wait for the `article:<host>` cooldown while it fits the budget, else throw `ArticleDeferredError` (reason `cooldown`) |
+| `withArticleCooldown` | `(backends, { url, cooldown, budget, onDispatch?, isExhaustedUrl? }) → Backends` | Attaches the dispatch gate / throttle callback only to requests whose normalized destination matches the candidate URL; the gate rejects a run-exhausted URL (reason `exhausted`, undispatched when no request was sent yet), rechecks exhaustion after waiting out a cooldown immediately before recording dispatch and invoking `onDispatch?.()`, then enforces the cooldown before `start()` |
+| `withArticleRetry` | `(backends, { url, cooldown, budget }) → Backends` | Wraps plain/camofox/firecrawl article calls matching the candidate: on structured `status: 429` persists the host cooldown from `retryAfterMs` or the 5 s default, waits and retries once inline when it fits the 30 s budget, otherwise (including a second 429) throws `ArticleDeferredError` (never silently advances to another engine) |
+| `articleBackendsForCandidate` | `(backends, { url, cooldown, onDispatch?, isExhaustedUrl? }, pace) → Backends` | Composes pacing + cooldown + retry for one article candidate, forwarding the run-local exhausted predicate to the dispatch gate |
+
+`src/backends/diagnostics.ts`: shared adapter diagnostic vocabulary —
+`attachFailureDiagnostic`/`transportFailureReason`/`bodyReadFailureReason`
+attach bounded `provider`/`reason`/`apiStatus` fields (never raw error text) to
+adapter failures, and `projectFailureFields` is the allowlist projecting only
+known providers, HTTP statuses (100–599), and known reason strings for
+telemetry.
 
 ---
 
@@ -1012,7 +1056,18 @@ channel feed.
    keys; nested objects merge) so the dry run validates the same config the
    runtime uses, overlay this add's advertised sitemap hints (an empty capture
    preserves the stored `discovery.sitemaps`), dry-run the module, then commit
-   the section and refresh the site's `config_json` with that merged config.
+   the section and refresh the site's `config_json` plus sitemap inventory in
+   one transaction. At commit it re-reads the live site row and inventory:
+   concurrent non-article config edits, live selections, index hints and newer
+   live sitemap verifications are preserved, with the dry run filling gaps
+   (and the result reports the inventory as persisted, after the source cap).
+   The stored article-policy keys (`extract.{enginePriority,urlBlacklist,url_blacklist,
+   skipUrlPatterns,skip_url_patterns}`) are never overwritten by a section
+   add: they are snapshotted before the dry run, checked at each article
+   dispatch and before commit, and a concurrent change aborts the add before
+   committing the section, site config and inventory transaction (the
+   already-published article host cooldown from a dry-run 429 is not rolled
+   back).
 
 Both modes' dry runs reuse the runtime page-fetch pacing: the dry-run
 backends are wrapped with the shared `withRateLimit` wrapper over the
@@ -1026,19 +1081,28 @@ gate and the Mode-A snapshot fetch keep their own (unpaced) one-shot fetches.
 | `RESERVED` | Set | `health, opml, item, status, admin` (never valid site/section ids) |
 | `deriveSectionId` | `(url) → string` | Last path segment slugified, fallback `index` |
 | `AddSnapshot` | interface | `{ url; title; html }` |
-| `dryRun` | `(opts) → Promise<{ candidates; article }>` | Discovers + parses the first valid candidate (up to 3 tries) without DB/file writes; a module-declared deferral (`Article.skip`) moves on to the next candidate and is never counted as a parse failure — when every inspected candidate was deferred it throws `DryRunDeferredError` (registration still succeeds, logged as "indexed once playable"); for `youtube-channel` it resolves transcript + LLM calls (the add-time best-effort check), so AI calls (but no DB/file writes) may occur |
-| `DryRunDeferredError` | class | Thrown by `parseFirstValid` when the source itself deferred every inspected dry-run candidate (an upcoming premiere/stream) — not a configuration error, so `youtubeChannelAdd` reports it without a failure warning |
-| `AddResult` | interface | `{ site; section; newDomain; log }` |
-| `add` | `(db, config, url, name?, opts?: { force?: boolean; onLog?: (line: string) => void }) → Promise<AddResult>` | Main registration entry; `opts.force` is the explicit add-time robots override (never persisted); `opts.onLog` receives every progress line as it is produced (the admin "Add feed" launch reports them while the add runs; the CLI passes nothing and keeps the live stderr echo) |
+| `AddPhase`, `AddTerminalPhase`, `RobotsStatus`, `AddFailureDetails` | types | Operation phases (`registration-check`, `robots-check`, `index-fetch`, `feed-profile`, `dry-run-discover`, `dry-run-parse`, `sitemap-check`, `channel-resolve`, `channel-feed-check`, `registration`), plus the terminal-only `dry-run-validation`; `RobotsStatus` is `allowed`\|`denied`\|`unavailable`\|`no-file`; `AddFailureDetails` carries bounded failure fields plus optional `phase` and `lastSample` |
+| `AddEventStage`, `AddEvent` | type / interface | Structured progress event emitted by `add`/`dryRun` via `onEvent`: phase stages plus `robots` (with `robotsStatus`), `sitemap-candidates`, `sitemap-throttled`, `sitemap-cooldown`, `sitemap-inventory` (with `sitemapInventory: 'partial'\|'throttled'`), `candidate-parse-failed`, `dry-run-failed`, `provider-retry` (provider-level `provider: 'firecrawl'`, `apiStatus: 429`, `waitSeconds` or publisher-level `provider: 'plain'|'camofox'|'firecrawl'`, `status: 429`, `waitSeconds`), `provider-retry-failed` (with failure fields), and `registered`. Diagnostic fields are limited to allowlisted `provider` labels (`plain`/`camofox`/`firecrawl`), bounded `reason` strings, and `apiStatus`/`status` integers 100–599 |
+| `addFailureDetails` | `(error) → AddFailureDetails` | Projects a thrown add failure to telemetry-safe fields: allowlisted provider/status/reason, validation phase/reason, and (for exhausted sample parsing) the bounded `lastSample` failure; folds `DryRunDeferredError` to the deferred reason |
+| `dryRun` | `(opts) → Promise<{ candidates; article }>` | Discovers + parses the first valid candidate (up to 3 tries). It writes no site/section/content state and no module files, but a sample that receives a publisher `429` persists the shared per-host article cooldown in the DB (Retry-After or the 5 s default). Discovery candidates are filtered by the effective URL blacklist/skip patterns before sampling; `opts.minCandidates` is checked against all discovered candidates BEFORE any article parse (new-site adds require 3, so under-count failures never spend provider credits on sampling). Each candidate is tried across `opts.articleEngines` in configured order. A module-declared deferral (`Article.skip`) moves on to the next candidate; when every inspected candidate was module-deferred it throws `DryRunDeferredError` (registration still succeeds, logged as "indexed once playable"). A publisher article deferral (`ArticleDeferredError`) emits `candidate-parse-failed` with its projected failure fields, moves to the next candidate, and — if no candidate validates — ends in `SampleParseError` (never `DryRunDeferredError`). For `youtube-channel` it resolves transcript + LLM calls (the add-time best-effort check), so AI calls may occur. `opts.onEvent` receives redacted progress events. |
+| `DryRunDeferredError` | class | Thrown by `parseFirstValid` when every inspected dry-run candidate was deferred by the source module itself via `Article.skip` (an upcoming premiere/stream) — not a configuration error, so `youtubeChannelAdd` reports it without a failure warning; publisher `429` deferrals instead end in `SampleParseError` with the bounded `lastSample` failure |
+| `AddResult` | interface | `{ site; section; newDomain; log; sitemapSources? }` — `sitemapSources` is the persisted add-time inventory after the source cap |
+| `add` | `(db, config, url, name?, opts?: { force?: boolean; onLog?: (line: string) => void; onEvent?: (event: AddEvent) => void }) → Promise<AddResult>` | Main registration entry; `opts.force` is the explicit add-time robots override (never persisted); `opts.onLog` receives every progress line as it is produced (the admin "Add feed" launch reports them while the add runs; the CLI passes nothing and keeps the live stderr echo); `opts.onEvent` receives structured progress events for telemetry sinks (the Admin dashboard logs them redacted through the application logger); thrown failures are reduced to `addFailureDetails` before telemetry |
 | `YOUTUBE_CHANNEL_MODULE` | const | `'sites/youtube-channel.ts'` — module for every channel site |
 | `detectYouTubeChannelUrl` | `(url) → { channelId: string \| null; handle: string \| null } \| null` | Known channel parts for a `youtube.com` channel page (`/channel/UC…`, `/@handle`, …); null otherwise |
 | `isYouTubeVideoUrl` | `(url) → boolean` | True for a single watch/shorts/embed/live video URL (rejected by `add`) |
 
+Both modes also give dry-run article parses the same per-host article 429
+cooldown/retry wrapper as runtime scrapes (using the persisted article cooldown
+store).
+
 Internal: `buildAddSnapshot`, `extractTitle`, `prettyHost`, `liveLog`,
 `sidecarConfig`, `isPlainObject`, `mergeConfigDefaults`, `loadScraperFor`,
 `dryRunContext`, `formatLogArg`, `rateLimitLogger`, `parseFirstValid`, `tryGenericAdd`,
-`classifySitemapLogLine`, `discoveryFailureDetail`, `deriveBaseIdent`,
-`findSiteForUrl`, `prettify`, `youtubeChannelAdd`
+`classifySitemapLogLine`, `isSitemapThrottledError`, `sitemapSetupSummary`,
+`discoveryFailureDetail`, `deriveBaseIdent`, `findSiteForUrl`, `prettify`,
+`youtubeChannelAdd`, `providerRetryLogger`, `AddValidationError`,
+`SampleParseError`
 (YouTube channel registration; see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)).
 
 ---
@@ -1189,9 +1253,12 @@ config.yaml, .env                  # global config + secrets
   re-scraping. It does NOT apply the paywall filter (per-site opt-in), but it
   mirrors the scrape-time og:image hero recovery.
 - **Engine priority is global** (`defaults.engine_priority`, falling back to the
-  single `defaults.engine`) for article pages; per-site
-  `config_json.extract.enginePriority` replaces the whole cascade order. Legacy
-  per-site top-level `engine` keys are stripped by `sanitizeSiteConfig`.
+  single `defaults.engine` only when empty) for article pages; per-site
+  `config_json.extract.enginePriority` replaces the whole cascade order.
+  Invalid non-empty priorities are configuration errors, as is an invalid
+  fallback `engine` when selected; they fail before dispatch, not as silent
+  fallbacks. Legacy per-site top-level `engine` keys
+  are stripped by `sanitizeSiteConfig`.
 - **Quality self-correction**: generic sites whose body/date extraction rate
   drops below 60% are auto-reprofiled (6 h cooldown).
 - **Cleaning always runs through a worker thread** (`cleanHtmlAsync`, §10c) —
@@ -1242,7 +1309,7 @@ and any submission while an add is active is answered honestly with the active j
 |---|---|---|
 | `AddJob` | interface | `{ url, state: 'running'\|'done'\|'failed', log, result: { site; section; newDomain } \| null, error, startedAt, finishedAt }` |
 | `getAddJob` | `(url) → AddJob \| undefined` | The job for this exact URL (the `GET /add/status` read) |
-| `startAdd` | `(db, config, url, name?, force) → { status: 'started' } \| { status: 'already-running', url }` | Registers the job, then launches `add()` in the background with an `onLog` hook feeding the job's progress log; while any add is running it returns the active job's URL and starts nothing (no queue); the outcome (committed identity or failure message) lands on the job |
+| `startAdd` | `(db, config, url, name?, force) → { status: 'started' } \| { status: 'already-running', url }` | Registers the job, then launches `add()` in the background with an `onLog` hook feeding the job's progress log and an `onEvent` hook emitting structured `operation: 'admin-add'` records through the application logger (`started`, human-readable per-phase progress events, `succeeded`/`failed`). Failure records carry the active/failed phase and a bounded reason (including HTTP status, validation reason, and exhausted last-sample cause) and the logger message never defer details to the dashboard; logger failures are swallowed so telemetry can never change the job outcome. While any add is running it returns the active job's URL and starts nothing (no queue); the outcome (committed identity or failure message) lands on the job |
 
 State is in-memory (single-process server, like the session map): at most one
 add runs at a time; finished jobs are kept per submitted URL until the same
@@ -1253,7 +1320,7 @@ URL is added again or the process restarts; finished jobs are bounded
 
 | Export | Signature | Notes |
 |---|---|---|
-| `GlobalSettings` | interface | Flat global view: non-secret settings (incl. `sitemapLanguages`), set/unset secret flags (never values), LLM endpoint definitions (`llmEndpoints`, editable) and the LLM order |
+| `GlobalSettings` | interface | Flat global view: non-secret settings (incl. `sitemapLanguages`, `engineInvalid`, `enginePriorityInvalid`), set/unset secret flags (never values), LLM endpoint definitions (`llmEndpoints`, editable) and the LLM order |
 | `GlobalSettingsPatch` | type | Flat patch keys accepted by `POST /admin/settings`, incl. writable `llmEndpoints` (`<i>.<field>` numeric-keyed object or array; endpoint names stay a config.yaml edit), `sitemapLanguages`, and the blank-keeps secret keys `camofoxAccessKey` / `firecrawlApiKey` |
 | `ApplyGlobalResult` | interface | `{ changed }` — setting paths written by the save: dotted config.yaml paths plus `.env`-written secret paths (`backends.camofox.access_key`, `backends.firecrawl.api_key`, `backends.llm.<i>.api_key`) |
 | `LlmOrder`, `LlmEndpointView`, `FieldError` | interfaces/types | Usable/tried LLM endpoints, per-endpoint view (definition + key set flag), validation errors |
@@ -1268,7 +1335,7 @@ URL is added again or the process restarts; finished jobs are bounded
 | Export | Signature | Notes |
 |---|---|---|
 | `FollowMode` | type | `on`, `off`, `until404`, `depth`, or a depth `0–8` |
-| `SiteSetting<T>`, `SiteSettings` | interfaces | `{ value, source: 'site'\|'default', effective }` per-feed view plus LLM order and the sitemap-source inventory |
+| `SiteSetting<T>`, `SiteSettings` | interfaces | `{ value, source: 'site'\|'default', effective }` per-feed view plus LLM order, sitemap-source inventory, and `enginePriorityInvalid` for an invalid stored per-feed priority |
 | `SiteSettingsPatch` | type | Per-feed patch keys; `null` resets to the inherited default; `sitemapSelected`/`sitemapSelectionChanges` persist explicit per-feed sitemap selections without rewriting untouched/concurrent rows |
 | `SiteSettingsRow`, `ApplySiteResult` | interface/type | Row-shape input (`site`, `title`, `schedule`, `config_json`) and `{ changed }` result of `applySiteSettings` |
 | `validateSitePatch` | `(patch, config) → FieldError[]` | CLI-parity validation (cron, caps, delay bounds, follow depth, lists, LLM names) |
@@ -1282,7 +1349,7 @@ URL is added again or the process restarts; finished jobs are bounded
 |---|---|---|
 | `loginPage` | `(error?, hint?) → string` | Password-only login page |
 | `dashboardPage` | `(db, config) → string` | Feeds table with a one-line last-run summary (`succeeded out of attempts`), no per-article URLs; every row carries a "Scrape now" launch button (`data-scrape-now`, accessible name disambiguated by site key); above the table, the "Add a feed" registration form (`data-add-feed`: url/name/force fields, explicit unchecked robots-override checkbox) launching the shared add service |
-| `settingsPage` | `(view: GlobalSettings, passwordSet: boolean) → string` | Global settings + LLM reorder + per-endpoint editor, plus the separate admin-password change form (`data-admin-password`, flat credentials to `/admin/password`; set-only secret UX, the value is never rendered) |
+| `settingsPage` | `(view: GlobalSettings, passwordSet: boolean) → string` | Global settings + LLM reorder + per-endpoint editor, plus the separate admin-password change form (`data-admin-password`, flat credentials to `/admin/password`; set-only secret UX, the value is never rendered). Untouched preserve-marked controls (engine choices, Firecrawl base URL, invalid stored priority lists) are omitted from the submitted patch so saving another field does not overwrite stored config |
 | `Tab` | type | `'controls'`, `'config'` or `'activity'` (`?tab=` value, defaults to `controls`) |
 | `sitePage` | `(db, config, site, view, tab) → string` | Per-feed tabs, displayed in the order Activity, Controls, Extraction config; the Activity tab carries the feed's single "Scrape now" launch button (`data-scrape-now`), per-article delete controls (`data-delete-article`) and the page's single confirmation dialog (`dialog[data-confirm-article]`, native `<dialog>` with a `<form method="dialog">` Cancel [autofocus] / Delete answer) |
 | `logTail` | `(site, maxLines, file=LOG_FILE) → string` | Newest log lines attributed to exactly that site, from a bounded read of the log end |

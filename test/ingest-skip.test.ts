@@ -273,6 +273,7 @@ export default { site, discover, parse };
 test('runSiteScrape: blacklisted YouTube sources are skipped before fetching; the rest follow the cascade', async () => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir);
+  config.backends.camofox.base_url = 'http://browser.test:9377';
   await writeFile(FAKE_MODULE, FAKE_SOURCE, 'utf8');
   try {
     seedSite(db);

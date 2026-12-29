@@ -9,7 +9,10 @@ server:
   # public_url: https://rssify.example.com
 backends:
   camofox:
-    base_url: http://127.0.0.1:9377
+    # Set an explicit HTTP(S) URL to enable Camofox (e.g. http://127.0.0.1:9377).
+  # An optional path prefix is preserved; credentials, query strings and
+  # fragments are rejected.
+    base_url: ""
     access_key: ""
     user_id: rssify
     request_timeout_ms: 60000
@@ -35,15 +38,19 @@ backends:
       request_timeout_ms: 120000
 defaults:
   schedule: 0 */6 * * *
-  engine: camofox
+  engine: plain
   # Fetch-cascade engine priority for article pages: plain fetch is tried
   # first; on fetch failure, a bot gate, or a junk/near-empty cleaned body
   # (empty, too short, or gate/error/consent/offer/footer junk per
-  # src/quality.ts) the next engine in the list advances. Firecrawl is skipped
-  # entirely while no API key is configured. `engine` (above) still drives
-  # feed discovery and is the single-engine fallback when this list is empty
-  # or invalid. Set this to an empty list ([]) to restore exact single-engine
-  # behavior. Per-site override in the site's config_json:
+  # src/quality.ts) the next engine in the list advances. Camofox is skipped
+  # unless backends.camofox.base_url is set; Firecrawl is skipped entirely
+  # while neither an API key nor an explicit non-default endpoint is
+  # configured. `engine` (above) drives feed discovery and is the
+  # single-engine fallback when this list is empty. A non-empty list naming
+  # no recognized engine or a malformed list is a configuration error. The
+  # fallback `engine` value is validated only when selected, and a resolved
+  # priority with no eligible backend fails the scrape or add before any
+  # external request. Per-site override in the site's config_json:
   # {"extract": {"enginePriority": ["plain", "camofox"]}}.
   engine_priority: [plain, camofox, firecrawl]
   schedule_jitter_seconds: 1800

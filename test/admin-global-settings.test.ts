@@ -44,12 +44,25 @@ test('readGlobalSettings exposes the full non-secret surface and set/not-set sec
     assert.deepEqual(view.urlBlacklist, ['youtube.com', 'youtu.be']);
     assert.equal(view.publicUrl, '');
     assert.equal(view.camofox.accessKeySet, true); // from .env
-    assert.equal(view.camofox.baseUrl, 'http://192.168.2.95:9377');
+    assert.equal(view.camofox.baseUrl, '');
     assert.equal(view.firecrawl.apiKeySet, false);
     assert.equal(view.llmLanguage, 'auto');
     assert.deepEqual(view.llmEndpoints, []);
   } finally {
     void removeTempDir(dir);
+  }
+});
+
+test('clearing the configured Camofox URL disables it without removing the key', async () => {
+  const { dir, paths } = await isolatedConfig();
+  try {
+    applyGlobalSettings({ camofoxBaseUrl: 'http://browser.test:9377' }, paths);
+    applyGlobalSettings({ camofoxBaseUrl: '' }, paths);
+    const view = readGlobalSettings(paths);
+    assert.equal(view.camofox.baseUrl, '');
+    assert.equal(view.camofox.accessKeySet, true);
+  } finally {
+    await removeTempDir(dir);
   }
 });
 
@@ -157,6 +170,28 @@ test('validateGlobalPatch enforces type, range, and endpoint-name rules', async 
     assert.deepEqual(validateGlobalPatch({ enginePriority: ['plain', 'plain'] }, config).map((e) => e.field), [
       'enginePriority',
     ]);
+    assert.deepEqual(validateGlobalPatch({ enginePriority: ['plain', 'bogus' as never] }, config).map((e) => e.field), [
+      'enginePriority',
+    ]);
+    assert.deepEqual(
+      validateGlobalPatch({ firecrawlBaseUrl: 'https://firecrawl.example/proxy?route=api' }, config).map((e) => e.field),
+      ['firecrawlBaseUrl'],
+    );
+    assert.deepEqual(
+      validateGlobalPatch({ firecrawlBaseUrl: 'https://firecrawl.example/proxy#fragment' }, config).map((e) => e.field),
+      ['firecrawlBaseUrl'],
+    );
+    assert.deepEqual(
+      validateGlobalPatch({ firecrawlBaseUrl: 'https://user:pass@firecrawl.example' }, config).map((e) => e.field),
+      ['firecrawlBaseUrl'],
+    );
+    assert.deepEqual(validateGlobalPatch({ firecrawlBaseUrl: 'http://localhost:3002/proxy' }, config), []);
+    const firecrawlBefore = await readFile(paths.configPath, 'utf8');
+    assert.throws(
+      () => applyGlobalSettings({ firecrawlBaseUrl: 'https://firecrawl.example/proxy?route=api' }, paths),
+      /firecrawlBaseUrl/,
+    );
+    assert.equal(await readFile(paths.configPath, 'utf8'), firecrawlBefore);
     // Marker text that merely looks like a bracketed label is valid.
     assert.deepEqual(validateGlobalPatch({ urlBlacklist: ['[advertisement]'] }, config), []);
     assert.deepEqual(validateGlobalPatch({ boilerplateMarkers: ['[Anzeige]'] }, config), []);
@@ -173,6 +208,68 @@ test('validateGlobalPatch enforces type, range, and endpoint-name rules', async 
     assert.deepEqual(validateGlobalPatch({}, config), []);
   } finally {
     void removeTempDir(dir);
+  }
+});
+
+test('non-string Firecrawl api_key does not break Admin settings and respects .env indicator', async () => {
+  const { dir, paths } = await isolatedConfig();
+  try {
+    const disk = YAML.parse(await readFile(paths.configPath, 'utf8')) as {
+      backends: { firecrawl: Record<string, unknown> };
+    };
+    disk.backends.firecrawl.api_key = 123456;
+    disk.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+    await writeFile(paths.configPath, YAML.stringify(disk), 'utf8');
+    assert.equal(readGlobalSettings(paths).firecrawl.apiKeySet, false);
+    await writeFile(paths.envPath, 'CAMOFOX_ACCESS_KEY=camo-secret\nFIRECRAWL_API_KEY=env-key\n', 'utf8');
+    assert.equal(readGlobalSettings(paths).firecrawl.apiKeySet, true);
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
+test('readGlobalSettings hides an invalid stored fallback engine and marks it invalid', async () => {
+  const { dir, paths } = await isolatedConfig();
+  try {
+    const disk = YAML.parse(await readFile(paths.configPath, 'utf8')) as {
+      defaults: Record<string, unknown>;
+    };
+    disk.defaults.engine = 'synthetic-engine-secret';
+    await writeFile(paths.configPath, YAML.stringify(disk), 'utf8');
+    const view = readGlobalSettings(paths);
+    assert.equal(view.engineInvalid, true);
+    assert.equal(view.engine, '');
+    assert.doesNotMatch(JSON.stringify(view), /synthetic-engine-secret/);
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
+test('unrelated save preserves an invalid stored Firecrawl base URL when omitted', async () => {
+  const { dir, paths } = await isolatedConfig();
+  try {
+    const disk = YAML.parse(await readFile(paths.configPath, 'utf8')) as {
+      backends: { firecrawl: Record<string, unknown> };
+      defaults: Record<string, unknown>;
+    };
+    disk.backends.firecrawl.base_url = null;
+    await writeFile(paths.configPath, YAML.stringify(disk), 'utf8');
+    const view = readGlobalSettings(paths);
+    assert.equal(view.firecrawl.baseUrl as unknown, null);
+    const changed = applyGlobalSettings({ feedItemLimit: 12 }, paths).changed;
+    assert.deepEqual(changed, ['defaults.feed_item_limit']);
+    const after = YAML.parse(await readFile(paths.configPath, 'utf8')) as {
+      backends: { firecrawl: { base_url: unknown } };
+      defaults: { feed_item_limit: number };
+    };
+    assert.equal(after.backends.firecrawl.base_url, null);
+    assert.equal(after.defaults.feed_item_limit, 12);
+    assert.throws(
+      () => applyGlobalSettings({ firecrawlBaseUrl: '' }, paths),
+      /firecrawlBaseUrl/,
+    );
+  } finally {
+    await removeTempDir(dir);
   }
 });
 
@@ -206,6 +303,25 @@ test('llmPriority reorders existing endpoints without touching their definitions
     assert.equal(llm[0].name, 'vllm');
     assert.equal(llm[0].model, 'local-model');
     assert.equal(llm[1].name, 'openrouter');
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
+test('camofox base URL admin validation reuses the dispatch URL rule', async () => {
+  const { dir, config, paths } = await isolatedConfig();
+  try {
+    assert.deepEqual(validateGlobalPatch({ camofoxBaseUrl: 'https://browser.example/proxy' }, config), []);
+    for (const bad of [
+      'https://browser.example/proxy?route=api',
+      'https://browser.example/proxy#fragment',
+      'https://user:pass@browser.example',
+    ]) {
+      const errors = validateGlobalPatch({ camofoxBaseUrl: bad }, config);
+      assert.equal(errors.some((e) => e.field === 'camofoxBaseUrl'), true, bad);
+      assert.throws(() => applyGlobalSettings({ camofoxBaseUrl: bad }, paths), /camofoxBaseUrl/);
+    }
+    assert.equal(readGlobalSettings(paths).camofox.baseUrl, '');
   } finally {
     await removeTempDir(dir);
   }

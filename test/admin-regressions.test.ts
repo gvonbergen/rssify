@@ -341,6 +341,126 @@ test('empty global engine priority shows the single-engine fallback', () =>
     },
   ));
 
+test('settings page keeps invalid stored engine priority until explicitly repaired', async () => {
+  for (const raw of ['null', 'synthetic-priority-secret']) {
+    await withFixture(async (fx) => {
+      await writeFile(
+        fx.paths.configPath,
+        `defaults:\n  engine_priority: ${raw}\n`,
+        'utf8',
+      );
+      const app = appFor(fx);
+      const { cookie } = await signIn(app);
+      const res = await app.request(`${BASE}/admin/settings`, { headers: { cookie } });
+      assert.equal(res.status, 200);
+      const html = await res.text();
+      const $ = load(html);
+      assert.deepEqual(listInitial($, 'enginePriority'), []);
+      assert.match($('body').text(), /Stored engine priority is invalid/);
+      if (raw !== 'null') assert.doesNotMatch(html, new RegExp(raw));
+
+      const view = readGlobalSettings(fx.paths);
+      assert.equal(view.enginePriorityInvalid, true);
+      assert.equal($('.chip-list[data-field="enginePriority"]').attr('data-preserve-untouched'), '');
+      const patch = fullGlobalPatch(view);
+      delete (patch as Record<string, unknown>).llmPriority;
+      delete (patch as Record<string, unknown>).enginePriority;
+      patch.feedItemLimit = 11;
+      const saved = await post(app, cookie, '/admin/settings', JSON.stringify({ patch }));
+      assert.equal(saved.status, 200);
+      const preserved = YAML.parse(await readFile(fx.paths.configPath, 'utf8')) as {
+        defaults: { engine_priority: unknown; feed_item_limit: number };
+      };
+      assert.equal(preserved.defaults.engine_priority, raw === 'null' ? null : raw);
+      assert.equal(preserved.defaults.feed_item_limit, 11);
+
+      const repair = await post(
+        app,
+        cookie,
+        '/admin/settings',
+        JSON.stringify({ patch: { enginePriority: ['plain'] } }),
+      );
+      assert.equal(repair.status, 200);
+      const repaired = YAML.parse(await readFile(fx.paths.configPath, 'utf8')) as {
+        defaults: { engine_priority: string[] };
+      };
+      assert.deepEqual(repaired.defaults.engine_priority, ['plain']);
+      const repairedView = readGlobalSettings(fx.paths);
+      assert.equal(repairedView.enginePriorityInvalid, false);
+      assert.deepEqual(repairedView.enginePriority, ['plain']);
+
+      const staleSave = await post(
+        app,
+        cookie,
+        '/admin/settings',
+        JSON.stringify({ patch: { feedItemLimit: 12 } }),
+      );
+      assert.equal(staleSave.status, 200);
+      const afterStale = YAML.parse(await readFile(fx.paths.configPath, 'utf8')) as {
+        defaults: { engine_priority: string[] };
+      };
+      assert.deepEqual(afterStale.defaults.engine_priority, ['plain']);
+
+      const clear = await post(
+        app,
+        cookie,
+        '/admin/settings',
+        JSON.stringify({ patch: { enginePriority: [] } }),
+      );
+      assert.equal(clear.status, 200);
+      const cleared = YAML.parse(await readFile(fx.paths.configPath, 'utf8')) as {
+        defaults: { engine_priority: string[] };
+      };
+      assert.deepEqual(cleared.defaults.engine_priority, []);
+    });
+  }
+});
+
+test('settings page shows an invalid fallback engine placeholder without echoing it', () =>
+  withFixture(async (fx) => {
+    await writeFile(
+      fx.paths.configPath,
+      `defaults:\n  engine: synthetic-fallback-secret\n  engine_priority: []\n`,
+      'utf8',
+    );
+    const app = appFor(fx);
+    const { cookie } = await signIn(app);
+    const res = await app.request(`${BASE}/admin/settings`, { headers: { cookie } });
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    const $ = load(html);
+    assert.doesNotMatch(html, /synthetic-fallback-secret/);
+    assert.equal($('select[name="engine"] option:selected').attr('value'), '');
+    assert.match($('select[name="engine"] option:selected').text(), /Stored value is invalid/);
+    assert.doesNotMatch($('body').text(), /falls back to the single-engine setting/);
+  }));
+
+test('per-feed invalid stored engine priority is distinct from inheritance and resettable', () =>
+  withFixture(async (fx) => {
+    insertSite(fx.db, siteRow('heise'));
+    updateSiteConfig(fx.db, 'heise', JSON.stringify({ extract: { enginePriority: ['bogus'] } }));
+    const view = readSiteSettings(fx.db, 'heise', fx.config);
+    assert.equal(view.enginePriorityInvalid, true);
+    assert.equal(view.enginePriority.source, 'site');
+    assert.deepEqual(view.enginePriority.value, []);
+    const app = appFor(fx);
+    const { cookie } = await signIn(app);
+    const $ = await page(app, cookie, '/admin/sites/heise');
+    assert.match($('body').text(), /Stored per-feed priority is invalid/);
+    assert.equal($('button[data-reset-field="enginePriority"]').length, 1);
+    assert.doesNotMatch($('body').text(), /bogus/);
+    const reset = await post(
+      app,
+      cookie,
+      '/admin/sites/heise',
+      JSON.stringify({ patch: { enginePriority: null } }),
+    );
+    assert.equal(reset.status, 200);
+    const after = readSiteSettings(fx.db, 'heise', fx.config);
+    assert.equal(after.enginePriorityInvalid, false);
+    assert.equal(after.enginePriority.source, 'default');
+  }));
+
 test('controls save writes only the changed scalar and leaves inheritance intact', () =>
   withFixture(async (fx) => {
     insertSite(fx.db, siteRow('heise'));

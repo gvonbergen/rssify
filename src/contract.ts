@@ -31,6 +31,7 @@ export interface DiscoveredItem {
   url: string;
   hintTitle?: string;
   hintDate?: string;
+  sitemapPriorEmittedAt?: number;
   /**
    * Module-owned payload passed through from discover() to parse() (the app
    * never interprets it). Feed-based sources (e.g. youtube-channel) use it to
@@ -170,6 +171,7 @@ export interface SitemapStore {
   getEntries(url: string): Promise<SitemapEntryRecord[]>;
   replaceEntries(url: string, entries: SitemapEntryRecord[]): Promise<void>;
   markEmitted?(sourceUrl: string, urls: string[], at: number): Promise<void>;
+  clearEmitted?(urls: string[]): Promise<void>;
 }
 
 /** Per-site key/value persistence scoped to the module's own site. */
@@ -208,6 +210,9 @@ export interface ScraperContext {
   /** App-wired known-URL check (normalized URL or its slash twin). Lets
    *  discovery rotate past already-stored entries to unseen ones. */
   isKnownUrl?: (url: string) => boolean | Promise<boolean>;
+  /** App-wired run-local exhausted-article check (slash-insensitive). Lets
+   *  discovery exclude already-deferred URLs before candidate caps. */
+  isExhaustedUrl?: (url: string) => boolean;
   /** App-wired per-host sitemap throttle backoff (see SitemapBackoffStore);
    *  absent in dry-run/test contexts, which never persist a cooldown. */
   sitemapBackoff?: SitemapBackoffStore;
@@ -271,9 +276,15 @@ export interface FirecrawlResult {
   metadata: Record<string, unknown>;
 }
 
+export const SITEMAP_EMIT_RETRY_MS = 24 * 60 * 60 * 1000;
+
+export type DispatchGate = <T>(start: () => Promise<T>) => Promise<T>;
+
 export interface CamofoxFetchOpts {
   waitMs?: number;
   evaluateJs?: string;
+  dispatchGate?: DispatchGate;
+  onPublisherThrottle?: (url: string) => Promise<boolean>;
 }
 
 export interface PlainFetchOpts {
@@ -300,6 +311,7 @@ export interface FirecrawlScrapeOpts {
    *  self-hosted builds also accept "6s"-style strings). */
   waitFor?: number | string;
   maxDepth?: number;
+  dispatchGate?: DispatchGate;
   // ... passed through to the firecrawl API as needed
 }
 

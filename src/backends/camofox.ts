@@ -1,4 +1,11 @@
-import type { BackendCamofoxConfig } from '../config.ts';
+import { camofoxBaseUrl, type BackendCamofoxConfig } from '../config.ts';
+import type { CamofoxFetchOpts } from '../contract.ts';
+import {
+  attachFailureDiagnostic,
+  bodyReadFailureReason,
+  responseDecodeReason,
+  transportFailureReason,
+} from './diagnostics.ts';
 
 /**
  * camofox-browser REST API adapter (stealth Firefox). Endpoint is a REST API,
@@ -14,7 +21,9 @@ export class CamofoxBackend {
   }
 
   base(): string {
-    return this.cfg.base_url.replace(/\/+$/, '');
+    const base = camofoxBaseUrl(this.cfg.base_url);
+    if (!base) throw new Error('Camofox is not configured: set backends.camofox.base_url');
+    return base;
   }
   authHeaders(): Record<string, string> {
     const h: Record<string, string> = {};
@@ -27,23 +36,51 @@ export class CamofoxBackend {
     path: string,
     body?: unknown,
   ): Promise<unknown> {
-    const res = await fetch(this.base() + path, {
-      method,
-      headers: { 'content-type': 'application/json', ...this.authHeaders() },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(this.cfg.request_timeout_ms),
-    });
+    let res: Response;
+    try {
+      res = await fetch(this.base() + path, {
+        method,
+        headers: { 'content-type': 'application/json', ...this.authHeaders() },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(this.cfg.request_timeout_ms),
+      });
+    } catch (e) {
+      throw attachFailureDiagnostic(e, { provider: 'camofox', reason: transportFailureReason(e) });
+    }
     if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`camofox ${method} ${path} -> ${res.status}: ${text.slice(0, 300)}`);
+      const apiStatus = res.status;
+      let text: string;
+      try {
+        text = await res.text();
+      } catch (e) {
+        throw attachFailureDiagnostic(e, {
+          provider: 'camofox',
+          apiStatus,
+          reason: bodyReadFailureReason(e),
+        });
+      }
+      const err = new Error(`camofox ${method} ${path} -> ${apiStatus}: ${text.slice(0, 300)}`) as Error & {
+        apiStatus?: number;
+        provider?: string;
+      };
+      err.apiStatus = apiStatus;
+      err.provider = 'camofox';
+      throw err;
     }
     const ct = res.headers.get('content-type') ?? '';
-    if (ct.includes('application/json')) return res.json();
-    return res.text();
+    try {
+      if (ct.includes('application/json')) return await res.json();
+      return await res.text();
+    } catch (e) {
+      throw attachFailureDiagnostic(e, {
+        provider: 'camofox',
+        reason: bodyReadFailureReason(e, responseDecodeReason('camofox')),
+      });
+    }
   }
 
   /** Open a tab for url, run JS to return full-page HTML, then close the tab. */
-  async fetch(url: string, opts?: { waitMs?: number; evaluateJs?: string }): Promise<string> {
+  async fetch(url: string, opts?: CamofoxFetchOpts): Promise<string> {
     const r = await this.fetchWithStatus(url, opts);
     return r.html;
   }
@@ -51,12 +88,28 @@ export class CamofoxBackend {
   /** fetch() plus the target page's real HTTP status (null when unknowable). */
   async fetchWithStatus(
     url: string,
-    opts?: { waitMs?: number; evaluateJs?: string },
+    opts?: CamofoxFetchOpts,
   ): Promise<{ html: string; status: number | null }> {
     let lastErr: unknown;
+    const runDispatch = opts?.dispatchGate ?? (<T>(start: () => Promise<T>) => start());
+    const articleCall = opts?.dispatchGate !== undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        return (await this.fetchOnce(url, opts, true)) as { html: string; status: number | null };
+        const result = (await runDispatch(() =>
+          this.fetchOnce(url, opts, true) as Promise<
+            string | { html: string; status: number | null; throttlePublished?: boolean }
+          >,
+        )) as { html: string; status: number | null; throttlePublished?: boolean };
+        if (articleCall && result.status === 429) {
+          const err = new Error(`camofox fetch ${url} -> 429`) as Error & {
+            status?: number;
+            cooldownPublished?: boolean;
+          };
+          err.status = 429;
+          err.cooldownPublished = result.throttlePublished === true;
+          throw err;
+        }
+        return result;
       } catch (e) {
         lastErr = e;
         // Retry transient 5xx once with a short pause — the browser can still
@@ -72,9 +125,9 @@ export class CamofoxBackend {
 
   private async fetchOnce(
     url: string,
-    opts?: { waitMs?: number; evaluateJs?: string },
+    opts?: CamofoxFetchOpts,
     wantStatus = false,
-  ): Promise<string | { html: string; status: number | null }> {
+  ): Promise<string | { html: string; status: number | null; throttlePublished?: boolean }> {
     // camofox-browser v1.13+ requires sessionKey (a tab-group identifier; any
     // label works) alongside userId — we reuse user_id as the group label.
     const tab = (await this.request('POST', '/tabs', {
@@ -110,10 +163,15 @@ export class CamofoxBackend {
       if (wantStatus) {
         if (val && typeof val === 'object') {
           const v = val as { html?: unknown; status?: unknown };
-          return {
+          const result = {
             html: typeof v.html === 'string' ? v.html : String(v.html ?? ''),
             status: typeof v.status === 'number' ? v.status : null,
           };
+          if (result.status === 429 && opts?.dispatchGate !== undefined && opts?.onPublisherThrottle) {
+            const published = await opts.onPublisherThrottle(url).catch(() => false);
+            return { ...result, throttlePublished: published };
+          }
+          return result;
         }
         return { html: String(val ?? ''), status: null };
       }

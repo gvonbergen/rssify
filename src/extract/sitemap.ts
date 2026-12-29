@@ -1,4 +1,5 @@
 import { load } from 'cheerio';
+import { SITEMAP_EMIT_RETRY_MS } from '../contract.ts';
 import type {
   Backends,
   DiscoveredItem,
@@ -141,7 +142,7 @@ export const SITEMAP_NO_VALIDATOR_RECHECK_MS = 24 * 60 * 60 * 1000;
 /** A child is "current" when its reliable lastmod/URL date is this recent. */
 export const SITEMAP_CURRENT_WINDOW_MS = 45 * 24 * 60 * 60 * 1000;
 /** Re-emit an attempted-but-unstored URL only after this long. */
-export const SITEMAP_EMIT_RETRY_MS = 24 * 60 * 60 * 1000;
+export { SITEMAP_EMIT_RETRY_MS };
 
 /** Language tokens recognized in sitemap/child URLs (en/de + common names). */
 const LANGUAGE_TOKEN = String.raw`(?:en|de|fr|es|it|pt|nl|pl|ru|ja|zh|ko|ar|hi|tr|sv|da|fi|no|cs|el|he|uk|english|german|deutsch|french|spanish)`;
@@ -1169,7 +1170,6 @@ export function createMemorySitemapStore(
         }
         const userOwned = prev.selectionSource === 'user';
         sources.set(incoming.url, {
-          ...prev,
           ...incoming,
           selected: userOwned ? prev.selected : incoming.selected,
           selectionSource: userOwned ? prev.selectionSource : incoming.selectionSource,
@@ -2217,6 +2217,7 @@ async function discoverFromSelectedSources(
   for (const e of all) if (!byUrl.has(e.url)) byUrl.set(e.url, e);
   const candidates: CandidateEntry[] = [];
   for (const e of byUrl.values()) {
+    if (ctx.isExhaustedUrl?.(e.url)) continue;
     if (ctx.isKnownUrl && (await ctx.isKnownUrl(e.url))) continue;
     if (
       ctx.isKnownUrl &&
@@ -2256,7 +2257,10 @@ async function discoverFromSelectedSources(
     { selected: selected.length, candidates: kept.length, usable },
     'sitemap: discovered candidates from selected sources',
   );
-  return kept.map((e) => ({ url: e.url }));
+  return kept.map((e) => ({
+    url: e.url,
+    sitemapPriorEmittedAt: e.lastEmittedAt ?? 0,
+  }));
 }
 
 /**

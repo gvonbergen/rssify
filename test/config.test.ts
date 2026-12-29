@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { configGet, configSet, DEFAULT_CONFIG, loadConfig, loadEnvFile } from '../src/config.ts';
+import { camofoxBaseUrl, camofoxConfigured, configGet, configSet, DEFAULT_CONFIG, ensureConfig, firecrawlConfigured, firecrawlEndpoint, loadConfig, loadEnvFile } from '../src/config.ts';
+import { resolveArticleEngines } from '../src/engines.ts';
 import { makeTempDir, removeTempDir } from './helpers.ts';
 
 test('loadEnvFile parses comments, whitespace, quoted values, and malformed lines', async () => {
@@ -73,5 +74,111 @@ test('loadConfig surfaces malformed YAML instead of silently using unsafe defaul
     assert.throws(() => loadConfig({ configPath, envPath: join(dir, '.env') }));
   } finally {
     await removeTempDir(dir);
+  }
+});
+
+test('an omitted engine matches fresh config unless Firecrawl is configured; explicit choices win', async () => {
+  const dir = await makeTempDir();
+  try {
+    const paths = {
+      configPath: join(dir, 'fresh', 'config.yaml'),
+      envPath: join(dir, 'fresh', '.env'),
+    };
+    ensureConfig(paths);
+    assert.equal(loadConfig(paths).defaults.engine, 'plain');
+
+    const existing = { configPath: join(dir, 'existing.yaml'), envPath: join(dir, '.env') };
+    for (const [yaml, engine] of [
+      ['server:\n  host: 0.0.0.0\n  port: 3000\n', 'plain'],
+      ['backends:\n  firecrawl:\n    api_key: test-key\n', 'firecrawl'],
+      ['backends:\n  firecrawl:\n    base_url: http://localhost:3002\n', 'firecrawl'],
+      ['backends:\n  firecrawl:\n    api_key: test-key\n    base_url: ""\n', 'plain'],
+      ['defaults:\n  engine: firecrawl\n', 'firecrawl'],
+      ['defaults:\n  engine: camofox\n', 'camofox'],
+      ['defaults:\n  engine: plain\nbackends:\n  firecrawl:\n    api_key: test-key\n', 'plain'],
+    ]) {
+      await writeFile(existing.configPath, yaml, 'utf8');
+      assert.equal(loadConfig(existing).defaults.engine, engine, yaml);
+    }
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
+test('loadConfig preserves explicit null engine priority and Firecrawl base URL', async () => {
+  const dir = await makeTempDir();
+  try {
+    const configPath = join(dir, 'config.yaml');
+    await writeFile(
+      configPath,
+      'backends:\n  firecrawl:\n    api_key: test-key\n    base_url: null\ndefaults:\n  engine: plain\n  engine_priority: null\n',
+      'utf8',
+    );
+    const config = loadConfig({ configPath, envPath: join(dir, '.env') });
+    assert.equal(config.defaults.engine_priority as unknown, null);
+    assert.equal(config.backends.firecrawl.base_url as unknown, null);
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
+test('loadConfig preserves explicit null engine for selected-fallback validation', async () => {
+  const dir = await makeTempDir();
+  try {
+    const configPath = join(dir, 'config.yaml');
+    await writeFile(configPath, 'defaults:\n  engine: null\n  engine_priority: []\n', 'utf8');
+    const config = loadConfig({ configPath, envPath: join(dir, '.env') });
+    assert.equal(config.defaults.engine as unknown, null);
+    const resolved = resolveArticleEngines(config, {});
+    assert.deepEqual(resolved.engines, []);
+    assert.match(resolved.error ?? '', /defaults\.engine/);
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
+test('firecrawl endpoint construction rejects unusable URLs and preserves path prefixes', () => {
+  const fc = structuredClone(DEFAULT_CONFIG.backends.firecrawl);
+  fc.api_key = 'test-key';
+  fc.base_url = 'https://firecrawl.example/proxy';
+  assert.equal(firecrawlConfigured(fc), true);
+  assert.equal(firecrawlEndpoint(fc), 'https://firecrawl.example/proxy/v2/scrape');
+
+  fc.base_url = 'https://firecrawl.example/proxy/?route=api';
+  assert.equal(firecrawlConfigured(fc), false);
+  assert.equal(firecrawlEndpoint(fc), null);
+
+  fc.base_url = 'https://firecrawl.example/proxy#fragment';
+  assert.equal(firecrawlConfigured(fc), false);
+  assert.equal(firecrawlEndpoint(fc), null);
+
+  fc.base_url = 'https://user:pass@firecrawl.example';
+  assert.equal(firecrawlConfigured(fc), false);
+  assert.equal(firecrawlEndpoint(fc), null);
+
+  fc.api_key = '';
+  fc.base_url = 'http://localhost:3002/prefix';
+  assert.equal(firecrawlConfigured(fc), true);
+  assert.equal(firecrawlEndpoint(fc), 'http://localhost:3002/prefix/v2/scrape');
+  fc.base_url = 'https://api.firecrawl.dev';
+  assert.equal(firecrawlConfigured(fc), false);
+});
+
+test('camofox base URL rule preserves path prefixes and rejects unusable forms', () => {
+  const camo = structuredClone(DEFAULT_CONFIG.backends.camofox);
+  camo.base_url = 'https://browser.example/proxy/';
+  assert.equal(camofoxBaseUrl(camo.base_url), 'https://browser.example/proxy');
+  assert.equal(camofoxConfigured(camo), true);
+
+  for (const bad of [
+    'https://browser.example/proxy?route=api',
+    'https://browser.example/proxy#fragment',
+    'https://user:pass@browser.example',
+    '',
+    'ftp://browser.example',
+  ]) {
+    camo.base_url = bad;
+    assert.equal(camofoxBaseUrl(bad), null, bad);
+    assert.equal(camofoxConfigured(camo), false, bad);
   }
 });

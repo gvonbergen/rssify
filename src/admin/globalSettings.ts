@@ -18,9 +18,9 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import YAML from 'yaml';
-import { configGet, configSet, configWriteValue, loadConfig, loadEnvFile, resolveConfigPaths, resolveSitemapLanguages, setEnvVar, type AppConfig, type ConfigPaths } from '../config.ts';
+import { camofoxBaseUrl, configGet, configSet, configWriteValue, firecrawlEndpoint, hasFirecrawlApiKey, loadConfig, loadEnvFile, resolveConfigPaths, resolveSitemapLanguages, setEnvVar, type AppConfig, type ConfigPaths } from '../config.ts';
 import { validateCron } from '../cron.ts';
-import { ENGINE_NAMES, type EngineName } from '../engines.ts';
+import { ENGINE_NAMES, isStoredEnginePriorityInvalid, validateEnginePriority, type EngineName } from '../engines.ts';
 import { MAX_WEBSITE_ITEM_LIMIT } from '../server.ts';
 import { resolveLlmEndpoints, type LlmEndpointConfig } from '../llm.ts';
 
@@ -41,7 +41,9 @@ export interface GlobalSettings {
   feedItemLimit: number;
   keepContentForever: boolean;
   engine: EngineName;
+  engineInvalid: boolean;
   enginePriority: EngineName[];
+  enginePriorityInvalid: boolean;
   scrapeConcurrency: number;
   scrapeDelayLowerSec: number;
   scrapeDelayUpperSec: number;
@@ -275,15 +277,18 @@ export function validateGlobalPatch(patch: GlobalSettingsPatch, config: AppConfi
     } else if (!httpUrl(p.publicUrl.trim()))
       errors.push({ field: 'publicUrl', message: 'must be an http(s) URL (or empty to clear)' });
   }
-  if (p.camofoxBaseUrl !== undefined && !httpUrl(p.camofoxBaseUrl))
-    errors.push({ field: 'camofoxBaseUrl', message: 'must be a valid http(s) URL' });
+  if (p.camofoxBaseUrl !== undefined && p.camofoxBaseUrl !== '' && camofoxBaseUrl(p.camofoxBaseUrl) === null)
+    errors.push({ field: 'camofoxBaseUrl', message: 'must be a valid http(s) URL without credentials, query or fragment' });
   if (p.camofoxUserId !== undefined && (typeof p.camofoxUserId !== 'string' || p.camofoxUserId.length > 200))
     errors.push({ field: 'camofoxUserId', message: 'must be a string (≤ 200 chars)' });
   if (p.camofoxRequestTimeoutMs !== undefined && !isPositiveInt(p.camofoxRequestTimeoutMs))
     errors.push({ field: 'camofoxRequestTimeoutMs', message: 'must be a positive integer (ms)' });
   if (p.firecrawlMode !== undefined && p.firecrawlMode !== 'cloud' && p.firecrawlMode !== 'selfhosted')
     errors.push({ field: 'firecrawlMode', message: 'must be "cloud" or "selfhosted"' });
-  if (p.firecrawlBaseUrl !== undefined && !httpUrl(p.firecrawlBaseUrl))
+  if (
+    p.firecrawlBaseUrl !== undefined &&
+    firecrawlEndpoint({ ...config.backends.firecrawl, base_url: p.firecrawlBaseUrl }) === null
+  )
     errors.push({ field: 'firecrawlBaseUrl', message: 'must be a valid http(s) URL' });
   if (p.firecrawlRequestTimeoutMs !== undefined && !isPositiveInt(p.firecrawlRequestTimeoutMs))
     errors.push({ field: 'firecrawlRequestTimeoutMs', message: 'must be a positive integer (ms)' });
@@ -402,6 +407,10 @@ export function readGlobalSettings(paths: ConfigPaths = {}): GlobalSettings {
   // fresh install has empty literal keys in config.yaml, so the env check
   // is what makes a configSet(.env) write visible as "set" here.
   const env = loadEnvFile(resolveConfigPaths(paths).envPath);
+  const rawEnginePriority: unknown = cfg.defaults.engine_priority;
+  const enginePriority = (Array.isArray(rawEnginePriority) ? validateEnginePriority(rawEnginePriority) : null) ?? [];
+  const rawEngine: unknown = cfg.defaults.engine;
+  const engineInvalid = typeof rawEngine !== 'string' || !(ENGINE_NAMES as readonly string[]).includes(rawEngine);
   const llmEndpoints: LlmEndpointView[] = (cfg.backends.llm ?? [])
     .filter((e): e is LlmEndpointConfig => !!e && typeof e.name === 'string')
     .map((e) => ({
@@ -419,8 +428,10 @@ export function readGlobalSettings(paths: ConfigPaths = {}): GlobalSettings {
     websiteItemLimit: cfg.defaults.website_item_limit,
     feedItemLimit: cfg.defaults.feed_item_limit,
     keepContentForever: cfg.storage.keep_content_forever,
-    engine: cfg.defaults.engine,
-    enginePriority: [...cfg.defaults.engine_priority],
+    engine: (engineInvalid ? '' : rawEngine) as EngineName,
+    engineInvalid,
+    enginePriority,
+    enginePriorityInvalid: isStoredEnginePriorityInvalid(rawEnginePriority),
     scrapeConcurrency: cfg.defaults.scrape_concurrency,
     scrapeDelayLowerSec: cfg.defaults.scrape_delay.lower_sec,
     scrapeDelayUpperSec: cfg.defaults.scrape_delay.upper_sec,
@@ -449,7 +460,7 @@ export function readGlobalSettings(paths: ConfigPaths = {}): GlobalSettings {
       baseUrl: cfg.backends.firecrawl.base_url,
       requestTimeoutMs: cfg.backends.firecrawl.request_timeout_ms,
       apiKeySet:
-        cfg.backends.firecrawl.api_key.trim() !== '' ||
+        hasFirecrawlApiKey(cfg.backends.firecrawl) ||
         (env.FIRECRAWL_API_KEY ?? '').trim() !== '',
     },
     plain: {

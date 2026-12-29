@@ -11,9 +11,10 @@
 # Two things to change when deploying on ANOTHER machine (not your Mac):
 #   * server.host in config.yaml must be 0.0.0.0 — 127.0.0.1 binds only the
 #     container loopback, so the published port would not answer.
-#   * defaults.engine: camofox points at 192.168.1.110:9377 (your LAN). On a
-#     remote box switch to `defaults.engine: firecrawl` (works via the cloud
-#     API with FIRECRAWL_API_KEY) or point camofox.base_url at a reachable host.
+#   * config.example.yaml selects defaults.engine: plain and leaves Camofox
+#     disabled. On a remote box use plain (or firecrawl with
+#     FIRECRAWL_API_KEY), or set backends.camofox.base_url to a reachable host
+#     and select camofox.
 name: rssify
 
 services:

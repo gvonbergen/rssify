@@ -80,7 +80,7 @@ export async function discover(
     const tb = b.hintDate ? Date.parse(b.hintDate) : 0;
     return (tb || 0) - (ta || 0);
   });
-  return items.slice(0, max);
+  return items.filter((item) => !ctx.isExhaustedUrl?.(item.url)).slice(0, max);
 }
 
 export async function parse(
