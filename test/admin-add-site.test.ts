@@ -15,7 +15,7 @@
  * The in-flight window is deterministic: the stub parks the robots.txt
  * fetch on a gate the test controls.
  */
-import { test, after } from 'node:test';
+import { test, after, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
@@ -23,24 +23,24 @@ import { join } from 'node:path';
 import YAML from 'yaml';
 import { createApp } from '../src/server.ts';
 import { DEFAULT_CONFIG, type AppConfig } from '../src/config.ts';
-import { ROOT } from '../src/logger.ts';
+import { logger, ROOT } from '../src/logger.ts';
 import { getSite, listSections, openDb, type Db } from '../src/db.ts';
 import { makeTempDir, removeTempDir } from './helpers.ts';
 
 /** Stub globalThis.fetch (the boundary the add-auto-discovery tests use):
  *  records every requested URL and delegates to `routes`. A route may
  *  return a Response or a promise of one (the gate parks on a promise). */
-function stubFetch(routes: (url: string) => Response | Promise<Response>): {
+function stubFetch(routes: (url: string, init?: RequestInit) => Response | Promise<Response>): {
   fetched: string[];
   restore: () => void;
 } {
   const original = globalThis.fetch;
   const fetched: string[] = [];
-  globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const url =
       typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
     fetched.push(url);
-    return routes(url);
+    return routes(url, init);
   }) as typeof fetch;
   return { fetched, restore: () => void (globalThis.fetch = original) };
 }
@@ -93,13 +93,11 @@ interface Fixture {
   app: ReturnType<typeof createApp>;
 }
 
-async function addFixture(): Promise<Fixture> {
+async function addFixture(engine: AppConfig['defaults']['engine'] = 'plain'): Promise<Fixture> {
   const dir = await makeTempDir();
   const config: AppConfig = structuredClone(DEFAULT_CONFIG);
   config.storage.db_path = join(dir, 'state.sqlite');
-  // The synthetic fixtures are served through stubbed plain fetches (the
-  // add-auto-discovery pattern): no browser/firecrawl backend in the loop.
-  config.defaults.engine = 'plain';
+  config.defaults.engine = engine;
   // Tests never wait on the production delay band (testConfig defaults it to
   // zero): add-time pacing adds a multi-second sleep per probe otherwise.
   config.defaults.scrape_delay = { lower_sec: 0, upper_sec: 0 };
@@ -267,7 +265,32 @@ test('input shape: non-JSON, missing url and non-http(s) URLs are 400 field erro
   }
 });
 
-test('launch: the shared add() service runs in the background; the job reports the registered feed', async () => {
+function captureAddLogs(t: TestContext) {
+  const records: Array<Record<string, unknown>> = [];
+  const previousLevel = logger.level;
+  logger.level = 'info';
+  t.after(() => { logger.level = previousLevel; });
+  const write = process.stdout.write.bind(process.stdout);
+  t.mock.method(process.stdout, 'write', (...args: Parameters<typeof write>) => {
+    const text = String(args[0]);
+    if (!text.startsWith('{')) return write(...args);
+    const record = JSON.parse(text);
+    if (record.operation !== 'admin-add') return write(...args);
+    records.push(record);
+    return true;
+  });
+  return records;
+}
+
+function assertAddLogSequence(records: Array<Record<string, unknown>>, terminal: string) {
+  assert.equal(records[0]?.event, 'started');
+  assert.equal(records.at(-1)?.event, terminal);
+  assert.equal(typeof records[0]?.jobId, 'string');
+  assert.ok(records.every((record) => record.jobId === records[0].jobId));
+}
+
+test('launch: the shared add() service runs in the background; the job reports the registered feed', async (t) => {
+  const records = captureAddLogs(t);
   const fx = await addFixture();
   const stub = stubFetch(siteRoutes('oksite.test'));
   let site: string | undefined;
@@ -294,6 +317,10 @@ test('launch: the shared add() service runs in the background; the job reports t
     // The job's progress log is the add service's own log (honest reporting).
     assert.ok(job.log.some((l) => l.includes('robots:')), 'the robots.txt verdict must be reported');
     assert.ok(job.log.some((l) => l.includes('Registered site')));
+    assertAddLogSequence(records, 'succeeded');
+    assert.ok(records.some((r) => r.event === 'progress' && r.stage === 'robots'));
+    assert.ok(records.some((r) => r.event === 'progress' && r.stage === 'registered'));
+    assert.doesNotMatch(JSON.stringify(records), /oksite\.test|Ok Site/);
 
     // The registration really happened — same rows `rssify add` commits.
     assert.ok(getSite(fx.db, job.result.site));
@@ -301,6 +328,53 @@ test('launch: the shared add() service runs in the background; the job reports t
   } finally {
     stub.restore();
     removeGeneratedSite(site);
+    fx.db.close();
+    await removeTempDir(fx.dir);
+  }
+});
+
+test('sitemap discovery followed by a Firecrawl 429 is visible in Admin and redacted on stdout', async (t) => {
+  const records = captureAddLogs(t);
+  const fx = await addFixture('firecrawl');
+  const origin = 'https://add-log-failure.test';
+  const url = `${origin}/news/private-path?token=query-secret#private-fragment`;
+  const providerBody = 'Keyless free-tier limit; credential=provider-secret; sign up at https://signup.test/private';
+  const sitemap = `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${origin}/news/private-path/2026-08-12/private-story</loc></url></urlset>`;
+  const stub = stubFetch((requestUrl, init) => {
+    if (requestUrl === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    assert.equal(requestUrl, 'https://api.firecrawl.dev/v2/scrape');
+    const target = new URL(JSON.parse(String(init?.body)).url);
+    if (target.pathname === '/sitemap.xml') return Response.json({ data: { html: sitemap } });
+    if (target.pathname === '/news/private-path') return Response.json({ data: { html: '<html><title>News</title></html>' } });
+    assert.match(target.pathname, /private-story$/);
+    return new Response(providerBody, { status: 429, headers: { 'Retry-After': '0' } });
+  });
+  try {
+    const cookie = await login(fx.app);
+    const res = await fx.app.request(`${BASE}/admin/add`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', cookie },
+      body: JSON.stringify({ url, name: 'Sensitive feed name' }),
+    });
+    assert.deepEqual(await res.json(), { ok: true, status: 'started' });
+    const job = await waitForTerminalJob(fx.app, cookie, url);
+    assert.equal(job.state, 'failed');
+    assert.equal(job.result, null);
+    assert.ok(job.log.some((l) => l.includes('sitemap: discovered candidates')));
+    assert.ok(job.log.some((l) => l.includes('provider-secret')));
+    assert.ok(job.error?.includes(providerBody));
+    assert.ok(job.error?.includes(url));
+
+    assertAddLogSequence(records, 'failed');
+    assert.ok(records.some((r) => r.event === 'progress' && r.stage === 'sitemap-candidates'));
+    const terminal = records.at(-1);
+    assert.equal(terminal?.stage, 'article-parse');
+    assert.equal(terminal?.provider, 'firecrawl');
+    assert.equal(terminal?.status, 429);
+    assert.equal(terminal?.level, 50);
+    assert.doesNotMatch(JSON.stringify(records), /add-log-failure\.test|private-path|query-secret|private-fragment|private-story|Sensitive feed name|provider-secret|signup\.test|Keyless free-tier/);
+  } finally {
+    stub.restore();
     fx.db.close();
     await removeTempDir(fx.dir);
   }

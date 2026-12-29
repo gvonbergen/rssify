@@ -15,6 +15,8 @@
  * until the same URL is added again or the process restarts. Finished jobs
  * are bounded (MAX_JOBS) so the registry cannot grow without limit.
  */
+import { randomUUID } from 'node:crypto';
+import { logger } from '../logger.ts';
 import type { AppConfig } from '../config.ts';
 import type { Db } from '../db.ts';
 import { add, type AddResult } from '../add.ts';
@@ -41,6 +43,29 @@ const JOB_LOG_MAX = 500;
 const MAX_JOBS = 50;
 
 const jobs = new Map<string, AddJob>();
+
+// Dashboard lines can contain submitted URLs, article text and provider bodies.
+// Recognize milestones, but only emit fixed labels, never any of that text.
+function progressStage(line: string): string | undefined {
+  if (line.startsWith('robots:')) return 'robots';
+  if (line.startsWith('add: fetching index page')) return 'index-fetch';
+  if (line.includes('sitemap: discovered candidates')) return 'sitemap-candidates';
+  if (line.includes('sitemap: HTTP 429 — per-host backoff recorded')) return 'sitemap-throttled';
+  if (line.startsWith('dry-run parse of ')) return 'candidate-parse-failed';
+  if (line.startsWith('auto-extraction dry-run failed:')) return 'dry-run-failed';
+  if (line.startsWith('sitemap sources:')) return 'sitemap-inventory';
+  if (line.startsWith('add: checking the channel feed')) return 'channel-feed-check';
+  if (line.startsWith('Registered ')) return 'registered';
+}
+
+function failureFields(message: string): { stage?: string; provider?: string; status?: number } {
+  const parseFailure = 'parse failed for the first candidates: ';
+  if (!message.includes(parseFailure)) return {};
+  if (message.includes(`${parseFailure}Error: firecrawl /v2/scrape -> 429:`)) {
+    return { stage: 'article-parse', provider: 'firecrawl', status: 429 };
+  }
+  return { stage: 'article-parse' };
+}
 
 /** The job for this exact URL, or undefined when it was never submitted. */
 export function getAddJob(url: string): AddJob | undefined {
@@ -94,6 +119,9 @@ export function startAdd(
   jobs.set(url, job);
   pruneFinished();
 
+  const log = logger.child({ operation: 'admin-add', jobId: randomUUID() });
+  log.info({ event: 'started', force }, 'Admin add started');
+
   void add(db, config, url, name, {
     force,
     onLog: (line) => {
@@ -101,17 +129,21 @@ export function startAdd(
       if (job.log.length > JOB_LOG_MAX) {
         job.log.splice(0, job.log.length - JOB_LOG_MAX);
       }
+      const stage = progressStage(line);
+      if (stage) log.info({ event: 'progress', stage }, 'Admin add progress');
     },
   }).then(
     (result: AddResult) => {
       job.state = 'done';
       job.result = { site: result.site, section: result.section, newDomain: result.newDomain };
       job.finishedAt = Date.now();
+      log.info({ event: 'succeeded', newDomain: result.newDomain }, 'Admin add succeeded');
     },
     (e: unknown) => {
       job.state = 'failed';
       job.error = e instanceof Error ? e.message : String(e);
       job.finishedAt = Date.now();
+      log.error({ event: 'failed', ...failureFields(job.error) }, 'Admin add failed; see dashboard for details');
     },
   );
   return { status: 'started' };
