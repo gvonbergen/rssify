@@ -93,8 +93,10 @@ async function buildAddSnapshot(
   engine: EngineName,
   url: string,
   log: string[],
+  onEvent?: (event: AddEvent) => void,
 ): Promise<AddSnapshot> {
   log.push(`add: fetching index page via '${engine}' backend...`);
+  onEvent?.({ stage: 'index-fetch' });
   let html: string;
   if (engine === 'firecrawl') {
     const r = await backends.firecrawl.scrape(url, {});
@@ -252,15 +254,28 @@ function dryRunContext(
     languages?: string[];
     backoff?: ScraperContext['sitemapBackoff'];
   },
+  onEvent?: (event: AddEvent) => void,
 ): ScraperContext {
   const kv: ScraperKV = {
     get: async () => null,
     set: async () => {},
     del: async () => {},
   };
+  const emitSitemapEvent = (args: unknown[]): void => {
+    if (!onEvent || args.length < 2 || typeof args[0] !== 'object' || typeof args[1] !== 'string') return;
+    const msg = args[1];
+    if (msg === 'sitemap: discovered candidates' || msg === 'sitemap: discovered candidates from selected sources') {
+      onEvent({ stage: 'sitemap-candidates' });
+    } else if (msg.startsWith('sitemap: HTTP 429 — per-host backoff recorded')) {
+      onEvent({ stage: 'sitemap-throttled' });
+    }
+  };
   return {
     logger: {
-      info: (...a) => logBuf.push('[dry] ' + a.map(formatLogArg).join(' ')),
+      info: (...a) => {
+        emitSitemapEvent(a);
+        logBuf.push('[dry] ' + a.map(formatLogArg).join(' '));
+      },
       warn: (...a) => logBuf.push('[dry:warn] ' + a.map(formatLogArg).join(' ')),
       error: (...a) => logBuf.push('[dry:error] ' + a.map(formatLogArg).join(' ')),
       debug: () => {},
@@ -287,9 +302,11 @@ function sitemapSetupSummary(
   sources: SitemapSourceRecord[],
   languages: string[],
   autoSelect: boolean,
+  onEvent?: (event: AddEvent) => void,
 ): SitemapSourceRecord[] {
   const selected = sources.filter((s) => s.selected);
   const verified = sources.filter((s) => s.state === 'verified').length;
+  onEvent?.({ stage: 'sitemap-inventory' });
   log.push(
     `sitemap sources: ${sources.length} discovered (${verified} verified), ` +
       `${selected.length} selected for languages ${languages.join(', ') || '(none)'}` +
@@ -307,6 +324,49 @@ function sitemapSetupSummary(
 
 /** Every dry-run candidate was deferred by the source itself (not an error). */
 export class DryRunDeferredError extends Error {}
+
+export type AddEventStage =
+  | 'robots'
+  | 'index-fetch'
+  | 'sitemap-candidates'
+  | 'sitemap-throttled'
+  | 'candidate-parse-failed'
+  | 'dry-run-failed'
+  | 'sitemap-inventory'
+  | 'channel-feed-check'
+  | 'registered';
+
+export interface AddEvent {
+  stage: AddEventStage;
+  provider?: string;
+  status?: number;
+}
+
+type FailureFields = { stage?: string; provider?: string; status?: number };
+
+function failureFieldsFromError(err: unknown): FailureFields {
+  if (!err || typeof err !== 'object') return {};
+  const e = err as Record<string, unknown>;
+  const out: FailureFields = {};
+  if (typeof e['stage'] === 'string') out.stage = e['stage'];
+  if (typeof e['provider'] === 'string') out.provider = e['provider'];
+  if (typeof e['status'] === 'number' && Number.isFinite(e['status'])) out.status = e['status'];
+  return out;
+}
+
+function candidateFailureFields(fields: FailureFields): { provider?: string; status?: number } {
+  const out: { provider?: string; status?: number } = {};
+  if (fields.provider !== undefined) out.provider = fields.provider;
+  if (fields.status !== undefined) out.status = fields.status;
+  return out;
+}
+
+function attachFailureFields(err: Error, fields: FailureFields): Error {
+  for (const [key, value] of Object.entries(fields)) {
+    if (value !== undefined) (err as unknown as Record<string, unknown>)[key] = value;
+  }
+  return err;
+}
 
 /**
  * Side-effect-free dry run: load module, discover on the initial section, then
@@ -331,6 +391,7 @@ export async function dryRun(opts: {
   sitemapProbeCache?: Map<string, SitemapProbeRecord>;
   sitemapLanguages?: string[];
   sitemapBackoff?: ScraperContext['sitemapBackoff'];
+  onEvent?: (event: AddEvent) => void;
 }): Promise<{ candidates: DiscoveredItem[]; article: Article }> {
   const scraper = await loadScraperFor(opts.site, opts.modulePath);
   const ctx = dryRunContext(
@@ -349,12 +410,20 @@ export async function dryRun(opts: {
       languages: opts.sitemapLanguages,
       backoff: opts.sitemapBackoff,
     },
+    opts.onEvent,
   );
   const candidates = await scraper.discover(ctx, opts.backends, opts.section);
   if (!candidates || candidates.length === 0) {
     throw new Error('discover returned no candidates for the index URL');
   }
-  const article = await parseFirstValid(scraper, ctx, opts.backends, candidates, opts.logBuf);
+  const article = await parseFirstValid(
+    scraper,
+    ctx,
+    opts.backends,
+    candidates,
+    opts.logBuf,
+    opts.onEvent,
+  );
   return { candidates, article };
 }
 
@@ -365,6 +434,7 @@ async function parseFirstValid(
   backends: Backends,
   candidates: DiscoveredItem[],
   logBuf: string[],
+  onEvent?: (event: AddEvent) => void,
 ): Promise<Article> {
   let lastErr: unknown = null;
   let attempted = 0;
@@ -395,9 +465,14 @@ async function parseFirstValid(
         return article;
       }
       lastErr = new Error(`parse returned an invalid Article for ${cand.url} (url and non-empty html required)`);
+      onEvent?.({ stage: 'candidate-parse-failed' });
     } catch (e) {
       lastErr = e;
       logBuf.push(`dry-run parse of ${cand.url} failed: ${String(e).slice(0, 160)}`);
+      onEvent?.({
+        stage: 'candidate-parse-failed',
+        ...candidateFailureFields(failureFieldsFromError(e)),
+      });
     }
   }
   if (deferred > 0 && deferred === attempted) {
@@ -405,7 +480,12 @@ async function parseFirstValid(
     // configuration error, so the caller must not report a failure.
     throw new DryRunDeferredError(`parse deferred the first candidates: ${String(lastErr)}`);
   }
-  throw new Error(`parse failed for the first candidates: ${String(lastErr)}`);
+  const lastFields = failureFieldsFromError(lastErr);
+  const err = new Error(`parse failed for the first candidates: ${String(lastErr)}`);
+  throw attachFailureFields(err, {
+    stage: 'article-parse',
+    ...candidateFailureFields(lastFields),
+  });
 }
 
 export interface AddResult {
@@ -437,15 +517,20 @@ export async function add(
   config: AppConfig,
   url: string,
   name?: string,
-  opts: { force?: boolean; onLog?: (line: string) => void } = {},
+  opts: {
+    force?: boolean;
+    onLog?: (line: string) => void;
+    onEvent?: (event: AddEvent) => void;
+  } = {},
 ): Promise<AddResult> {
   const log: string[] = liveLog(opts.onLog);
+  const emit = opts.onEvent;
 
   // A YouTube channel URL is an explicit source type: it gets a dedicated
   // site record backed by the shared youtube-channel module — neither the
   // existing-domain section logic (mode B) nor the generic discovery applies.
   if (detectYouTubeChannelUrl(url)) {
-    return await youtubeChannelAdd(db, config, url, name?.trim() ?? '', log);
+    return await youtubeChannelAdd(db, config, url, name?.trim() ?? '', log, emit);
   }
   if (isYouTubeVideoUrl(url)) {
     throw new Error(
@@ -481,6 +566,7 @@ export async function add(
     force: opts.force,
     log,
   });
+  emit?.({ stage: 'robots' });
   // The same robots.txt response also carries the site's advertised sitemap
   // locations (`Sitemap:` directives). They feed registration-time discovery
   // and are persisted with the site config for later runs — runtime
@@ -554,6 +640,7 @@ export async function add(
       sitemapProbeCache,
       sitemapLanguages,
       sitemapBackoff: sitemapBackoffStore(db),
+      onEvent: emit,
     });
     // Inventory: an existing feed with saved sources may auto-select newly
     // discovered QUALIFIED ones (verified article sources with credible
@@ -576,6 +663,7 @@ export async function add(
         languages: sitemapLanguages,
         backoff: sitemapBackoffStore(db),
       },
+      emit,
     );
     const existingSelected = existingSources.some((s) => s.selected);
     let inventory: SitemapSourceRecord[] = [];
@@ -593,7 +681,7 @@ export async function add(
       log.push(`sitemap inventory warning: ${String((e as Error)?.message ?? e)}`);
       inventory = await sitemapStore.listSources();
     }
-    sitemapSetupSummary(log, inventory, sitemapLanguages, existingSelected);
+    sitemapSetupSummary(log, inventory, sitemapLanguages, existingSelected, emit);
     insertSection(db, {
       site: existingSite.site,
       section,
@@ -605,6 +693,7 @@ export async function add(
     updateSiteConfig(db, existingSite.site, JSON.stringify(configInputs));
     replaceSitemapSources(db, existingSite.site, inventory);
     log.push(`Registered section '${section}' on existing site '${existingSite.site}' (index: ${indexUrl})`);
+    emit?.({ stage: 'registered' });
     return { site: existingSite.site, section, newDomain: false, log, sitemapSources: inventory };
   }
 
@@ -614,16 +703,30 @@ export async function add(
   //      There is no escalation path: when auto-discovery cannot cover the
   //      site the add fails with an actionable error and nothing is registered.
   const siteName = name as string;
-  const snapshot = await buildAddSnapshot(backends, engine, url, log);
-  const auto = await tryGenericAdd(db, config, url, engine, snapshot, siteName, advertisedSitemaps, log);
+  const snapshot = await buildAddSnapshot(backends, engine, url, log, emit);
+  const auto = await tryGenericAdd(
+    db,
+    config,
+    url,
+    engine,
+    snapshot,
+    siteName,
+    advertisedSitemaps,
+    log,
+    emit,
+  );
   if (auto.ok) return auto.result;
-  throw new Error(auto.detail);
+  const err = new Error(auto.detail);
+  if (auto.failure) attachFailureFields(err, auto.failure);
+  throw err;
 }
 
 /** Outcome of the generic auto-extraction attempt: the registered site, or
  *  the actionable reason it could not be registered (a failed attempt writes
  *  nothing back: the generated module/sidecar are removed again). */
-type GenericAddOutcome = { ok: true; result: AddResult } | { ok: false; detail: string };
+type GenericAddOutcome =
+  | { ok: true; result: AddResult }
+  | { ok: false; detail: string; failure?: FailureFields };
 
 /**
  * App-authored site: probe the fetched page, generate a thin generic
@@ -638,6 +741,7 @@ async function tryGenericAdd(
   name: string,
   advertisedSitemaps: string[],
   log: string[],
+  onEvent?: (event: AddEvent) => void,
 ): Promise<GenericAddOutcome> {
   const backends = buildBackends(config);
   const section = deriveSectionId(url);
@@ -704,14 +808,18 @@ async function tryGenericAdd(
       sitemapProbeCache,
       sitemapLanguages,
       sitemapBackoff: sitemapBackoffStore(db),
+      onEvent,
     });
   } catch (e) {
     log.push(`auto-extraction dry-run failed: ${String(e)}`);
+    onEvent?.({ stage: 'dry-run-failed' });
     rmSync(join(ROOT, modulePath), { force: true });
     rmSync(configFile, { force: true });
+    const failure = failureFieldsFromError(e);
     return {
       ok: false,
       detail: discoveryFailureDetail(url, log, String(e).replace(/^Error:\s*/, '')),
+      ...(Object.keys(failure).length ? { failure } : {}),
     };
   }
   if (dry.candidates.length < 3) {
@@ -746,6 +854,7 @@ async function tryGenericAdd(
       languages: sitemapLanguages,
       backoff: sitemapBackoffStore(db),
     },
+    onEvent,
   );
   let inventory: SitemapSourceRecord[] = [];
   try {
@@ -764,7 +873,7 @@ async function tryGenericAdd(
     log.push(`sitemap inventory warning: ${String((e as Error)?.message ?? e)}`);
     inventory = await sitemapStore.listSources();
   }
-  sitemapSetupSummary(log, inventory, sitemapLanguages, true);
+  sitemapSetupSummary(log, inventory, sitemapLanguages, true, onEvent);
 
   // Feed name is user-provided (mandatory) — never lifted from the page. The
   // sidecar/snapshot title stays available as context only.
@@ -790,6 +899,7 @@ async function tryGenericAdd(
   });
   replaceSitemapSources(db, ident, inventory);
   log.push(`Registered site '${ident}' with auto-extracted template (section '${section}', index ${indexUrl})`);
+  onEvent?.({ stage: 'registered' });
   return { ok: true, result: { site: ident, section, newDomain: true, log, sitemapSources: inventory } };
 }
 
@@ -912,6 +1022,7 @@ async function youtubeChannelAdd(
   url: string,
   name: string,
   log: string[],
+  onEvent?: (event: AddEvent) => void,
 ): Promise<AddResult> {
   log.push('add: YouTube channel URL — creating an explicit `youtube-channel` source (no generic discovery)');
   const backends = buildBackends(config);
@@ -949,6 +1060,7 @@ async function youtubeChannelAdd(
 
   const feedUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`;
   log.push(`add: checking the channel feed ${feedUrl}`);
+  onEvent?.({ stage: 'channel-feed-check' });
   let feed: ChannelFeed;
   try {
     const xml = await backends.plain.fetch(feedUrl, {
@@ -1010,6 +1122,7 @@ async function youtubeChannelAdd(
     created_at: nowMs(),
   });
   log.push(`Registered YouTube channel site '${ident}' (module ${YOUTUBE_CHANNEL_MODULE})`);
+  onEvent?.({ stage: 'registered' });
 
   // Best-effort dry run: exercises the transcript + LLM path for one video.
   // A failure only warns — the video description is the designed fallback.
@@ -1027,6 +1140,7 @@ async function youtubeChannelAdd(
       followDepth: config.defaults.follow_depth,
       followUntil404: config.defaults.follow_until_404,
       llm: resolveLlmEndpoints(config, configJson),
+      onEvent,
     });
     log.push(`dry run: parsed "${dry.article.title}" (${dry.article.html.length} chars)`);
   } catch (e) {

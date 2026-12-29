@@ -90,9 +90,12 @@ export class FirecrawlBackend {
     let res = await this.postJson('/v2/scrape', body, url);
     if (!res.ok) {
       const text = await res.text();
-      throw new Error(
+      const err = new Error(
         `firecrawl /v2/scrape -> ${res.status}: ${text.slice(0, 300)}`,
-      );
+      ) as Error & { status?: number; provider?: string };
+      err.status = res.status;
+      err.provider = 'firecrawl';
+      throw err;
     }
     const json = (await res.json()) as { data?: { html?: string; metadata?: Record<string, unknown> } };
     const data = json.data ?? {};
@@ -104,11 +107,14 @@ export class FirecrawlBackend {
       if (Number.isFinite(statusCode) && statusCode >= 100 && statusCode <= 599) {
         const err = new Error(
           `firecrawl returned no HTML for ${url} -> ${statusCode}`,
-        ) as Error & { status?: number };
+        ) as Error & { status?: number; provider?: string };
         err.status = statusCode;
+        err.provider = 'firecrawl';
         throw err;
       }
-      throw new Error('firecrawl returned no HTML for ' + url);
+      const err = new Error('firecrawl returned no HTML for ' + url) as Error & { provider?: string };
+      err.provider = 'firecrawl';
+      throw err;
     }
     return { html, metadata };
   }

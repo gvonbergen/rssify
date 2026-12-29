@@ -53,9 +53,11 @@ export class PlainBackend {
     if (!res.ok && !(allowNotModified && res.status === 304)) {
       const err = new Error(`plain fetch ${url} -> ${res.status}`) as Error & {
         status?: number;
+        provider?: string;
         retryAfterMs?: number;
       };
       err.status = res.status;
+      err.provider = 'plain';
       if (res.status === 429) {
         // Surface the server's Retry-After so throttle-aware callers (the
         // sitemap backoff) can honour it instead of guessing a cooldown.

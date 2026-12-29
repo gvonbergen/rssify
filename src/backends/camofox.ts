@@ -35,7 +35,13 @@ export class CamofoxBackend {
     });
     if (!res.ok) {
       const text = await res.text();
-      throw new Error(`camofox ${method} ${path} -> ${res.status}: ${text.slice(0, 300)}`);
+      const err = new Error(`camofox ${method} ${path} -> ${res.status}: ${text.slice(0, 300)}`) as Error & {
+        status?: number;
+        provider?: string;
+      };
+      err.status = res.status;
+      err.provider = 'camofox';
+      throw err;
     }
     const ct = res.headers.get('content-type') ?? '';
     if (ct.includes('application/json')) return res.json();

@@ -267,19 +267,21 @@ test('input shape: non-JSON, missing url and non-http(s) URLs are 400 field erro
 
 function captureAddLogs(t: TestContext) {
   const records: Array<Record<string, unknown>> = [];
+  const output: string[] = [];
   const previousLevel = logger.level;
   logger.level = 'info';
   t.after(() => { logger.level = previousLevel; });
   const write = process.stdout.write.bind(process.stdout);
   t.mock.method(process.stdout, 'write', (...args: Parameters<typeof write>) => {
     const text = String(args[0]);
+    output.push(text);
     if (!text.startsWith('{')) return write(...args);
     const record = JSON.parse(text);
     if (record.operation !== 'admin-add') return write(...args);
     records.push(record);
     return true;
   });
-  return records;
+  return { records, output };
 }
 
 function assertAddLogSequence(records: Array<Record<string, unknown>>, terminal: string) {
@@ -290,7 +292,7 @@ function assertAddLogSequence(records: Array<Record<string, unknown>>, terminal:
 }
 
 test('launch: the shared add() service runs in the background; the job reports the registered feed', async (t) => {
-  const records = captureAddLogs(t);
+  const { records, output } = captureAddLogs(t);
   const fx = await addFixture();
   const stub = stubFetch(siteRoutes('oksite.test'));
   let site: string | undefined;
@@ -320,7 +322,7 @@ test('launch: the shared add() service runs in the background; the job reports t
     assertAddLogSequence(records, 'succeeded');
     assert.ok(records.some((r) => r.event === 'progress' && r.stage === 'robots'));
     assert.ok(records.some((r) => r.event === 'progress' && r.stage === 'registered'));
-    assert.doesNotMatch(JSON.stringify(records), /oksite\.test|Ok Site/);
+    assert.doesNotMatch(output.join(''), /oksite\.test|Ok Site/);
 
     // The registration really happened — same rows `rssify add` commits.
     assert.ok(getSite(fx.db, job.result.site));
@@ -334,7 +336,7 @@ test('launch: the shared add() service runs in the background; the job reports t
 });
 
 test('sitemap discovery followed by a Firecrawl 429 is visible in Admin and redacted on stdout', async (t) => {
-  const records = captureAddLogs(t);
+  const { records, output } = captureAddLogs(t);
   const fx = await addFixture('firecrawl');
   const origin = 'https://add-log-failure.test';
   const url = `${origin}/news/private-path?token=query-secret#private-fragment`;
@@ -372,7 +374,7 @@ test('sitemap discovery followed by a Firecrawl 429 is visible in Admin and reda
     assert.equal(terminal?.provider, 'firecrawl');
     assert.equal(terminal?.status, 429);
     assert.equal(terminal?.level, 50);
-    assert.doesNotMatch(JSON.stringify(records), /add-log-failure\.test|private-path|query-secret|private-fragment|private-story|Sensitive feed name|provider-secret|signup\.test|Keyless free-tier/);
+    assert.doesNotMatch(output.join(''), /add-log-failure\.test|private-path|query-secret|private-fragment|private-story|Sensitive feed name|provider-secret|signup\.test|Keyless free-tier/);
   } finally {
     stub.restore();
     fx.db.close();
