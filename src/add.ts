@@ -505,10 +505,12 @@ function providerRetryLogger(onEvent?: (event: AddEvent) => void): FirecrawlLogg
 }
 
 /**
- * Side-effect-free dry run: load module, discover on the initial section, then
- * parse ONE candidate. No DB writes, no content files; an LLM-consuming
- * module (youtube-channel) may make its transcript/LLM calls — that is the
- * point of validating the pipeline at add time.
+ * Dry run: load module, discover on the initial section, then parse candidates
+ * until one validates (up to 3 tries). It writes no site/section/content state
+ * and no module files, but a sample that receives a publisher 429 persists the
+ * shared per-host article cooldown in the DB. An LLM-consuming module
+ * (youtube-channel) may make its transcript/LLM calls — that is the point of
+ * validating the pipeline at add time.
  */
 export async function dryRun(opts: {
   site: string;

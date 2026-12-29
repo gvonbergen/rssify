@@ -39,7 +39,6 @@ import type {
   FetchCascade,
   ScraperContext,
   SiteScraper,
-  SitemapStore,
 } from './contract.ts';
 import {
   ArticleDeferredError,
@@ -298,38 +297,6 @@ export function withRateLimit(
   } as Backends;
 }
 
-function normalizeEmissionUrl(url: string): string {
-  try {
-    return normalizeUrl(url);
-  } catch {
-    return url;
-  }
-}
-
-async function restoreBlockedEmissions(
-  store: SitemapStore,
-  blocked: Map<string, number>,
-): Promise<void> {
-  if (blocked.size === 0) return;
-  const wanted = new Map<string, number>();
-  for (const [url, prior] of blocked) wanted.set(normalizeEmissionUrl(url), prior);
-  for (const source of await store.listSources()) {
-    if (!source.selected) continue;
-    const entries = await store.getEntries(source.url);
-    let changed = false;
-    for (const entry of entries) {
-      const key = normalizeEmissionUrl(entry.url);
-      if (!wanted.has(key)) continue;
-      const target = wanted.get(key) ?? 0;
-      if (entry.lastEmittedAt !== target) {
-        entry.lastEmittedAt = target;
-        changed = true;
-      }
-    }
-    if (changed) await store.replaceEntries(source.url, entries);
-  }
-}
-
 interface ScrapeResult {
   status: 'ok' | 'error' | 'partial';
   discovered: number;
@@ -428,7 +395,6 @@ export async function runSiteScrape(
     const rawBackends = buildBackends(config, log);
     const paceArticle = (b: Backends): Backends => withRateLimit(b, band, site, log);
     const backends: Backends = paceArticle(rawBackends);
-    const runtimeSitemapStore = sitemapStore(db, site);
 
     const sections = section
       ? [getSection(db, site, section)].filter((x): x is NonNullable<typeof x> => !!x)
@@ -536,8 +502,6 @@ export async function runSiteScrape(
         );
       }
       const indexed = fresh.map(({ cand, i }) => ({ cand, i }));
-      const deferredUrls = new Set<string>();
-      const blockedUrls = new Map<string, number>();
       const results = await mapLimit(indexed, config.defaults.scrape_concurrency, async ({ cand, i }) => {
         const total = fresh.length;
         const t0 = Date.now();
@@ -553,11 +517,6 @@ export async function runSiteScrape(
           ? backends
           : articleBackendsForCandidate(rawBackends, { cooldown, url: cand.url }, paceArticle);
         const defer = (err: InstanceType<typeof ArticleDeferredError>) => {
-          const dispatched = err.dispatched === true;
-          if (dispatched) deferredUrls.add(cand.url);
-          else if (cand.sitemapPriorEmittedAt !== undefined) {
-            blockedUrls.set(cand.url, cand.sitemapPriorEmittedAt);
-          }
           if (err.storageError) {
             secLog.warn(
               { idx: i + 1, total, url: cand.url, err: err.storageError },
@@ -714,20 +673,6 @@ export async function runSiteScrape(
           return { cand: cand.url, ok: false, inserted: 0, bodyGood: false, dateGood: false, paywalled: false, picture: false, dispatched: true } as const;
         }
       });
-      if (deferredUrls.size > 0) {
-        try {
-          await runtimeSitemapStore.clearEmitted?.([...deferredUrls]);
-        } catch (e) {
-          secLog.warn({ urls: [...deferredUrls], err: String(e) }, 'parse: could not release deferred sitemap emissions');
-        }
-      }
-      if (blockedUrls.size > 0) {
-        try {
-          await restoreBlockedEmissions(runtimeSitemapStore, blockedUrls);
-        } catch (e) {
-          secLog.warn({ urls: [...blockedUrls.keys()], err: String(e) }, 'parse: could not restore blocked sitemap emissions');
-        }
-      }
       const { newItems: secNewItems, paywalled, pictures, deferred } = summarizeParseResults(results, quality);
       newItems += secNewItems;
 
