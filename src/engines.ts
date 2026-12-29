@@ -61,7 +61,10 @@ export function filterConfiguredEngines(
   engines: EngineName[],
   config: AppConfig,
 ): EngineName[] {
-  const candidates = engines.filter((e) => e !== 'camofox' || camofoxConfigured(config.backends.camofox));
+  const known = engines.filter((e): e is EngineName =>
+    (ENGINE_NAMES as readonly string[]).includes(e),
+  );
+  const candidates = known.filter((e) => e !== 'camofox' || camofoxConfigured(config.backends.camofox));
   return candidates.filter(
     (e) => e !== 'firecrawl' || firecrawlConfigured(config.backends.firecrawl),
   );
@@ -70,11 +73,10 @@ export function filterConfiguredEngines(
 export function resolveArticleEngines(
   config: AppConfig,
   siteConfig: Record<string, unknown> | undefined,
-): { requested: EngineName[]; engines: EngineName[]; error: string | null } {
+): { engines: EngineName[]; error: string | null } {
   const requested = resolveEnginePriority(config, siteConfig);
   const engines = filterConfiguredEngines(requested, config);
   return {
-    requested,
     engines,
     error:
       engines.length === 0

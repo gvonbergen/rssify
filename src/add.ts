@@ -670,7 +670,7 @@ async function tryGenericAdd(
   let base = deriveBaseIdent(url);
   if (!isValidIdentifier(base)) base = 'site';
   let ident = base;
-  for (let n = 2; getSite(db, ident) || RESERVED.has(ident) || existsSync(join(ROOT, 'sites', `${ident}.ts`)) || existsSync(join(ROOT, 'sites', `${ident}.config.json`)); n++) {
+  for (let n = 2; getSite(db, ident) || RESERVED.has(ident) || existsSync(join(ROOT, 'sites', `${ident}.ts`)); n++) {
     ident = `${base}-${n}`;
   }
 
