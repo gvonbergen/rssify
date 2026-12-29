@@ -798,6 +798,30 @@ test('global settings: untouched engine choices are omitted while edited choices
   assert.deepEqual(patch.enginePriority, ['camofox', 'plain', 'firecrawl']);
 });
 
+test('global settings: invalid fallback placeholder preserves untouched and repairs to plain', async () => {
+  const withInvalidPlaceholder = (doc: any) => {
+    const select = doc.querySelector('select[name="engine"]');
+    select.innerHTML =
+      '<option value="" selected>Stored value is invalid — select an engine</option>' +
+      '<option value="plain">plain</option><option value="camofox">camofox</option><option value="firecrawl">firecrawl</option>';
+  };
+  const untouched = loadAdmin('settings.html', 'http://localhost/admin/settings', {
+    restore: withInvalidPlaceholder,
+  });
+  submit(untouched.win, untouched.win.document.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.equal('engine' in sent(untouched.calls).patch, false);
+
+  const repaired = loadAdmin('settings.html', 'http://localhost/admin/settings', {
+    restore: withInvalidPlaceholder,
+  });
+  const select = repaired.win.document.querySelector('select[name="engine"]') as any;
+  select.value = 'plain';
+  submit(repaired.win, repaired.win.document.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.equal(sent(repaired.calls).patch.engine, 'plain');
+});
+
 test('global settings: 400 field errors are surfaced', async () => {
   const { win } = loadAdmin('settings.html', 'http://localhost/admin/settings', {
     fetch: async () =>

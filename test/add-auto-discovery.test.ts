@@ -596,6 +596,7 @@ ${articleLinks.map((u) => `<a href="${u}">A substantial headline about markets t
     assert.ok(!firecrawlTargets.includes(excludedUrl));
     assert.ok(!stub.fetched.includes(excludedUrl));
     assert.deepEqual(firecrawlTargets, [articleLinks[0]]);
+    assert.ok(result.log.every((line) => !line.includes(excludedUrl)));
   } finally {
     stub.restore();
     db.close();

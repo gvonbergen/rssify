@@ -416,6 +416,25 @@ test('settings page keeps invalid stored engine priority until explicitly repair
   }
 });
 
+test('settings page shows an invalid fallback engine placeholder without echoing it', () =>
+  withFixture(async (fx) => {
+    await writeFile(
+      fx.paths.configPath,
+      `defaults:\n  engine: synthetic-fallback-secret\n  engine_priority: []\n`,
+      'utf8',
+    );
+    const app = appFor(fx);
+    const { cookie } = await signIn(app);
+    const res = await app.request(`${BASE}/admin/settings`, { headers: { cookie } });
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    const $ = load(html);
+    assert.doesNotMatch(html, /synthetic-fallback-secret/);
+    assert.equal($('select[name="engine"] option:selected').attr('value'), '');
+    assert.match($('select[name="engine"] option:selected').text(), /Stored value is invalid/);
+    assert.doesNotMatch($('body').text(), /falls back to the single-engine setting/);
+  }));
+
 test('per-feed invalid stored engine priority is distinct from inheritance and resettable', () =>
   withFixture(async (fx) => {
     insertSite(fx.db, siteRow('heise'));

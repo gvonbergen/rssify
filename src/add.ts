@@ -362,19 +362,10 @@ export async function dryRun(opts: {
   if (!discovered || discovered.length === 0) {
     throw new Error('discover returned no candidates for the index URL');
   }
-  const allowedCandidates = discovered.filter((cand) => {
-    const blEntry = matchUrlBlacklist(cand.url, opts.urlBlacklist);
-    if (blEntry) {
-      opts.logBuf.push(`dry-run skip candidate ${cand.url}: matches blacklist entry '${blEntry}'`);
-      return false;
-    }
-    const skipPattern = matchSkipPatterns(cand.url, opts.skipUrlPatterns);
-    if (skipPattern) {
-      opts.logBuf.push(`dry-run skip candidate ${cand.url}: matches skip pattern '${skipPattern}'`);
-      return false;
-    }
-    return true;
-  });
+  const allowedCandidates = discovered.filter(
+    (cand) =>
+      !matchUrlBlacklist(cand.url, opts.urlBlacklist) && !matchSkipPatterns(cand.url, opts.skipUrlPatterns),
+  );
   if (allowedCandidates.length === 0) {
     throw new Error('discover returned no usable candidates for the index URL');
   }

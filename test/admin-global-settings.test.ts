@@ -228,6 +228,23 @@ test('non-string Firecrawl api_key does not break Admin settings and respects .e
   }
 });
 
+test('readGlobalSettings hides an invalid stored fallback engine and marks it invalid', async () => {
+  const { dir, paths } = await isolatedConfig();
+  try {
+    const disk = YAML.parse(await readFile(paths.configPath, 'utf8')) as {
+      defaults: Record<string, unknown>;
+    };
+    disk.defaults.engine = 'synthetic-engine-secret';
+    await writeFile(paths.configPath, YAML.stringify(disk), 'utf8');
+    const view = readGlobalSettings(paths);
+    assert.equal(view.engineInvalid, true);
+    assert.equal(view.engine, '');
+    assert.doesNotMatch(JSON.stringify(view), /synthetic-engine-secret/);
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
 test('unrelated save preserves an invalid stored Firecrawl base URL when omitted', async () => {
   const { dir, paths } = await isolatedConfig();
   try {

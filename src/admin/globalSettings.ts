@@ -20,7 +20,7 @@ import { isDeepStrictEqual } from 'node:util';
 import YAML from 'yaml';
 import { configGet, configSet, configWriteValue, firecrawlEndpoint, hasFirecrawlApiKey, loadConfig, loadEnvFile, resolveConfigPaths, resolveSitemapLanguages, setEnvVar, type AppConfig, type ConfigPaths } from '../config.ts';
 import { validateCron } from '../cron.ts';
-import { ENGINE_NAMES, isStoredEnginePriorityInvalid, type EngineName } from '../engines.ts';
+import { ENGINE_NAMES, isStoredEnginePriorityInvalid, validateEnginePriority, type EngineName } from '../engines.ts';
 import { MAX_WEBSITE_ITEM_LIMIT } from '../server.ts';
 import { resolveLlmEndpoints, type LlmEndpointConfig } from '../llm.ts';
 
@@ -41,6 +41,7 @@ export interface GlobalSettings {
   feedItemLimit: number;
   keepContentForever: boolean;
   engine: EngineName;
+  engineInvalid: boolean;
   enginePriority: EngineName[];
   enginePriorityInvalid: boolean;
   scrapeConcurrency: number;
@@ -407,11 +408,9 @@ export function readGlobalSettings(paths: ConfigPaths = {}): GlobalSettings {
   // is what makes a configSet(.env) write visible as "set" here.
   const env = loadEnvFile(resolveConfigPaths(paths).envPath);
   const rawEnginePriority: unknown = cfg.defaults.engine_priority;
-  const enginePriority = Array.isArray(rawEnginePriority)
-    ? [...new Set(rawEnginePriority.filter(
-        (e): e is EngineName => typeof e === 'string' && (ENGINE_NAMES as readonly string[]).includes(e),
-      ))]
-    : [];
+  const enginePriority = (Array.isArray(rawEnginePriority) ? validateEnginePriority(rawEnginePriority) : null) ?? [];
+  const rawEngine: unknown = cfg.defaults.engine;
+  const engineInvalid = typeof rawEngine !== 'string' || !(ENGINE_NAMES as readonly string[]).includes(rawEngine);
   const llmEndpoints: LlmEndpointView[] = (cfg.backends.llm ?? [])
     .filter((e): e is LlmEndpointConfig => !!e && typeof e.name === 'string')
     .map((e) => ({
@@ -429,7 +428,8 @@ export function readGlobalSettings(paths: ConfigPaths = {}): GlobalSettings {
     websiteItemLimit: cfg.defaults.website_item_limit,
     feedItemLimit: cfg.defaults.feed_item_limit,
     keepContentForever: cfg.storage.keep_content_forever,
-    engine: cfg.defaults.engine,
+    engine: (engineInvalid ? '' : rawEngine) as EngineName,
+    engineInvalid,
     enginePriority,
     enginePriorityInvalid: isStoredEnginePriorityInvalid(rawEnginePriority),
     scrapeConcurrency: cfg.defaults.scrape_concurrency,

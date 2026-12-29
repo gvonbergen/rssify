@@ -301,10 +301,13 @@ ${help}
 </div>`;
 }
 
-function selectField(opts: { id: string; name: string; label: string; value: string; options: string[]; help?: string; inherited?: boolean; preserveUntouched?: boolean }): string {
-  const options = opts.options
-    .map((o) => `<option value="${esc(o)}"${o === opts.value ? ' selected' : ''}>${esc(o)}</option>`)
-    .join('');
+function selectField(opts: { id: string; name: string; label: string; value: string; options: string[]; help?: string; inherited?: boolean; preserveUntouched?: boolean; placeholder?: string }): string {
+  const options = [
+    ...(opts.placeholder && !opts.options.includes(opts.value)
+      ? [`<option value="" selected>${esc(opts.placeholder)}</option>`]
+      : []),
+    ...opts.options.map((o) => `<option value="${esc(o)}"${o === opts.value ? ' selected' : ''}>${esc(o)}</option>`),
+  ].join('');
   const help = opts.help ? `<p class="field-help" id="${opts.id}-help">${esc(opts.help)}</p>` : '';
   const describedBy = opts.help ? ` aria-describedby="${opts.id}-help"` : '';
   return `<div class="admin-field${opts.inherited ? ' is-inherited' : ''}">
@@ -422,7 +425,7 @@ export function settingsPage(view: GlobalSettings, passwordSet: boolean): string
       'Scraping',
       'applies after server restart',
       [
-        selectField({ id: 'g-engine', name: 'engine', label: 'Fallback engine (legacy single-engine)', value: view.engine, options: [...ENGINE_NAMES], preserveUntouched: true, help: 'Default discovery engine, and the article engine when the cascade is disabled.' }),
+        selectField({ id: 'g-engine', name: 'engine', label: 'Fallback engine (legacy single-engine)', value: view.engine, options: [...ENGINE_NAMES], preserveUntouched: true, placeholder: view.engineInvalid ? 'Stored value is invalid — select an engine' : undefined, help: 'Default discovery engine, and the article engine when the cascade is disabled.' }),
         view.enginePriorityInvalid
           ? chipList(
               'enginePriority',
@@ -436,7 +439,9 @@ export function settingsPage(view: GlobalSettings, passwordSet: boolean): string
               'Fetch cascade order (first tries first)',
               view.enginePriority,
               view.enginePriority.length === 0
-                ? `Empty — runtime falls back to the single-engine setting '${view.engine}'.`
+                ? view.engineInvalid
+                  ? 'Empty — runtime also requires a valid fallback engine.'
+                  : `Empty — runtime falls back to the single-engine setting '${view.engine}'.`
                 : 'Unconfigured engines are skipped automatically.',
               { preserveUntouched: true },
             ),
