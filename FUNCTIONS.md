@@ -93,7 +93,7 @@ All commands open the DB via `withDb()` (creates config if missing). Invoke:
 | `delete-article <site> <hash>` | Delete exactly one item plus its cleaned/raw/metadata artifacts (legacy `.llm.json` files are cleaned up too if present). Copy the full 40-character hash from a listing's `/<site>/item/<hash>` link; site/section state is preserved. | |
 | `logs <site>` | Recent scrape runs + tail of `logs/rssify.log` for the site. | `--tail <n>` (default 50) |
 | `config show` | Print merged config (secrets masked). | |
-| `config set <key> <value>` | Set dotted config path; `*api_key*`/`*KEY*`/`admin.password` values go to `.env`. | |
+| `config set <key> <value>` | Set dotted config path; `*api_key*`/`*KEY*`/`admin.password` values go to `.env` (writing `admin.password` is refused while process `ADMIN_PASSWORD` is defined). | |
 
 ---
 
@@ -701,7 +701,9 @@ Row interfaces: `SiteRow`, `SectionRow`, `ItemRow`, `RunRow`, `ScrapeQuality`.
 Loaded by `src/config.ts`; `DEFAULT_CONFIG` deep-merged with on-disk YAML,
 then `${VAR}` env expansion. Secrets (`*api_key*`) live in `.env`
 (`FIRECRAWL_API_KEY`, `CAMOFOX_ACCESS_KEY`, `ADMIN_PASSWORD`) — i.e. every
-`*api_key*`/`*KEY*` path plus `admin.password`.
+`*api_key*`/`*KEY*` path plus `admin.password`. Process `ADMIN_PASSWORD`
+takes precedence over `.env` (even when empty), and `configSet` refuses to
+write `admin.password` while it is defined.
 
 ### `src/config.ts` exports
 
@@ -1274,12 +1276,18 @@ config.yaml, .env                  # global config + secrets
 ## 24. `src/admin/` — dashboard
 
 Password-protected settings surface served by `createApp` (§14). Sessions are
-in-memory; the password is read from `.env` on every login; the cookie is
-HttpOnly + SameSite=Lax + `Path=/admin` (+Secure on https or an https
-`server.public_url`). Mutation services share the CLI's config_json keys.
-An authenticated operator can rotate the password from the settings page
-(`POST /admin/password`, §5.1-3 of the parity audit); the CLI keeps the
-initial bootstrap and recovery (`rssify config set admin.password`).
+in-memory. The password comes from process `ADMIN_PASSWORD` (even when empty)
+before a fresh `.env` read on every login; an empty process value disables
+sign-in. The cookie is HttpOnly + SameSite=Lax + `Path=/admin` (+Secure on
+https or an https `server.public_url`). Mutation services share the CLI's
+config_json keys. In file mode (process `ADMIN_PASSWORD` unset), an
+authenticated operator can rotate the password from the settings page
+(`POST /admin/password`, §5.1-3 of the parity audit), and the CLI keeps the
+initial bootstrap and recovery (`rssify config set admin.password`). When
+process `ADMIN_PASSWORD` is defined, Admin disables password changes and
+explains why, and the CLI refuses password writes; rotate or recover it by
+updating the deployment's process environment and recreating or redeploying
+the container with the updated environment.
 
 ### `src/admin/auth.ts`
 
@@ -1294,7 +1302,7 @@ initial bootstrap and recovery (`rssify config set admin.password`).
 
 | Export | Signature | Notes |
 |---|---|---|
-| `createAdminApp` | `(db, bootConfig, { paths, auth? }) → Hono` | Login/logout, the signed-in operator's `POST /password` change (current password required + confirmation; `configSet` → `.env`; other sessions revoked; 500 on an unwritable `.env`), dashboard data, global and per-feed page/save routes, the per-feed `POST /sites/:site/sitemaps/discover` bounded inventory refresh (discovers/verifies sources without changing saved selections), the per-feed `POST /sites/:site/scrape` launch route (background `runSiteScrape`; answers started / already-running / 400 / 404, never the scrape outcome), the per-article `POST /sites/:site/articles/:hash/delete` route (reuses `deleteStoredArticle`; the body's `confirm` must equal the hash — unconfirmed is a 400 cancel), and the dashboard registration routes `POST /add` + `GET /add/status` (background `add()` via §24's addJobs registry; answers started / already-running / 400 field errors, the outcome via the status poll); every mutation body must be JSON (`{patch}` for saves, `{}` for scrape/discover, `{confirm: <hash>}` for article delete, `{url, name?, force?}` for add; native urlencoded posts are accepted by the login and password routes only) |
+| `createAdminApp` | `(db, bootConfig, { paths, auth? }) → Hono` | Login/logout, the signed-in operator's `POST /password` change (file mode only; 403 when process `ADMIN_PASSWORD` is defined; current password required + confirmation; `configSet` → `.env`; other sessions revoked; 500 on an unwritable `.env`), dashboard data, global and per-feed page/save routes, the per-feed `POST /sites/:site/sitemaps/discover` bounded inventory refresh (discovers/verifies sources without changing saved selections), the per-feed `POST /sites/:site/scrape` launch route (background `runSiteScrape`; answers started / already-running / 400 / 404, never the scrape outcome), the per-article `POST /sites/:site/articles/:hash/delete` route (reuses `deleteStoredArticle`; the body's `confirm` must equal the hash — unconfirmed is a 400 cancel), and the dashboard registration routes `POST /add` + `GET /add/status` (background `add()` via §24's addJobs registry; answers started / already-running / 400 field errors, the outcome via the status poll); every mutation body must be JSON (`{patch}` for saves, `{}` for scrape/discover, `{confirm: <hash>}` for article delete, `{url, name?, force?}` for add; native urlencoded posts are accepted by the login and password routes only) |
 
 Internal: `readJson` (content-type + object guard), `readPatch`, `settingsError`
 (field-error mapping), `isRecord`, `BAD_BODY`, `BAD_PASSWORD_BODY`, `TABS`.
