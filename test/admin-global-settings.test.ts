@@ -211,6 +211,23 @@ test('validateGlobalPatch enforces type, range, and endpoint-name rules', async 
   }
 });
 
+test('non-string Firecrawl api_key does not break Admin settings and respects .env indicator', async () => {
+  const { dir, paths } = await isolatedConfig();
+  try {
+    const disk = YAML.parse(await readFile(paths.configPath, 'utf8')) as {
+      backends: { firecrawl: Record<string, unknown> };
+    };
+    disk.backends.firecrawl.api_key = 123456;
+    disk.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+    await writeFile(paths.configPath, YAML.stringify(disk), 'utf8');
+    assert.equal(readGlobalSettings(paths).firecrawl.apiKeySet, false);
+    await writeFile(paths.envPath, 'CAMOFOX_ACCESS_KEY=camo-secret\nFIRECRAWL_API_KEY=env-key\n', 'utf8');
+    assert.equal(readGlobalSettings(paths).firecrawl.apiKeySet, true);
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
 test('unrelated save preserves an invalid stored Firecrawl base URL when omitted', async () => {
   const { dir, paths } = await isolatedConfig();
   try {

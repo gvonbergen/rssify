@@ -218,7 +218,7 @@ function reorderList(
   label: string,
   items: string[],
   note?: string,
-  opts: { inherited?: boolean; reset?: boolean } = {},
+  opts: { inherited?: boolean; reset?: boolean; preserveUntouched?: boolean } = {},
 ): string {
   const badge = opts.inherited ? inheritBadge('default') : '';
   const reset = opts.reset ? resetButton(field) : '';
@@ -237,7 +237,7 @@ function reorderList(
   const hint = note ? `<p class="muted">${esc(note)}</p>` : '';
   return `<div class="admin-field${opts.inherited ? ' is-inherited' : ''}">
 ${fieldHeading(label, badge, reset)}
-<ul class="reorder-list" data-field="${esc(field)}" data-initial='${esc(JSON.stringify(items))}'>
+<ul class="reorder-list" data-field="${esc(field)}" data-initial='${esc(JSON.stringify(items))}'${opts.preserveUntouched ? ' data-preserve-untouched' : ''}>
 <input type="hidden" name="${esc(field)}" value='${esc(JSON.stringify(items))}'>
 ${rows}
 </ul>
@@ -301,7 +301,7 @@ ${help}
 </div>`;
 }
 
-function selectField(opts: { id: string; name: string; label: string; value: string; options: string[]; help?: string; inherited?: boolean }): string {
+function selectField(opts: { id: string; name: string; label: string; value: string; options: string[]; help?: string; inherited?: boolean; preserveUntouched?: boolean }): string {
   const options = opts.options
     .map((o) => `<option value="${esc(o)}"${o === opts.value ? ' selected' : ''}>${esc(o)}</option>`)
     .join('');
@@ -309,7 +309,7 @@ function selectField(opts: { id: string; name: string; label: string; value: str
   const describedBy = opts.help ? ` aria-describedby="${opts.id}-help"` : '';
   return `<div class="admin-field${opts.inherited ? ' is-inherited' : ''}">
 <label for="${opts.id}">${esc(opts.label)}</label>
-<select id="${opts.id}" name="${opts.name}"${describedBy}>${options}</select>
+<select id="${opts.id}" name="${opts.name}"${describedBy}${opts.preserveUntouched ? ' data-preserve-untouched' : ''}>${options}</select>
 ${help}
 <p class="field-error" data-error-for="${opts.name}" hidden></p>
 </div>`;
@@ -422,7 +422,7 @@ export function settingsPage(view: GlobalSettings, passwordSet: boolean): string
       'Scraping',
       'applies after server restart',
       [
-        selectField({ id: 'g-engine', name: 'engine', label: 'Fallback engine (legacy single-engine)', value: view.engine, options: [...ENGINE_NAMES], help: 'Default discovery engine, and the article engine when the cascade is disabled.' }),
+        selectField({ id: 'g-engine', name: 'engine', label: 'Fallback engine (legacy single-engine)', value: view.engine, options: [...ENGINE_NAMES], preserveUntouched: true, help: 'Default discovery engine, and the article engine when the cascade is disabled.' }),
         view.enginePriorityInvalid
           ? chipList(
               'enginePriority',
@@ -438,6 +438,7 @@ export function settingsPage(view: GlobalSettings, passwordSet: boolean): string
               view.enginePriority.length === 0
                 ? `Empty — runtime falls back to the single-engine setting '${view.engine}'.`
                 : 'Unconfigured engines are skipped automatically.',
+              { preserveUntouched: true },
             ),
         textField({ id: 'g-conc', name: 'scrapeConcurrency', label: 'Scrape concurrency', type: 'number', value: String(view.scrapeConcurrency), min: 1, help: 'Number of article-fetch tasks processed in parallel within a scrape.' }),
         // FLAT names: GlobalSettingsPatch accepts scrapeDelayLowerSec / scrapeDelayUpperSec

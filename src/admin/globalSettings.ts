@@ -18,7 +18,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import YAML from 'yaml';
-import { configGet, configSet, configWriteValue, firecrawlEndpoint, loadConfig, loadEnvFile, resolveConfigPaths, resolveSitemapLanguages, setEnvVar, type AppConfig, type ConfigPaths } from '../config.ts';
+import { configGet, configSet, configWriteValue, firecrawlEndpoint, hasFirecrawlApiKey, loadConfig, loadEnvFile, resolveConfigPaths, resolveSitemapLanguages, setEnvVar, type AppConfig, type ConfigPaths } from '../config.ts';
 import { validateCron } from '../cron.ts';
 import { ENGINE_NAMES, isStoredEnginePriorityInvalid, type EngineName } from '../engines.ts';
 import { MAX_WEBSITE_ITEM_LIMIT } from '../server.ts';
@@ -460,7 +460,7 @@ export function readGlobalSettings(paths: ConfigPaths = {}): GlobalSettings {
       baseUrl: cfg.backends.firecrawl.base_url,
       requestTimeoutMs: cfg.backends.firecrawl.request_timeout_ms,
       apiKeySet:
-        cfg.backends.firecrawl.api_key.trim() !== '' ||
+        hasFirecrawlApiKey(cfg.backends.firecrawl) ||
         (env.FIRECRAWL_API_KEY ?? '').trim() !== '',
     },
     plain: {

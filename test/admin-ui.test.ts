@@ -719,8 +719,6 @@ const GLOBAL_BASELINE = {
   websiteItemLimit: 10,
   feedItemLimit: 10,
   keepContentForever: true,
-  engine: 'camofox',
-  enginePriority: ['plain', 'camofox', 'firecrawl'],
   scrapeConcurrency: 2,
   scrapeDelayLowerSec: 2,
   scrapeDelayUpperSec: 5,
@@ -766,6 +764,8 @@ test('global settings: preserve-untouched fields are omitted unless edited', asy
   const patch = sent(calls).patch;
   assert.equal('firecrawlBaseUrl' in patch, false);
   assert.equal('skipUrlPatterns' in patch, false);
+  assert.equal('engine' in patch, false);
+  assert.equal('enginePriority' in patch, false);
   assert.equal(patch.feedItemLimit, 10);
 
   const edited = loadAdmin('settings.html', 'http://localhost/admin/settings', {
@@ -783,6 +783,19 @@ test('global settings: preserve-untouched fields are omitted unless edited', asy
   const editedPatch = sent(edited.calls).patch;
   assert.equal(editedPatch.firecrawlBaseUrl, 'http://localhost:3002');
   assert.deepEqual(editedPatch.skipUrlPatterns, ['example.com/quote/*']);
+});
+
+test('global settings: untouched engine choices are omitted while edited choices post', async () => {
+  const { win, calls } = loadAdmin('settings.html', 'http://localhost/admin/settings');
+  const doc = win.document;
+  (doc.querySelector('select[name="engine"]') as any).value = 'firecrawl';
+  const list = doc.querySelector('.reorder-list[data-field="enginePriority"]') as any;
+  click(win, list.querySelector('li[data-name="plain"] [data-reorder="down"]'));
+  submit(win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  const patch = sent(calls).patch;
+  assert.equal(patch.engine, 'firecrawl');
+  assert.deepEqual(patch.enginePriority, ['camofox', 'plain', 'firecrawl']);
 });
 
 test('global settings: 400 field errors are surfaced', async () => {

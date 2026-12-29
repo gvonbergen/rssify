@@ -550,7 +550,7 @@
         const field = list.dataset.field;
         if (field && field in patch && !differs(patch, field)) delete patch[field];
       }
-      for (const el of qsa('input[data-preserve-untouched][name]', form)) {
+      for (const el of qsa('input[data-preserve-untouched][name], select[data-preserve-untouched][name], textarea[data-preserve-untouched][name]', form)) {
         const field = el.name;
         if (field && field in patch && !differs(patch, field)) delete patch[field];
       }

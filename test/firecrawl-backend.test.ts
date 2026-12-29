@@ -147,6 +147,24 @@ test('scrape honors Retry-After and retries once on a 429', async () => {
   }
 });
 
+test('non-string api_key is not sent as an Authorization header', async () => {
+  const stub = stubFetch([
+    { status: 200, body: JSON.stringify({ data: { html: '<p>ok</p>', metadata: {} } }) },
+  ]);
+  const backendWithNumericKey = new FirecrawlBackend({
+    ...cfg,
+    api_key: 123456 as unknown as string,
+    base_url: 'http://firecrawl.test:3002/proxy',
+  });
+  try {
+    await backendWithNumericKey.scrape('https://firecrawl.dev/x');
+    assert.equal(stub.calls[0].url, 'http://firecrawl.test:3002/proxy/v2/scrape');
+    assert.equal(stub.calls[0].auth, undefined);
+  } finally {
+    stub.restore();
+  }
+});
+
 test('scrape dispatches the normalized endpoint for path-prefixed base URLs', async () => {
   const stub = stubFetch([
     { status: 200, body: JSON.stringify({ data: { html: '<p>ok</p>', metadata: {} } }) },

@@ -1,4 +1,4 @@
-import { firecrawlEndpoint, type BackendFirecrawlConfig } from '../config.ts';
+import { firecrawlEndpoint, hasFirecrawlApiKey, type BackendFirecrawlConfig } from '../config.ts';
 import type {
   DispatchGate,
   FirecrawlResult,
@@ -52,7 +52,7 @@ export class FirecrawlBackend {
     dispatchGate?: DispatchGate,
   ): Promise<Response> {
     const headers: Record<string, string> = { 'content-type': 'application/json' };
-    if (this.cfg.api_key) headers['authorization'] = `Bearer ${this.cfg.api_key}`;
+    if (hasFirecrawlApiKey(this.cfg)) headers['authorization'] = `Bearer ${this.cfg.api_key}`;
 
     const endpoint = firecrawlEndpoint(this.cfg);
     if (!endpoint) throw new Error('firecrawl base_url is not a usable http(s) endpoint');
