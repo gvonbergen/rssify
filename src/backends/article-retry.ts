@@ -9,12 +9,15 @@ export class ArticleDeferredError extends Error {
   retryAfterMs: number;
   engine?: string;
   dispatched?: boolean;
-  constructor(url: string, retryAfterMs: number) {
+  constructor(url: string, retryAfterMs: number, dispatched: boolean) {
     super(
-      `article fetch ${url} -> 429 (deferred; retry after ${Math.ceil(retryAfterMs / 1000)}s)`,
+      dispatched
+        ? `article fetch ${url} -> 429 (deferred; retry after ${Math.ceil(retryAfterMs / 1000)}s)`
+        : `article fetch ${url} skipped — host cooldown active (retry after ${Math.ceil(retryAfterMs / 1000)}s)`,
     );
     this.name = 'ArticleDeferredError';
     this.retryAfterMs = retryAfterMs;
+    this.dispatched = dispatched;
   }
 }
 
@@ -68,9 +71,7 @@ export async function awaitHostCooldown(
     const remaining = notBefore - now;
     if (remaining <= 0) return;
     if (notBefore > ensureWaitBudget(budget, now)) {
-      const error = new ArticleDeferredError(url, remaining);
-      error.dispatched = budget.dispatched === true;
-      throw error;
+      throw new ArticleDeferredError(url, remaining, budget.dispatched === true);
     }
     await new Promise<void>((resolve) => setTimeout(resolve, remaining));
   }
@@ -155,9 +156,7 @@ export function withArticleRetry(
             if (effective > evaluatedAt) {
               const cutoff = ensureWaitBudget(budget, evaluatedAt);
               if (effective > cutoff || retried) {
-                const deferred = new ArticleDeferredError(url, effective - evaluatedAt);
-                deferred.dispatched = true;
-                throw deferred;
+                throw new ArticleDeferredError(url, effective - evaluatedAt, true);
               }
               retried = true;
               await awaitHostCooldown(url, cooldown, budget);

@@ -312,10 +312,10 @@ function normalizeEmissionUrl(url: string): string {
 
 async function restoreBlockedEmissions(
   store: SitemapStore,
-  blocked: Map<string, number | undefined>,
+  blocked: Map<string, number>,
 ): Promise<void> {
   if (blocked.size === 0) return;
-  const wanted = new Map<string, number | undefined>();
+  const wanted = new Map<string, number>();
   for (const [url, prior] of blocked) wanted.set(normalizeEmissionUrl(url), prior);
   for (const source of await store.listSources()) {
     if (!source.selected) continue;
@@ -541,7 +541,7 @@ export async function runSiteScrape(
       }
       const indexed = fresh.map(({ cand, i }) => ({ cand, i }));
       const deferredUrls = new Set<string>();
-      const blockedUrls = new Map<string, number | undefined>();
+      const blockedUrls = new Map<string, number>();
       const results = await mapLimit(indexed, config.defaults.scrape_concurrency, async ({ cand, i }) => {
         const total = fresh.length;
         const t0 = Date.now();
@@ -557,8 +557,11 @@ export async function runSiteScrape(
           ? backends
           : articleBackendsForCandidate(rawBackends, { cooldown, url: cand.url }, paceArticle);
         const defer = (err: InstanceType<typeof ArticleDeferredError>) => {
-          if (err.dispatched) deferredUrls.add(cand.url);
-          else blockedUrls.set(cand.url, cand.sitemapPriorEmittedAt);
+          const dispatched = err.dispatched === true;
+          if (dispatched) deferredUrls.add(cand.url);
+          else if (cand.sitemapPriorEmittedAt !== undefined) {
+            blockedUrls.set(cand.url, cand.sitemapPriorEmittedAt);
+          }
           secLog.info(
             {
               idx: i + 1,
@@ -567,7 +570,9 @@ export async function runSiteScrape(
               engine: err.engine ?? 'article',
               retryAfterMs: err.retryAfterMs,
             },
-            'parse: article fetch throttled — deferred to a later run',
+            dispatched
+              ? 'parse: article fetch throttled — deferred to a later run'
+              : 'parse: article fetch skipped — host cooldown active',
           );
           return {
             cand: cand.url,
@@ -725,7 +730,7 @@ export async function runSiteScrape(
       newItems += secNewItems;
 
       const failed = results.filter((r) => !r.ok && !r.deferred).length;
-      const succeededCount = results.filter((r) => r.ok && !r.deferred).length;
+      const succeededCount = results.filter((r) => r.ok).length;
       const attemptedCount = results.filter((r) => !(r.deferred && r.dispatched === false)).length;
       attempts += attemptedCount;
       succeeded += succeededCount;

@@ -2259,7 +2259,7 @@ async function discoverFromSelectedSources(
   );
   return kept.map((e) => ({
     url: e.url,
-    ...(e.lastEmittedAt !== undefined ? { sitemapPriorEmittedAt: e.lastEmittedAt } : {}),
+    sitemapPriorEmittedAt: e.lastEmittedAt ?? 0,
   }));
 }
 
