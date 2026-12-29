@@ -104,6 +104,9 @@ export class FirecrawlBackend {
     const hasTargetStatus =
       Number.isFinite(statusCode) && statusCode >= 100 && statusCode <= 599;
     if (!html) {
+      if (rawHtml && hasTargetStatus && statusCode >= 200 && statusCode < 300) {
+        throw new Error('firecrawl returned no HTML for ' + url);
+      }
       if (hasTargetStatus) {
         const err = new Error(
           `firecrawl returned no HTML for ${url} -> ${statusCode}`,

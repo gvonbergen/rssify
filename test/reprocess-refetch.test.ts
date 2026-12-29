@@ -130,7 +130,17 @@ test('reprocess --refetch isolates a Firecrawl target 404 and updates later rows
 });
 
 test('reprocess --refetch keeps provider failures nonzero', async () => {
-  for (const statusCode of [401, 429]) {
+  const cases = [
+    { statusCode: 401, body: '{"error":"provider rejected request"}', requests: 1, expected: /firecrawl \/v2\/scrape -> 401/ },
+    { statusCode: 429, body: '{"error":"provider rejected request"}', requests: 2, expected: /firecrawl \/v2\/scrape -> 429/ },
+    {
+      statusCode: 200,
+      body: JSON.stringify({ data: { html: '<p>legacy html</p>', metadata: { statusCode: 200 } } }),
+      requests: 1,
+      expected: /firecrawl returned no HTML/,
+    },
+  ];
+  for (const testCase of cases) {
     const dir = await makeTempDir();
     const contentPath = join(dir, 'auth.html');
     await writeFile(contentPath, '<p>Old auth body</p>', 'utf8');
@@ -139,11 +149,11 @@ test('reprocess --refetch keeps provider failures nonzero', async () => {
       requests++;
       req.resume();
       req.on('end', () => {
-        res.writeHead(statusCode, {
+        res.writeHead(testCase.statusCode, {
           'content-type': 'application/json',
           'retry-after': '0',
         });
-        res.end('{"error":"provider rejected request"}');
+        res.end(testCase.body);
       });
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -188,10 +198,10 @@ test('reprocess --refetch keeps provider failures nonzero', async () => {
       });
       assert.notEqual(res.status, 0, `${res.stderr} ${res.stdout}`);
       assert.match(res.stderr, /fatal:/);
-      assert.match(res.stderr, new RegExp(`firecrawl \\/v2\\/scrape -> ${statusCode}`));
+      assert.match(res.stderr, testCase.expected);
       assert.doesNotMatch(res.stdout, /done:/);
       assert.equal(await readFile(contentPath, 'utf8'), '<p>Old auth body</p>');
-      assert.equal(requests, statusCode === 429 ? 2 : 1);
+      assert.equal(requests, testCase.requests);
     } finally {
       await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
       await removeTempDir(dir);
