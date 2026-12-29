@@ -795,6 +795,10 @@ program
           ].filter(Boolean);
           console.log(`updated [${bits.join(', ')}] ${row.url}`);
         } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          if (/^firecrawl \/v2\/scrape -> (401|403):/.test(msg)) {
+            throw e;
+          }
           failed++;
           console.log(`FAIL ${String(e).slice(0, 160)} ${row.url}`);
         }

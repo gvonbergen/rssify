@@ -128,3 +128,65 @@ test('reprocess --refetch isolates a Firecrawl target 404 and updates later rows
     await removeTempDir(dir);
   }
 });
+
+test('reprocess --refetch keeps provider authentication failures nonzero', async () => {
+  const dir = await makeTempDir();
+  const contentPath = join(dir, 'auth.html');
+  await writeFile(contentPath, '<p>Old auth body</p>', 'utf8');
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end('{"error":"invalid api key"}');
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('test server has no port');
+  try {
+    const configPath = join(dir, 'config.yaml');
+    const envPath = join(dir, '.env');
+    await writeFile(
+      configPath,
+      YAML.stringify({
+        storage: { data_dir: join(dir, 'data'), db_path: join(dir, 'state.sqlite') },
+        defaults: {
+          engine: 'firecrawl',
+          store_raw: false,
+          scrape_delay: { lower_sec: 0, upper_sec: 0 },
+        },
+        backends: {
+          firecrawl: {
+            mode: 'cloud',
+            base_url: `http://127.0.0.1:${address.port}`,
+            api_key: 'expired-key',
+            request_timeout_ms: 5000,
+          },
+        },
+      }),
+      'utf8',
+    );
+    await writeFile(envPath, '', 'utf8');
+    const { db } = openTempDb(dir);
+    insertSite(db, siteRow('example'));
+    insertSection(db, sectionRow('example', 'news'));
+    const item = itemRow('example', 'auth-hash', contentPath);
+    item.url = 'https://example.test/news/auth';
+    insertItem(db, item);
+    db.close();
+
+    const res = await runCli(['src/cli.ts', 'reprocess', 'example', '--refetch'], {
+      RSSIFY_CONFIG_PATH: configPath,
+      RSSIFY_ENV_PATH: envPath,
+      RSSIFY_TEST: '1',
+    });
+    assert.notEqual(res.status, 0, `${res.stderr} ${res.stdout}`);
+    assert.match(res.stderr, /fatal:/);
+    assert.match(res.stderr, /firecrawl \/v2\/scrape -> 401/);
+    assert.doesNotMatch(res.stdout, /done:/);
+    assert.equal(await readFile(contentPath, 'utf8'), '<p>Old auth body</p>');
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+    await removeTempDir(dir);
+  }
+});
