@@ -7,7 +7,6 @@ export const ARTICLE_RETRY_MAX_WAIT_MS = 30_000;
 export type ArticleDeferralReason = 'cooldown' | 'throttle';
 
 export class ArticleDeferredError extends Error {
-  status = 429;
   retryAfterMs: number;
   engine?: string;
   dispatched?: boolean;
@@ -152,65 +151,73 @@ export function withArticleRetry(
   opts: ArticleDestinationOptions,
 ): Backends {
   const { cooldown, url: targetUrl, budget } = opts;
+  const retry = async <T>(url: string, start: () => Promise<T>): Promise<T> => {
+    if (!sameDestination(url, targetUrl)) return start();
+    await awaitHostCooldown(url, cooldown, budget);
+    let retried = false;
+    for (;;) {
+      try {
+        return await start();
+      } catch (error) {
+        if (isArticleDeferredError(error)) throw error;
+        const throttle = error as { status?: number; retryAfterMs?: number } | null;
+        if (throttle?.status !== 429) throw error;
+        const requested = throttle.retryAfterMs;
+        const delay =
+          typeof requested === 'number' && Number.isFinite(requested) && requested >= 0
+            ? requested
+            : ARTICLE_RETRY_DEFAULT_MS;
+        const host = hostnameOf(url);
+        budget.dispatched = true;
+        let effective: number;
+        try {
+          await cooldown.setNotBefore(host, Date.now() + delay);
+          effective = cooldown.notBeforeSync(host);
+        } catch (storageError) {
+          const deferred = new ArticleDeferredError(url, delay, true, 'throttle');
+          deferred.storageError = String(storageError);
+          throw deferred;
+        }
+        const evaluatedAt = Date.now();
+        if (effective > evaluatedAt) {
+          const cutoff = ensureWaitBudget(budget, evaluatedAt);
+          if (effective > cutoff || retried) {
+            throw new ArticleDeferredError(url, effective - evaluatedAt, true, 'throttle');
+          }
+          retried = true;
+          try {
+            await awaitHostCooldown(url, cooldown, budget);
+            continue;
+          } catch (waitError) {
+            if (isArticleDeferredError(waitError)) throw waitError;
+            const deferred = new ArticleDeferredError(url, delay, true, 'throttle');
+            deferred.storageError = String(waitError);
+            throw deferred;
+          }
+        }
+        if (retried) throw error;
+        retried = true;
+      }
+    }
+  };
   return {
     ...backends,
     plain: {
       ...backends.plain,
-      async fetch(url, fetchOpts) {
-        if (!sameDestination(url, targetUrl)) {
-          return backends.plain.fetch(url, fetchOpts);
-        }
-        await awaitHostCooldown(url, cooldown, budget);
-        let retried = false;
-        for (;;) {
-          try {
-            return await backends.plain.fetch(url, fetchOpts);
-          } catch (error) {
-            if (isArticleDeferredError(error)) throw error;
-            const throttle = error as { status?: number; retryAfterMs?: number } | null;
-            if (throttle?.status !== 429) throw error;
-            const requested = throttle.retryAfterMs;
-            const delay =
-              typeof requested === 'number' && Number.isFinite(requested) && requested >= 0
-                ? requested
-                : ARTICLE_RETRY_DEFAULT_MS;
-            const host = hostnameOf(url);
-            budget.dispatched = true;
-            let effective: number;
-            try {
-              await cooldown.setNotBefore(host, Date.now() + delay);
-              effective = cooldown.notBeforeSync(host);
-            } catch (storageError) {
-              const deferred = new ArticleDeferredError(url, delay, true, 'throttle');
-              deferred.storageError = String(storageError);
-              throw deferred;
-            }
-            const evaluatedAt = Date.now();
-            if (effective > evaluatedAt) {
-              const cutoff = ensureWaitBudget(budget, evaluatedAt);
-              if (effective > cutoff || retried) {
-                throw new ArticleDeferredError(
-                  url,
-                  effective - evaluatedAt,
-                  true,
-                  'throttle',
-                );
-              }
-              retried = true;
-              try {
-                await awaitHostCooldown(url, cooldown, budget);
-                continue;
-              } catch (waitError) {
-                if (isArticleDeferredError(waitError)) throw waitError;
-                const deferred = new ArticleDeferredError(url, delay, true, 'throttle');
-                deferred.storageError = String(waitError);
-                throw deferred;
-              }
-            }
-            if (retried) throw error;
-            retried = true;
-          }
-        }
+      fetch(url, fetchOpts) {
+        return retry(url, () => backends.plain.fetch(url, fetchOpts));
+      },
+    },
+    camofox: {
+      ...backends.camofox,
+      fetch(url, fetchOpts) {
+        return retry(url, () => backends.camofox.fetch(url, fetchOpts));
+      },
+    },
+    firecrawl: {
+      ...backends.firecrawl,
+      scrape(url, scrapeOpts) {
+        return retry(url, () => backends.firecrawl.scrape(url, scrapeOpts));
       },
     },
   };

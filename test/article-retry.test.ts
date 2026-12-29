@@ -60,7 +60,13 @@ for (const scenario of [
     const request = backends.plain.fetch(articleUrl);
     const checked = scenario.final === 200
       ? request.then((html) => assert.equal(html, 'article html'))
-      : assert.rejects(request, { status: scenario.final });
+      : scenario.final === 429
+        ? assert.rejects(
+            request,
+            (err: unknown) =>
+              err instanceof ArticleDeferredError && err.reason === 'throttle',
+          )
+        : assert.rejects(request, { status: scenario.final });
 
     if (scenario.delay !== undefined) {
       await new Promise<void>((resolve) => setImmediate(resolve));
@@ -229,7 +235,8 @@ test('article cooldown is per destination host and long delay defers without dis
 
   await assert.rejects(
     wrappedA.plain.fetch('https://throttled.test/a'),
-    (err: unknown) => err instanceof ArticleDeferredError && err.status === 429,
+    (err: unknown) =>
+      err instanceof ArticleDeferredError && err.reason === 'throttle',
   );
   assert.deepEqual(calls, ['https://throttled.test/a']);
   assert.equal(await cooldown.notBefore('throttled.test'), BASE + 60_000);
@@ -443,6 +450,46 @@ test('a concurrent longer cooldown written during a zero-delay 429 defers with t
     (err: unknown) => err instanceof ArticleDeferredError && err.retryAfterMs === 60_000,
   );
   assert.equal(calls, 1);
+});
+
+
+test('article retry covers camofox and firecrawl publisher 429s', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.timers.setTime(BASE);
+  const cooldown = createMemoryCooldownStore();
+  let camoAttempts = 0;
+  let fireAttempts = 0;
+  const base = fakeBackends({
+    camofox: async () => {
+      camoAttempts += 1;
+      if (camoAttempts === 1) {
+        throw Object.assign(new Error('camofox fetch -> 429'), { status: 429 });
+      }
+      return 'camo ok';
+    },
+    firecrawl: async () => {
+      fireAttempts += 1;
+      if (fireAttempts === 1) {
+        throw Object.assign(new Error('firecrawl target -> 429'), { status: 429 });
+      }
+      return { html: 'fire ok' };
+    },
+  });
+  const wrapped = withArticleRetry(base, {
+    cooldown,
+    url: articleUrl,
+    budget: createArticleWaitBudget(),
+  });
+  const camo = wrapped.camofox.fetch(articleUrl);
+  const fire = wrapped.firecrawl.scrape(articleUrl);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(camoAttempts, 1);
+  assert.equal(fireAttempts, 1);
+  t.mock.timers.tick(5_000);
+  assert.equal(await camo, 'camo ok');
+  assert.deepEqual(await fire, { html: 'fire ok' });
+  assert.equal(camoAttempts, 2);
+  assert.equal(fireAttempts, 2);
 });
 
 test('firecrawl adapter retry observes an article cooldown recorded during its backoff', async (t) => {

@@ -61,10 +61,15 @@ export class CamofoxBackend {
     const runDispatch = opts?.dispatchGate ?? (<T>(start: () => Promise<T>) => start());
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        return (await runDispatch(() => this.fetchOnce(url, opts, true) as Promise<string | { html: string; status: number | null }>)) as {
-          html: string;
-          status: number | null;
-        };
+        const result = (await runDispatch(() =>
+          this.fetchOnce(url, opts, true) as Promise<string | { html: string; status: number | null }>,
+        )) as { html: string; status: number | null };
+        if (result.status === 429) {
+          const err = new Error(`camofox fetch ${url} -> 429`) as Error & { status?: number };
+          err.status = 429;
+          throw err;
+        }
+        return result;
       } catch (e) {
         lastErr = e;
         // Retry transient 5xx once with a short pause — the browser can still

@@ -783,10 +783,13 @@ test('runSiteScrape: keyless explicit firecrawl endpoint works after unconfigure
   });
   const source = `import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
 export const site = 'example';
+export const attempts: string[] = [];
 export async function discover(_ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
   return [{ url: 'https://example.test/news/selfhosted', hintTitle: 'SelfHosted' }];
 }
-export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+export async function parse(ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  attempts.push(ctx.engine);
+  if (ctx.engine !== 'firecrawl') throw new Error('unexpected engine ' + ctx.engine);
   const r = await backends.firecrawl.scrape(item.url, {});
   return { url: item.url, title: 'SelfHosted', html: r.html, cleaned: true, metadata: r.metadata };
 }
@@ -797,8 +800,10 @@ export default { site, discover, parse };
     seedSite(db);
     db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
     const result = await runSiteScrape(db, config, 'example');
+    const fake = (await import(`../${path}`)) as { attempts: string[] };
     assert.equal(result?.status, 'ok');
     assert.equal(result?.newItems, 1);
+    assert.deepEqual(fake.attempts, ['firecrawl']);
     assert.deepEqual(requests, [{ url: 'http://firecrawl.test:3002/v2/scrape', auth: null }]);
   } finally {
     await rm(path, { force: true });

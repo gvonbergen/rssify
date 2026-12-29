@@ -41,7 +41,7 @@ export class FirecrawlBackend {
   }
 
   base(): string {
-    return this.cfg.base_url.replace(/\/+$/, '');
+    return this.cfg.base_url.trim().replace(/\/+$/, '');
   }
 
   /**
@@ -105,8 +105,8 @@ export class FirecrawlBackend {
     const metadata: Record<string, unknown> =
       data.metadata && typeof data.metadata === 'object' ? data.metadata : {};
     const html = typeof data.html === 'string' ? data.html : '';
+    const statusCode = Number(metadata.statusCode);
     if (!html) {
-      const statusCode = Number(metadata.statusCode);
       if (Number.isFinite(statusCode) && statusCode >= 100 && statusCode <= 599) {
         const err = new Error(
           `firecrawl returned no HTML for ${url} -> ${statusCode}`,
@@ -115,6 +115,11 @@ export class FirecrawlBackend {
         throw err;
       }
       throw new Error('firecrawl returned no HTML for ' + url);
+    }
+    if (statusCode === 429) {
+      const err = new Error(`firecrawl target ${url} -> 429`) as Error & { status?: number };
+      err.status = 429;
+      throw err;
     }
     return { html, metadata };
   }
