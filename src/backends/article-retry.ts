@@ -1,4 +1,5 @@
 import type { Backends, SitemapBackoffStore } from '../contract.ts';
+import { normalizeUrl } from '../util.ts';
 
 export const ARTICLE_RETRY_DEFAULT_MS = 5_000;
 export const ARTICLE_RETRY_MAX_WAIT_MS = 30_000;
@@ -6,9 +7,10 @@ export const ARTICLE_RETRY_MAX_WAIT_MS = 30_000;
 export class ArticleDeferredError extends Error {
   status = 429;
   retryAfterMs: number;
+  engine?: string;
   constructor(url: string, retryAfterMs: number) {
     super(
-      `plain fetch ${url} -> 429 (deferred; retry after ${Math.ceil(retryAfterMs / 1000)}s)`,
+      `article fetch ${url} -> 429 (deferred; retry after ${Math.ceil(retryAfterMs / 1000)}s)`,
     );
     this.name = 'ArticleDeferredError';
     this.retryAfterMs = retryAfterMs;
@@ -27,6 +29,18 @@ function hostnameOf(url: string): string {
   }
 }
 
+function normalize(url: string): string {
+  try {
+    return normalizeUrl(url);
+  } catch {
+    return url;
+  }
+}
+
+function sameDestination(a: string, b: string): boolean {
+  return normalize(a) === normalize(b);
+}
+
 export function createMemoryCooldownStore(): SitemapBackoffStore {
   const deadlines = new Map<string, number>();
   return {
@@ -39,16 +53,25 @@ export function createMemoryCooldownStore(): SitemapBackoffStore {
   };
 }
 
+export interface ArticleWaitBudget {
+  cutoff: number;
+}
+
+export function createArticleWaitBudget(): ArticleWaitBudget {
+  return { cutoff: Date.now() + ARTICLE_RETRY_MAX_WAIT_MS };
+}
+
 export async function awaitHostCooldown(
   url: string,
   cooldown: SitemapBackoffStore,
+  budget: ArticleWaitBudget,
 ): Promise<void> {
   const host = hostnameOf(url);
   for (;;) {
     const notBefore = await cooldown.notBefore(host);
     const remaining = notBefore - Date.now();
     if (remaining <= 0) return;
-    if (remaining > ARTICLE_RETRY_MAX_WAIT_MS) {
+    if (notBefore > budget.cutoff) {
       throw new ArticleDeferredError(url, remaining);
     }
     await new Promise<void>((resolve) => setTimeout(resolve, remaining));
@@ -58,42 +81,42 @@ export async function awaitHostCooldown(
 export interface ArticleDestinationOptions {
   url: string;
   cooldown: SitemapBackoffStore;
+  budget: ArticleWaitBudget;
 }
 
 export function withArticleCooldown(
   backends: Backends,
   opts: ArticleDestinationOptions,
 ): Backends {
-  const gate = async (url: string): Promise<void> => {
-    if (url === opts.url) await awaitHostCooldown(url, opts.cooldown);
+  const { cooldown, url: targetUrl, budget } = opts;
+  const gateFor = (requestedUrl: string) => async (): Promise<void> => {
+    if (sameDestination(requestedUrl, targetUrl)) {
+      await awaitHostCooldown(requestedUrl, cooldown, budget);
+    }
   };
   const camofox: Backends['camofox'] = {
     ...backends.camofox,
     async fetch(url, fetchOpts) {
-      await gate(url);
-      return backends.camofox.fetch(url, fetchOpts);
+      const beforeDispatch = gateFor(url);
+      await beforeDispatch();
+      return backends.camofox.fetch(url, { ...(fetchOpts ?? {}), beforeDispatch });
     },
   };
-  if (typeof backends.camofox.fetchWithStatus === 'function') {
-    camofox.fetchWithStatus = async (url) => {
-      await gate(url);
-      return backends.camofox.fetchWithStatus!(url);
-    };
-  }
   return {
     ...backends,
     camofox,
     firecrawl: {
       ...backends.firecrawl,
       async scrape(url, scrapeOpts) {
-        await gate(url);
-        return backends.firecrawl.scrape(url, scrapeOpts);
+        const beforeDispatch = gateFor(url);
+        await beforeDispatch();
+        return backends.firecrawl.scrape(url, { ...(scrapeOpts ?? {}), beforeDispatch });
       },
     },
     plain: {
       ...backends.plain,
       async fetch(url, fetchOpts) {
-        await gate(url);
+        await gateFor(url)();
         return backends.plain.fetch(url, fetchOpts);
       },
     },
@@ -104,16 +127,16 @@ export function withArticleRetry(
   backends: Backends,
   opts: ArticleDestinationOptions,
 ): Backends {
-  const { cooldown, url: targetUrl } = opts;
+  const { cooldown, url: targetUrl, budget } = opts;
   return {
     ...backends,
     plain: {
       ...backends.plain,
       async fetch(url, fetchOpts) {
-        if (url !== targetUrl) {
+        if (!sameDestination(url, targetUrl)) {
           return backends.plain.fetch(url, fetchOpts);
         }
-        await awaitHostCooldown(url, cooldown);
+        await awaitHostCooldown(url, cooldown, budget);
         let retried = false;
         for (;;) {
           try {
@@ -129,13 +152,14 @@ export function withArticleRetry(
                 : ARTICLE_RETRY_DEFAULT_MS;
             const host = hostnameOf(url);
             const previous = await cooldown.notBefore(host);
-            await cooldown.setNotBefore(host, Math.max(previous, Date.now() + delay));
-            if (delay > ARTICLE_RETRY_MAX_WAIT_MS || (retried && delay > 0)) {
-              throw new ArticleDeferredError(url, delay);
+            const notBefore = Math.max(previous, Date.now() + delay);
+            await cooldown.setNotBefore(host, notBefore);
+            if (notBefore > budget.cutoff || (retried && delay > 0)) {
+              throw new ArticleDeferredError(url, Math.max(0, notBefore - Date.now()));
             }
             if (retried) throw error;
             retried = true;
-            await awaitHostCooldown(url, cooldown);
+            await awaitHostCooldown(url, cooldown, budget);
           }
         }
       },

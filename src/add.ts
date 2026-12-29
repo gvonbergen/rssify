@@ -35,7 +35,7 @@ import {
   withAdvertisedSitemaps,
 } from './extract/sitemap.ts';
 import {
-  createMemoryCooldownStore,
+  createArticleWaitBudget,
   isArticleDeferredError,
   withArticleCooldown,
   withArticleRetry,
@@ -362,14 +362,7 @@ export async function dryRun(opts: {
   if (!candidates || candidates.length === 0) {
     throw new Error('discover returned no candidates for the index URL');
   }
-  const fallbackCooldown = createMemoryCooldownStore();
-  const articleBackendsFor =
-    opts.articleBackendsFor ??
-    ((url: string) =>
-      withArticleRetry(
-        withArticleCooldown(opts.backends, { cooldown: fallbackCooldown, url }),
-        { cooldown: fallbackCooldown, url },
-      ));
+  const articleBackendsFor = opts.articleBackendsFor ?? (() => opts.backends);
   const article = await parseFirstValid(
     scraper,
     ctx,
@@ -568,11 +561,19 @@ export async function add(
         rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
       );
     const pacedBackends = makePaced(backends);
-    const articleBackendsFor = (targetUrl: string): Backends =>
-      withArticleRetry(
-        makePaced(withArticleCooldown(backends, { cooldown: articleCooldown, url: targetUrl })),
-        { cooldown: articleCooldown, url: targetUrl },
+    const articleBackendsFor = (targetUrl: string): Backends => {
+      const budget = createArticleWaitBudget();
+      return withArticleRetry(
+        makePaced(
+          withArticleCooldown(backends, {
+            cooldown: articleCooldown,
+            url: targetUrl,
+            budget,
+          }),
+        ),
+        { cooldown: articleCooldown, url: targetUrl, budget },
       );
+    };
     const existingSources = listSitemapSources(db, existingSite.site);
     const sitemapStore = createMemorySitemapStore(existingSources, 'setup');
     const sitemapProbeCache = new Map<string, SitemapProbeRecord>();
@@ -726,11 +727,19 @@ async function tryGenericAdd(
       rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
     );
   const pacedBackends = makePaced(backends);
-  const articleBackendsFor = (targetUrl: string): Backends =>
-    withArticleRetry(
-      makePaced(withArticleCooldown(backends, { cooldown: articleCooldown, url: targetUrl })),
-      { cooldown: articleCooldown, url: targetUrl },
+  const articleBackendsFor = (targetUrl: string): Backends => {
+    const budget = createArticleWaitBudget();
+    return withArticleRetry(
+      makePaced(
+        withArticleCooldown(backends, {
+          cooldown: articleCooldown,
+          url: targetUrl,
+          budget,
+        }),
+      ),
+      { cooldown: articleCooldown, url: targetUrl, budget },
     );
+  };
 
   const sectionRef: SectionRef = { section, indexUrl };
   const sitemapStore = createMemorySitemapStore([], 'setup');

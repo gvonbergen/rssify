@@ -275,6 +275,7 @@ export interface FirecrawlResult {
 export interface CamofoxFetchOpts {
   waitMs?: number;
   evaluateJs?: string;
+  beforeDispatch?: () => Promise<void>;
 }
 
 export interface PlainFetchOpts {
@@ -299,6 +300,7 @@ export interface FirecrawlScrapeOpts {
    *  self-hosted builds also accept "6s"-style strings). */
   waitFor?: number | string;
   maxDepth?: number;
+  beforeDispatch?: () => Promise<void>;
   // ... passed through to the firecrawl API as needed
 }
 

@@ -429,7 +429,7 @@ export default { site, discover, parse };
   }
 });
 
-test('runSiteScrape: deferred sitemap article is re-emitted and indexed after cooldown expiry', async (t) => {
+test('runSiteScrape: concurrent deferred sitemap articles are re-emitted and indexed after cooldown expiry', async (t) => {
   const BASE = 1_700_000_000_000;
   t.mock.timers.enable({ apis: ['Date'] });
   t.mock.timers.setTime(BASE);
@@ -437,16 +437,20 @@ test('runSiteScrape: deferred sitemap article is re-emitted and indexed after co
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir);
   const sourceUrl = 'https://example.test/sitemap.xml';
-  const articleUrl = 'https://example.test/news/retry-me';
+  const articleUrls = [
+    'https://example.test/news/retry-me-one',
+    'https://example.test/news/retry-me-two',
+  ];
   const articleHtml =
     '<article><p>' +
     'Real article body sentence. '.repeat(12) +
     '</p></article>';
-  let articleFetches = 0;
+  const articleFetches = new Map<string, number>();
   t.mock.method(globalThis, 'fetch', async (url: string) => {
-    if (url === articleUrl) {
-      articleFetches += 1;
-      if (articleFetches === 1) {
+    if (articleUrls.includes(url)) {
+      const count = (articleFetches.get(url) ?? 0) + 1;
+      articleFetches.set(url, count);
+      if (count === 1) {
         return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
       }
       return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
@@ -481,29 +485,34 @@ export default { site, discover, parse };
         content: 'article',
         selected: true,
         selectionSource: 'user',
-        entryCount: 1,
-        sampleCount: 1,
+        entryCount: articleUrls.length,
+        sampleCount: articleUrls.length,
         lastVerifiedAt: BASE,
         firstSeenAt: BASE,
         lastSeenAt: BASE,
       },
     ]);
     const store = sitemapStore(db, 'example');
-    await store.replaceEntries(sourceUrl, [{ url: articleUrl, position: 0 }]);
+    await store.replaceEntries(
+      sourceUrl,
+      articleUrls.map((url, position) => ({ url, position })),
+    );
     await store.setScan(sourceUrl, {
       url: sourceUrl,
       lastScanAt: BASE,
       nextScanAt: BASE + 10_000_000,
       lastStatus: 'ok',
-      entryCount: 1,
+      entryCount: articleUrls.length,
       unchangedCount: 0,
     });
+    const emitted = async (): Promise<(number | undefined)[]> =>
+      (await store.getEntries(sourceUrl)).map((e) => e.lastEmittedAt);
 
     const first = await runSiteScrape(db, config, 'example');
     assert.equal(first?.status, 'ok');
     assert.equal(first?.newItems, 0);
-    assert.equal(articleFetches, 1);
-    assert.equal((await store.getEntries(sourceUrl)).find((e) => e.url === articleUrl)?.lastEmittedAt, undefined);
+    assert.deepEqual(articleUrls.map((u) => articleFetches.get(u)), [1, 1]);
+    assert.deepEqual(await emitted(), [undefined, undefined]);
     assert.equal(await articleCooldownStore(db).notBefore('example.test'), BASE + 60_000);
     assert.equal(sitemapBackoffGet(db, 'example.test'), 0);
 
@@ -511,14 +520,14 @@ export default { site, discover, parse };
     const second = await runSiteScrape(db, config, 'example');
     assert.equal(second?.status, 'ok');
     assert.equal(second?.newItems, 0);
-    assert.equal(articleFetches, 1);
-    assert.equal((await store.getEntries(sourceUrl)).find((e) => e.url === articleUrl)?.lastEmittedAt, undefined);
+    assert.deepEqual(articleUrls.map((u) => articleFetches.get(u)), [1, 1]);
+    assert.deepEqual(await emitted(), [undefined, undefined]);
 
     t.mock.timers.setTime(BASE + 61_000);
     const third = await runSiteScrape(db, config, 'example');
     assert.equal(third?.status, 'ok');
-    assert.equal(third?.newItems, 1);
-    assert.equal(articleFetches, 2);
+    assert.equal(third?.newItems, 2);
+    assert.deepEqual(articleUrls.map((u) => articleFetches.get(u)), [2, 2]);
   } finally {
     await rm(path, { force: true });
     await removeTempDir(dir);

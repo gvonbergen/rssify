@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ArticleDeferredError,
+  createArticleWaitBudget,
   createMemoryCooldownStore,
   withArticleCooldown,
   withArticleRetry,
@@ -38,6 +39,7 @@ for (const scenario of [
     const backends = withArticleRetry(buildBackends(DEFAULT_CONFIG), {
       cooldown: createMemoryCooldownStore(),
       url: articleUrl,
+      budget: createArticleWaitBudget(),
     });
     const request = backends.plain.fetch(articleUrl);
     const checked = scenario.final === 200
@@ -87,14 +89,23 @@ test('article 429 cooldown is rechecked after pacing for a concurrent same-host 
     },
   });
 
+  const pacedBudget = createArticleWaitBudget();
   const paced = withRateLimit(
-    withArticleCooldown(base, { cooldown, url: articleUrl }),
+    withArticleCooldown(base, { cooldown, url: articleUrl, budget: pacedBudget }),
     { lowerMs: 5_000, upperMs: 5_000 },
     'site',
     noopLogger,
   );
-  const pacedArticle = withArticleRetry(paced, { cooldown, url: articleUrl });
-  const unpacedArticle = withArticleRetry(base, { cooldown, url: articleUrl });
+  const pacedArticle = withArticleRetry(paced, {
+    cooldown,
+    url: articleUrl,
+    budget: pacedBudget,
+  });
+  const unpacedArticle = withArticleRetry(base, {
+    cooldown,
+    url: articleUrl,
+    budget: createArticleWaitBudget(),
+  });
 
   const second = pacedArticle.plain.fetch(articleUrl);
   await new Promise<void>((resolve) => setImmediate(resolve));
@@ -135,8 +146,9 @@ test('all article engines observe the cooldown gate after pacing', async (t) => 
       return { html: 'fc' };
     },
   });
+  const budget = createArticleWaitBudget();
   const paced = withRateLimit(
-    withArticleCooldown(base, { cooldown, url: articleUrl }),
+    withArticleCooldown(base, { cooldown, url: articleUrl, budget }),
     { lowerMs: 5_000, upperMs: 5_000 },
     'site',
     noopLogger,
@@ -173,8 +185,16 @@ test('article cooldown is per destination host and long delay defers without dis
       return 'other html';
     },
   });
-  const wrappedA = withArticleRetry(base, { cooldown, url: 'https://throttled.test/a' });
-  const wrappedB = withArticleRetry(base, { cooldown, url: 'https://independent.test/b' });
+  const wrappedA = withArticleRetry(base, {
+    cooldown,
+    url: 'https://throttled.test/a',
+    budget: createArticleWaitBudget(),
+  });
+  const wrappedB = withArticleRetry(base, {
+    cooldown,
+    url: 'https://independent.test/b',
+    budget: createArticleWaitBudget(),
+  });
 
   await assert.rejects(
     wrappedA.plain.fetch('https://throttled.test/a'),
@@ -213,6 +233,7 @@ test('article retry only covers the destination article URL, never caption reque
   const wrapped = withArticleRetry(base, {
     cooldown,
     url: 'https://www.youtube.com/watch?v=abc',
+    budget: createArticleWaitBudget(),
   });
 
   await assert.rejects(
@@ -251,4 +272,117 @@ test('Camofox makes no request without a URL and works with an explicit URL and 
     'POST http://browser.test:9377/tabs/tab/evaluate',
     'DELETE http://browser.test:9377/tabs/tab?userId=rssify',
   ]);
+});
+
+test('article cooldown gate matches normalized destination URLs', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.timers.setTime(BASE);
+  const cooldown = createMemoryCooldownStore();
+  await cooldown.setNotBefore('publisher.test', BASE + 10_000);
+  const dispatches: number[] = [];
+  const base = fakeBackends({
+    firecrawl: async () => {
+      dispatches.push(Date.now());
+      return { html: 'cleaned' };
+    },
+  });
+  const gated = withArticleCooldown(base, {
+    cooldown,
+    url: 'https://publisher.test/news/article?utm_source=feed',
+    budget: createArticleWaitBudget(),
+  });
+  const pending = gated.firecrawl.scrape('https://publisher.test/news/article');
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(9_999);
+  assert.equal(dispatches.length, 0);
+  t.mock.timers.tick(1);
+  await pending;
+  assert.deepEqual(dispatches, [BASE + 10_000]);
+});
+
+test('article inline wait budget is absolute across later cooldown extensions', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.timers.setTime(BASE);
+  const cooldown = createMemoryCooldownStore();
+  let calls = 0;
+  const base = fakeBackends({
+    plain: async (url) => {
+      calls += 1;
+      throw Object.assign(new Error(`plain fetch ${url} -> 429`), {
+        status: 429,
+        retryAfterMs: 25_000,
+      });
+    },
+  });
+  const wrapped = withArticleRetry(base, {
+    cooldown,
+    url: articleUrl,
+    budget: createArticleWaitBudget(),
+  });
+  const request = wrapped.plain.fetch(articleUrl);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(20_000);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await cooldown.setNotBefore('publisher.test', BASE + 45_000);
+  t.mock.timers.tick(5_000);
+  await assert.rejects(request, (err: unknown) => err instanceof ArticleDeferredError);
+  assert.equal(calls, 1);
+  assert.equal(await cooldown.notBefore('publisher.test'), BASE + 45_000);
+});
+
+test('firecrawl adapter retry observes an article cooldown recorded during its backoff', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.timers.setTime(BASE);
+  const { FirecrawlBackend } = await import('../src/backends/firecrawl.ts');
+  const cooldown = createMemoryCooldownStore();
+  let requests = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    requests += 1;
+    return new Response('rate limited', {
+      status: 429,
+      headers: { 'retry-after': '25' },
+    });
+  });
+  const backend = new FirecrawlBackend(structuredClone(DEFAULT_CONFIG.backends.firecrawl));
+  const gated = withArticleCooldown(
+    { ...fakeBackends({}), firecrawl: { scrape: (u, o) => backend.scrape(u, o) } } as Backends,
+    { cooldown, url: articleUrl, budget: createArticleWaitBudget() },
+  );
+  const pending = gated.firecrawl.scrape(articleUrl);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(requests, 1);
+  t.mock.timers.tick(10_000);
+  await cooldown.setNotBefore('publisher.test', BASE + 50_000);
+  t.mock.timers.tick(15_000);
+  await assert.rejects(pending, (err: unknown) => err instanceof ArticleDeferredError);
+  assert.equal(requests, 1);
+});
+
+test('camofox adapter retry observes an article cooldown recorded during its backoff', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.timers.setTime(BASE);
+  const { CamofoxBackend } = await import('../src/backends/camofox.ts');
+  const cooldown = createMemoryCooldownStore();
+  let requests = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    requests += 1;
+    assert.equal(String(url).endsWith('/tabs'), true);
+    assert.equal(init.method, 'POST');
+    return new Response('booting', { status: 500 });
+  });
+  const cfg = structuredClone(DEFAULT_CONFIG.backends.camofox);
+  cfg.base_url = 'http://browser.test:9377';
+  const backend = new CamofoxBackend(cfg);
+  const gated = withArticleCooldown(
+    { ...fakeBackends({}), camofox: { fetch: (u, o) => backend.fetch(u, o) } } as Backends,
+    { cooldown, url: articleUrl, budget: createArticleWaitBudget() },
+  );
+  const pending = gated.camofox.fetch(articleUrl);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(requests, 1);
+  t.mock.timers.tick(1_000);
+  await cooldown.setNotBefore('publisher.test', BASE + 40_000);
+  t.mock.timers.tick(1_000);
+  await assert.rejects(pending, (err: unknown) => err instanceof ArticleDeferredError);
+  assert.equal(requests, 1);
 });

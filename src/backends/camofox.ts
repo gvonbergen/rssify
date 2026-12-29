@@ -1,4 +1,5 @@
 import { camofoxConfigured, type BackendCamofoxConfig } from '../config.ts';
+import type { CamofoxFetchOpts } from '../contract.ts';
 
 /**
  * camofox-browser REST API adapter (stealth Firefox). Endpoint is a REST API,
@@ -43,7 +44,7 @@ export class CamofoxBackend {
   }
 
   /** Open a tab for url, run JS to return full-page HTML, then close the tab. */
-  async fetch(url: string, opts?: { waitMs?: number; evaluateJs?: string }): Promise<string> {
+  async fetch(url: string, opts?: CamofoxFetchOpts): Promise<string> {
     const r = await this.fetchWithStatus(url, opts);
     return r.html;
   }
@@ -51,7 +52,7 @@ export class CamofoxBackend {
   /** fetch() plus the target page's real HTTP status (null when unknowable). */
   async fetchWithStatus(
     url: string,
-    opts?: { waitMs?: number; evaluateJs?: string },
+    opts?: CamofoxFetchOpts,
   ): Promise<{ html: string; status: number | null }> {
     if (!camofoxConfigured(this.cfg)) {
       throw new Error('Camofox is not configured: set backends.camofox.base_url');
@@ -59,6 +60,7 @@ export class CamofoxBackend {
     let lastErr: unknown;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
+        await opts?.beforeDispatch?.();
         return (await this.fetchOnce(url, opts, true)) as { html: string; status: number | null };
       } catch (e) {
         lastErr = e;
@@ -75,7 +77,7 @@ export class CamofoxBackend {
 
   private async fetchOnce(
     url: string,
-    opts?: { waitMs?: number; evaluateJs?: string },
+    opts?: CamofoxFetchOpts,
     wantStatus = false,
   ): Promise<string | { html: string; status: number | null }> {
     // camofox-browser v1.13+ requires sessionKey (a tab-group identifier; any

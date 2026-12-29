@@ -697,7 +697,16 @@ export function sitemapStore(db: Db, site: string, mode: 'runtime' | 'setup' = '
       };
       const wanted = new Set(urls.map(norm));
       for (const source of listSitemapSources(db, site)) {
-        const entries = await this.getEntries(source.url);
+        const raw = kvGet(db, site, entriesKey(source.url));
+        if (!raw) continue;
+        let entries: SitemapEntryRecord[];
+        try {
+          const parsed = JSON.parse(raw);
+          if (!Array.isArray(parsed)) continue;
+          entries = parsed as SitemapEntryRecord[];
+        } catch {
+          continue;
+        }
         let changed = false;
         for (const e of entries) {
           if (wanted.has(norm(e.url)) && e.lastEmittedAt) {
