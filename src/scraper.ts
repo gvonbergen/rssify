@@ -307,10 +307,18 @@ function normalizeEmissionUrl(url: string): string {
 }
 
 function exhaustedUrlKey(url: string): string {
+  let normalized: string;
   try {
-    return normalizeUrl(url).replace(/\/+$/, '');
+    normalized = normalizeUrl(url);
   } catch {
-    return url.replace(/\/+$/, '');
+    return url;
+  }
+  try {
+    const parsed = new URL(normalized);
+    parsed.pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+    return parsed.toString();
+  } catch {
+    return normalized;
   }
 }
 
@@ -560,6 +568,23 @@ export async function runSiteScrape(
       const results = await mapLimit(indexed, config.defaults.scrape_concurrency, async ({ cand, i }) => {
         const total = fresh.length;
         const t0 = Date.now();
+        if (exhaustedUrls.has(exhaustedUrlKey(cand.url))) {
+          if (cand.sitemapPriorEmittedAt !== undefined) {
+            blockedUrls.set(cand.url, cand.sitemapPriorEmittedAt);
+          }
+          secLog.info({ idx: i + 1, total, url: cand.url }, 'parse: already exhausted earlier in this run — skipped');
+          return {
+            cand: cand.url,
+            ok: false,
+            inserted: 0,
+            bodyGood: false,
+            dateGood: false,
+            paywalled: false,
+            picture: false,
+            deferred: true,
+            dispatched: false,
+          } as const;
+        }
         secLog.info({ idx: i + 1, total, url: cand.url }, 'parse: fetching article');
         // --- fetch cascade, part 1 (fetch errors): try the primary engine,
         // then advance through the next configured engines on fetch failure

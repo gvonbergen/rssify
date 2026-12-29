@@ -970,14 +970,13 @@ function filterSitemapEntries(
   entries: SitemapEntry[],
   section: SectionRef,
   max: number,
-  isExcluded?: (url: string) => boolean,
 ): SitemapEntry[] {
   const scope = sectionScope(section);
   if (!scope) return [];
   const byUrl = new Map<string, SitemapEntry>();
   for (const e of entries) {
     const entry = matchSectionEntry(e, scope);
-    if (!entry || byUrl.has(entry.url) || isExcluded?.(entry.url)) continue;
+    if (!entry || byUrl.has(entry.url)) continue;
     byUrl.set(entry.url, entry);
   }
   return sortByLastmodDesc([...byUrl.values()]).slice(0, max);
@@ -1038,7 +1037,7 @@ async function discoverFromSitemapLocation(
     }
     entries = collected;
   }
-  const kept = filterSitemapEntries(entries, section, max, ctx.isExhaustedUrl);
+  const kept = filterSitemapEntries(entries, section, max);
   if (kept.length === 0) {
     ctx.logger.info(
       { url: result.url, kind: result.doc.kind, entries: entries.length },
