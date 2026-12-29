@@ -489,6 +489,78 @@ test('add classifies an off-origin persisted sitemap verdict', async () => {
   }
 });
 
+test('add rejects a nonempty invalid article priority before any outbound request', async () => {
+  const host = `invalid-priority-${randomUUID().slice(0, 8)}.test`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['bogus' as never] });
+  const stub = stubFetch(() => {
+    throw new Error('unexpected outbound request');
+  });
+  try {
+    await assert.rejects(
+      add(db, config, `https://${host}/news`, 'Invalid Priority'),
+      /No configured article engine/,
+    );
+    assert.deepEqual(stub.fetched, []);
+    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('add stops article engine fallback when a publisher 429 defers the candidate', async () => {
+  const host = `defer-add-${randomUUID().slice(0, 8)}.test`;
+  const origin = `https://${host}`;
+  const articleUrl = `${origin}/news/2026-08-12/alpha-story`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['plain', 'firecrawl'] });
+  config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+  config.backends.firecrawl.api_key = '';
+  const homepage = `<html><head><title>Deferred Add</title></head><body>
+<a href="${articleUrl}">A substantial headline about payment technology</a>
+</body></html>`;
+  const articleHtml = '<html><head><title>Alpha Story</title></head><body><article><p>Full article body text for the dry-run validation parse.</p></article></body></html>';
+  const plainArticleRequests: string[] = [];
+  const firecrawlTargets: string[] = [];
+  const stub = stubFetch((url, target) => {
+    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    if (url === origin || url === `${origin}/` || url === `${origin}/news`) {
+      return new Response(homepage, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (
+      url === `${origin}/sitemap.xml` ||
+      url === `${origin}/sitemap_index.xml` ||
+      url === `${origin}/wp-sitemap.xml`
+    ) {
+      return new Response('', { status: 404 });
+    }
+    if (url === articleUrl) {
+      plainArticleRequests.push(url);
+      return new Response('', { status: 429, headers: { 'retry-after': '1' } });
+    }
+    if (url === 'http://firecrawl.test:3002/v2/scrape') {
+      firecrawlTargets.push(String(target));
+      return Response.json({ data: { html: articleHtml, metadata: {} } });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  try {
+    await assert.rejects(
+      add(db, config, `${origin}/news`, 'Deferred Add'),
+      /parse failed for the first candidates/,
+    );
+    assert.equal(plainArticleRequests.length, 2);
+    assert.deepEqual(firecrawlTargets, []);
+    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
 test('add validates articles through the resolved article priority while discovery stays on its own engine', async () => {
   const host = `article-engine-${randomUUID().slice(0, 8)}.test`;
   const origin = `https://${host}`;

@@ -8,6 +8,7 @@ import { DEFAULT_CONFIG, type AppConfig } from '../src/config.ts';
 import {
   filterConfiguredEngines,
   primaryEngine,
+  resolveArticleEngines,
   resolveEnginePriority,
   validateEnginePriority,
   type EngineName,
@@ -58,6 +59,26 @@ test('resolveEnginePriority: per-site extract.enginePriority wins over the globa
 test('resolveEnginePriority: invalid/empty per-site override falls back to the global list', () => {
   assert.deepEqual(resolveEnginePriority(DEFAULT_CONFIG, { extract: { enginePriority: [] } }), ['plain', 'camofox', 'firecrawl']);
   assert.deepEqual(resolveEnginePriority(DEFAULT_CONFIG, { extract: { enginePriority: 'plain' } }), ['plain', 'camofox', 'firecrawl']);
+});
+
+test('resolveArticleEngines: nonempty invalid explicit priorities fail instead of inheriting', () => {
+  const cfg = structuredClone(DEFAULT_CONFIG) as AppConfig;
+  cfg.defaults.engine = 'plain';
+  cfg.defaults.engine_priority = ['bogus' as EngineName];
+  const global = resolveArticleEngines(cfg, {});
+  assert.deepEqual(global.engines, []);
+  assert.ok(global.error);
+
+  const perSite = resolveArticleEngines(DEFAULT_CONFIG, { extract: { enginePriority: ['bogus'] } });
+  assert.deepEqual(perSite.engines, []);
+  assert.ok(perSite.error);
+
+  const emptyList = structuredClone(DEFAULT_CONFIG) as AppConfig;
+  emptyList.defaults.engine_priority = [];
+  emptyList.defaults.engine = 'plain';
+  const fallback = resolveArticleEngines(emptyList, {});
+  assert.deepEqual(fallback.engines, ['plain']);
+  assert.equal(fallback.error, null);
 });
 
 test('resolveEnginePriority: no priority list configured → exact legacy single-engine behavior', () => {

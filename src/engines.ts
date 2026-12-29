@@ -46,10 +46,18 @@ export function resolveEnginePriority(
   siteConfig: Record<string, unknown> | undefined,
 ): EngineName[] {
   const ext = (siteConfig?.['extract'] ?? {}) as Record<string, unknown>;
-  const perSite = validateEnginePriority(ext['enginePriority']);
+  const perSiteRaw = ext['enginePriority'];
+  const perSite = validateEnginePriority(perSiteRaw);
   if (perSite) return perSite;
-  const global = validateEnginePriority(config.defaults.engine_priority);
+  if (Array.isArray(perSiteRaw) && perSiteRaw.length > 0) {
+    return perSiteRaw.map(String) as EngineName[];
+  }
+  const globalRaw = config.defaults.engine_priority;
+  const global = validateEnginePriority(globalRaw);
   if (global) return global;
+  if (Array.isArray(globalRaw) && globalRaw.length > 0) {
+    return globalRaw.map(String) as EngineName[];
+  }
   return [config.defaults.engine];
 }
 
