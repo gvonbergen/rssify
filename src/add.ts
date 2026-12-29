@@ -33,7 +33,11 @@ import {
   discoverSitemapInventory,
   withAdvertisedSitemaps,
 } from './extract/sitemap.ts';
-import { withArticleRetry } from './backends/article-retry.ts';
+import {
+  createMemoryCooldownStore,
+  isArticleDeferredError,
+  withArticleRetry,
+} from './backends/article-retry.ts';
 import { withRateLimit, delayBandMs } from './scraper.ts';
 import { resolveLlmEndpoints, type LlmEndpointConfig } from './llm.ts';
 import {
@@ -51,6 +55,7 @@ import type {
   ScraperKV,
   SectionRef,
   SiteScraper,
+  SitemapBackoffStore,
   SitemapProbeRecord,
   SitemapSourceRecord,
   SitemapStore,
@@ -355,7 +360,14 @@ export async function dryRun(opts: {
   if (!candidates || candidates.length === 0) {
     throw new Error('discover returned no candidates for the index URL');
   }
-  const article = await parseFirstValid(scraper, ctx, withArticleRetry(opts.backends), candidates, opts.logBuf);
+  const article = await parseFirstValid(
+    scraper,
+    ctx,
+    opts.backends,
+    candidates,
+    opts.logBuf,
+    opts.sitemapBackoff ?? createMemoryCooldownStore(),
+  );
   return { candidates, article };
 }
 
@@ -366,14 +378,16 @@ async function parseFirstValid(
   backends: Backends,
   candidates: DiscoveredItem[],
   logBuf: string[],
+  cooldown: SitemapBackoffStore,
 ): Promise<Article> {
   let lastErr: unknown = null;
   let attempted = 0;
   let deferred = 0;
   for (const cand of candidates.slice(0, 3)) {
     attempted++;
+    const articleBackends = withArticleRetry(backends, { cooldown, url: cand.url });
     try {
-      const article = await scraper.parse(ctx, backends, cand);
+      const article = await scraper.parse(ctx, articleBackends, cand);
       if (article?.skip) {
         // A module-declared deferral (e.g. a scheduled YouTube premiere): the
         // candidate is deliberately not indexed yet — try the next one.
@@ -397,6 +411,12 @@ async function parseFirstValid(
       }
       lastErr = new Error(`parse returned an invalid Article for ${cand.url} (url and non-empty html required)`);
     } catch (e) {
+      if (isArticleDeferredError(e)) {
+        deferred++;
+        lastErr = e;
+        logBuf.push(`dry-run parse deferred ${cand.url}: ${String(e).slice(0, 160)}`);
+        continue;
+      }
       lastErr = e;
       logBuf.push(`dry-run parse of ${cand.url} failed: ${String(e).slice(0, 160)}`);
     }
@@ -527,6 +547,7 @@ export async function add(
     // Every sitemap request (and the dry run's other backend fetches) sleeps
     // in the band first; the wrapper is the only pacer — no second sleep
     // anywhere in the discovery path.
+    const cooldown = sitemapBackoffStore(db);
     const pacedBackends = withRateLimit(
       backends,
       delayBandMs(configInputs, config.defaults.scrape_delay),
@@ -534,6 +555,7 @@ export async function add(
       // The wrapper logs through the pino-shaped Logger; the add path logs
       // into a string buffer, so the adapter above stands in for it.
       rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
+      cooldown,
     );
     const existingSources = listSitemapSources(db, existingSite.site);
     const sitemapStore = createMemorySitemapStore(existingSources, 'setup');
@@ -554,7 +576,7 @@ export async function add(
       sitemapStore,
       sitemapProbeCache,
       sitemapLanguages,
-      sitemapBackoff: sitemapBackoffStore(db),
+      sitemapBackoff: cooldown,
     });
     // Inventory: an existing feed with saved sources may auto-select newly
     // discovered QUALIFIED ones (verified article sources with credible
@@ -575,7 +597,7 @@ export async function add(
         store: sitemapStore,
         probeCache: sitemapProbeCache,
         languages: sitemapLanguages,
-        backoff: sitemapBackoffStore(db),
+        backoff: cooldown,
       },
     );
     const existingSelected = existingSources.some((s) => s.selected);
@@ -676,11 +698,13 @@ async function tryGenericAdd(
   // Same pacing rule as Mode B: the shared rate-limit wrapper over the
   // effective delay band (a new site has no stored override yet, so the
   // global `defaults.scrape_delay` applies). The wrapper is the only pacer.
+  const cooldown = sitemapBackoffStore(db);
   const pacedBackends = withRateLimit(
     backends,
     delayBandMs(configJson, config.defaults.scrape_delay),
     ident,
     rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
+    cooldown,
   );
 
   const sectionRef: SectionRef = { section, indexUrl };
@@ -704,7 +728,7 @@ async function tryGenericAdd(
       sitemapStore,
       sitemapProbeCache,
       sitemapLanguages,
-      sitemapBackoff: sitemapBackoffStore(db),
+      sitemapBackoff: cooldown,
     });
   } catch (e) {
     log.push(`auto-extraction dry-run failed: ${String(e)}`);
@@ -745,7 +769,7 @@ async function tryGenericAdd(
       store: sitemapStore,
       probeCache: sitemapProbeCache,
       languages: sitemapLanguages,
-      backoff: sitemapBackoffStore(db),
+      backoff: cooldown,
     },
   );
   let inventory: SitemapSourceRecord[] = [];

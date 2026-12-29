@@ -38,8 +38,9 @@ import type {
   FetchCascade,
   ScraperContext,
   SiteScraper,
+  SitemapBackoffStore,
 } from './contract.ts';
-import { withArticleRetry } from './backends/article-retry.ts';
+import { awaitHostCooldown, isArticleDeferredError, withArticleRetry } from './backends/article-retry.ts';
 import { resolveEnginePriority, filterConfiguredEngines } from './engines.ts';
 import { resolveLlmEndpoints } from './llm.ts';
 import { looksLikeJunkBody } from './quality.ts';
@@ -193,8 +194,14 @@ function extractStatus(msg: string): string | undefined {
  * sleep in the site's band and each outcome is logged (delay, latency, bytes,
  * status). Throttling responses surface as warnings so you can tune the band.
  */
-export function withRateLimit(backends: Backends, band: DelayBand, site: string, log: Logger): Backends {
-  if (band.lowerMs <= 0 && band.upperMs <= 0) return backends;
+export function withRateLimit(
+  backends: Backends,
+  band: DelayBand,
+  site: string,
+  log: Logger,
+  cooldown?: SitemapBackoffStore,
+): Backends {
+  if (band.lowerMs <= 0 && band.upperMs <= 0 && !cooldown) return backends;
 
   const before = async (url: string) => {
     const ms = randomMs(band.lowerMs, band.upperMs);
@@ -220,10 +227,14 @@ export function withRateLimit(backends: Backends, band: DelayBand, site: string,
     }
   };
 
+  const gate = cooldown
+    ? (url: string) => awaitHostCooldown(url, cooldown)
+    : undefined;
   const wrapFetch =
-    (inner: (url: string, opts?: unknown) => Promise<string>) =>
+    (inner: (url: string, opts?: unknown) => Promise<string>, checkCooldown = false) =>
     async (url: string, opts?: unknown): Promise<string> => {
       const ms = await before(url);
+      if (checkCooldown && gate) await gate(url);
       const t0 = Date.now();
       try {
         const res = await inner(url, opts);
@@ -251,11 +262,12 @@ export function withRateLimit(backends: Backends, band: DelayBand, site: string,
     };
 
   const plain: Backends['plain'] = {
-    fetch: wrapFetch((u, o) => backends.plain.fetch(u, o as never)),
+    fetch: wrapFetch((u, o) => backends.plain.fetch(u, o as never), true),
   };
   if (typeof backends.plain.fetchConditional === 'function') {
     plain.fetchConditional = async (url, opts) => {
       const ms = await before(url);
+      if (gate) await gate(url);
       const t0 = Date.now();
       try {
         const res = await backends.plain.fetchConditional!(url, opts);
@@ -360,8 +372,8 @@ export async function runSiteScrape(
         'rate-limit: random scrape delay enabled',
       );
     }
-    const backends: Backends = withRateLimit(buildBackends(config, log), band, site, log);
-    const articleBackends = withArticleRetry(backends);
+    const cooldown = sitemapBackoffStore(db);
+    const backends: Backends = withRateLimit(buildBackends(config, log), band, site, log, cooldown);
 
     const sections = section
       ? [getSection(db, site, section)].filter((x): x is NonNullable<typeof x> => !!x)
@@ -480,6 +492,7 @@ export async function runSiteScrape(
         // via the FetchCascade seam below. ---
         let article: Article | null = null;
         let usedIdx = -1;
+        const articleBackends = withArticleRetry(backends, { cooldown, url: cand.url });
         let lastErr: unknown = engines.length === 0
           ? new Error('No configured article engine: set backends.camofox.base_url or select another engine')
           : null;
@@ -490,6 +503,22 @@ export async function runSiteScrape(
             usedIdx = e;
             break;
           } catch (err) {
+            if (isArticleDeferredError(err)) {
+              secLog.info(
+                { idx: i + 1, total, url: cand.url, engine: engines[e], retryAfterMs: err.retryAfterMs },
+                'parse: article fetch throttled — deferred to a later run',
+              );
+              return {
+                cand: cand.url,
+                ok: true,
+                inserted: 0,
+                bodyGood: false,
+                dateGood: false,
+                paywalled: false,
+                picture: false,
+                deferred: true,
+              } as const;
+            }
             lastErr = err;
             secLog.warn(
               { idx: i + 1, total, url: cand.url, engine: engines[e], err: String(err) },

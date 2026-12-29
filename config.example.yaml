@@ -36,7 +36,7 @@ backends:
       request_timeout_ms: 120000
 defaults:
   schedule: 0 */6 * * *
-  engine: camofox
+  engine: plain
   # Fetch-cascade engine priority for article pages: plain fetch is tried
   # first; on fetch failure, a bot gate, or a junk/near-empty cleaned body
   # (empty, too short, or gate/error/consent/offer/footer junk per

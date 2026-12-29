@@ -11,6 +11,7 @@ import {
   validateEnginePriority,
 } from '../src/engines.ts';
 import { persistArticle, runSiteScrape } from '../src/scraper.ts';
+import { sitemapBackoffGet } from '../src/db.ts';
 import type { Backends } from '../src/contract.ts';
 import type { Logger } from '../src/logger.ts';
 import { makeTempDir, openTempDb, removeTempDir, seedSite } from './helpers.ts';
@@ -295,12 +296,12 @@ test('runSiteScrape: plain-first cascade refetches a near-empty article through 
     const res = await runSiteScrape(db, config, 'example');
     assert.equal(res?.status, 'ok');
     assert.equal(res?.newItems, 1);
-    // Discovery stays on the legacy defaults.engine ('firecrawl' in the
+    // Discovery stays on the legacy defaults.engine ('plain' in the
     // default config — the article-page priority list does not steer it);
     // parse advanced plain → camofox (firecrawl filtered out, no API key).
     const fake = (await import(`../${FAKE_MODULE}`)) as { attempts: string[] };
     assert.deepEqual((fake as { attempts: string[] }).attempts, [
-      'discover:firecrawl',
+      'discover:plain',
       'parse:plain', // near-empty body
       'parse:camofox', // cascade advance → good body
     ]);
@@ -337,7 +338,7 @@ for (const configured of [false, true]) {
       const result = await runSiteScrape(db, config, 'example');
       const fake = (await import(`../${path}`)) as { attempts: string[] };
       assert.deepEqual(calls, Array(2).fill('https://cascadetest.test/news/a1'));
-      assert.deepEqual(fake.attempts, ['discover:firecrawl', 'parse:plain', ...(configured ? ['parse:camofox'] : [])]);
+      assert.deepEqual(fake.attempts, ['discover:plain', 'parse:plain', ...(configured ? ['parse:camofox'] : [])]);
       assert.equal(result?.newItems, configured ? 1 : 0);
       if (!configured) assert.match(result?.error ?? '', /429/);
     } finally {
@@ -346,6 +347,39 @@ for (const configured of [false, true]) {
     }
   });
 }
+
+test('runSiteScrape: long Retry-After defers the article without camofox fallback', async (t) => {
+  const path = 'sites/fm-cascade-fake-429-long.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  config.backends.camofox.base_url = 'http://browser.test:9377';
+  const calls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    calls.push(url);
+    if (url === 'https://cascadetest.test/news/a1') {
+      return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  try {
+    await writeFile(path, FAKE_SOURCE.replace(
+      "return { url: item.url, title: item.hintTitle || 'Untitled', html: '<p>stub</p>' };",
+      "return { url: item.url, title: item.hintTitle || 'Untitled', html: await backends.plain.fetch(item.url) };",
+    ), 'utf8');
+    seedSite(db);
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    const result = await runSiteScrape(db, config, 'example');
+    const fake = (await import(`../${path}`)) as { attempts: string[] };
+    assert.deepEqual(calls, ['https://cascadetest.test/news/a1']);
+    assert.deepEqual(fake.attempts, ['discover:plain', 'parse:plain']);
+    assert.equal(result?.status, 'ok');
+    assert.equal(result?.newItems, 0);
+    assert.ok(sitemapBackoffGet(db, 'cascadetest.test') > Date.now());
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
 
 test('runSiteScrape: discovery follows legacy defaults.engine, not the plain priority head', async () => {
   const LEGACY_MODULE = 'sites/fm-cascade-fake-legacy.ts';

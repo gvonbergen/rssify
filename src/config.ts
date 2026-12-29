@@ -165,7 +165,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   },
   defaults: {
     schedule: '0 */6 * * *',
-    engine: 'firecrawl',
+    engine: 'plain',
     engine_priority: ['plain', 'camofox', 'firecrawl'],
     url_blacklist: ['youtube.com', 'youtu.be'],
     skip_url_patterns: [],

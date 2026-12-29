@@ -1,10 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { withArticleRetry } from '../src/backends/article-retry.ts';
+import {
+  ArticleDeferredError,
+  createMemoryCooldownStore,
+  withArticleRetry,
+} from '../src/backends/article-retry.ts';
 import { buildBackends } from '../src/backends/index.ts';
 import { DEFAULT_CONFIG } from '../src/config.ts';
+import type { Backends } from '../src/contract.ts';
+import { withRateLimit } from '../src/scraper.ts';
+import type { Logger } from '../src/logger.ts';
 
+const BASE = 1_700_000_000_000;
 const articleUrl = 'https://publisher.test/news/article';
+const noopLogger = { info() {}, warn() {}, error() {}, debug() {} } as unknown as Logger;
 
 for (const scenario of [
   { name: '429 then success', statuses: [429, 200], header: '2', delay: 2_000, final: 200 },
@@ -13,7 +22,8 @@ for (const scenario of [
   { name: 'non-429 error', statuses: [503], final: 503 },
 ]) {
   test(scenario.name, async (t) => {
-    t.mock.timers.enable({ apis: ['setTimeout'] });
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    t.mock.timers.setTime(BASE);
     let calls = 0;
     t.mock.method(globalThis, 'fetch', async (url: string) => {
       assert.equal(url, articleUrl);
@@ -31,7 +41,6 @@ for (const scenario of [
       : assert.rejects(request, { status: scenario.final });
 
     if (scenario.delay !== undefined) {
-      // Let the mocked fetch and the 429 handler settle before ticking timers.
       await new Promise<void>((resolve) => setImmediate(resolve));
       t.mock.timers.tick(scenario.delay - 1);
       assert.equal(calls, 1);
@@ -41,6 +50,129 @@ for (const scenario of [
     assert.equal(calls, scenario.statuses.length);
   });
 }
+
+function fakeBackends(
+  fetchImpl: (url: string) => Promise<string>,
+): Backends {
+  return {
+    plain: { fetch: fetchImpl },
+    camofox: { async fetch() { throw new Error('unused'); } },
+    firecrawl: { async scrape() { throw new Error('unused'); } },
+  } as unknown as Backends;
+}
+
+test('article 429 cooldown is rechecked after pacing for a concurrent same-host request', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.timers.setTime(BASE);
+  const cooldown = createMemoryCooldownStore();
+  const dispatches: { url: string; at: number }[] = [];
+  const base = fakeBackends(async (url) => {
+    dispatches.push({ url, at: Date.now() });
+    if (url === articleUrl && dispatches.length === 1) {
+      throw Object.assign(new Error(`plain fetch ${url} -> 429`), {
+        status: 429,
+        retryAfterMs: 10_000,
+      });
+    }
+    return 'article html';
+  });
+
+  const paced = withRateLimit(base, { lowerMs: 5_000, upperMs: 5_000 }, 'site', noopLogger, cooldown);
+  const pacedArticle = withArticleRetry(paced, { cooldown, url: articleUrl });
+  const unpacedArticle = withArticleRetry(base, { cooldown, url: articleUrl });
+
+  const second = pacedArticle.plain.fetch(articleUrl);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(dispatches.length, 0, 'second request is still in its pacing delay');
+
+  const first = unpacedArticle.plain.fetch(articleUrl);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(dispatches, [{ url: articleUrl, at: BASE }]);
+
+  t.mock.timers.tick(4_999);
+  assert.equal(dispatches.length, 1, 'paced request must not send inside the cooldown window');
+  t.mock.timers.tick(1);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(dispatches.length, 1, 'cooldown gate waits for the deadline after pacing');
+  t.mock.timers.tick(5_000);
+  await Promise.all([first, second]);
+
+  assert.equal(dispatches.length, 3);
+  assert.deepEqual(
+    dispatches.map((d) => d.at),
+    [BASE, BASE + 10_000, BASE + 10_000],
+  );
+});
+
+test('article cooldown is per destination host and long delay defers without dispatch', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.timers.setTime(BASE);
+  const cooldown = createMemoryCooldownStore();
+  const calls: string[] = [];
+  const base = fakeBackends(async (url) => {
+    calls.push(url);
+    if (url === 'https://throttled.test/a') {
+      throw Object.assign(new Error(`plain fetch ${url} -> 429`), {
+        status: 429,
+        retryAfterMs: 60_000,
+      });
+    }
+    return 'other html';
+  });
+  const wrapped = withArticleRetry(base, { cooldown });
+
+  await assert.rejects(
+    wrapped.plain.fetch('https://throttled.test/a'),
+    (err: unknown) => err instanceof ArticleDeferredError && err.status === 429,
+  );
+  assert.deepEqual(calls, ['https://throttled.test/a']);
+  assert.equal(await cooldown.notBefore('throttled.test'), BASE + 60_000);
+
+  await assert.rejects(
+    wrapped.plain.fetch('https://throttled.test/a'),
+    (err: unknown) => err instanceof ArticleDeferredError,
+  );
+  assert.deepEqual(calls, ['https://throttled.test/a'], 'deferred request must not dispatch again');
+
+  assert.equal(await wrapped.plain.fetch('https://independent.test/b'), 'other html');
+  assert.deepEqual(calls, ['https://throttled.test/a', 'https://independent.test/b']);
+});
+
+test('article retry only covers the destination article URL, never caption requests', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.timers.setTime(BASE);
+  const cooldown = createMemoryCooldownStore();
+  const calls: string[] = [];
+  const base = fakeBackends(async (url) => {
+    calls.push(url);
+    if (url === 'https://www.youtube.com/api/timedtext?v=abc') {
+      throw Object.assign(new Error(`plain fetch ${url} -> 429`), {
+        status: 429,
+        retryAfterMs: 5_000,
+      });
+    }
+    return 'article html';
+  });
+  const wrapped = withArticleRetry(base, {
+    cooldown,
+    url: 'https://www.youtube.com/watch?v=abc',
+  });
+
+  await assert.rejects(
+    wrapped.plain.fetch('https://www.youtube.com/api/timedtext?v=abc'),
+    { status: 429 },
+  );
+  assert.deepEqual(calls, ['https://www.youtube.com/api/timedtext?v=abc']);
+  assert.equal(await cooldown.notBefore('www.youtube.com'), 0);
+  assert.equal(
+    await wrapped.plain.fetch('https://www.youtube.com/watch?v=abc'),
+    'article html',
+  );
+  assert.deepEqual(calls, [
+    'https://www.youtube.com/api/timedtext?v=abc',
+    'https://www.youtube.com/watch?v=abc',
+  ]);
+});
 
 test('Camofox makes no request without a URL and works with an explicit URL and no key', async (t) => {
   const requests: string[] = [];

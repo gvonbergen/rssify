@@ -31,7 +31,7 @@ test('readGlobalSettings exposes the full non-secret surface and set/not-set sec
     assert.equal(view.websiteItemLimit, config.defaults.website_item_limit);
     assert.equal(view.feedItemLimit, config.defaults.feed_item_limit);
     assert.equal(view.keepContentForever, true);
-    assert.equal(view.engine, 'firecrawl');
+    assert.equal(view.engine, 'plain');
     assert.deepEqual(view.enginePriority, ['plain', 'camofox', 'firecrawl']);
     assert.deepEqual(view.scrapeDelayLowerSec, 2);
     assert.deepEqual(view.scrapeDelayUpperSec, 5);

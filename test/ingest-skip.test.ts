@@ -286,7 +286,7 @@ test('runSiteScrape: blacklisted YouTube sources are skipped before fetching; th
     assert.equal(res?.newItems, 1);
     const fake = (await import(`../${FAKE_MODULE}`)) as { attempts: string[] };
     assert.deepEqual(fake.attempts, [
-      'discover:firecrawl',
+      'discover:plain',
       'parse:plain:https://skiptest.test/news/a1',
       'parse:camofox:https://skiptest.test/news/a1',
     ]);
