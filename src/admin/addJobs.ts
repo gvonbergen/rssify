@@ -28,7 +28,6 @@ const PHASES: Record<AddPhase, [action: string, label: string]> = {
   'feed-profile': ['Preparing automatic feed extraction', 'feed extraction setup'],
   'dry-run-discover': ['Discovering sample articles for the dry run', 'dry-run discovery'],
   'dry-run-parse': ['Fetching and parsing sample articles', 'dry-run article parsing'],
-  'dry-run-coverage': ['Too few candidate articles for automatic extraction', 'dry-run coverage check'],
   'sitemap-check': ['Checking available sitemap sources', 'sitemap checks'],
   'channel-resolve': ['Resolving the YouTube channel ID', 'YouTube channel resolution'],
   'channel-feed-check': ['Checking the YouTube channel feed', 'YouTube channel feed check'],
@@ -39,7 +38,14 @@ function isPhase(stage: AddEvent['stage']): stage is AddPhase {
   return Object.hasOwn(PHASES, stage);
 }
 
-function httpReason({ apiStatus, status, provider }: Pick<AddEvent, 'apiStatus' | 'status' | 'provider'>): string | undefined {
+interface FailureFields {
+  provider?: string;
+  apiStatus?: number;
+  status?: number;
+  reason?: string;
+}
+
+function httpReason({ apiStatus, status, provider }: Pick<FailureFields, 'apiStatus' | 'status' | 'provider'>): string | undefined {
   const code = apiStatus ?? status;
   if (code === undefined) return;
   const source = apiStatus !== undefined ? `${provider ?? 'Fetch provider'} API` : 'Publisher';
@@ -52,27 +58,32 @@ function httpReason({ apiStatus, status, provider }: Pick<AddEvent, 'apiStatus' 
   return `${source} returned HTTP ${code}${category ? ` (${category})` : ''}`;
 }
 
+function outcomeReason(fields: FailureFields): string | undefined {
+  const http = httpReason(fields);
+  if (fields.reason) return http ? `${fields.reason} (${http})` : fields.reason;
+  return http;
+}
+
 function progressMessage(event: AddEvent): string {
-  const { stage } = event;
-  if (isPhase(stage)) return PHASES[stage][0];
-  switch (stage) {
+  if (isPhase(event.stage)) return PHASES[event.stage][0];
+  switch (event.stage) {
     case 'robots':
       switch (event.robotsStatus) {
         case 'allowed': return 'Publisher robots.txt allows crawling the requested page';
         case 'denied': return 'Publisher robots.txt disallows crawling; proceeding with the explicit override';
         case 'no-file': return 'Publisher has no robots.txt; proceeding with feed setup';
         case 'unavailable': return 'Could not check publisher robots.txt; proceeding with feed setup';
-        default: return 'Publisher robots.txt check completed';
       }
     case 'sitemap-candidates': return 'Found candidate articles in the publisher sitemap';
-    case 'sitemap-throttled': return 'Publisher sitemap requests were throttled';
+    case 'sitemap-throttled': return 'Publisher sitemap requests were rate limited';
+    case 'sitemap-cooldown': return 'Publisher sitemap cooldown from an earlier run is still active; skipping discovery';
     case 'candidate-parse-failed': {
-      const reason = httpReason(event);
+      const reason = outcomeReason(event);
       return `Dry run could not parse a sample article${reason ? `: ${reason}` : ''}`;
     }
     case 'dry-run-failed': return 'Automatic feed extraction did not pass the dry run';
     case 'sitemap-inventory': return 'Finished reviewing sitemap sources';
-    case 'provider-retry': return `firecrawl API rate limited the request (HTTP 429); retrying${event.waitSeconds === undefined ? '' : ` in ${event.waitSeconds}s`}`;
+    case 'provider-retry': return `firecrawl API rate limited the request (HTTP 429); retrying in ${event.waitSeconds}s`;
     case 'registered': return 'Feed registration saved';
   }
 }
@@ -208,9 +219,20 @@ export function startAdd(
       job.state = 'failed';
       job.error = e instanceof Error ? e.message : String(e);
       job.finishedAt = Date.now();
-      const { reason, ...fields } = addFailureDetails(e);
-      const safeReason = httpReason(fields) ?? reason ?? 'unexpected error';
-      log.error({ event: 'failed', stage: phase, ...fields, reason: safeReason },
+      const { reason, lastSample, ...fields } = addFailureDetails(e);
+      let safeReason: string;
+      if (reason) {
+        if (lastSample) {
+          const outcome = outcomeReason(lastSample);
+          safeReason = outcome ? `${reason} (last sample: ${outcome})` : reason;
+        } else {
+          const outcome = outcomeReason(fields);
+          safeReason = outcome && outcome !== reason ? `${reason} (${outcome})` : reason;
+        }
+      } else {
+        safeReason = outcomeReason(fields) ?? 'unexpected error';
+      }
+      log.error({ event: 'failed', stage: phase, ...fields, ...(lastSample ? { lastSample } : {}), reason: safeReason },
         `Admin add failed during ${PHASES[phase][1]}: ${safeReason}`);
     },
   );

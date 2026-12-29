@@ -27,6 +27,8 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+export const FIRECRAWL_EMPTY_HTML_REASON = 'firecrawl returned no HTML';
+
 export interface FirecrawlLogger {
   info(obj: Record<string, unknown>, msg: string): void;
   onRetry?(waitSeconds: number): void;
@@ -121,13 +123,15 @@ export class FirecrawlBackend {
       if (Number.isFinite(statusCode) && statusCode >= 100 && statusCode <= 599) {
         const err = new Error(
           `firecrawl returned no HTML for ${url} -> ${statusCode}`,
-        ) as Error & { status?: number; provider?: string };
+        ) as Error & { status?: number; provider?: string; reason?: string };
         err.status = statusCode;
         err.provider = 'firecrawl';
+        err.reason = FIRECRAWL_EMPTY_HTML_REASON;
         throw err;
       }
-      const err = new Error('firecrawl returned no HTML for ' + url) as Error & { provider?: string };
+      const err = new Error('firecrawl returned no HTML for ' + url) as Error & { provider?: string; reason?: string };
       err.provider = 'firecrawl';
+      err.reason = FIRECRAWL_EMPTY_HTML_REASON;
       throw err;
     }
     return { html, metadata };

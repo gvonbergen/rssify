@@ -335,13 +335,15 @@ test('launch: the shared add() service runs in the background; the job reports t
 });
 
 for (const final of [
-  { apiStatus: 429, status: undefined, message: /firecrawl API returned HTTP 429.*rate limited/ },
-  { apiStatus: undefined, status: 403, message: /Publisher returned HTTP 403.*access denied/ },
+  { apiStatus: 429, status: undefined, message: /firecrawl API returned HTTP 429 \(rate limited\)/ },
+  { apiStatus: undefined, status: 403, message: /Publisher returned HTTP 403 \(access denied\)/ },
+  { apiStatus: undefined, status: 200, message: /firecrawl returned no HTML \(Publisher returned HTTP 200\)/ },
+  { apiStatus: undefined, status: undefined, message: /firecrawl returned no HTML/ },
 ]) {
-  test(`listing fetch logs a retry and the actual terminal HTTP ${final.apiStatus ?? final.status}`, async (t) => {
+  test(`listing fetch logs a retry and the terminal outcome ${final.message.source}`, async (t) => {
     const { records, output } = captureAddLogs(t);
     const fx = await addFixture('firecrawl');
-    const origin = `https://retry-${final.apiStatus ?? final.status}.test`;
+    const origin = `https://retry-${final.apiStatus ?? final.status ?? 'none'}.test`;
     const url = `${origin}/private-index?token=query-secret#private-fragment`;
     const body = 'provider-secret https://signup.test/private';
     const waitSeconds = final.apiStatus === 429 ? 1 : 0;
@@ -353,9 +355,10 @@ for (const final of [
       if (++attempts === 1) {
         return new Response(body, { status: 429, headers: { 'Retry-After': String(waitSeconds) } });
       }
-      return final.apiStatus
-        ? new Response(body, { status: final.apiStatus })
-        : Response.json({ data: { html: '', metadata: { statusCode: final.status } } });
+      if (final.apiStatus) return new Response(body, { status: final.apiStatus });
+      return final.status !== undefined
+        ? Response.json({ data: { html: '', metadata: { statusCode: final.status } } })
+        : Response.json({ data: { html: '' } });
     });
     try {
       const cookie = await login(fx.app);
@@ -382,7 +385,8 @@ for (const final of [
       assert.equal(terminal?.status, final.status);
       assert.match(String(terminal?.msg), /failed during listing page fetch/);
       assert.match(String(terminal?.msg), final.message);
-      assert.doesNotMatch(output.join(''), /retry-\d+\.test|private-index|query-secret|private-fragment|Sensitive feed name|provider-secret|signup\.test|dashboard|Admin add progress/);
+      assert.match(String(terminal?.reason), final.message);
+      assert.doesNotMatch(output.join(''), /retry-\d+\.test|retry-none|private-index|query-secret|private-fragment|Sensitive feed name|provider-secret|signup\.test|dashboard|Admin add progress/);
     } finally {
       stub.restore();
       fx.db.close();
@@ -461,7 +465,8 @@ test('sitemap discovery followed by Firecrawl candidate failures is visible in A
     assert.equal(terminal?.provider, 'firecrawl');
     assert.equal(terminal?.apiStatus, 503);
     assert.equal(terminal?.status, undefined);
-    assert.match(String(terminal?.msg), /dry-run article parsing: firecrawl API returned HTTP 503.*unavailable/i);
+    assert.deepEqual(terminal?.lastSample, { provider: 'firecrawl', apiStatus: 503 });
+    assert.match(String(terminal?.msg), /dry-run article parsing: could not parse the sampled articles \(last sample: firecrawl API returned HTTP 503.*unavailable/i);
     assert.doesNotMatch(output.join(''), /add-log-failure\.test|private-path|query-secret|private-fragment|private-story|private-target-story|private-second-story|Sensitive feed name|provider-secret|signup\.test|Keyless free-tier/);
   } finally {
     stub.restore();
