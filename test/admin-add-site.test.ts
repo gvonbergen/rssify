@@ -335,15 +335,15 @@ test('launch: the shared add() service runs in the background; the job reports t
 });
 
 for (const final of [
-  { outcome: 'http', apiStatus: 429, status: undefined, message: /firecrawl API returned HTTP 429 \(rate limited\)/ },
-  { outcome: 'empty-metadata', apiStatus: undefined, status: 403, message: /Publisher returned HTTP 403 \(access denied\)/ },
-  { outcome: 'empty-metadata', apiStatus: undefined, status: 200, message: /firecrawl returned no HTML \(Publisher returned HTTP 200\)/ },
-  { outcome: 'empty', apiStatus: undefined, status: undefined, message: /firecrawl returned no HTML/ },
-  { outcome: 'network', apiStatus: undefined, status: undefined, message: /request failed/ },
-  { outcome: 'invalid-json', apiStatus: undefined, status: undefined, message: /firecrawl response could not be decoded/ },
-  { outcome: 'body-read-failure', apiStatus: undefined, status: undefined, message: /response body could not be read/ },
-  { outcome: 'body-timeout', apiStatus: undefined, status: undefined, message: /request timed out/ },
-  { outcome: 'http-body-timeout', apiStatus: 503, status: undefined, message: /request timed out \(firecrawl API returned HTTP 503.*unavailable\)/ },
+  { outcome: 'http', apiStatus: 429, status: undefined, retryReason: undefined, message: /firecrawl API returned HTTP 429 \(rate limited\)/ },
+  { outcome: 'empty-metadata', apiStatus: undefined, status: 403, retryReason: 'firecrawl returned no HTML', message: /Publisher returned HTTP 403 \(access denied\)/ },
+  { outcome: 'empty-metadata', apiStatus: undefined, status: 200, retryReason: 'firecrawl returned no HTML', message: /firecrawl returned no HTML \(Publisher returned HTTP 200\)/ },
+  { outcome: 'empty', apiStatus: undefined, status: undefined, retryReason: 'firecrawl returned no HTML', message: /firecrawl returned no HTML/ },
+  { outcome: 'network', apiStatus: undefined, status: undefined, retryReason: 'request failed', message: /request failed/ },
+  { outcome: 'invalid-json', apiStatus: undefined, status: undefined, retryReason: 'firecrawl response could not be decoded', message: /firecrawl response could not be decoded/ },
+  { outcome: 'body-read-failure', apiStatus: undefined, status: undefined, retryReason: 'response body could not be read', message: /response body could not be read/ },
+  { outcome: 'body-timeout', apiStatus: undefined, status: undefined, retryReason: 'request timed out', message: /request timed out/ },
+  { outcome: 'http-body-timeout', apiStatus: 503, status: undefined, retryReason: 'request timed out', message: /request timed out \(firecrawl API returned HTTP 503.*unavailable\)/ },
 ]) {
   test(`listing fetch logs a retry and the terminal outcome ${final.message.source}`, async (t) => {
     const { records, output } = captureAddLogs(t);
@@ -415,7 +415,11 @@ for (const final of [
       assert.equal(retryFailures.length, 1);
       assert.equal(retryFailures[0]?.event, 'progress');
       assert.equal(retryFailures[0]?.provider, 'firecrawl');
+      assert.equal(retryFailures[0]?.apiStatus, final.apiStatus);
+      assert.equal(retryFailures[0]?.status, final.status);
+      assert.equal(retryFailures[0]?.reason, final.retryReason);
       assert.match(String(retryFailures[0]?.msg), /^firecrawl request failed after retry/);
+      assert.match(String(retryFailures[0]?.msg), final.message);
       const terminal = records.at(-1);
       assert.equal(terminal?.stage, 'index-fetch');
       assert.equal(terminal?.provider, 'firecrawl');

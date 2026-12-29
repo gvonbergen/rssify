@@ -58,7 +58,6 @@ function httpReason({ apiStatus, status, provider }: Pick<AddFailureFields, 'api
   const source = apiStatus !== undefined ? `${provider ?? 'Fetch provider'} API` : 'Publisher';
   const category = code === 429 ? 'rate limited'
     : code === 401 || code === 403 ? (apiStatus !== undefined ? 'check provider credentials or access' : 'access denied')
-    : code === 402 && apiStatus !== undefined ? 'check provider billing or credits'
     : code === 404 || code === 410 ? 'resource not found'
     : code >= 500 ? 'service unavailable or failing'
     : undefined;

@@ -9,6 +9,7 @@ const REQUEST_TIMEOUT_REASON = 'request timed out';
 const REQUEST_FAILED_REASON = 'request failed';
 const BODY_READ_REASON = 'response body could not be read';
 export const FIRECRAWL_EMPTY_HTML_REASON = 'firecrawl returned no HTML';
+export const INVALID_SAMPLE_REASON = 'sample article was empty or invalid';
 
 export function responseDecodeReason(provider: 'firecrawl' | 'camofox'): string {
   return `${provider} response could not be decoded`;
@@ -22,6 +23,7 @@ const KNOWN_REASONS = new Set([
   REQUEST_FAILED_REASON,
   BODY_READ_REASON,
   FIRECRAWL_EMPTY_HTML_REASON,
+  INVALID_SAMPLE_REASON,
   FIRECRAWL_RESPONSE_REASON,
   responseDecodeReason('camofox'),
 ]);

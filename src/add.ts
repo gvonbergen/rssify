@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { ROOT } from './logger.ts';
 import { resolveSitemapLanguages, type AppConfig } from './config.ts';
 import { buildBackends, type EngineName } from './backends/index.ts';
-import { projectFailureFields, type AddFailureFields } from './backends/diagnostics.ts';
+import { INVALID_SAMPLE_REASON, projectFailureFields, type AddFailureFields } from './backends/diagnostics.ts';
 import type { FirecrawlLogger } from './backends/firecrawl.ts';
 import {
   getSection,
@@ -530,8 +530,10 @@ async function parseFirstValid(
       ) {
         return article;
       }
-      lastErr = new Error(`parse returned an invalid Article for ${cand.url} (url and non-empty html required)`);
-      onEvent?.({ stage: 'candidate-parse-failed' });
+      const invalid = new Error(`parse returned an invalid Article for ${cand.url} (url and non-empty html required)`) as Error & { reason?: string };
+      invalid.reason = INVALID_SAMPLE_REASON;
+      lastErr = invalid;
+      onEvent?.({ stage: 'candidate-parse-failed', reason: INVALID_SAMPLE_REASON });
     } catch (e) {
       lastErr = e;
       logBuf.push(`dry-run parse of ${cand.url} failed: ${String(e).slice(0, 160)}`);
