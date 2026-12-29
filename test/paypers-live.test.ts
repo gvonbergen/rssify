@@ -94,33 +94,81 @@ function assertEditorialBody(html: string, selector: string, label: string): voi
     'cea0b3ae43b486e01d438b2b2099e90be80e3e08c7ed701fa1c1a51a400e57d3', `${label}: normalized editorial text`);
 }
 
-function editorialContent(html: string, selector: string, label: string) {
+interface DomNode {
+  type?: string;
+  data?: string;
+  tagName?: string;
+  children?: DomNode[];
+}
+
+type EditorialToken = string | { link: string; text: string } | { image: string };
+interface EditorialBlock {
+  tag: string;
+  content: EditorialToken[];
+}
+
+function inlineContent($: ReturnType<typeof load>, element: DomNode): EditorialToken[] {
+  const parts: Array<string | { link: string; text: string } | { image: string }> = [];
+  const pushText = (value: string) => {
+    if (!value) return;
+    const last = parts.at(-1);
+    if (typeof last === 'string') parts[parts.length - 1] = last + value;
+    else parts.push(value);
+  };
+  const walk = (node: DomNode) => {
+    if (node.type === 'text') {
+      pushText(node.data ?? '');
+      return;
+    }
+    const tag = (node.tagName ?? '').toLowerCase();
+    if (!tag || tag === 'script' || tag === 'style') return;
+    const $el = $(node as never);
+    if (tag === 'a') {
+      parts.push({ link: $el.attr('href') ?? '', text: $el.text().replace(/\s+/g, ' ').trim() });
+      return;
+    }
+    if (tag === 'img') {
+      parts.push({ image: $el.attr('src') ?? '' });
+      return;
+    }
+    for (const child of node.children ?? []) walk(child);
+  };
+  for (const child of element.children ?? []) walk(child);
+  return parts
+    .map((part) => typeof part === 'string' ? part.replace(/\s+/g, ' ').trim() : part)
+    .filter((part) => typeof part !== 'string' || part.length > 0);
+}
+
+function editorialBlocks(html: string, selector: string, label: string): EditorialBlock[] {
   const $ = load(html);
   const article = $(selector);
   assert.equal(article.length, 1, `${label}: article root`);
-  return {
-    headings: article.find('h2,h3').map((_, e) => $(e).text().replace(/\s+/g, ' ').trim()).get(),
-    links: article.find('a').map((_, e) => $(e).attr('href')).get(),
-    images: article.find('img').map((_, e) => $(e).attr('src')).get(),
-    blocks: article.find('h2,h3,p').map((_, e) =>
-      `${e.tagName}:${$(e).text().replace(/\s+/g, ' ').trim()}`).get(),
-  };
+  const blocks: EditorialBlock[] = [];
+  article.find('h2,h3,p,img,a').each((_, node) => {
+    const el = node as unknown as DomNode;
+    const tag = (el.tagName ?? '').toLowerCase();
+    const $el = $(node);
+    if (tag === 'img' || tag === 'a') {
+      if ($el.closest('h2,h3,p').length > 0) return;
+      if (tag === 'img') blocks.push({ tag: 'img', content: [{ image: $el.attr('src') ?? '' }] });
+      else blocks.push({ tag: 'a', content: [{ link: $el.attr('href') ?? '', text: $el.text().replace(/\s+/g, ' ').trim() }] });
+      return;
+    }
+    blocks.push({ tag, content: inlineContent($, el) });
+  });
+  return blocks;
 }
 
-test('live Paypers ingest matches the frozen editorial drift baseline', live, async () => {
+test('live Paypers ingest matches fetched RSSify editorial content and frozen drift baseline', live, async () => {
   const { raw, stored } = await fetchLive();
   const rendered = await ingestRendered(raw);
   assert.equal(load(rendered)('h1').first().text().trim(), headline, 'ingested article: headline');
   assert.equal(load(stored)('h1').first().text().trim(), headline, 'stored reference: headline');
-  assertEditorialBody(rendered, 'article', 'ingested article');
-  assertEditorialBody(stored, 'article', 'stored reference');
-});
-
-test('live Paypers ingest matches the fetched RSSify reference editorial content', live, async () => {
-  const { raw, stored } = await fetchLive();
-  const rendered = await ingestRendered(raw);
   assert.deepEqual(
-    editorialContent(rendered, 'article', 'ingested article'),
-    editorialContent(stored, 'article', 'stored reference'),
+    editorialBlocks(rendered, 'article', 'parity: ingested article'),
+    editorialBlocks(stored, 'article', 'parity: stored reference'),
+    'parity: ordered editorial blocks with links and images in place',
   );
+  assertEditorialBody(rendered, 'article', 'frozen drift: ingested article');
+  assertEditorialBody(stored, 'article', 'frozen drift: stored reference');
 });

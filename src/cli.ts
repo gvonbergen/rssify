@@ -697,34 +697,35 @@ program
       let same = 0;
       let failed = 0;
       for (const row of rows) {
-        let raw: string;
-        if (opts.refetch) {
-          const engine = config.defaults.engine;
-          raw = await fetchRawArticle(backends, engine, row.url);
-          // Persist the freshly fetched raw HTML alongside the cleaned article
-          // so later reprocess runs are local (sites scraped before
-          // defaults.store_raw was enabled have raw_path NULL).
-          if (!row.raw_path) {
-            const dataDir = resolve(ROOT, config.storage.data_dir, site);
-            mkdirSync(dataDir, { recursive: true });
-            const rawFileName = `${row.hash}.raw.html`;
-            writeFileSync(join(dataDir, rawFileName), raw, 'utf8');
-            db.prepare('UPDATE items SET raw_path=? WHERE site=? AND hash=?').run(
-              join(config.storage.data_dir, site, rawFileName),
-              site,
-              row.hash,
-            );
+        try {
+          let raw: string;
+          if (opts.refetch) {
+            const engine = config.defaults.engine;
+            raw = await fetchRawArticle(backends, engine, row.url);
+            // Persist the freshly fetched raw HTML for raw-page engines so later
+            // reprocess runs are local (sites scraped before defaults.store_raw
+            // was enabled have raw_path NULL). Firecrawl keeps its existing
+            // no-backfill behavior.
+            if (!row.raw_path && engine !== 'firecrawl') {
+              const dataDir = resolve(ROOT, config.storage.data_dir, site);
+              mkdirSync(dataDir, { recursive: true });
+              const rawFileName = `${row.hash}.raw.html`;
+              writeFileSync(join(dataDir, rawFileName), raw, 'utf8');
+              db.prepare('UPDATE items SET raw_path=? WHERE site=? AND hash=?').run(
+                join(config.storage.data_dir, site, rawFileName),
+                site,
+                row.hash,
+              );
+            }
+          } else {
+            const rawPath = resolve(ROOT, row.raw_path as string);
+            if (!existsSync(rawPath)) {
+              failed++;
+              console.log(`missing raw: ${row.url}`);
+              continue;
+            }
+            raw = readFileSync(rawPath, 'utf8');
           }
-        } else {
-          const rawPath = resolve(ROOT, row.raw_path as string);
-          if (!existsSync(rawPath)) {
-            failed++;
-            console.log(`missing raw: ${row.url}`);
-            continue;
-          }
-          raw = readFileSync(rawPath, 'utf8');
-        }
-          try {
           const ext = (siteCfg['extract'] ?? {}) as Record<string, unknown>;
           const adMarkers = Array.isArray(ext['ad_markers'])
             ? (ext['ad_markers'] as unknown[]).map(String)

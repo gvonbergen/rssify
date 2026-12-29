@@ -172,7 +172,8 @@ test('persistArticle routes a DataDome interstitial to the firecrawl bot-gate fa
   try {
     seedSite(db);
     const scrapeCalls: Array<{ url: string; opts: unknown }> = [];
-    const rawPage = `<!doctype html><html><head><title>Reuters fallback headline</title></head>` +
+    const rawPage = `<!doctype html><html><head><title>Reuters fallback headline</title>` +
+      `<meta property="article:published_time" content="2026-01-01T12:00:00Z"></head>` +
       `<body><header>Provider nav clutter</header><article><h1>Reuters fallback headline</h1><p>${'Real article body sentence. '.repeat(25)}</p></article></body></html>`;
     const backends = {
       firecrawl: {
@@ -182,10 +183,10 @@ test('persistArticle routes a DataDome interstitial to the firecrawl bot-gate fa
         },
       },
     } as unknown as Backends;
-    const cand = { url: 'https://www.reutersconnect.com/item/z/w' };
+    const cand = { url: 'https://www.reutersconnect.com/item/z/w', hintDate: '2026-01-01T00:00:00Z' };
     const res = await persistArticle(
       db, config, 'example', 'news', cand,
-      { url: cand.url, title: 'Reuters item', html: datadomeFixture() },
+      { url: cand.url, title: '', html: datadomeFixture(), publishedAt: '2026-01-01T00:00:00Z' },
       backends, noopLogger,
     );
     assert.equal(res.inserted, 1);
@@ -193,6 +194,9 @@ test('persistArticle routes a DataDome interstitial to the firecrawl bot-gate fa
     assert.deepEqual(scrapeCalls, [{ url: cand.url, opts: { rawHtml: true } }]);
     const stored = recentItems(db, 'example', null, 10);
     assert.equal(stored[0].title, 'Reuters fallback headline');
+    assert.equal(stored[0].published_at, Date.parse('2026-01-01T12:00:00Z'));
+    assert.ok(stored[0].raw_path);
+    assert.equal(readFileSync(stored[0].raw_path, 'utf8'), rawPage);
     const content = readFileSync(stored[0].content_path, 'utf8');
     assert.match(content, /Real article body sentence/);
     assert.doesNotMatch(content, /Provider nav clutter/);

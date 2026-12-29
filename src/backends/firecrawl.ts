@@ -113,7 +113,7 @@ export class FirecrawlBackend {
       }
       throw new Error('firecrawl returned no HTML for ' + url);
     }
-    if (hasTargetStatus && (statusCode < 200 || statusCode >= 300)) {
+    if (rawHtml && hasTargetStatus && (statusCode < 200 || statusCode >= 300)) {
       const err = new Error(
         `firecrawl target returned ${statusCode} for ${url}`,
       ) as Error & { status?: number };

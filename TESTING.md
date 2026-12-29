@@ -18,7 +18,7 @@ npm test
 RSSIFY_TEST=1 RSSIFY_TEST_LIVE=1 TZ=UTC node --test test/paypers-live.test.ts
 ```
 
-This read-only check fetches The Paypers article and its stored RSSify view, replays the live publisher HTML through the real Firecrawl raw-HTML ingest and article-render path with a mocked provider response (no paid calls), and compares normalized editorial content directly against the fetched RSSify reference. A separate drift test checks both against a frozen editorial fingerprint. It is skipped in the default offline suite. Publisher changes, access failures, and extraction regressions can all make the live checks fail; inspect the difference before updating the reference. The offline Firecrawl regression uses synthetic HTML and a mocked provider response.
+This read-only check fetches The Paypers article and its stored RSSify view once, replays the live publisher HTML through the real Firecrawl raw-HTML ingest and article-render path with a mocked provider response (no paid calls), and compares ordered normalized editorial blocks (including link and image placement) directly against the fetched RSSify reference. Separately labeled assertions also check the same output against a frozen editorial drift baseline. It is skipped in the default offline suite. Publisher changes, access failures, and extraction regressions can all make the live check fail; inspect the difference before updating the reference. The offline Firecrawl regression uses synthetic HTML and a mocked provider response.
 
 ## Extending the suite
 

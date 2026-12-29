@@ -32,6 +32,7 @@ import { load } from 'cheerio';
 import { normalizeUrl, sha1, nowMs } from './util.ts';
 import { ROOT, siteLogger, type Logger } from './logger.ts';
 import { reprofileSite, GENERIC_TEMPLATE } from './extract/profile.ts';
+import { choosePublishedDate } from './extract/generic.ts';
 import type {
   Article,
   Backends,
@@ -503,10 +504,12 @@ export async function runSiteScrape(
             try {
               const raw = await fetchRawArticle(backends, 'firecrawl', cand.url);
               if (raw) {
+                const rawMeta = extractMetadata(raw, cand.url);
                 const fbArticle: Article = {
                   url: cand.url,
                   title: cand.hintTitle || '',
                   html: raw,
+                  publishedAt: choosePublishedDate(rawMeta.publishedAt, cand.hintDate),
                 };
                 const res = await persistArticle(
                   db,
@@ -518,7 +521,8 @@ export async function runSiteScrape(
                   backends,
                   secLog,
                   undefined,
-                  engines.length,
+                  0,
+                  'firecrawl',
                 );
                 secLog.info(
                   { idx: i + 1, total, url: cand.url, inserted: res.inserted, ms: Date.now() - t0 },
@@ -563,6 +567,7 @@ export async function runSiteScrape(
             secLog,
             cascade,
             usedIdx,
+            engines[usedIdx],
           );
           secLog.info(
             { idx: i + 1, total, url: cand.url, inserted: res.inserted, paywalled: !!res.paywalled, blacklisted: !!res.blacklisted, ms: Date.now() - t0 },
@@ -738,6 +743,8 @@ export async function persistArticle(
   cascade?: FetchCascade,
   /** Index into cascade.engines of the engine that produced `article`. */
   usedEngineIndex?: number,
+  /** Engine that produced `article` (for legacy single-engine provenance). */
+  sourceEngine?: string,
 ): Promise<{ inserted: number; bodyGood: boolean; dateGood: boolean; paywalled?: boolean; pictureItem?: boolean; blacklisted?: boolean; skipped?: boolean }> {
   if (!article || typeof article.html !== 'string' || !article.html) {
     // A module-declared transient skip carries no article: it is a deliberate
@@ -779,6 +786,7 @@ export async function persistArticle(
   let meta: ReturnType<typeof extractMetadata> = {};
   let attempt: Article = article;
   let engineIdx = usedEngineIndex ?? 0;
+  let currentEngine = sourceEngine ?? (cascade ? cascade.engines[engineIdx] : undefined);
 
   for (;;) {
     let aContent: string = '';
@@ -845,7 +853,7 @@ export async function persistArticle(
       // it is configured, requesting raw HTML so the same Readability
       // pipeline cleans it. (When a cascade is active this case is handled by
       // advancing to the firecrawl engine — configured engines include it.)
-      if (cascade === undefined && attempt.cleaned !== true && looksBotGated(attempt.html) && config.backends.firecrawl.api_key) {
+      if (cascade === undefined && attempt.cleaned !== true && currentEngine !== 'firecrawl' && looksBotGated(attempt.html) && config.backends.firecrawl.api_key) {
         let raw: string;
         try {
           raw = await fetchRawArticle(backends, 'firecrawl', attempt.url);
@@ -860,9 +868,23 @@ export async function persistArticle(
         if (!cleaned) {
           throw new Error('readability could not extract article content (firecrawl fallback extraction failed)');
         }
+        const recoveredMeta = extractMetadata(raw, attempt.url);
+        const derivedAttemptDate = choosePublishedDate(
+          extractMetadata(attempt.html, attempt.url).publishedAt,
+          cand.hintDate,
+        );
+        const moduleDate =
+          attempt.publishedAt && attempt.publishedAt !== derivedAttemptDate
+            ? attempt.publishedAt
+            : undefined;
+        attempt = {
+          ...attempt,
+          html: raw,
+          publishedAt: moduleDate ?? choosePublishedDate(recoveredMeta.publishedAt, cand.hintDate),
+        };
         content = cleaned.content;
         text = cleaned.text;
-        meta = extractMetadata(raw, attempt.url);
+        meta = recoveredMeta;
         break;
       }
       throw extractionError ?? new Error('readability could not extract article content');
@@ -888,6 +910,7 @@ export async function persistArticle(
       next.url = normalizeUrl(next.url || attempt.url);
       next.title = next.title || attempt.title;
       attempt = next;
+      currentEngine = nextEngine;
     } catch (e) {
       log.warn(
         { url: attempt.url, engine: nextEngine, err: String(e) },
