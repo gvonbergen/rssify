@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -485,6 +486,64 @@ test('add classifies an off-origin persisted sitemap verdict', async () => {
     stub.restore();
     db.close();
     await removeTempDir(dir);
+  }
+});
+
+test('add validates articles through the resolved article priority while discovery stays on its own engine', async () => {
+  const host = `article-engine-${randomUUID().slice(0, 8)}.test`;
+  const origin = `https://${host}`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['firecrawl'] });
+  config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+  config.backends.firecrawl.api_key = '';
+  const articleLinks = ['alpha', 'beta', 'gamma'].map((slug) => `${origin}/news/2026-08-12/${slug}-story`);
+  const homepage = `<html><head><title>Article Engine News</title></head><body>${articleLinks
+    .map((u) => `<a href="${u}">A substantial headline about payment technology</a>`)
+    .join('')}</body></html>`;
+  const articleHtml = '<html><head><title>Alpha Story</title></head><body><article><p>Full article body text for the dry-run validation parse.</p></article></body></html>';
+  const plainArticleFetches: string[] = [];
+  const firecrawlTargets: string[] = [];
+  const stub = stubFetch((url, target) => {
+    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    if (url === origin || url === `${origin}/` || url === `${origin}/news`) {
+      return new Response(homepage, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (
+      url === `${origin}/sitemap.xml` ||
+      url === `${origin}/sitemap_index.xml` ||
+      url === `${origin}/wp-sitemap.xml`
+    ) {
+      return new Response('', { status: 404 });
+    }
+    if (url === 'http://firecrawl.test:3002/v2/scrape') {
+      if (target && articleLinks.includes(target)) {
+        firecrawlTargets.push(target);
+        return Response.json({ data: { html: articleHtml, metadata: {} } });
+      }
+      throw new Error(`SENTINEL_UNEXPECTED_TARGET ${target}`);
+    }
+    if (articleLinks.includes(url)) {
+      plainArticleFetches.push(url);
+      return new Response('', { status: 403 });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  let site = '';
+  try {
+    const result = await add(db, config, `${origin}/news`, 'Article Engine');
+    site = result.site;
+    assert.match(result.site, /^article-engine-/);
+    assert.deepEqual(plainArticleFetches, []);
+    assert.deepEqual(firecrawlTargets, [articleLinks[0]]);
+    assert.ok(getSite(db, result.site));
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+    if (site) {
+      rmSync(join(ROOT, `sites/${site}.ts`), { force: true });
+      rmSync(join(ROOT, `sites/${site}.config.json`), { force: true });
+    }
   }
 });
 

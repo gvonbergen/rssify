@@ -839,9 +839,11 @@ test('runSiteScrape: legacy 403 Firecrawl retry skips a whitespace-only API key'
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['plain'] });
   config.backends.firecrawl.api_key = '   ';
+  const articleUrl = 'https://example.test/news/blank-key';
   const requested: string[] = [];
   t.mock.method(globalThis, 'fetch', async (url: string) => {
     requested.push(url);
+    if (url === articleUrl) return new Response('', { status: 403 });
     throw new Error('unexpected outbound request');
   });
   const source = `import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
@@ -849,11 +851,11 @@ export const site = 'example';
 export const attempts: string[] = [];
 export async function discover(ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
   attempts.push('discover:' + ctx.engine);
-  return [{ url: 'https://example.test/news/blank-key', hintTitle: 'Blank' }];
+  return [{ url: '${articleUrl}', hintTitle: 'Blank' }];
 }
-export async function parse(_ctx: ScraperContext, _backends: Backends, _item: DiscoveredItem): Promise<Article> {
-  attempts.push('parse');
-  throw new Error('plain fetch https://example.test/news/blank-key -> 403');
+export async function parse(ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  attempts.push('parse:' + ctx.engine);
+  return { url: item.url, title: 'Blank', html: await backends.plain.fetch(item.url) };
 }
 export default { site, discover, parse };
 `;
@@ -864,8 +866,11 @@ export default { site, discover, parse };
     seedSite(db);
     db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
     const result = await runSiteScrape(db, config, 'example');
-    assert.equal(result?.newItems, 0);
-    assert.deepEqual(requested, []);
+    const fake = (await import(`../${path}`)) as { attempts: string[] };
+    assert.equal(result?.status, 'partial');
+    assert.match(result?.error ?? '', /parse https:\/\/example\.test\/news\/blank-key: .*-> 403/);
+    assert.deepEqual(fake.attempts, ['discover:plain', 'parse:plain']);
+    assert.deepEqual(requested, [articleUrl]);
   } finally {
     if (created) await rm(path, { force: true });
     await removeTempDir(dir);

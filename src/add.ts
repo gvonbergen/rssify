@@ -330,6 +330,7 @@ export async function dryRun(opts: {
   followDepth?: number;
   followUntil404?: boolean;
   llm?: { endpoints: LlmEndpointConfig[]; language: string };
+  articleEngines?: EngineName[];
   sitemapStore?: SitemapStore;
   sitemapProbeCache?: Map<string, SitemapProbeRecord>;
   sitemapLanguages?: string[];
@@ -359,12 +360,17 @@ export async function dryRun(opts: {
     throw new Error('discover returned no candidates for the index URL');
   }
   const articleBackendsFor = opts.articleBackendsFor ?? (() => opts.backends);
+  const articleEngines =
+    opts.articleEngines && opts.articleEngines.length > 0
+      ? opts.articleEngines
+      : [opts.engine as EngineName];
   const article = await parseFirstValid(
     scraper,
     ctx,
     candidates,
     opts.logBuf,
     articleBackendsFor,
+    articleEngines,
   );
   return { candidates, article };
 }
@@ -376,6 +382,7 @@ async function parseFirstValid(
   candidates: DiscoveredItem[],
   logBuf: string[],
   articleBackendsFor: (url: string) => Backends,
+  articleEngines: EngineName[],
 ): Promise<Article> {
   let lastErr: unknown = null;
   let attempted = 0;
@@ -383,33 +390,36 @@ async function parseFirstValid(
   for (const cand of candidates.slice(0, 3)) {
     attempted++;
     const articleBackends = articleBackendsFor(cand.url);
-    try {
-      const article = await scraper.parse(ctx, articleBackends, cand);
-      if (article?.skip) {
-        // A module-declared deferral (e.g. a scheduled YouTube premiere): the
-        // candidate is deliberately not indexed yet — try the next one.
-        deferred++;
-        lastErr = new Error(`parse deferred ${cand.url} (${article.skip})`);
-        logBuf.push(`dry-run parse deferred ${cand.url}: ${article.skip}`);
-        continue;
+    for (const engine of articleEngines) {
+      const attemptCtx = engine === ctx.engine ? ctx : { ...ctx, engine };
+      try {
+        const article = await scraper.parse(attemptCtx, articleBackends, cand);
+        if (article?.skip) {
+          // A module-declared deferral (e.g. a scheduled YouTube premiere): the
+          // candidate is deliberately not indexed yet — try the next one.
+          deferred++;
+          lastErr = new Error(`parse deferred ${cand.url} (${article.skip})`);
+          logBuf.push(`dry-run parse deferred ${cand.url}: ${article.skip}`);
+          break;
+        }
+        // An empty title is valid here: generic modules leave the title to
+        // central metadata extraction so missing sitemap hints cannot shadow a
+        // real page headline with a placeholder (persistArticle supplies the
+        // final fallback when the page truly has none).
+        if (
+          article &&
+          article.url &&
+          typeof article.title === 'string' &&
+          typeof article.html === 'string' &&
+          article.html
+        ) {
+          return article;
+        }
+        lastErr = new Error(`parse returned an invalid Article for ${cand.url} (url and non-empty html required)`);
+      } catch (e) {
+        lastErr = e;
+        logBuf.push(`dry-run parse of ${cand.url} via ${engine} failed: ${String(e).slice(0, 160)}`);
       }
-      // An empty title is valid here: generic modules leave the title to
-      // central metadata extraction so missing sitemap hints cannot shadow a
-      // real page headline with a placeholder (persistArticle supplies the
-      // final fallback when the page truly has none).
-      if (
-        article &&
-        article.url &&
-        typeof article.title === 'string' &&
-        typeof article.html === 'string' &&
-        article.html
-      ) {
-        return article;
-      }
-      lastErr = new Error(`parse returned an invalid Article for ${cand.url} (url and non-empty html required)`);
-    } catch (e) {
-      lastErr = e;
-      logBuf.push(`dry-run parse of ${cand.url} failed: ${String(e).slice(0, 160)}`);
     }
   }
   if (deferred > 0 && deferred === attempted) {
@@ -494,8 +504,9 @@ export async function add(
       ? mergeConfigDefaults(sidecar.config, storedSiteConfig)
       : storedSiteConfig;
   }
-  const articleEngine = resolveArticleEngines(config, existingSite ? mergedSiteConfig : {});
-  if (articleEngine.error) throw new Error(articleEngine.error);
+  const resolvedArticle = resolveArticleEngines(config, existingSite ? mergedSiteConfig : {});
+  if (resolvedArticle.error) throw new Error(resolvedArticle.error);
+  const articleEngines = resolvedArticle.engines;
   // robots.txt gate (ADD-TIME ONLY) — runs before ANY discovery or
   // registration side effect (no index fetch, no module writes, no DB rows):
   // a robots.txt that disallows the requested URL refuses the add unless
@@ -571,6 +582,7 @@ export async function add(
       articleBackendsFor,
       logBuf: log,
       engine,
+      articleEngines,
       discoverMax: config.defaults.discover_max,
       follow: config.defaults.follow,
       followDepth: config.defaults.follow_depth,
@@ -640,7 +652,7 @@ export async function add(
   //      site the add fails with an actionable error and nothing is registered.
   const siteName = name as string;
   const snapshot = await buildAddSnapshot(backends, engine, url, log);
-  const auto = await tryGenericAdd(db, config, url, engine, snapshot, siteName, advertisedSitemaps, log);
+  const auto = await tryGenericAdd(db, config, url, engine, snapshot, siteName, advertisedSitemaps, log, articleEngines);
   if (auto.ok) return auto.result;
   throw new Error(auto.detail);
 }
@@ -663,6 +675,7 @@ async function tryGenericAdd(
   name: string,
   advertisedSitemaps: string[],
   log: string[],
+  articleEngines: EngineName[],
 ): Promise<GenericAddOutcome> {
   const backends = buildBackends(config);
   const section = deriveSectionId(url);
@@ -729,6 +742,7 @@ async function tryGenericAdd(
       articleBackendsFor,
       logBuf: log,
       engine,
+      articleEngines,
       discoverMax: config.defaults.discover_max,
       follow: config.defaults.follow,
       followDepth: config.defaults.follow_depth,

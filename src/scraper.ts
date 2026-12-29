@@ -23,7 +23,7 @@ import {
   type SiteRow,
 } from './db.ts';
 import type { AppConfig } from './config.ts';
-import { resolveBoilerplateMarkers, resolveSitemapLanguages } from './config.ts';
+import { hasFirecrawlApiKey, resolveBoilerplateMarkers, resolveSitemapLanguages } from './config.ts';
 import { buildBackends } from './backends/index.ts';
 export { buildBackends };
 import { absolutize, extractMetadata, stripAdBlocks, stripBoilerplateBlocks, textFromHtml, withHeroImage } from './clean.ts';
@@ -612,7 +612,7 @@ export async function runSiteScrape(
           // when firecrawl was NOT already tried by the cascade above (when
           // configured it is part of the engine list and already ran).
           const msg = String(lastErr);
-          if (config.backends.firecrawl.api_key.trim() !== '' && !engines.includes('firecrawl') && /(->|status|HTTP)\s*403/.test(msg)) {
+          if (hasFirecrawlApiKey(config.backends.firecrawl) && !engines.includes('firecrawl') && /(->|status|HTTP)\s*403/.test(msg)) {
             try {
               const r = await articleBackends.firecrawl.scrape(cand.url, {});
               if (r?.html) {
@@ -988,7 +988,7 @@ export async function persistArticle(
       // it is configured, then store its cleaned HTML exactly like the native
       // firecrawl path. (When a cascade is active this case is handled by
       // advancing to the firecrawl engine — configured engines include it.)
-      if (cascade === undefined && attempt.cleaned !== true && looksBotGated(attempt.html) && config.backends.firecrawl.api_key.trim() !== '') {
+      if (cascade === undefined && attempt.cleaned !== true && looksBotGated(attempt.html) && hasFirecrawlApiKey(config.backends.firecrawl)) {
         let r: Awaited<ReturnType<Backends['firecrawl']['scrape']>>;
         try {
           r = await backends.firecrawl.scrape(attempt.url, {});
