@@ -225,7 +225,7 @@ export function hasFirecrawlApiKey(config: BackendFirecrawlConfig): boolean {
   return typeof config.api_key === 'string' && config.api_key.trim() !== '';
 }
 
-export function firecrawlEndpoint(config: BackendFirecrawlConfig, path = '/v2/scrape'): string | null {
+export function firecrawlEndpoint(config: BackendFirecrawlConfig): string | null {
   if (typeof config.base_url !== 'string') return null;
   let url: URL;
   try {
@@ -237,7 +237,7 @@ export function firecrawlEndpoint(config: BackendFirecrawlConfig, path = '/v2/sc
   if (url.username !== '' || url.password !== '') return null;
   if (url.search !== '' || url.hash !== '') return null;
   const basePath = url.pathname.replace(/\/+$/, '');
-  url.pathname = `${basePath}${path.startsWith('/') ? path : `/${path}`}`;
+  url.pathname = `${basePath}/v2/scrape`;
   return url.toString();
 }
 

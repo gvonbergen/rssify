@@ -18,9 +18,9 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import YAML from 'yaml';
-import { configGet, configSet, configWriteValue, DEFAULT_CONFIG, loadConfig, loadEnvFile, resolveConfigPaths, resolveSitemapLanguages, setEnvVar, type AppConfig, type ConfigPaths } from '../config.ts';
+import { configGet, configSet, configWriteValue, firecrawlEndpoint, loadConfig, loadEnvFile, resolveConfigPaths, resolveSitemapLanguages, setEnvVar, type AppConfig, type ConfigPaths } from '../config.ts';
 import { validateCron } from '../cron.ts';
-import { ENGINE_NAMES, type EngineName } from '../engines.ts';
+import { ENGINE_NAMES, isStoredEnginePriorityInvalid, validateEnginePriority, type EngineName } from '../engines.ts';
 import { MAX_WEBSITE_ITEM_LIMIT } from '../server.ts';
 import { resolveLlmEndpoints, type LlmEndpointConfig } from '../llm.ts';
 
@@ -42,6 +42,7 @@ export interface GlobalSettings {
   keepContentForever: boolean;
   engine: EngineName;
   enginePriority: EngineName[];
+  enginePriorityInvalid: boolean;
   scrapeConcurrency: number;
   scrapeDelayLowerSec: number;
   scrapeDelayUpperSec: number;
@@ -214,10 +215,15 @@ export function validateGlobalPatch(patch: GlobalSettingsPatch, config: AppConfi
   if (p.engine !== undefined && !ENGINE_NAMES.includes(p.engine))
     errors.push({ field: 'engine', message: `must be one of: ${ENGINE_NAMES.join(', ')}` });
   if (p.enginePriority !== undefined) {
-    if (!Array.isArray(p.enginePriority) || p.enginePriority.length > ENGINE_NAMES.length || !p.enginePriority.every((e) => ENGINE_NAMES.includes(e)))
+    if (!Array.isArray(p.enginePriority)) {
       errors.push({ field: 'enginePriority', message: `entries must be drawn from: ${ENGINE_NAMES.join(', ')} (no duplicates, order matters)` });
-    else if (new Set(p.enginePriority).size !== p.enginePriority.length)
+    } else if (new Set(p.enginePriority).size !== p.enginePriority.length) {
       errors.push({ field: 'enginePriority', message: 'contains duplicate engines' });
+    } else if (p.enginePriority.length > 0) {
+      const names = validateEnginePriority(p.enginePriority);
+      if (names === null || names.length !== p.enginePriority.length)
+        errors.push({ field: 'enginePriority', message: `entries must be drawn from: ${ENGINE_NAMES.join(', ')} (no duplicates, order matters)` });
+    }
   }
   if (p.scrapeConcurrency !== undefined && !isPositiveInt(p.scrapeConcurrency))
     errors.push({ field: 'scrapeConcurrency', message: 'must be a positive integer' });
@@ -283,7 +289,10 @@ export function validateGlobalPatch(patch: GlobalSettingsPatch, config: AppConfi
     errors.push({ field: 'camofoxRequestTimeoutMs', message: 'must be a positive integer (ms)' });
   if (p.firecrawlMode !== undefined && p.firecrawlMode !== 'cloud' && p.firecrawlMode !== 'selfhosted')
     errors.push({ field: 'firecrawlMode', message: 'must be "cloud" or "selfhosted"' });
-  if (p.firecrawlBaseUrl !== undefined && !httpUrl(p.firecrawlBaseUrl))
+  if (
+    p.firecrawlBaseUrl !== undefined &&
+    firecrawlEndpoint({ ...config.backends.firecrawl, base_url: p.firecrawlBaseUrl }) === null
+  )
     errors.push({ field: 'firecrawlBaseUrl', message: 'must be a valid http(s) URL' });
   if (p.firecrawlRequestTimeoutMs !== undefined && !isPositiveInt(p.firecrawlRequestTimeoutMs))
     errors.push({ field: 'firecrawlRequestTimeoutMs', message: 'must be a positive integer (ms)' });
@@ -407,7 +416,7 @@ export function readGlobalSettings(paths: ConfigPaths = {}): GlobalSettings {
     ? [...new Set(rawEnginePriority.filter(
         (e): e is EngineName => typeof e === 'string' && (ENGINE_NAMES as readonly string[]).includes(e),
       ))]
-    : [...DEFAULT_CONFIG.defaults.engine_priority];
+    : [];
   const llmEndpoints: LlmEndpointView[] = (cfg.backends.llm ?? [])
     .filter((e): e is LlmEndpointConfig => !!e && typeof e.name === 'string')
     .map((e) => ({
@@ -427,6 +436,7 @@ export function readGlobalSettings(paths: ConfigPaths = {}): GlobalSettings {
     keepContentForever: cfg.storage.keep_content_forever,
     engine: cfg.defaults.engine,
     enginePriority,
+    enginePriorityInvalid: isStoredEnginePriorityInvalid(rawEnginePriority),
     scrapeConcurrency: cfg.defaults.scrape_concurrency,
     scrapeDelayLowerSec: cfg.defaults.scrape_delay.lower_sec,
     scrapeDelayUpperSec: cfg.defaults.scrape_delay.upper_sec,
@@ -527,7 +537,8 @@ export function applyGlobalSettings(
   if (p.feedItemLimit !== undefined) w.push(['defaults.feed_item_limit', p.feedItemLimit]);
   if (p.keepContentForever !== undefined) w.push(['storage.keep_content_forever', p.keepContentForever]);
   if (p.engine !== undefined) w.push(['defaults.engine', p.engine]);
-  if (p.enginePriority !== undefined) w.push(['defaults.engine_priority', p.enginePriority]);
+  if (p.enginePriority !== undefined && !(isStoredEnginePriorityInvalid(cfg.defaults.engine_priority) && p.enginePriority.length === 0))
+    w.push(['defaults.engine_priority', p.enginePriority]);
   if (p.scrapeConcurrency !== undefined) w.push(['defaults.scrape_concurrency', p.scrapeConcurrency]);
   if (p.scrapeDelayLowerSec !== undefined) w.push(['defaults.scrape_delay.lower_sec', p.scrapeDelayLowerSec]);
   if (p.scrapeDelayUpperSec !== undefined) w.push(['defaults.scrape_delay.upper_sec', p.scrapeDelayUpperSec]);

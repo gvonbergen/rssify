@@ -341,7 +341,7 @@ test('empty global engine priority shows the single-engine fallback', () =>
     },
   ));
 
-test('settings page stays readable and editable for invalid stored engine priority', async () => {
+test('settings page keeps invalid stored engine priority until explicitly repaired', async () => {
   for (const raw of ['null', 'synthetic-priority-secret']) {
     await withFixture(async (fx) => {
       await writeFile(
@@ -355,8 +355,37 @@ test('settings page stays readable and editable for invalid stored engine priori
       assert.equal(res.status, 200);
       const html = await res.text();
       const $ = load(html);
-      assert.deepEqual(listInitial($, 'enginePriority'), DEFAULT_CONFIG.defaults.engine_priority);
+      assert.deepEqual(listInitial($, 'enginePriority'), []);
+      assert.match($('body').text(), /Stored engine priority is invalid/);
       if (raw !== 'null') assert.doesNotMatch(html, new RegExp(raw));
+
+      const view = readGlobalSettings(fx.paths);
+      assert.equal(view.enginePriorityInvalid, true);
+      const patch = fullGlobalPatch(view);
+      delete (patch as Record<string, unknown>).llmPriority;
+      patch.feedItemLimit = 11;
+      const saved = await post(app, cookie, '/admin/settings', JSON.stringify({ patch }));
+      assert.equal(saved.status, 200);
+      const preserved = YAML.parse(await readFile(fx.paths.configPath, 'utf8')) as {
+        defaults: { engine_priority: unknown; feed_item_limit: number };
+      };
+      assert.equal(preserved.defaults.engine_priority, raw === 'null' ? null : raw);
+      assert.equal(preserved.defaults.feed_item_limit, 11);
+
+      const repair = await post(
+        app,
+        cookie,
+        '/admin/settings',
+        JSON.stringify({ patch: { enginePriority: ['plain'] } }),
+      );
+      assert.equal(repair.status, 200);
+      const repaired = YAML.parse(await readFile(fx.paths.configPath, 'utf8')) as {
+        defaults: { engine_priority: string[] };
+      };
+      assert.deepEqual(repaired.defaults.engine_priority, ['plain']);
+      const repairedView = readGlobalSettings(fx.paths);
+      assert.equal(repairedView.enginePriorityInvalid, false);
+      assert.deepEqual(repairedView.enginePriority, ['plain']);
     });
   }
 });

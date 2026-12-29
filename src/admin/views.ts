@@ -421,14 +421,21 @@ export function settingsPage(view: GlobalSettings, passwordSet: boolean): string
       'applies after server restart',
       [
         selectField({ id: 'g-engine', name: 'engine', label: 'Fallback engine (legacy single-engine)', value: view.engine, options: [...ENGINE_NAMES], help: 'Default discovery engine, and the article engine when the cascade is disabled.' }),
-        reorderList(
-          'enginePriority',
-          'Fetch cascade order (first tries first)',
-          view.enginePriority,
-          view.enginePriority.length === 0
-            ? `Empty — runtime falls back to the single-engine setting '${view.engine}'.`
-            : 'Unconfigured engines are skipped automatically.',
-        ),
+        view.enginePriorityInvalid
+          ? chipList(
+              'enginePriority',
+              'Fetch cascade order (first tries first)',
+              [],
+              'Stored engine priority is invalid — add engines in order to replace it; leaving this empty preserves the current setting.',
+            )
+          : reorderList(
+              'enginePriority',
+              'Fetch cascade order (first tries first)',
+              view.enginePriority,
+              view.enginePriority.length === 0
+                ? `Empty — runtime falls back to the single-engine setting '${view.engine}'.`
+                : 'Unconfigured engines are skipped automatically.',
+            ),
         textField({ id: 'g-conc', name: 'scrapeConcurrency', label: 'Scrape concurrency', type: 'number', value: String(view.scrapeConcurrency), min: 1, help: 'Number of article-fetch tasks processed in parallel within a scrape.' }),
         // FLAT names: GlobalSettingsPatch accepts scrapeDelayLowerSec / scrapeDelayUpperSec
         // (unlike the per-feed patch, where scrapeDelay is a nested object). Dotted names

@@ -83,6 +83,12 @@ function resolveEnginePriorityDetailed(
   };
 }
 
+export function isStoredEnginePriorityInvalid(value: unknown): boolean {
+  if (value === undefined) return false;
+  if (!Array.isArray(value)) return true;
+  return value.length > 0 && validateEnginePriority(value) === null;
+}
+
 /**
  * Resolve the ordered engine priority for one site. Precedence:
  * 1. per-site override — the site's config_json `extract.enginePriority`;

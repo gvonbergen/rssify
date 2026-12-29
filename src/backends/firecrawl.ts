@@ -47,7 +47,6 @@ export class FirecrawlBackend {
    * failing the whole call.
    */
   private async postJson(
-    path: string,
     body: Record<string, unknown>,
     logUrl: string,
     dispatchGate?: DispatchGate,
@@ -55,7 +54,7 @@ export class FirecrawlBackend {
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (this.cfg.api_key) headers['authorization'] = `Bearer ${this.cfg.api_key}`;
 
-    const endpoint = firecrawlEndpoint(this.cfg, path);
+    const endpoint = firecrawlEndpoint(this.cfg);
     if (!endpoint) throw new Error('firecrawl base_url is not a usable http(s) endpoint');
 
     const post = (): Promise<Response> => {
@@ -92,7 +91,7 @@ export class FirecrawlBackend {
       ...apiOpts,
     };
 
-    let res = await this.postJson('/v2/scrape', body, url, dispatchGate);
+    let res = await this.postJson(body, url, dispatchGate);
     if (!res.ok) {
       const text = await res.text();
       throw new Error(

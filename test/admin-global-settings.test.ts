@@ -170,6 +170,28 @@ test('validateGlobalPatch enforces type, range, and endpoint-name rules', async 
     assert.deepEqual(validateGlobalPatch({ enginePriority: ['plain', 'plain'] }, config).map((e) => e.field), [
       'enginePriority',
     ]);
+    assert.deepEqual(validateGlobalPatch({ enginePriority: ['plain', 'bogus' as never] }, config).map((e) => e.field), [
+      'enginePriority',
+    ]);
+    assert.deepEqual(
+      validateGlobalPatch({ firecrawlBaseUrl: 'https://firecrawl.example/proxy?route=api' }, config).map((e) => e.field),
+      ['firecrawlBaseUrl'],
+    );
+    assert.deepEqual(
+      validateGlobalPatch({ firecrawlBaseUrl: 'https://firecrawl.example/proxy#fragment' }, config).map((e) => e.field),
+      ['firecrawlBaseUrl'],
+    );
+    assert.deepEqual(
+      validateGlobalPatch({ firecrawlBaseUrl: 'https://user:pass@firecrawl.example' }, config).map((e) => e.field),
+      ['firecrawlBaseUrl'],
+    );
+    assert.deepEqual(validateGlobalPatch({ firecrawlBaseUrl: 'http://localhost:3002/proxy' }, config), []);
+    const firecrawlBefore = await readFile(paths.configPath, 'utf8');
+    assert.throws(
+      () => applyGlobalSettings({ firecrawlBaseUrl: 'https://firecrawl.example/proxy?route=api' }, paths),
+      /firecrawlBaseUrl/,
+    );
+    assert.equal(await readFile(paths.configPath, 'utf8'), firecrawlBefore);
     // Marker text that merely looks like a bracketed label is valid.
     assert.deepEqual(validateGlobalPatch({ urlBlacklist: ['[advertisement]'] }, config), []);
     assert.deepEqual(validateGlobalPatch({ boilerplateMarkers: ['[Anzeige]'] }, config), []);

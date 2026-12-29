@@ -26,7 +26,7 @@ import { resolveBoilerplateMarkers, type AppConfig } from '../config.ts';
 import { resolveSkipUrlPatterns, resolveUrlBlacklist } from '../skip.ts';
 import { validateCron } from '../cron.ts';
 import { llmEndpointOrder, stringList, type FieldError, type LlmOrder } from './globalSettings.ts';
-import { ENGINE_NAMES, resolveEnginePriority, type EngineName } from '../engines.ts';
+import { ENGINE_NAMES, resolveEnginePriority, validateEnginePriority, type EngineName } from '../engines.ts';
 import {
   getSite,
   listSitemapSources,
@@ -170,14 +170,15 @@ export function validateSitePatch(
   if (p.ignoreImages !== null && p.ignoreImages !== undefined && typeof p.ignoreImages !== 'boolean')
     errors.push({ field: 'ignoreImages', message: 'must be true, false, or null (inherit)' });
   if (p.enginePriority !== null && p.enginePriority !== undefined) {
-    if (
-      !Array.isArray(p.enginePriority) ||
-      p.enginePriority.length > ENGINE_NAMES.length ||
-      !p.enginePriority.every((e) => ENGINE_NAMES.includes(e))
-    )
+    if (!Array.isArray(p.enginePriority)) {
       errors.push({ field: 'enginePriority', message: `entries must be drawn from: ${ENGINE_NAMES.join(', ')}` });
-    else if (new Set(p.enginePriority).size !== p.enginePriority.length)
+    } else if (new Set(p.enginePriority).size !== p.enginePriority.length) {
       errors.push({ field: 'enginePriority', message: 'contains duplicate engines' });
+    } else if (p.enginePriority.length > 0) {
+      const names = validateEnginePriority(p.enginePriority);
+      if (names === null || names.length !== p.enginePriority.length)
+        errors.push({ field: 'enginePriority', message: `entries must be drawn from: ${ENGINE_NAMES.join(', ')}` });
+    }
   }
   if (p.waitMs !== null && p.waitMs !== undefined && (!isInt(p.waitMs) || p.waitMs < 0))
     errors.push({ field: 'waitMs', message: 'must be an integer ≥ 0 (ms), or null to inherit' });
