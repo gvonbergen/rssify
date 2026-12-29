@@ -863,10 +863,6 @@ export async function persistArticle(
           throw new Error('readability could not extract article content (firecrawl fallback returned no html)');
         }
         log.info({ url: attempt.url }, 'bot-gated page — firecrawl fallback used');
-        const cleaned = await cleanHtmlAsync(raw, attempt.url, { adMarkers, boilerplateMarkers, log });
-        if (!cleaned) {
-          throw new Error('readability could not extract article content (firecrawl fallback extraction failed)');
-        }
         const recoveredMeta = extractMetadata(raw, attempt.url);
         const moduleDate = attempt.publishedAtDerived === true ? undefined : attempt.publishedAt;
         attempt = {
@@ -874,10 +870,8 @@ export async function persistArticle(
           html: raw,
           publishedAt: moduleDate ?? choosePublishedDate(recoveredMeta.publishedAt, cand.hintDate),
         };
-        content = cleaned.content;
-        text = cleaned.text;
-        meta = recoveredMeta;
-        break;
+        sourceEngine = 'firecrawl';
+        continue;
       }
       throw extractionError ?? new Error('readability could not extract article content');
     }

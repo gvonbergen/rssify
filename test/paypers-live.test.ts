@@ -144,6 +144,12 @@ function visibleArticleText(html: string, selector: string, label: string): stri
   const article = $(selector);
   assert.equal(article.length, 1, `${label}: article root`);
   article.find('script,style').remove();
+  article
+    .find('p,div,section,article,main,header,footer,aside,figure,figcaption,blockquote,ul,ol,li,h1,h2,h3,h4,h5,h6,table,tr,td,th')
+    .each((_, el) => {
+      $(el).prepend(' ');
+      $(el).append(' ');
+    });
   return article.text().replace(/\s+/g, ' ').trim();
 }
 

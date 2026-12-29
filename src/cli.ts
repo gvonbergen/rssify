@@ -697,10 +697,10 @@ program
       let same = 0;
       let failed = 0;
       for (const row of rows) {
-        try {
-          let raw: string;
-          if (opts.refetch) {
-            const engine = config.defaults.engine;
+        let raw: string;
+        if (opts.refetch) {
+          const engine = config.defaults.engine;
+          try {
             raw = await fetchRawArticle(backends, engine, row.url);
             // Persist the freshly fetched raw HTML for raw-page engines so later
             // reprocess runs are local (sites scraped before defaults.store_raw
@@ -717,15 +717,26 @@ program
                 row.hash,
               );
             }
-          } else {
-            const rawPath = resolve(ROOT, row.raw_path as string);
-            if (!existsSync(rawPath)) {
-              failed++;
-              console.log(`missing raw: ${row.url}`);
-              continue;
-            }
-            raw = readFileSync(rawPath, 'utf8');
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            const targetError = e instanceof Error &&
+              typeof (e as Error & { status?: unknown }).status === 'number' &&
+              /^firecrawl (?:target returned|returned no HTML for)/.test(msg);
+            if (!targetError) throw e;
+            failed++;
+            console.log(`FAIL ${String(e).slice(0, 160)} ${row.url}`);
+            continue;
           }
+        } else {
+          const rawPath = resolve(ROOT, row.raw_path as string);
+          if (!existsSync(rawPath)) {
+            failed++;
+            console.log(`missing raw: ${row.url}`);
+            continue;
+          }
+          raw = readFileSync(rawPath, 'utf8');
+        }
+        try {
           const ext = (siteCfg['extract'] ?? {}) as Record<string, unknown>;
           const adMarkers = Array.isArray(ext['ad_markers'])
             ? (ext['ad_markers'] as unknown[]).map(String)
@@ -795,10 +806,6 @@ program
           ].filter(Boolean);
           console.log(`updated [${bits.join(', ')}] ${row.url}`);
         } catch (e) {
-          const msg = e instanceof Error ? e.message : String(e);
-          if (/^firecrawl \/v2\/scrape -> (401|403):/.test(msg)) {
-            throw e;
-          }
           failed++;
           console.log(`FAIL ${String(e).slice(0, 160)} ${row.url}`);
         }
