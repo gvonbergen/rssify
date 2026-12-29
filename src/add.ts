@@ -286,10 +286,9 @@ function mergeConfigDefaults(
   return out;
 }
 
-function sameSitemapObservation(a: SitemapSourceRecord, b: SitemapSourceRecord): boolean {
+function sameSitemapVerification(a: SitemapSourceRecord, b: SitemapSourceRecord): boolean {
   return (
     a.origin === b.origin &&
-    (a.parentUrl ?? null) === (b.parentUrl ?? null) &&
     a.state === b.state &&
     a.kind === b.kind &&
     a.languages.join('\0') === b.languages.join('\0') &&
@@ -297,9 +296,16 @@ function sameSitemapObservation(a: SitemapSourceRecord, b: SitemapSourceRecord):
     a.entryCount === b.entryCount &&
     a.sampleCount === b.sampleCount &&
     a.lastVerifiedAt === b.lastVerifiedAt &&
-    (a.lastmod ?? null) === (b.lastmod ?? null) &&
-    (a.note ?? null) === (b.note ?? null) &&
-    a.lastSeenAt === b.lastSeenAt
+    (a.note ?? null) === (b.note ?? null)
+  );
+}
+
+function sitemapHintsChanged(row: SitemapSourceRecord, prior: SitemapSourceRecord | undefined): boolean {
+  if (!prior) return true;
+  return (
+    (row.parentUrl ?? null) !== (prior.parentUrl ?? null) ||
+    (row.lastmod ?? null) !== (prior.lastmod ?? null) ||
+    row.lastSeenAt !== prior.lastSeenAt
   );
 }
 
@@ -316,18 +322,34 @@ function reconcileSitemapInventory(
   const merged: SitemapSourceRecord[] = [];
   for (const row of current) {
     const incoming = setupByUrl.get(row.url);
-    const prior = snapshotByUrl.get(row.url);
-    const liveChanged = !prior || !sameSitemapObservation(row, prior);
-    if (!incoming || liveChanged) {
+    if (!incoming) {
       merged.push({ ...row });
       continue;
     }
-    merged.push({
-      ...incoming,
-      selected: row.selected,
-      selectionSource: row.selectionSource,
-      firstSeenAt: row.firstSeenAt,
-    });
+    const prior = snapshotByUrl.get(row.url);
+    const liveVerifiedAt = row.lastVerifiedAt;
+    const setupVerifiedAt = incoming.lastVerifiedAt;
+    let liveVerificationWins: boolean;
+    if (liveVerifiedAt !== setupVerifiedAt) {
+      liveVerificationWins =
+        liveVerifiedAt !== null && (setupVerifiedAt === null || liveVerifiedAt > setupVerifiedAt);
+    } else {
+      liveVerificationWins =
+        (!prior || !sameSitemapVerification(row, prior)) &&
+        (!prior || sameSitemapVerification(incoming, prior));
+    }
+    const verification = liveVerificationWins ? row : incoming;
+    const hints = sitemapHintsChanged(row, prior) ? row : incoming;
+    const next: SitemapSourceRecord = { ...verification };
+    if (hints.parentUrl) next.parentUrl = hints.parentUrl;
+    else delete next.parentUrl;
+    if (hints.lastmod) next.lastmod = hints.lastmod;
+    else delete next.lastmod;
+    next.lastSeenAt = hints.lastSeenAt;
+    next.selected = row.selected;
+    next.selectionSource = row.selectionSource;
+    next.firstSeenAt = row.firstSeenAt;
+    merged.push(next);
   }
   for (const incoming of setup) {
     if (currentUrls.has(incoming.url) || snapshotUrls.has(incoming.url)) continue;
