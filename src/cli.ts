@@ -496,32 +496,34 @@ program
         let feedEntries = 0;
         let matched = 0;
         let changed = 0;
+        const oneDayMs = 24 * 60 * 60 * 1000;
         for (const sec of sections) {
           const xml = await backends.plain.fetch(sec.index_url, {
             headers: { accept: 'application/atom+xml, application/xml;q=0.9, */*;q=0.8' },
           });
           for (const item of parseGoogleAlertsFeed(xml)) {
             feedEntries++;
-            if (!item.hintDate) continue;
-            const publishedAt = Date.parse(item.hintDate);
+            if (!item.publishedAtOverride) continue;
+            const publishedAt = Date.parse(item.publishedAtOverride);
             if (!Number.isFinite(publishedAt)) continue;
             const url = normalizeUrl(item.url);
-            const byUrl = db.prepare('SELECT hash, published_at FROM items WHERE site=? AND url=?').get(GNEWS_SITE, url) as
-              | { hash: string; published_at: number | null }
+            const byUrl = db.prepare('SELECT hash, published_at, published_at_explicit, first_seen FROM items WHERE site=? AND url=?').get(GNEWS_SITE, url) as
+              | { hash: string; published_at: number | null; published_at_explicit: 0 | 1; first_seen: number }
               | undefined;
             // Publishers frequently canonicalize Google Alert URLs during the
             // initial scrape. Fall back to an unambiguous exact feed title.
             const byTitle = !byUrl && item.hintTitle
-              ? db.prepare('SELECT hash, published_at FROM items WHERE site=? AND title=? LIMIT 2').all(GNEWS_SITE, item.hintTitle) as
-                  { hash: string; published_at: number | null }[]
+              ? db.prepare('SELECT hash, published_at, published_at_explicit, first_seen FROM items WHERE site=? AND title=? LIMIT 2').all(GNEWS_SITE, item.hintTitle) as
+                  { hash: string; published_at: number | null; published_at_explicit: 0 | 1; first_seen: number }[]
               : [];
             const existing = byUrl ?? (byTitle.length === 1 ? byTitle[0] : undefined);
             if (!existing) continue;
             matched++;
-            if (existing.published_at !== publishedAt) {
+            if (publishedAt > existing.first_seen + oneDayMs) continue;
+            if (existing.published_at !== publishedAt || existing.published_at_explicit !== 1) {
               changed += byUrl
-                ? updateItemPublishedAtByUrl(db, GNEWS_SITE, url, publishedAt)
-                : updateItemPublishedAtByHash(db, GNEWS_SITE, existing.hash, publishedAt);
+                ? updateItemPublishedAtByUrl(db, GNEWS_SITE, url, publishedAt, 1)
+                : updateItemPublishedAtByHash(db, GNEWS_SITE, existing.hash, publishedAt, 1);
             }
           }
         }
@@ -781,6 +783,7 @@ program
           }
           if (row.published_at !== null && row.published_at > row.first_seen + oneDayMs) {
             updates.published_at = row.first_seen;
+            updates.published_at_explicit = 0;
           }
           if ((!row.title || row.title === 'Untitled') && meta.title) {
             updates.title = meta.title;

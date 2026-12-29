@@ -688,8 +688,7 @@ export async function runSiteScrape(
                   url: cand.url,
                   title: cand.hintTitle || '',
                   html: raw,
-                  publishedAt: cand.publishedAtOverride ?? choosePublishedDate(rawMeta.publishedAt, cand.hintDate),
-                  publishedAtDerived: cand.publishedAtOverride === undefined,
+                  publishedAt: choosePublishedDate(rawMeta.publishedAt, cand.hintDate),
                 };
                 const res = await persistArticle(
                   db,
@@ -1082,7 +1081,6 @@ export async function persistArticle(
           ...attempt,
           html: raw,
           publishedAt: moduleDate ?? choosePublishedDate(recoveredMeta.publishedAt, cand.hintDate),
-          publishedAtDerived: moduleDate == null ? true : attempt.publishedAtDerived,
         };
         sourceEngine = 'firecrawl';
         continue;
@@ -1153,7 +1151,24 @@ export async function persistArticle(
   const title = article.title || meta.title || cand.hintTitle || 'Untitled';
   const author = article.author ?? meta.author ?? undefined;
   const bylineImage = article.bylineImage ?? meta.image ?? undefined;
-  const publishedMs = parseIso(article.publishedAt ?? meta.publishedAt);
+  const firstSeenMs = nowMs();
+  const oneDayMs = 24 * 60 * 60 * 1000;
+  const overrideMs = parseIso(cand.publishedAtOverride);
+  const declaredMs = parseIso(article.publishedAt ?? meta.publishedAt);
+  let publishedMs = declaredMs;
+  let explicitDate = article.publishedAtDerived === false && declaredMs !== null;
+  if (overrideMs !== null) {
+    if (overrideMs <= firstSeenMs + oneDayMs) {
+      publishedMs = overrideMs;
+      explicitDate = true;
+    } else {
+      explicitDate = false;
+    }
+  }
+  if (publishedMs !== null && publishedMs > firstSeenMs + oneDayMs) {
+    publishedMs = firstSeenMs;
+    explicitDate = false;
+  }
 
   // --- canonical URL → hash; re-check dedup (canonical may differ) ---
   // Only SAME-ORIGIN canonicals are trusted: a cross-domain canonical (e.g.
@@ -1269,8 +1284,8 @@ export async function persistArticle(
       url: canonical,
       title,
       published_at: publishedMs,
-      published_at_explicit: article.publishedAtDerived === false && publishedMs !== null ? 1 : 0,
-      first_seen: nowMs(),
+      published_at_explicit: explicitDate && publishedMs !== null ? 1 : 0,
+      first_seen: firstSeenMs,
       content_path: contentPath,
       content_hash: sha1(content),
       raw_path: rawPath,

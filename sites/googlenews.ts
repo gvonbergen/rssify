@@ -91,14 +91,7 @@ export async function parse(
   backends: Backends,
   item: DiscoveredItem,
 ): Promise<Article> {
-  const article = await generic.parse(ctx, backends, item);
-
-  if (item.publishedAtOverride) {
-    article.publishedAt = item.publishedAtOverride;
-    article.publishedAtDerived = false;
-  }
-
-  return article;
+  return generic.parse(ctx, backends, item);
 }
 
 export default { site, discover, parse };
