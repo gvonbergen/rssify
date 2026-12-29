@@ -8,6 +8,7 @@ export class ArticleDeferredError extends Error {
   status = 429;
   retryAfterMs: number;
   engine?: string;
+  dispatched?: boolean;
   constructor(url: string, retryAfterMs: number) {
     super(
       `article fetch ${url} -> 429 (deferred; retry after ${Math.ceil(retryAfterMs / 1000)}s)`,
@@ -43,6 +44,7 @@ function sameDestination(a: string, b: string): boolean {
 
 export interface ArticleWaitBudget {
   cutoff?: number;
+  dispatched?: boolean;
 }
 
 export function createArticleWaitBudget(): ArticleWaitBudget {
@@ -66,7 +68,9 @@ export async function awaitHostCooldown(
     const remaining = notBefore - now;
     if (remaining <= 0) return;
     if (notBefore > ensureWaitBudget(budget, now)) {
-      throw new ArticleDeferredError(url, remaining);
+      const error = new ArticleDeferredError(url, remaining);
+      error.dispatched = budget.dispatched === true;
+      throw error;
     }
     await new Promise<void>((resolve) => setTimeout(resolve, remaining));
   }
@@ -86,6 +90,7 @@ export function withArticleCooldown(
   const gateFor = (requestedUrl: string) => async (): Promise<void> => {
     if (sameDestination(requestedUrl, targetUrl)) {
       await awaitHostCooldown(requestedUrl, cooldown, budget);
+      budget.dispatched = true;
     }
   };
   const camofox: Backends['camofox'] = {
@@ -143,13 +148,16 @@ export function withArticleRetry(
                 ? requested
                 : ARTICLE_RETRY_DEFAULT_MS;
             const host = hostnameOf(url);
+            budget.dispatched = true;
             await cooldown.setNotBefore(host, Date.now() + delay);
             const effective = await cooldown.notBefore(host);
             const evaluatedAt = Date.now();
             if (effective > evaluatedAt) {
               const cutoff = ensureWaitBudget(budget, evaluatedAt);
               if (effective > cutoff || retried) {
-                throw new ArticleDeferredError(url, effective - evaluatedAt);
+                const deferred = new ArticleDeferredError(url, effective - evaluatedAt);
+                deferred.dispatched = true;
+                throw deferred;
               }
               retried = true;
               await awaitHostCooldown(url, cooldown, budget);
@@ -162,4 +170,16 @@ export function withArticleRetry(
       },
     },
   };
+}
+
+export function articleBackendsForCandidate(
+  backends: Backends,
+  opts: { cooldown: SitemapBackoffStore; url: string },
+  pace: (backends: Backends) => Backends,
+): Backends {
+  const budget = createArticleWaitBudget();
+  return withArticleRetry(
+    pace(withArticleCooldown(backends, { cooldown: opts.cooldown, url: opts.url, budget })),
+    { cooldown: opts.cooldown, url: opts.url, budget },
+  );
 }

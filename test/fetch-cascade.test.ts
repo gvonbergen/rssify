@@ -616,14 +616,8 @@ export default { site, discover, parse };
 
     t.mock.timers.setTime(BASE + 61_000);
     const third = await runSiteScrape(db, config, 'example');
-    assert.equal(third?.newItems, 0);
-    assert.equal(articleFetches.get(newestUrl), 2);
-    assert.equal(articleFetches.get(olderUrl), undefined);
-
-    t.mock.timers.setTime(BASE + 121_000);
-    const fourth = await runSiteScrape(db, config, 'example');
-    assert.equal(fourth?.newItems, 1);
-    assert.equal(articleFetches.get(newestUrl), 2);
+    assert.equal(third?.newItems, 1);
+    assert.equal(articleFetches.get(newestUrl), 1);
     assert.equal(articleFetches.get(olderUrl), 1);
   } finally {
     await rm(path, { force: true });
@@ -715,6 +709,51 @@ export default { site, discover, parse };
     assert.equal(second?.newItems, 1);
     assert.equal(articleFetches.get(newestUrl), 1);
     assert.equal(articleFetches.get(olderUrl), 1);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: youtube-channel skips the publisher cooldown wrapper', async (t) => {
+  const BASE = 1_700_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.setTime(BASE);
+  const path = 'sites/fm-cascade-fake-youtube-cooldown.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine_priority: ['plain'] });
+  const watchUrl = 'https://youtube.test/watch?v=cooldown';
+  await articleCooldownStore(db).setNotBefore('youtube.test', BASE + 60_000);
+  const fetches: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    fetches.push(url);
+    return new Response(
+      '<article><p>' + 'Real article body sentence. '.repeat(12) + '</p></article>',
+      { status: 200, headers: { 'content-type': 'text/html' } },
+    );
+  });
+  const source = `import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'youtube-test';
+export async function discover(_ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  return [{ url: '${watchUrl}', hintTitle: 'Watch' }];
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: 'Watch', html: await backends.plain.fetch(item.url), cleaned: true };
+}
+export default { site, discover, parse };
+`;
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    db.prepare('UPDATE sites SET module_path=?, config_json=? WHERE site=?').run(
+      path,
+      JSON.stringify({ template: 'youtube-channel' }),
+      'example',
+    );
+    const result = await runSiteScrape(db, config, 'example');
+    assert.equal(result?.status, 'ok');
+    assert.equal(result?.newItems, 1);
+    assert.deepEqual(fetches, [watchUrl]);
   } finally {
     await rm(path, { force: true });
     await removeTempDir(dir);

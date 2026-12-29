@@ -34,11 +34,7 @@ import {
   discoverSitemapInventory,
   withAdvertisedSitemaps,
 } from './extract/sitemap.ts';
-import {
-  createArticleWaitBudget,
-  withArticleCooldown,
-  withArticleRetry,
-} from './backends/article-retry.ts';
+import { articleBackendsForCandidate } from './backends/article-retry.ts';
 import { withRateLimit, delayBandMs } from './scraper.ts';
 import { resolveLlmEndpoints, type LlmEndpointConfig } from './llm.ts';
 import {
@@ -554,19 +550,8 @@ export async function add(
         rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
       );
     const pacedBackends = makePaced(backends);
-    const articleBackendsFor = (targetUrl: string): Backends => {
-      const budget = createArticleWaitBudget();
-      return withArticleRetry(
-        makePaced(
-          withArticleCooldown(backends, {
-            cooldown: articleCooldown,
-            url: targetUrl,
-            budget,
-          }),
-        ),
-        { cooldown: articleCooldown, url: targetUrl, budget },
-      );
-    };
+    const articleBackendsFor = (targetUrl: string): Backends =>
+      articleBackendsForCandidate(backends, { cooldown: articleCooldown, url: targetUrl }, makePaced);
     const existingSources = listSitemapSources(db, existingSite.site);
     const sitemapStore = createMemorySitemapStore(existingSources, 'setup');
     const sitemapProbeCache = new Map<string, SitemapProbeRecord>();
@@ -720,19 +705,8 @@ async function tryGenericAdd(
       rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
     );
   const pacedBackends = makePaced(backends);
-  const articleBackendsFor = (targetUrl: string): Backends => {
-    const budget = createArticleWaitBudget();
-    return withArticleRetry(
-      makePaced(
-        withArticleCooldown(backends, {
-          cooldown: articleCooldown,
-          url: targetUrl,
-          budget,
-        }),
-      ),
-      { cooldown: articleCooldown, url: targetUrl, budget },
-    );
-  };
+  const articleBackendsFor = (targetUrl: string): Backends =>
+    articleBackendsForCandidate(backends, { cooldown: articleCooldown, url: targetUrl }, makePaced);
 
   const sectionRef: SectionRef = { section, indexUrl };
   const sitemapStore = createMemorySitemapStore([], 'setup');

@@ -31,7 +31,7 @@ import { cleanHtmlAsync } from './cleanRunner.ts';
 import { load } from 'cheerio';
 import { normalizeUrl, sha1, nowMs } from './util.ts';
 import { ROOT, siteLogger, type Logger } from './logger.ts';
-import { reprofileSite, GENERIC_TEMPLATE } from './extract/profile.ts';
+import { reprofileSite, GENERIC_TEMPLATE, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
 import type {
   Article,
   Backends,
@@ -39,13 +39,12 @@ import type {
   FetchCascade,
   ScraperContext,
   SiteScraper,
+  SitemapStore,
 } from './contract.ts';
 import {
   ArticleDeferredError,
-  createArticleWaitBudget,
+  articleBackendsForCandidate,
   isArticleDeferredError,
-  withArticleCooldown,
-  withArticleRetry,
 } from './backends/article-retry.ts';
 import { resolveEnginePriority, filterConfiguredEngines } from './engines.ts';
 import { resolveLlmEndpoints } from './llm.ts';
@@ -288,6 +287,55 @@ export function withRateLimit(
   } as Backends;
 }
 
+function normalizeEmissionUrl(url: string): string {
+  try {
+    return normalizeUrl(url);
+  } catch {
+    return url;
+  }
+}
+
+async function snapshotEmissionMarkers(
+  store: SitemapStore,
+): Promise<Map<string, number | undefined>> {
+  const markers = new Map<string, number | undefined>();
+  try {
+    for (const source of await store.listSources()) {
+      if (!source.selected) continue;
+      for (const entry of await store.getEntries(source.url)) {
+        markers.set(normalizeEmissionUrl(entry.url), entry.lastEmittedAt);
+      }
+    }
+  } catch {
+  }
+  return markers;
+}
+
+async function restoreBlockedEmissions(
+  store: SitemapStore,
+  urls: string[],
+  snapshot: Map<string, number | undefined>,
+): Promise<void> {
+  if (urls.length === 0) return;
+  const wanted = new Set(urls.map(normalizeEmissionUrl));
+  for (const source of await store.listSources()) {
+    if (!source.selected) continue;
+    const entries = await store.getEntries(source.url);
+    let changed = false;
+    for (const entry of entries) {
+      const key = normalizeEmissionUrl(entry.url);
+      if (!wanted.has(key)) continue;
+      const prior = snapshot.get(key);
+      const target = prior ?? 0;
+      if (entry.lastEmittedAt !== target) {
+        entry.lastEmittedAt = target;
+        changed = true;
+      }
+    }
+    if (changed) await store.replaceEntries(source.url, entries);
+  }
+}
+
 interface ScrapeResult {
   status: 'ok' | 'error' | 'partial';
   discovered: number;
@@ -381,8 +429,10 @@ export async function runSiteScrape(
     }
     const cooldown = articleCooldownStore(db);
     const rawBackends = buildBackends(config, log);
-    const backends: Backends = withRateLimit(rawBackends, band, site, log);
+    const paceArticle = (b: Backends): Backends => withRateLimit(b, band, site, log);
+    const backends: Backends = paceArticle(rawBackends);
     const runtimeSitemapStore = sitemapStore(db, site);
+    const youtubeChannel = siteCfg.template === YOUTUBE_CHANNEL_TEMPLATE;
 
     const sections = section
       ? [getSection(db, site, section)].filter((x): x is NonNullable<typeof x> => !!x)
@@ -404,6 +454,7 @@ export async function runSiteScrape(
 
     for (const sec of sections) {
       const secLog = siteLogger(site).child({ section: sec.section });
+      const emissionSnapshot = await snapshotEmissionMarkers(runtimeSitemapStore);
       let candidates: DiscoveredItem[];
       try {
         const ctx = makeContext(db, site, config, sec.section);
@@ -491,6 +542,7 @@ export async function runSiteScrape(
       }
       const indexed = fresh.map(({ cand, i }) => ({ cand, i }));
       const deferredUrls = new Set<string>();
+      const blockedUrls = new Set<string>();
       const results = await mapLimit(indexed, config.defaults.scrape_concurrency, async ({ cand, i }) => {
         const total = fresh.length;
         const t0 = Date.now();
@@ -502,14 +554,12 @@ export async function runSiteScrape(
         // via the FetchCascade seam below. ---
         let article: Article | null = null;
         let usedIdx = -1;
-        const budget = createArticleWaitBudget();
-        const gatedBackends = withArticleCooldown(rawBackends, { cooldown, url: cand.url, budget });
-        const articleBackends = withArticleRetry(
-          withRateLimit(gatedBackends, band, site, log),
-          { cooldown, url: cand.url, budget },
-        );
+        const articleBackends = youtubeChannel
+          ? backends
+          : articleBackendsForCandidate(rawBackends, { cooldown, url: cand.url }, paceArticle);
         const defer = (err: InstanceType<typeof ArticleDeferredError>) => {
-          deferredUrls.add(cand.url);
+          if (err.dispatched) deferredUrls.add(cand.url);
+          else blockedUrls.add(cand.url);
           secLog.info(
             {
               idx: i + 1,
@@ -662,6 +712,13 @@ export async function runSiteScrape(
           await runtimeSitemapStore.clearEmitted?.([...deferredUrls]);
         } catch (e) {
           secLog.warn({ urls: [...deferredUrls], err: String(e) }, 'parse: could not release deferred sitemap emissions');
+        }
+      }
+      if (blockedUrls.size > 0) {
+        try {
+          await restoreBlockedEmissions(runtimeSitemapStore, [...blockedUrls], emissionSnapshot);
+        } catch (e) {
+          secLog.warn({ urls: [...blockedUrls], err: String(e) }, 'parse: could not restore blocked sitemap emissions');
         }
       }
       const { newItems: secNewItems, paywalled, pictures, deferred } = summarizeParseResults(results, quality);
