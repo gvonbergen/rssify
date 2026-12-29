@@ -449,6 +449,7 @@ export async function runSiteScrape(
     }
 
     const exhaustedUrls = new Set<string>();
+    const deferredEmissionUrls = new Set<string>();
     for (const sec of sections) {
       const secLog = siteLogger(site).child({ section: sec.section });
       const blockedUrls = new Map<string, number>();
@@ -547,7 +548,6 @@ export async function runSiteScrape(
         );
       }
       const indexed = fresh.map(({ cand, i }) => ({ cand, i }));
-      const deferredEmissionUrls = new Set<string>();
       const results = await mapLimit(indexed, config.defaults.scrape_concurrency, async ({ cand, i }) => {
         const total = fresh.length;
         const t0 = Date.now();
@@ -563,10 +563,11 @@ export async function runSiteScrape(
           ? backends
           : articleBackendsForCandidate(rawBackends, { cooldown, url: cand.url }, paceArticle);
         const defer = (err: InstanceType<typeof ArticleDeferredError>) => {
-          exhaustedUrls.add(normalizeEmissionUrl(cand.url));
           const dispatched = err.dispatched === true;
-          if (dispatched) deferredEmissionUrls.add(cand.url);
-          else if (cand.sitemapPriorEmittedAt !== undefined) {
+          if (dispatched) {
+            exhaustedUrls.add(normalizeEmissionUrl(cand.url));
+            deferredEmissionUrls.add(cand.url);
+          } else if (cand.sitemapPriorEmittedAt !== undefined) {
             blockedUrls.set(cand.url, cand.sitemapPriorEmittedAt);
           }
           if (err.storageError) {
@@ -725,13 +726,6 @@ export async function runSiteScrape(
           return { cand: cand.url, ok: false, inserted: 0, bodyGood: false, dateGood: false, paywalled: false, picture: false, dispatched: true } as const;
         }
       });
-      if (deferredEmissionUrls.size > 0) {
-        try {
-          await runtimeSitemapStore.clearEmitted?.([...deferredEmissionUrls]);
-        } catch (e) {
-          secLog.warn({ urls: [...deferredEmissionUrls], err: String(e) }, 'parse: could not release deferred sitemap emissions');
-        }
-      }
       if (blockedUrls.size > 0) {
         try {
           await restoreBlockedEmissions(runtimeSitemapStore, blockedUrls);
@@ -752,6 +746,14 @@ export async function runSiteScrape(
       // empty when every candidate was skipped as already-known).
       if (results.length > 0 && failed === results.length) status = 'partial';
       secLog.info({ candidates: candidates.length, failed, paywalled, pictures, deferred }, 'section scrape complete');
+    }
+
+    if (deferredEmissionUrls.size > 0) {
+      try {
+        await runtimeSitemapStore.clearEmitted?.([...deferredEmissionUrls]);
+      } catch (e) {
+        log.warn({ urls: [...deferredEmissionUrls], err: String(e) }, 'parse: could not release deferred sitemap emissions');
+      }
     }
 
     if (errors.length > 0 && status === 'ok') status = 'partial';

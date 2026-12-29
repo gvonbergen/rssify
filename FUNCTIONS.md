@@ -555,9 +555,11 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
    defer without advancing to the next engine) → fetch-cascade parse
    (`scraper.parse` through the configured engine priority, advancing on fetch
    failure) → `persistArticle` (advances the cascade on a near-empty cleaned
-   body). Deferred emissions are released / pre-dispatch blocked emissions are
-   restored after the section's workers finish, and a run-scoped guard skips
-   already-exhausted URLs in later sections of the same run (§8b).
+   body). Pre-dispatch blocked emissions are restored after each section's
+   workers finish; dispatched deferred emissions are released after the
+   section loop so an exhausted sitemap URL cannot consume a later section's
+   slot, and a run-scoped guard skips only dispatched-exhausted URLs in later
+   sections of the same run (§8b).
 4. **quality tracking** (via `summarizeParseResults`): `bodyGood` = cleaned text
    ≥ `MIN_QUALITY_BODY` (200); `dateGood` = parsed `published_at`. Picture items
    (`looksLikePictureItem`: ≥1 img + text < 500 + substantial-paragraph ratio

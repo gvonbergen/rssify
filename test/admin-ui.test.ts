@@ -733,7 +733,6 @@ const GLOBAL_BASELINE = {
   skipUrlPatterns: [],
   boilerplateMarkers: ['we use cookies'],
   publicUrl: 'https://rss.example.ch',
-  camofoxBaseUrl: 'http://127.0.0.1:9377',
   camofoxUserId: 'rssify',
   camofoxRequestTimeoutMs: 60000,
   firecrawlMode: 'cloud',
@@ -763,6 +762,7 @@ test('global settings: preserve-untouched fields are omitted unless edited', asy
   await tick();
   const patch = sent(calls).patch;
   assert.equal('firecrawlBaseUrl' in patch, false);
+  assert.equal('camofoxBaseUrl' in patch, false);
   assert.equal('skipUrlPatterns' in patch, false);
   assert.equal('engine' in patch, false);
   assert.equal('enginePriority' in patch, false);
@@ -783,6 +783,32 @@ test('global settings: preserve-untouched fields are omitted unless edited', asy
   const editedPatch = sent(edited.calls).patch;
   assert.equal(editedPatch.firecrawlBaseUrl, 'http://localhost:3002');
   assert.deepEqual(editedPatch.skipUrlPatterns, ['example.com/quote/*']);
+});
+
+test('global settings: a legacy invalid Camofox URL is preserved unless edited or cleared', async () => {
+  const restoreLegacy = (doc: any) => {
+    doc.querySelector('input[name="camofoxBaseUrl"]').value = 'https://browser.example/proxy?route=api';
+  };
+  const untouched = loadAdmin('settings.html', 'http://localhost/admin/settings', { restore: restoreLegacy });
+  submit(untouched.win, untouched.win.document.querySelector('form[data-admin-form]'));
+  await tick();
+  const patch = sent(untouched.calls).patch;
+  assert.equal('camofoxBaseUrl' in patch, false);
+  assert.equal(patch.feedItemLimit, 10);
+
+  const edited = loadAdmin('settings.html', 'http://localhost/admin/settings', { restore: restoreLegacy });
+  const doc = edited.win.document;
+  (doc.querySelector('input[name="camofoxBaseUrl"]') as any).value = 'https://browser.example/proxy';
+  submit(edited.win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.equal(sent(edited.calls).patch.camofoxBaseUrl, 'https://browser.example/proxy');
+
+  const cleared = loadAdmin('settings.html', 'http://localhost/admin/settings', { restore: restoreLegacy });
+  const clearDoc = cleared.win.document;
+  (clearDoc.querySelector('input[name="camofoxBaseUrl"]') as any).value = '';
+  submit(cleared.win, clearDoc.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.equal(sent(cleared.calls).patch.camofoxBaseUrl, '');
 });
 
 test('global settings: untouched engine choices are omitted while edited choices post', async () => {

@@ -711,6 +711,163 @@ export default { site, discover, parse };
   }
 });
 
+test('runSiteScrape: releasing an exhausted sitemap URL waits until all sections finish', async (t) => {
+  const BASE = 1_700_000_000_000;
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.setTime(BASE);
+  const path = 'sites/fm-cascade-fake-deferred-release.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  config.defaults.discover_max = 1;
+  const sourceUrl = 'https://example.test/sitemap.xml';
+  const exhaustedUrl = 'https://example.test/news/markets/a-exhausted';
+  const expiringUrl = 'https://example.test/news/markets/b-expiring';
+  const articleHtml =
+    '<article><p>' +
+    'Real article body sentence. '.repeat(12) +
+    '</p></article>';
+  let aFetches = 0;
+  let bFetches = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === exhaustedUrl) {
+      aFetches++;
+      if (aFetches === 2) t.mock.timers.setTime(BASE + 2_000);
+      return new Response(null, { status: 429, headers: { 'Retry-After': '0' } });
+    }
+    if (url === expiringUrl) {
+      bFetches++;
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const source = `import { discoverFromSitemap } from '../src/extract/sitemap.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export async function discover(ctx: ScraperContext, backends: Backends, section: SectionRef): Promise<DiscoveredItem[]> {
+  const items = await discoverFromSitemap(ctx, backends, section, ctx.discoverMax);
+  return items ?? [];
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: 'Retried', html: await backends.plain.fetch(item.url), cleaned: true };
+}
+export default { site, discover, parse };
+`;
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    insertSection(db, {
+      ...sectionRow('example', 'markets'),
+      index_url: 'https://example.test/news/markets',
+      created_at: BASE + 2,
+    });
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    upsertSitemapSources(db, 'example', [
+      {
+        url: sourceUrl,
+        origin: 'advertised',
+        state: 'verified',
+        kind: 'urlset',
+        languages: ['en'],
+        content: 'article',
+        selected: true,
+        selectionSource: 'user',
+        entryCount: 2,
+        sampleCount: 2,
+        lastVerifiedAt: BASE,
+        firstSeenAt: BASE,
+        lastSeenAt: BASE,
+      },
+    ]);
+    const store = sitemapStore(db, 'example');
+    await store.replaceEntries(sourceUrl, [
+      { url: exhaustedUrl, position: 0 },
+      { url: expiringUrl, position: 1, lastEmittedAt: BASE - DAY_MS + 1_000 },
+    ]);
+    await store.setScan(sourceUrl, {
+      url: sourceUrl,
+      lastScanAt: BASE,
+      nextScanAt: BASE + 2 * DAY_MS,
+      lastStatus: 'ok',
+      entryCount: 2,
+      unchangedCount: 0,
+    });
+
+    const result = await runSiteScrape(db, config, 'example');
+    assert.equal(result?.status, 'ok');
+    assert.equal(result?.newItems, 1);
+    assert.equal(aFetches, 2);
+    assert.equal(bFetches, 1);
+    const markers = new Map((await store.getEntries(sourceUrl)).map((e) => [e.url, e.lastEmittedAt]));
+    assert.equal(markers.get(exhaustedUrl), BASE - DAY_MS);
+    assert.equal(markers.get(expiringUrl), BASE + 2_000);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: a pre-dispatch cooldown block does not mark a listing article exhausted', async (t) => {
+  const BASE = 1_700_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.setTime(BASE);
+  const path = 'sites/fm-cascade-fake-blocked-listing.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  config.defaults.scrape_concurrency = 1;
+  const blockedUrl = 'https://example.test/news/markets/blocked-article';
+  const throttledUrl = 'https://example.test/news/markets/throttled-article';
+  const articleHtml =
+    '<article><p>' +
+    'Real article body sentence. '.repeat(12) +
+    '</p></article>';
+  let aFetches = 0;
+  let bFetches = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === throttledUrl) {
+      aFetches++;
+      return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
+    }
+    if (url === blockedUrl) {
+      bFetches++;
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const source = `import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export async function discover(_ctx: ScraperContext, _backends: Backends, section: SectionRef): Promise<DiscoveredItem[]> {
+  if (section.section === 'markets') (globalThis as any).__rssifyAdvanceAfterCooldown?.();
+  return [{ url: '${throttledUrl}', hintTitle: 'A' }, { url: '${blockedUrl}', hintTitle: 'B' }];
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: 'Listed', html: await backends.plain.fetch(item.url), cleaned: true };
+}
+export default { site, discover, parse };
+`;
+  const hook = globalThis as typeof globalThis & { __rssifyAdvanceAfterCooldown?: () => void };
+  hook.__rssifyAdvanceAfterCooldown = () => t.mock.timers.setTime(BASE + 61_000);
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    insertSection(db, {
+      ...sectionRow('example', 'markets'),
+      index_url: 'https://example.test/news/markets',
+      created_at: BASE + 2,
+    });
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    const result = await runSiteScrape(db, config, 'example');
+    assert.equal(result?.status, 'ok');
+    assert.equal(result?.newItems, 1);
+    assert.equal(aFetches, 1);
+    assert.equal(bFetches, 1);
+  } finally {
+    delete hook.__rssifyAdvanceAfterCooldown;
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
 test('runSiteScrape: overlapping listing sections suppress an exhausted article within the same run', async (t) => {
   const BASE = 1_700_000_000_000;
   t.mock.timers.enable({ apis: ['Date'] });
