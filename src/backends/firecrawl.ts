@@ -6,17 +6,9 @@ import type {
 import {
   FIRECRAWL_EMPTY_HTML_REASON,
   FIRECRAWL_RESPONSE_REASON,
-  REQUEST_TIMEOUT_REASON,
   attachFailureDiagnostic,
-  connectionFailureReason,
-  isTimeoutError,
+  bodyReadFailureReason,
   transportFailureReason,
-} from './diagnostics.ts';
-
-export {
-  FIRECRAWL_EMPTY_HTML_REASON,
-  FIRECRAWL_RESPONSE_REASON,
-  REQUEST_TIMEOUT_REASON,
 } from './diagnostics.ts';
 
 /**
@@ -42,18 +34,10 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-export const FIRECRAWL_CONNECTION_REASON = connectionFailureReason('firecrawl');
-export const FIRECRAWL_TIMEOUT_REASON = REQUEST_TIMEOUT_REASON;
-
 export interface FirecrawlLogger {
   info(obj: Record<string, unknown>, msg: string): void;
   onRetry?(waitSeconds: number): void;
   onRetryFailure?(error: unknown): void;
-}
-
-function bodyFailureReason(err: unknown): string {
-  if (isTimeoutError(err)) return REQUEST_TIMEOUT_REASON;
-  return err instanceof SyntaxError ? FIRECRAWL_RESPONSE_REASON : connectionFailureReason('firecrawl');
 }
 
 export class FirecrawlBackend {
@@ -140,7 +124,7 @@ export class FirecrawlBackend {
         try {
           text = await res.text();
         } catch (e) {
-          throw attachFailureDiagnostic(e, { provider: 'firecrawl', apiStatus, reason: bodyFailureReason(e) });
+          throw attachFailureDiagnostic(e, { provider: 'firecrawl', apiStatus, reason: bodyReadFailureReason(e) });
         }
         const err = new Error(
           `firecrawl /v2/scrape -> ${apiStatus}: ${text.slice(0, 300)}`,
@@ -153,7 +137,7 @@ export class FirecrawlBackend {
       try {
         json = (await res.json()) as { data?: { html?: string; metadata?: Record<string, unknown> } };
       } catch (e) {
-        throw attachFailureDiagnostic(e, { provider: 'firecrawl', reason: bodyFailureReason(e) });
+        throw attachFailureDiagnostic(e, { provider: 'firecrawl', reason: bodyReadFailureReason(e, FIRECRAWL_RESPONSE_REASON) });
       }
       const data = json.data ?? {};
       const metadata: Record<string, unknown> =

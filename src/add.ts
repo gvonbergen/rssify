@@ -9,11 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { ROOT } from './logger.ts';
 import { resolveSitemapLanguages, type AppConfig } from './config.ts';
 import { buildBackends, type EngineName } from './backends/index.ts';
-import {
-  FIRECRAWL_REQUEST_REASON,
-  projectFailureFields,
-  type AddFailureFields,
-} from './backends/diagnostics.ts';
+import { projectFailureFields, type AddFailureFields } from './backends/diagnostics.ts';
 import type { FirecrawlLogger } from './backends/firecrawl.ts';
 
 export type { AddFailureFields } from './backends/diagnostics.ts';
@@ -422,13 +418,8 @@ function providerRetryLogger(onEvent?: (event: AddEvent) => void): FirecrawlLogg
     info: () => {},
     onRetry: (waitSeconds) =>
       onEvent({ stage: 'provider-retry', provider: 'firecrawl', apiStatus: 429, waitSeconds }),
-    onRetryFailure: (error) => {
-      const fields = projectFailureFields(error);
-      const reason = fields.reason === undefined && fields.apiStatus === undefined && fields.status === undefined
-        ? { reason: FIRECRAWL_REQUEST_REASON }
-        : {};
-      onEvent({ stage: 'provider-retry-failed', provider: 'firecrawl', ...fields, ...reason });
-    },
+    onRetryFailure: (error) =>
+      onEvent({ stage: 'provider-retry-failed', provider: 'firecrawl', ...projectFailureFields(error) }),
   };
 }
 

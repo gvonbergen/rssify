@@ -1,5 +1,10 @@
 import type { BackendCamofoxConfig } from '../config.ts';
-import { attachFailureDiagnostic, transportFailureReason } from './diagnostics.ts';
+import {
+  attachFailureDiagnostic,
+  bodyReadFailureReason,
+  responseDecodeReason,
+  transportFailureReason,
+} from './diagnostics.ts';
 
 /**
  * camofox-browser REST API adapter (stealth Firefox). Endpoint is a REST API,
@@ -48,7 +53,7 @@ export class CamofoxBackend {
         throw attachFailureDiagnostic(e, {
           provider: 'camofox',
           apiStatus,
-          reason: transportFailureReason('camofox', e),
+          reason: bodyReadFailureReason(e),
         });
       }
       const err = new Error(`camofox ${method} ${path} -> ${apiStatus}: ${text.slice(0, 300)}`) as Error & {
@@ -64,8 +69,10 @@ export class CamofoxBackend {
       if (ct.includes('application/json')) return await res.json();
       return await res.text();
     } catch (e) {
-      if (e instanceof SyntaxError) throw e;
-      throw attachFailureDiagnostic(e, { provider: 'camofox', reason: transportFailureReason('camofox', e) });
+      throw attachFailureDiagnostic(e, {
+        provider: 'camofox',
+        reason: bodyReadFailureReason(e, responseDecodeReason('camofox')),
+      });
     }
   }
 

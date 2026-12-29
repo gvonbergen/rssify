@@ -341,6 +341,7 @@ for (const final of [
   { outcome: 'empty', apiStatus: undefined, status: undefined, message: /firecrawl returned no HTML/ },
   { outcome: 'network', apiStatus: undefined, status: undefined, message: /firecrawl connection failed/ },
   { outcome: 'invalid-json', apiStatus: undefined, status: undefined, message: /firecrawl response could not be decoded/ },
+  { outcome: 'body-read-failure', apiStatus: undefined, status: undefined, message: /response body could not be read/ },
   { outcome: 'body-timeout', apiStatus: undefined, status: undefined, message: /request timed out/ },
   { outcome: 'http-body-timeout', apiStatus: 503, status: undefined, message: /request timed out \(firecrawl API returned HTTP 503.*unavailable\)/ },
 ]) {
@@ -363,6 +364,14 @@ for (const final of [
       if (final.outcome === 'network') throw new TypeError(`fetch failed ${url} ${body}`);
       if (final.outcome === 'invalid-json') {
         return new Response(`<html>${body}</html>`, { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      if (final.outcome === 'body-read-failure') {
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers(),
+          async json(): Promise<never> { throw new TypeError(`terminated provider-secret ${url}`); },
+        } as unknown as Response;
       }
       if (final.outcome === 'body-timeout') {
         return {

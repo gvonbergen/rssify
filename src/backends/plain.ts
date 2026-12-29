@@ -1,6 +1,6 @@
 import type { BackendPlainConfig } from '../config.ts';
 import type { PlainConditionalResult, PlainFetchConditionalOpts } from '../contract.ts';
-import { attachFailureDiagnostic, transportFailureReason } from './diagnostics.ts';
+import { attachFailureDiagnostic, bodyReadFailureReason, transportFailureReason } from './diagnostics.ts';
 import { parseRetryAfterMs } from './retry-after.ts';
 
 /** Built-in User-Agent the plain engine sends when no custom
@@ -84,7 +84,7 @@ export class PlainBackend {
     try {
       return await res.text();
     } catch (e) {
-      throw attachFailureDiagnostic(e, { provider: 'plain', reason: transportFailureReason('plain', e) });
+      throw attachFailureDiagnostic(e, { provider: 'plain', reason: bodyReadFailureReason(e) });
     }
   }
 
@@ -106,15 +106,11 @@ export class PlainBackend {
     if (res.status === 304) {
       return { status: 304, body: '', ...(etag ? { etag } : {}), ...(lastModified ? { lastModified } : {}) };
     }
-    try {
-      return {
-        status: res.status,
-        body: await res.text(),
-        ...(etag ? { etag } : {}),
-        ...(lastModified ? { lastModified } : {}),
-      };
-    } catch (e) {
-      throw attachFailureDiagnostic(e, { provider: 'plain', reason: transportFailureReason('plain', e) });
-    }
+    return {
+      status: res.status,
+      body: await res.text(),
+      ...(etag ? { etag } : {}),
+      ...(lastModified ? { lastModified } : {}),
+    };
   }
 }

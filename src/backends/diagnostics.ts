@@ -6,20 +6,26 @@ export interface AddFailureFields {
 }
 
 export const REQUEST_TIMEOUT_REASON = 'request timed out';
+export const BODY_READ_REASON = 'response body could not be read';
 export const FIRECRAWL_EMPTY_HTML_REASON = 'firecrawl returned no HTML';
-export const FIRECRAWL_RESPONSE_REASON = 'firecrawl response could not be decoded';
-export const FIRECRAWL_REQUEST_REASON = 'firecrawl request failed';
 
 export function connectionFailureReason(provider: 'plain' | 'camofox' | 'firecrawl'): string {
   return `${provider} connection failed`;
 }
 
+export function responseDecodeReason(provider: 'firecrawl' | 'camofox'): string {
+  return `${provider} response could not be decoded`;
+}
+
+export const FIRECRAWL_RESPONSE_REASON = responseDecodeReason('firecrawl');
+
 const KNOWN_PROVIDERS = new Set(['plain', 'camofox', 'firecrawl']);
 const KNOWN_REASONS = new Set([
   REQUEST_TIMEOUT_REASON,
+  BODY_READ_REASON,
   FIRECRAWL_EMPTY_HTML_REASON,
   FIRECRAWL_RESPONSE_REASON,
-  FIRECRAWL_REQUEST_REASON,
+  responseDecodeReason('camofox'),
   connectionFailureReason('plain'),
   connectionFailureReason('camofox'),
   connectionFailureReason('firecrawl'),
@@ -37,23 +43,27 @@ export function transportFailureReason(provider: 'plain' | 'camofox' | 'firecraw
   return isTimeoutError(err) ? REQUEST_TIMEOUT_REASON : connectionFailureReason(provider);
 }
 
+export function bodyReadFailureReason(err: unknown, decodeReason?: string): string {
+  if (isTimeoutError(err)) return REQUEST_TIMEOUT_REASON;
+  if (decodeReason && err instanceof SyntaxError) return decodeReason;
+  return BODY_READ_REASON;
+}
+
 export function attachFailureDiagnostic(
   err: unknown,
-  fields: { provider?: string; reason?: string; apiStatus?: number; status?: number },
+  fields: { provider?: string; reason?: string; apiStatus?: number },
 ): unknown {
   if (err && typeof err === 'object') {
     const target = err as Record<string, unknown>;
     if (fields.provider !== undefined) target.provider = fields.provider;
     if (fields.reason !== undefined) target.reason = fields.reason;
     if (fields.apiStatus !== undefined) target.apiStatus = fields.apiStatus;
-    if (fields.status !== undefined) target.status = fields.status;
     return err;
   }
   const fallback = new Error(String(err)) as Error & AddFailureFields;
   if (fields.provider !== undefined) fallback.provider = fields.provider;
   if (fields.reason !== undefined) fallback.reason = fields.reason;
   if (fields.apiStatus !== undefined) fallback.apiStatus = fields.apiStatus;
-  if (fields.status !== undefined) fallback.status = fields.status;
   return fallback;
 }
 
