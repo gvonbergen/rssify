@@ -795,7 +795,7 @@ export async function persistArticle(
     let extractionError: Error | null = null;
 
     if (attempt.cleaned === true) {
-      // firecrawl path: html already cleaned; metadata comes via Article.metadata
+      // pre-cleaned module path: html already cleaned; metadata comes via Article.metadata
       aContent = absolutizeBody(attempt.html, attempt.url);
       if (boilerplateMarkers.length) {
         aContent = stripBoilerplateBlocks(aContent, boilerplateMarkers);
@@ -807,7 +807,7 @@ export async function persistArticle(
       aMeta = firecrawlMetadata(attempt.metadata);
       ok = true;
     } else {
-      // camofox/plain path: raw page → readability + metadata extraction
+      // raw path (Firecrawl/camofox/plain): raw page → readability + metadata extraction
       // (worker-threaded cleaner: jsdom 29's per-window retention leak is
       // recycled away by cleanHtmlAsync instead of accumulating in this
       // process)
@@ -1077,7 +1077,7 @@ export async function persistArticle(
   return { inserted: 1, bodyGood, dateGood: publishedMs != null, pictureItem };
 }
 
-/** Absolutize relative src/href in already-cleaned HTML (firecrawl path). */
+/** Absolutize relative src/href in already-cleaned HTML (pre-cleaned module path). */
 function absolutizeBody(html: string, baseUrl: string): string {
   return absolutize(html, baseUrl);
 }

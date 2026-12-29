@@ -194,9 +194,9 @@ export function createGenericScraper(site: string): SiteScraper {
       item: DiscoveredItem,
     ): Promise<Article> {
       const engine = ctx.engine ?? 'plain';
-      // camofox: raw page via stealth browser → readability (same semantics as
-      // plain, but the fetch goes through the JS-capable engine). Some sites
-      // lazy-load the article body, so honor the render wait knob.
+      // All engines fetch raw page HTML for the shared Readability pipeline;
+      // camofox goes through the JS-capable browser. Some sites lazy-load the
+      // article body, so honor the render wait knob.
       const cfg = (ctx.config ?? {}) as GenericProfile;
       const ext = cfg.extract ?? {};
       const waitMs = Number(ext.waitMs ?? ctx.waitMs ?? 0) || 0;

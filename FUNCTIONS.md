@@ -46,6 +46,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | `src/sitemap-refresh.ts` | `rssify sitemap refresh` — explicit per-feed robots.txt read + `discovery.sitemaps` save and unselected inventory sync for feeds that already exist ([§20c](#20c-srcsitemap-refreshts--explicit-sitemap-hint-refresh)) |
 | `src/delete-article.ts` | `rssify delete-article` — deletes one item row + its own artifacts (tombstone staging, DB-commit rollback) |
 | `src/scraper.ts` | Scrape engine: discovery loop, parse phase, persist, paywall/ad filters, quality tracking, rate limiting |
+| `src/articleFetch.ts` | Shared raw article fetch boundary (`fetchRawArticle`): Firecrawl requests `rawHtml`, camofox uses `fetch`, else plain |
 | `src/clean.ts` | Readability cleaning, ad-block stripping, metadata extraction, image stripping |
 | `src/extract/generic.ts` | Generic scraper used by the generic `sites/<site>.ts` modules |
 | `src/extract/discover.ts` | Layout-agnostic candidate discovery + follow-link crawling |
@@ -435,7 +436,7 @@ isolation and the video-only guard), `test/firecrawl-backend.test.ts` (the
 | `blockMarkerHit` | `(text, marker) → boolean` | Marker matcher for the block strippers: phrase markers substring-match, single-token markers match on word boundaries (so `advt` never bites into `adventure`) |
 | `stripBoilerplateBlocks` | `(html, markers) → string` | Removes short (< 600 chars, < half the document text) boilerplate blocks matching `defaults.boilerplate_markers` / `extract.boilerplateMarkers` — consent banners, "Preferred Sources" widgets, "Advt" labels, app promos, © footer plates, related-content tails; long article text is never touched |
 | `withHeroImage` | `(content, imageUrl, baseUrl) → string` | Restores the source-declared hero (og:image/JSON-LD) as a `<figure>` right after `<body>` when the cleaned article has no in-body image; http(s) URLs only, relative URLs absolutized; fragments get the figure prepended |
-| `textFromHtml` | `(html) → string` | Plain-text extraction (firecrawl-cleaned path) |
+| `textFromHtml` | `(html) → string` | Plain-text extraction from cleaned HTML |
 | `extractMetadata` | `(rawHtml, url) → ParsedMetadata` | JSON-LD (prefers Article/NewsArticle/BlogPosting over BreadcrumbList; parsed leniently — raw control characters inside string literals are repaired in one bounded pass instead of discarding the block) → OG/Twitter (incl. `og:article:published_time`) → `<time>` → visible-text date fallback; canonical + og:url |
 | `parseJsonLdLenient` | `(txt) → unknown \| undefined` | Strict `JSON.parse` first; on failure, ONE bounded repair pass escaping raw control characters inside JSON string literals (string-boundary aware; short escapes for `\n\r\t\b\f`, `\uXXXX` otherwise), then re-parse; any other malformation stays discarded (undefined) |
 
@@ -575,7 +576,7 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
 
 ### `persistArticle`
 
-`(db, config, site, section, cand, article, backends, log, cascade?, usedEngineIndex?) → { inserted; bodyGood; dateGood; paywalled?; pictureItem?; blacklisted? }`
+`(db, config, site, section, cand, article, backends, log, cascade?, usedEngineIndex?, sourceEngine?) → { inserted; bodyGood; dateGood; paywalled?; pictureItem?; blacklisted? }`
 
 `cascade?: FetchCascade` (`{ engines, startIndex, refetch }` from
 `src/contract.ts`) enables the quality-triggered fetch cascade: when cleaning
@@ -586,12 +587,14 @@ content), the next engine in `cascade.engines` is re-fetched via `refetch`
 and the attempt repeats; the last attempt is stored (flagged weak) when the
 list is exhausted, and the winning attempt feeds title/date/metadata
 downstream.
-Without a cascade the path is byte-for-byte legacy (including the bot-gate
-firecrawl fallback inside step 2).
+Without a cascade the junk gate does not advance; the legacy bot-gate
+Firecrawl fallback still runs inside step 2, fetching raw HTML through the
+same Readability pipeline (preserving a module's explicit date override and
+re-deriving a generic-parsed date).
 
 1. Normalizes URL/title; reads site config for `ad_markers` + `boilerplateMarkers`.
-2. Cleans: firecrawl path (`article.cleaned`) → `absolutizeBody` + `stripBoilerplateBlocks`
-   + `stripAdBlocks` + `textFromHtml`; camofox/plain path → `cleanHtmlAsync(raw, url, { adMarkers,
+2. Cleans: pre-cleaned module path (`article.cleaned`) → `absolutizeBody` + `stripBoilerplateBlocks`
+   + `stripAdBlocks` + `textFromHtml`; raw path (Firecrawl/camofox/plain) → `cleanHtmlAsync(raw, url, { adMarkers,
    boilerplateMarkers, log })` (worker-threaded, §10c; jsdom CSS warnings
    attributed to the URL). Near-empty OR junk-classified cleaned bodies advance
    the cascade (step 2 repeats through `refetch`).
@@ -818,7 +821,7 @@ Internal: `esc`, `cdata` (safe `]]>` splitting).
 | Class | Key methods | Notes |
 |---|---|---|
 | `CamofoxBackend` (`camofox.ts`) | `fetch(url, {waitMs?, evaluateJs?}) → html`; `fetchWithStatus(url, opts?) → { html, status \| null }`; internals `base`, `authHeaders`, `request`, `fetchOnce` | Stealth Firefox REST API: POST `/tabs` → POST `/tabs/:id/evaluate` (`document.documentElement.outerHTML`; status via `performance.getEntriesByType('navigation')[0].responseStatus`) → DELETE tab. One retry on 5xx. |
-| `FirecrawlBackend` (`firecrawl.ts`) | `scrape(url, opts?) → { html, metadata }` | Shared `postJson` (auth header, timeout, one Retry-After retry on 429): POST `/v2/scrape` (defaults to `html` with `onlyMainContent: true`; `rawHtml: true` opts into `rawHtml` with `onlyMainContent: false`). A still-429 response throws a transport error (`firecrawl /v2/scrape -> 429: <body>`) with no target status — provider-level throttling, not a target-site sitemap throttle (§8b). A known non-2xx target `metadata.statusCode` on a `rawHtml` article request throws a structured `status` error even when HTML is present (like plain's non-2xx failure); nonempty default `html` responses keep their existing behavior, and an empty HTML body preserves the target status on the thrown error too. Cloud or self-hosted |
+| `FirecrawlBackend` (`firecrawl.ts`) | `scrape(url, opts?) → { html, metadata }` | Shared `postJson` (auth header, timeout, one Retry-After retry on 429): POST `/v2/scrape` (defaults to `html` with `onlyMainContent: true`, preserving caller opts; `rawHtml: true` forces `formats: ['rawHtml']` and `onlyMainContent: false`). A still-429 response throws a transport error (`firecrawl /v2/scrape -> 429: <body>`) with no target status — provider-level throttling, not a target-site sitemap throttle (§8b). A known non-2xx target `metadata.statusCode` on a `rawHtml` request throws a structured `status` error even when HTML is present (like plain's non-2xx failure); missing/blank `rawHtml` on a 2xx target throws a plain error with no target status, while on a non-2xx target it preserves the structured status. Nonempty default `html` responses keep their existing behavior; an empty default body preserves the target status on the thrown error. Cloud or self-hosted |
 | `PlainBackend` (`plain.ts`) | `fetch(url, {headers?}) → html`; `fetchConditional(url, {etag?, lastModified?}) → { status, body, etag?, lastModified? }` (304 resolves, never throws); `DEFAULT_PLAIN_USER_AGENT` const | Plain `fetch` with browser-like headers, redirect follow, timeout. The built-in UA is shared with the add-time robots gate ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) so the politeness check evaluates the identity the crawler actually sends. A 429 error carries `status` + `retryAfterMs` (§8b). Conditional fetching is the incremental-sitemap revalidation seam (§8b); backends without it force bounded refresh scheduling instead of a silent backend switch. |
 
 `src/backends/retry-after.ts`: `parseRetryAfterMs(header) → number | null` —
