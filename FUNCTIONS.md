@@ -811,15 +811,15 @@ Internal: `esc`, `cdata` (safe `]]>` splitting).
 
 | Export | Signature | Notes |
 |---|---|---|
-| `buildBackends` | `(config, logger?) → Backends` | Wires camofox/firecrawl/plain from config |
+| `buildBackends` | `(config, logger?) → Backends` | Wires camofox/firecrawl/plain from config; the optional logger is the Firecrawl backend's `{ info, onRetry? }` observer (Admin adds pass `onRetry` to record a keyless-429 retry as a redacted provider event) |
 | `EngineName` | type `'camofox' \| 'firecrawl' \| 'plain'` | |
 | `engineName` | `(config) → EngineName` | |
 
 | Class | Key methods | Notes |
 |---|---|---|
-| `CamofoxBackend` (`camofox.ts`) | `fetch(url, {waitMs?, evaluateJs?}) → html`; `fetchWithStatus(url, opts?) → { html, status \| null }`; internals `base`, `authHeaders`, `request`, `fetchOnce` | Stealth Firefox REST API: POST `/tabs` → POST `/tabs/:id/evaluate` (`document.documentElement.outerHTML`; status via `performance.getEntriesByType('navigation')[0].responseStatus`) → DELETE tab. One retry on 5xx. |
-| `FirecrawlBackend` (`firecrawl.ts`) | `scrape(url, opts?) → { html, metadata }` | Shared `postJson` (auth header, timeout, one Retry-After retry on 429): POST `/v2/scrape` (`onlyMainContent: true`). A still-429 response throws a transport error (`firecrawl /v2/scrape -> 429: <body>`) with no target status — provider-level throttling, not a target-site sitemap throttle (§8b). An empty HTML body still preserves `metadata.statusCode` as a structured `status` on the thrown error (so a target 404/410/429 is classified like the non-empty case). Cloud or self-hosted |
-| `PlainBackend` (`plain.ts`) | `fetch(url, {headers?}) → html`; `fetchConditional(url, {etag?, lastModified?}) → { status, body, etag?, lastModified? }` (304 resolves, never throws); `DEFAULT_PLAIN_USER_AGENT` const | Plain `fetch` with browser-like headers, redirect follow, timeout. The built-in UA is shared with the add-time robots gate ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) so the politeness check evaluates the identity the crawler actually sends. A 429 error carries `status` + `retryAfterMs` (§8b). Conditional fetching is the incremental-sitemap revalidation seam (§8b); backends without it force bounded refresh scheduling instead of a silent backend switch. |
+| `CamofoxBackend` (`camofox.ts`) | `fetch(url, {waitMs?, evaluateJs?}) → html`; `fetchWithStatus(url, opts?) → { html, status \| null }`; internals `base`, `authHeaders`, `request`, `fetchOnce` | Stealth Firefox REST API: POST `/tabs` → POST `/tabs/:id/evaluate` (`document.documentElement.outerHTML`; status via `performance.getEntriesByType('navigation')[0].responseStatus`) → DELETE tab. One retry on 5xx. Non-2xx responses throw with structured diagnostic fields `provider: 'camofox'` + `apiStatus` (including when reading the error body fails). |
+| `FirecrawlBackend` (`firecrawl.ts`) | `scrape(url, opts?) → { html, metadata }` | Shared `postJson` (auth header, timeout, one Retry-After retry on 429; the optional logger's `onRetry` observes the retry): POST `/v2/scrape` (`onlyMainContent: true`). A still-429 response throws a transport error (`firecrawl /v2/scrape -> 429: <body>`) with no target `status` — provider-level throttling, not a target-site sitemap throttle (§8b) — and structured diagnostic fields `provider: 'firecrawl'` + `apiStatus` (preserved even when reading the error body fails). An empty HTML body still preserves `metadata.statusCode` as a structured target `status` on the thrown error (so a target 404/410/429 is classified like the non-empty case), plus `provider: 'firecrawl'`. Cloud or self-hosted |
+| `PlainBackend` (`plain.ts`) | `fetch(url, {headers?}) → html`; `fetchConditional(url, {etag?, lastModified?}) → { status, body, etag?, lastModified? }` (304 resolves, never throws); `DEFAULT_PLAIN_USER_AGENT` const | Plain `fetch` with browser-like headers, redirect follow, timeout. The built-in UA is shared with the add-time robots gate ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) so the politeness check evaluates the identity the crawler actually sends. A non-OK error carries structured `provider: 'plain'` + target `status` (and a 429 also carries `retryAfterMs`, §8b). Conditional fetching is the incremental-sitemap revalidation seam (§8b); backends without it force bounded refresh scheduling instead of a silent backend switch. |
 
 `src/backends/retry-after.ts`: `parseRetryAfterMs(header) → number | null` —
 `Retry-After` parsing (delta-seconds or HTTP-date) the plain backend uses to
@@ -1023,10 +1023,11 @@ gate and the Mode-A snapshot fetch keep their own (unpaced) one-shot fetches.
 | `RESERVED` | Set | `health, opml, item, status, admin` (never valid site/section ids) |
 | `deriveSectionId` | `(url) → string` | Last path segment slugified, fallback `index` |
 | `AddSnapshot` | interface | `{ url; title; html }` |
-| `dryRun` | `(opts) → Promise<{ candidates; article }>` | Discovers + parses the first valid candidate (up to 3 tries) without DB/file writes; a module-declared deferral (`Article.skip`) moves on to the next candidate and is never counted as a parse failure — when every inspected candidate was deferred it throws `DryRunDeferredError` (registration still succeeds, logged as "indexed once playable"); for `youtube-channel` it resolves transcript + LLM calls (the add-time best-effort check), so AI calls (but no DB/file writes) may occur |
+| `AddEventStage`, `AddEvent` | type / interface | Structured progress event emitted by `add`/`dryRun` via `onEvent`: fixed stage names (`robots`, `index-fetch`, `sitemap-candidates`, `sitemap-throttled`, `candidate-parse-failed`, `dry-run-failed`, `sitemap-inventory`, `channel-feed-check`, `provider-retry`, `registered`) and optional diagnostic fields `provider` (only the fixed adapter labels `plain`/`camofox`/`firecrawl`), `apiStatus` (provider HTTP status), and `status` (target HTTP status), both integer 100–599 only |
+| `dryRun` | `(opts) → Promise<{ candidates; article }>` | Discovers + parses the first valid candidate (up to 3 tries) without DB/file writes; a module-declared deferral (`Article.skip`) moves on to the next candidate and is never counted as a parse failure — when every inspected candidate was deferred it throws `DryRunDeferredError` (registration still succeeds, logged as "indexed once playable"); for `youtube-channel` it resolves transcript + LLM calls (the add-time best-effort check), so AI calls (but no DB/file writes) may occur. `opts.onEvent` receives the same redacted progress events as `add` (sitemap discovery/throttle, candidate failure diagnostics, provider retries) |
 | `DryRunDeferredError` | class | Thrown by `parseFirstValid` when the source itself deferred every inspected dry-run candidate (an upcoming premiere/stream) — not a configuration error, so `youtubeChannelAdd` reports it without a failure warning |
 | `AddResult` | interface | `{ site; section; newDomain; log }` |
-| `add` | `(db, config, url, name?, opts?: { force?: boolean; onLog?: (line: string) => void }) → Promise<AddResult>` | Main registration entry; `opts.force` is the explicit add-time robots override (never persisted); `opts.onLog` receives every progress line as it is produced (the admin "Add feed" launch reports them while the add runs; the CLI passes nothing and keeps the live stderr echo) |
+| `add` | `(db, config, url, name?, opts?: { force?: boolean; onLog?: (line: string) => void; onEvent?: (event: AddEvent) => void }) → Promise<AddResult>` | Main registration entry; `opts.force` is the explicit add-time robots override (never persisted); `opts.onLog` receives every progress line as it is produced (the admin "Add feed" launch reports them while the add runs; the CLI passes nothing and keeps the live stderr echo); `opts.onEvent` receives structured progress events for telemetry sinks (the Admin dashboard logs them redacted through the application logger) |
 | `YOUTUBE_CHANNEL_MODULE` | const | `'sites/youtube-channel.ts'` — module for every channel site |
 | `detectYouTubeChannelUrl` | `(url) → { channelId: string \| null; handle: string \| null } \| null` | Known channel parts for a `youtube.com` channel page (`/channel/UC…`, `/@handle`, …); null otherwise |
 | `isYouTubeVideoUrl` | `(url) → boolean` | True for a single watch/shorts/embed/live video URL (rejected by `add`) |
@@ -1035,7 +1036,8 @@ Internal: `buildAddSnapshot`, `extractTitle`, `prettyHost`, `liveLog`,
 `sidecarConfig`, `isPlainObject`, `mergeConfigDefaults`, `loadScraperFor`,
 `dryRunContext`, `formatLogArg`, `rateLimitLogger`, `parseFirstValid`, `tryGenericAdd`,
 `classifySitemapLogLine`, `discoveryFailureDetail`, `deriveBaseIdent`,
-`findSiteForUrl`, `prettify`, `youtubeChannelAdd`
+`findSiteForUrl`, `prettify`, `youtubeChannelAdd`, `KNOWN_PROVIDERS`,
+`isHttpStatus`, `providerRetryLogger`, `candidateFailureFields`
 (YouTube channel registration; see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)).
 
 ---
@@ -1239,7 +1241,7 @@ and any submission while an add is active is answered honestly with the active j
 |---|---|---|
 | `AddJob` | interface | `{ url, state: 'running'\|'done'\|'failed', log, result: { site; section; newDomain } \| null, error, startedAt, finishedAt }` |
 | `getAddJob` | `(url) → AddJob \| undefined` | The job for this exact URL (the `GET /add/status` read) |
-| `startAdd` | `(db, config, url, name?, force) → { status: 'started' } \| { status: 'already-running', url }` | Registers the job, then launches `add()` in the background with an `onLog` hook feeding the job's progress log; while any add is running it returns the active job's URL and starts nothing (no queue); the outcome (committed identity or failure message) lands on the job |
+| `startAdd` | `(db, config, url, name?, force) → { status: 'started' } \| { status: 'already-running', url }` | Registers the job, then launches `add()` in the background with an `onLog` hook feeding the job's progress log and an `onEvent` hook emitting structured `operation: 'admin-add'` records (`started`, redacted progress events, `succeeded`/`failed`) through the application logger; logger failures are swallowed so telemetry can never change the job outcome. While any add is running it returns the active job's URL and starts nothing (no queue); the outcome (committed identity or failure message) lands on the job |
 
 State is in-memory (single-process server, like the session map): at most one
 add runs at a time; finished jobs are kept per submitted URL until the same
