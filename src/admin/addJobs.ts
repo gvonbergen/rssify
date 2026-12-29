@@ -28,6 +28,7 @@ const PHASES: Record<AddPhase, [action: string, label: string]> = {
   'feed-profile': ['Preparing automatic feed extraction', 'feed extraction setup'],
   'dry-run-discover': ['Discovering sample articles for the dry run', 'dry-run discovery'],
   'dry-run-parse': ['Fetching and parsing sample articles', 'dry-run article parsing'],
+  'dry-run-validation': ['Validating dry-run sample results', 'dry-run validation'],
   'sitemap-check': ['Checking available sitemap sources', 'sitemap checks'],
   'channel-resolve': ['Resolving the YouTube channel ID', 'YouTube channel resolution'],
   'channel-feed-check': ['Checking the YouTube channel feed', 'YouTube channel feed check'],
@@ -219,7 +220,8 @@ export function startAdd(
       job.state = 'failed';
       job.error = e instanceof Error ? e.message : String(e);
       job.finishedAt = Date.now();
-      const { reason, lastSample, ...fields } = addFailureDetails(e);
+      const { reason, lastSample, phase: failurePhase, ...fields } = addFailureDetails(e);
+      const failedPhase = failurePhase ?? phase;
       let safeReason: string;
       if (reason) {
         if (lastSample) {
@@ -232,8 +234,8 @@ export function startAdd(
       } else {
         safeReason = outcomeReason(fields) ?? 'unexpected error';
       }
-      log.error({ event: 'failed', stage: phase, ...fields, ...(lastSample ? { lastSample } : {}), reason: safeReason },
-        `Admin add failed during ${PHASES[phase][1]}: ${safeReason}`);
+      log.error({ event: 'failed', stage: failedPhase, ...fields, ...(lastSample ? { lastSample } : {}), reason: safeReason },
+        `Admin add failed during ${PHASES[failedPhase][1]}: ${safeReason}`);
     },
   );
   return { status: 'started' };

@@ -9,7 +9,13 @@ import { pathToFileURL } from 'node:url';
 import { ROOT } from './logger.ts';
 import { resolveSitemapLanguages, type AppConfig } from './config.ts';
 import { buildBackends, type EngineName } from './backends/index.ts';
-import { FIRECRAWL_EMPTY_HTML_REASON, type FirecrawlLogger } from './backends/firecrawl.ts';
+import {
+  FIRECRAWL_CONNECTION_REASON,
+  FIRECRAWL_EMPTY_HTML_REASON,
+  FIRECRAWL_RESPONSE_REASON,
+  FIRECRAWL_TIMEOUT_REASON,
+  type FirecrawlLogger,
+} from './backends/firecrawl.ts';
 import {
   getSection,
   getSite,
@@ -341,6 +347,7 @@ export type AddPhase =
   | 'feed-profile'
   | 'dry-run-discover'
   | 'dry-run-parse'
+  | 'dry-run-validation'
   | 'sitemap-check'
   | 'channel-resolve'
   | 'channel-feed-check'
@@ -368,6 +375,7 @@ interface AddFailureFields {
 }
 
 export interface AddFailureDetails extends AddFailureFields {
+  phase?: AddPhase;
   lastSample?: AddFailureFields;
 }
 
@@ -380,10 +388,12 @@ export type AddEvent =
 
 class AddValidationError extends Error {
   readonly reason?: string;
+  readonly phase?: AddPhase;
 
-  constructor(message: string, reason?: string, cause?: unknown) {
+  constructor(message: string, reason?: string, cause?: unknown, phase?: AddPhase) {
     super(message, { cause });
     this.reason = reason;
+    this.phase = phase;
   }
 }
 
@@ -392,23 +402,31 @@ class SampleParseError extends AddValidationError {}
 /** Only bounded status codes and application-authored categories leave the add service. */
 export function addFailureDetails(error: unknown): AddFailureDetails {
   let reason: string | undefined;
+  let phase: AddPhase | undefined;
   let sampleExhausted = false;
   while (error instanceof AddValidationError) {
     reason ??= error.reason;
+    phase ??= error.phase;
     if (error instanceof SampleParseError) sampleExhausted = true;
     error = error.cause;
   }
   if (error instanceof DryRunDeferredError) reason = 'sample articles were not ready';
-  if (error instanceof DOMException && error.name === 'TimeoutError') reason = 'request timed out';
   const causeFields = candidateFailureFields(error);
   const { reason: causeReason, ...causeStatus } = causeFields;
   const lastSample = sampleExhausted && Object.keys(causeFields).length > 0
     ? { ...causeStatus, ...(causeReason ? { reason: causeReason } : {}) }
     : undefined;
+  if (sampleExhausted) {
+    return {
+      ...(phase ? { phase } : {}),
+      reason: reason ?? causeReason,
+      ...(lastSample ? { lastSample } : {}),
+    };
+  }
   return {
     ...causeStatus,
+    ...(phase ? { phase } : {}),
     reason: reason ?? causeReason,
-    ...(lastSample ? { lastSample } : {}),
   };
 }
 
@@ -427,6 +445,13 @@ function providerRetryLogger(onEvent?: (event: AddEvent) => void): FirecrawlLogg
   };
 }
 
+const KNOWN_FAILURE_REASONS = new Set([
+  FIRECRAWL_EMPTY_HTML_REASON,
+  FIRECRAWL_CONNECTION_REASON,
+  FIRECRAWL_RESPONSE_REASON,
+  FIRECRAWL_TIMEOUT_REASON,
+]);
+
 function candidateFailureFields(err: unknown): AddFailureFields {
   if (!err || typeof err !== 'object') return {};
   const e = err as Record<string, unknown>;
@@ -436,7 +461,9 @@ function candidateFailureFields(err: unknown): AddFailureFields {
   }
   if (isHttpStatus(e['apiStatus'])) out.apiStatus = e['apiStatus'];
   if (isHttpStatus(e['status'])) out.status = e['status'];
-  if (e['reason'] === FIRECRAWL_EMPTY_HTML_REASON) out.reason = FIRECRAWL_EMPTY_HTML_REASON;
+  const rawReason = e['reason'];
+  if (typeof rawReason === 'string' && KNOWN_FAILURE_REASONS.has(rawReason)) out.reason = rawReason;
+  else if (e['name'] === 'TimeoutError') out.reason = FIRECRAWL_TIMEOUT_REASON;
   return out;
 }
 
@@ -800,7 +827,7 @@ export async function add(
     emit,
   );
   if (auto.ok) return auto.result;
-  throw new AddValidationError(auto.detail, auto.reason, auto.cause);
+  throw new AddValidationError(auto.detail, auto.reason, auto.cause, auto.phase);
 }
 
 /** Outcome of the generic auto-extraction attempt: the registered site, or
@@ -808,7 +835,7 @@ export async function add(
  *  nothing back: the generated module/sidecar are removed again). */
 type GenericAddOutcome =
   | { ok: true; result: AddResult }
-  | { ok: false; detail: string; reason?: string; cause?: unknown };
+  | { ok: false; detail: string; reason?: string; cause?: unknown; phase?: AddPhase };
 
 /**
  * App-authored site: probe the fetched page, generate a thin generic
@@ -912,6 +939,7 @@ async function tryGenericAdd(
       ok: false,
       detail: discoveryFailureDetail(url, log, `found only ${dry.candidates.length} candidate(s)`),
       reason: 'fewer than three candidate articles found',
+      phase: 'dry-run-validation',
     };
   }
 

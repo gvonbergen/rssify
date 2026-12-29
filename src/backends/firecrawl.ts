@@ -28,6 +28,9 @@ function sleep(ms: number): Promise<void> {
 }
 
 export const FIRECRAWL_EMPTY_HTML_REASON = 'firecrawl returned no HTML';
+export const FIRECRAWL_CONNECTION_REASON = 'firecrawl connection failed';
+export const FIRECRAWL_RESPONSE_REASON = 'firecrawl response could not be decoded';
+export const FIRECRAWL_TIMEOUT_REASON = 'request timed out';
 
 export interface FirecrawlLogger {
   info(obj: Record<string, unknown>, msg: string): void;
@@ -60,13 +63,23 @@ export class FirecrawlBackend {
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (this.cfg.api_key) headers['authorization'] = `Bearer ${this.cfg.api_key}`;
 
-    const post = (): Promise<Response> =>
-      fetch(`${this.base()}${path}`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(this.cfg.request_timeout_ms),
-      });
+    const post = async (): Promise<Response> => {
+      try {
+        return await fetch(`${this.base()}${path}`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(this.cfg.request_timeout_ms),
+        });
+      } catch (e) {
+        const timedOut = Boolean(e && typeof e === 'object' && (e as { name?: unknown }).name === 'TimeoutError');
+        const reason = timedOut ? FIRECRAWL_TIMEOUT_REASON : FIRECRAWL_CONNECTION_REASON;
+        const err = new Error(reason) as Error & { provider?: string; reason?: string };
+        err.provider = 'firecrawl';
+        err.reason = reason;
+        throw err;
+      }
+    };
 
     let res = await post();
     if (res.status === 429) {
@@ -113,8 +126,23 @@ export class FirecrawlBackend {
       err.provider = 'firecrawl';
       throw err;
     }
-    const json = (await res.json()) as { data?: { html?: string; metadata?: Record<string, unknown> } };
-    const data = json.data ?? {};
+    const invalidResponse = () => {
+      const err = new Error(FIRECRAWL_RESPONSE_REASON) as Error & { provider?: string; reason?: string };
+      err.provider = 'firecrawl';
+      err.reason = FIRECRAWL_RESPONSE_REASON;
+      return err;
+    };
+    let json: unknown;
+    try {
+      json = await res.json();
+    } catch {
+      throw invalidResponse();
+    }
+    if (!json || typeof json !== 'object') throw invalidResponse();
+    const payload = json as { data?: unknown };
+    const data = payload.data && typeof payload.data === 'object'
+      ? payload.data as { html?: string; metadata?: Record<string, unknown> }
+      : {};
     const metadata: Record<string, unknown> =
       data.metadata && typeof data.metadata === 'object' ? data.metadata : {};
     const html = typeof data.html === 'string' ? data.html : '';
