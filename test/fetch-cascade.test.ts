@@ -512,7 +512,7 @@ export default { site, discover, parse };
     assert.equal(first?.status, 'ok');
     assert.equal(first?.newItems, 0);
     assert.deepEqual(articleUrls.map((u) => articleFetches.get(u)), [1, 1]);
-    assert.deepEqual(await emitted(), [1, 1]);
+    assert.deepEqual(await emitted(), [BASE - 86_400_000, BASE - 86_400_000]);
     assert.equal(await articleCooldownStore(db).notBefore('example.test'), BASE + 60_000);
     assert.equal(sitemapBackoffGet(db, 'example.test'), 0);
 
@@ -521,7 +521,7 @@ export default { site, discover, parse };
     assert.equal(second?.status, 'ok');
     assert.equal(second?.newItems, 0);
     assert.deepEqual(articleUrls.map((u) => articleFetches.get(u)), [1, 1]);
-    assert.deepEqual(await emitted(), [1, 1]);
+    assert.deepEqual(await emitted(), [BASE + 1_000 - 86_400_000, BASE + 1_000 - 86_400_000]);
 
     t.mock.timers.setTime(BASE + 61_000);
     const third = await runSiteScrape(db, config, 'example');
@@ -554,7 +554,7 @@ test('runSiteScrape: a deferred article does not starve an untried older article
     if (url === newestUrl || url === olderUrl) {
       const count = (articleFetches.get(url) ?? 0) + 1;
       articleFetches.set(url, count);
-      if (url === newestUrl && count === 1) {
+      if (url === newestUrl) {
         return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
       }
       return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
@@ -614,19 +614,30 @@ export default { site, discover, parse };
     assert.equal(articleFetches.get(olderUrl), undefined);
     assert.equal(
       (await store.getEntries(sourceUrl)).find((e) => e.url === newestUrl)?.lastEmittedAt,
-      1,
+      BASE - 86_400_000,
+    );
+
+    t.mock.timers.setTime(BASE + 1_000);
+    const second = await runSiteScrape(db, config, 'example');
+    assert.equal(second?.newItems, 0);
+    assert.equal(articleFetches.get(newestUrl), 1);
+    assert.equal(articleFetches.get(olderUrl), undefined);
+    assert.equal(
+      (await store.getEntries(sourceUrl)).find((e) => e.url === olderUrl)?.lastEmittedAt,
+      BASE + 1_000 - 86_400_000,
     );
 
     t.mock.timers.setTime(BASE + 61_000);
-    const second = await runSiteScrape(db, config, 'example');
-    assert.equal(second?.newItems, 1);
-    assert.equal(articleFetches.get(newestUrl), 1);
-    assert.equal(articleFetches.get(olderUrl), 1);
-
-    t.mock.timers.setTime(BASE + 62_000);
     const third = await runSiteScrape(db, config, 'example');
-    assert.equal(third?.newItems, 1);
+    assert.equal(third?.newItems, 0);
     assert.equal(articleFetches.get(newestUrl), 2);
+    assert.equal(articleFetches.get(olderUrl), undefined);
+
+    t.mock.timers.setTime(BASE + 121_000);
+    const fourth = await runSiteScrape(db, config, 'example');
+    assert.equal(fourth?.newItems, 1);
+    assert.equal(articleFetches.get(newestUrl), 2);
+    assert.equal(articleFetches.get(olderUrl), 1);
   } finally {
     await rm(path, { force: true });
     await removeTempDir(dir);

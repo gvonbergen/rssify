@@ -41,18 +41,6 @@ function sameDestination(a: string, b: string): boolean {
   return normalize(a) === normalize(b);
 }
 
-export function createMemoryCooldownStore(): SitemapBackoffStore {
-  const deadlines = new Map<string, number>();
-  return {
-    async notBefore(host) {
-      return deadlines.get(host) ?? 0;
-    },
-    async setNotBefore(host, notBeforeMs) {
-      deadlines.set(host, Math.max(deadlines.get(host) ?? 0, notBeforeMs));
-    },
-  };
-}
-
 export interface ArticleWaitBudget {
   cutoff?: number;
 }
@@ -157,12 +145,12 @@ export function withArticleRetry(
             const host = hostnameOf(url);
             const now = Date.now();
             const previous = await cooldown.notBefore(host);
-            const notBefore = Math.max(previous, now + delay);
-            await cooldown.setNotBefore(host, notBefore);
-            if (notBefore > now) {
+            await cooldown.setNotBefore(host, Math.max(previous, now + delay));
+            const effective = await cooldown.notBefore(host);
+            if (effective > now) {
               const cutoff = ensureWaitBudget(budget, now);
-              if (notBefore > cutoff || retried) {
-                throw new ArticleDeferredError(url, Math.max(0, notBefore - Date.now()));
+              if (effective > cutoff || retried) {
+                throw new ArticleDeferredError(url, Math.max(0, effective - Date.now()));
               }
               retried = true;
               await awaitHostCooldown(url, cooldown, budget);

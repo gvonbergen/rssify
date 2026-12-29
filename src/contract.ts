@@ -272,6 +272,8 @@ export interface FirecrawlResult {
   metadata: Record<string, unknown>;
 }
 
+export const SITEMAP_EMIT_RETRY_MS = 24 * 60 * 60 * 1000;
+
 export interface CamofoxFetchOpts {
   waitMs?: number;
   evaluateJs?: string;

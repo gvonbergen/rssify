@@ -3,19 +3,30 @@ import assert from 'node:assert/strict';
 import {
   ArticleDeferredError,
   createArticleWaitBudget,
-  createMemoryCooldownStore,
   withArticleCooldown,
   withArticleRetry,
 } from '../src/backends/article-retry.ts';
 import { buildBackends } from '../src/backends/index.ts';
 import { DEFAULT_CONFIG } from '../src/config.ts';
-import type { Backends } from '../src/contract.ts';
+import type { Backends, SitemapBackoffStore } from '../src/contract.ts';
 import { withRateLimit } from '../src/scraper.ts';
 import type { Logger } from '../src/logger.ts';
 
 const BASE = 1_700_000_000_000;
 const articleUrl = 'https://publisher.test/news/article';
 const noopLogger = { info() {}, warn() {}, error() {}, debug() {} } as unknown as Logger;
+function createMemoryCooldownStore(): SitemapBackoffStore {
+  const deadlines = new Map<string, number>();
+  return {
+    async notBefore(host) {
+      return deadlines.get(host) ?? 0;
+    },
+    async setNotBefore(host, notBeforeMs) {
+      deadlines.set(host, Math.max(deadlines.get(host) ?? 0, notBeforeMs));
+    },
+  };
+}
+
 
 for (const scenario of [
   { name: '429 then success', statuses: [429, 200], header: '2', delay: 2_000, final: 200 },
@@ -380,6 +391,42 @@ test('a 30-second Retry-After after pacing still retries inline', async (t) => {
   t.mock.timers.tick(5_000);
   assert.equal(await request, 'article html');
   assert.equal(calls, 2);
+});
+
+
+test('a concurrent longer cooldown written during a zero-delay 429 defers with the effective deadline', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.timers.setTime(BASE);
+  const cooldown = createMemoryCooldownStore();
+  const racingStore: SitemapBackoffStore = {
+    async notBefore(host) {
+      return cooldown.notBefore(host);
+    },
+    async setNotBefore(host, notBeforeMs) {
+      const concurrent = BASE + 60_000;
+      await cooldown.setNotBefore(host, Math.max(notBeforeMs, concurrent));
+    },
+  };
+  let calls = 0;
+  const base = fakeBackends({
+    plain: async (url) => {
+      calls += 1;
+      throw Object.assign(new Error(`plain fetch ${url} -> 429`), {
+        status: 429,
+        retryAfterMs: 0,
+      });
+    },
+  });
+  const wrapped = withArticleRetry(base, {
+    cooldown: racingStore,
+    url: articleUrl,
+    budget: createArticleWaitBudget(),
+  });
+  await assert.rejects(
+    wrapped.plain.fetch(articleUrl),
+    (err: unknown) => err instanceof ArticleDeferredError && err.retryAfterMs === 60_000,
+  );
+  assert.equal(calls, 1);
 });
 
 test('firecrawl adapter retry observes an article cooldown recorded during its backoff', async (t) => {

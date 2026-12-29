@@ -4,6 +4,7 @@ import Database from 'better-sqlite3';
 import { ROOT } from './logger.ts';
 import { normalizeUrl, sha1 } from './util.ts';
 import type { AppConfig } from './config.ts';
+import { SITEMAP_EMIT_RETRY_MS } from './contract.ts';
 import type {
   SitemapBackoffStore,
   SitemapContentKind,
@@ -710,7 +711,7 @@ export function sitemapStore(db: Db, site: string, mode: 'runtime' | 'setup' = '
         let changed = false;
         for (const e of entries) {
           if (wanted.has(norm(e.url)) && e.lastEmittedAt) {
-            e.lastEmittedAt = 1;
+            e.lastEmittedAt -= SITEMAP_EMIT_RETRY_MS;
             changed = true;
           }
         }
