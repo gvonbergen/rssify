@@ -76,11 +76,12 @@ config leaves Camofox disabled and selects `plain`.
 
 ## Quick start (works offline against a local/simple site)
 
-Scraping backends are pluggable (see `config.yaml` → `backends`). The `engine`
-setting (`firecrawl` by default, plain-fetch `plain` also built in for static,
-fetch-friendly sites with no API key needed) drives feed discovery and is the
-single-engine fallback; article pages use the cascade below. Newly generated
-configs and `config.example.yaml` explicitly select `plain`.
+Scraping backends are pluggable (see `config.yaml` → `backends`). The
+`defaults.engine` setting drives feed discovery and is the single-engine
+fallback; article pages use the cascade below. When that setting is omitted,
+RSSify uses `plain` unless Firecrawl is configured with an API key or a custom
+endpoint. Newly generated configs and `config.example.yaml` explicitly select
+`plain`.
 
 Article pages are fetched through a **config-driven engine cascade**
 (`defaults.engine_priority`, default `[plain, camofox, firecrawl]`): plain HTTP

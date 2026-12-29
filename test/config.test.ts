@@ -76,7 +76,7 @@ test('loadConfig surfaces malformed YAML instead of silently using unsafe defaul
   }
 });
 
-test('ensureConfig writes plain explicitly while an omitted engine keeps the firecrawl fallback', async () => {
+test('an omitted engine matches fresh config unless Firecrawl is configured; explicit choices win', async () => {
   const dir = await makeTempDir();
   try {
     const paths = {
@@ -86,10 +86,18 @@ test('ensureConfig writes plain explicitly while an omitted engine keeps the fir
     ensureConfig(paths);
     assert.equal(loadConfig(paths).defaults.engine, 'plain');
 
-    const legacyPath = join(dir, 'legacy.yaml');
-    await writeFile(legacyPath, 'defaults:\n  follow: false\n', 'utf8');
-    const legacy = loadConfig({ configPath: legacyPath, envPath: join(dir, '.env') });
-    assert.equal(legacy.defaults.engine, 'firecrawl');
+    const existing = { configPath: join(dir, 'existing.yaml'), envPath: join(dir, '.env') };
+    for (const [yaml, engine] of [
+      ['server:\n  host: 0.0.0.0\n  port: 3000\n', 'plain'],
+      ['backends:\n  firecrawl:\n    api_key: test-key\n', 'firecrawl'],
+      ['backends:\n  firecrawl:\n    base_url: http://localhost:3002\n', 'firecrawl'],
+      ['defaults:\n  engine: firecrawl\n', 'firecrawl'],
+      ['defaults:\n  engine: camofox\n', 'camofox'],
+      ['defaults:\n  engine: plain\nbackends:\n  firecrawl:\n    api_key: test-key\n', 'plain'],
+    ]) {
+      await writeFile(existing.configPath, yaml, 'utf8');
+      assert.equal(loadConfig(existing).defaults.engine, engine, yaml);
+    }
   } finally {
     await removeTempDir(dir);
   }

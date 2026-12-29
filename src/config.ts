@@ -321,7 +321,14 @@ export function loadConfig(paths: ConfigPaths = {}): AppConfig {
     disk = YAML.parse(readFileSync(resolved.configPath, 'utf8')) ?? {};
   }
   const merged = deepMerge(structuredClone(DEFAULT_CONFIG) as unknown, disk);
-  return walk(merged, env) as AppConfig;
+  const config = walk(merged, env) as AppConfig;
+  const diskEngine = (disk as { defaults?: { engine?: unknown } }).defaults?.engine;
+  // Keep explicit selections and the legacy default for configured Firecrawl.
+  // With no selection or usable Firecrawl backend, match fresh config files.
+  if (diskEngine == null && config.defaults.engine === 'firecrawl' && !firecrawlConfigured(config.backends.firecrawl)) {
+    config.defaults.engine = 'plain';
+  }
+  return config;
 }
 
 /** Ensure config.yaml + .env exist with defaults on first run. */

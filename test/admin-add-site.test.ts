@@ -22,7 +22,8 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import YAML from 'yaml';
 import { createApp } from '../src/server.ts';
-import { DEFAULT_CONFIG, type AppConfig } from '../src/config.ts';
+import { DEFAULT_CONFIG, loadConfig, type AppConfig } from '../src/config.ts';
+import { runSiteScrape } from '../src/scraper.ts';
 import { ROOT } from '../src/logger.ts';
 import { getSite, listSections, openDb, type Db } from '../src/db.ts';
 import { makeTempDir, removeTempDir } from './helpers.ts';
@@ -30,17 +31,17 @@ import { makeTempDir, removeTempDir } from './helpers.ts';
 /** Stub globalThis.fetch (the boundary the add-auto-discovery tests use):
  *  records every requested URL and delegates to `routes`. A route may
  *  return a Response or a promise of one (the gate parks on a promise). */
-function stubFetch(routes: (url: string) => Response | Promise<Response>): {
+function stubFetch(routes: (url: string, init?: RequestInit) => Response | Promise<Response>): {
   fetched: string[];
   restore: () => void;
 } {
   const original = globalThis.fetch;
   const fetched: string[] = [];
-  globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const url =
       typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
     fetched.push(url);
-    return routes(url);
+    return routes(url, init);
   }) as typeof fetch;
   return { fetched, restore: () => void (globalThis.fetch = original) };
 }
@@ -93,10 +94,11 @@ interface Fixture {
   app: ReturnType<typeof createApp>;
 }
 
-async function addFixture(): Promise<Fixture> {
+async function addFixture(yaml?: string): Promise<Fixture> {
   const dir = await makeTempDir();
   const config: AppConfig = structuredClone(DEFAULT_CONFIG);
   config.storage.db_path = join(dir, 'state.sqlite');
+  config.storage.data_dir = join(dir, 'content');
   // The synthetic fixtures are served through stubbed plain fetches (the
   // add-auto-discovery pattern): no browser/firecrawl backend in the loop.
   config.defaults.engine = 'plain';
@@ -104,7 +106,7 @@ async function addFixture(): Promise<Fixture> {
   // zero): add-time pacing adds a multi-second sleep per probe otherwise.
   config.defaults.scrape_delay = { lower_sec: 0, upper_sec: 0 };
   const paths = { configPath: join(dir, 'config.yaml'), envPath: join(dir, '.env') };
-  await writeFile(paths.configPath, YAML.stringify(config), 'utf8');
+  await writeFile(paths.configPath, yaml ?? YAML.stringify(config), 'utf8');
   await writeFile(paths.envPath, 'ADMIN_PASSWORD=adminpw\n', 'utf8');
   const db = openDb(config);
   const app = createApp(db, config, { admin: { paths } });
@@ -303,6 +305,79 @@ test('launch: the shared add() service runs in the background; the job reports t
     removeGeneratedSite(site);
     fx.db.close();
     await removeTempDir(fx.dir);
+  }
+});
+
+test('server-only YAML: Admin add and runtime scrape never dispatch to optional providers', async (t) => {
+  // Skip pacing without adding any defaults or backend settings to the YAML.
+  const delay = DEFAULT_CONFIG.defaults.scrape_delay;
+  DEFAULT_CONFIG.defaults.scrape_delay = { lower_sec: 0, upper_sec: 0 };
+  t.after(() => { DEFAULT_CONFIG.defaults.scrape_delay = delay; });
+  const origin = 'https://www.coindesk.com';
+  const date = new Date().toISOString().slice(0, 10);
+  const articles = ['alpha', 'beta', 'gamma'].map((slug) => `${origin}/news/${date}/${slug}-story`);
+  const sitemap = `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${articles.map(
+    (u) => `<url><loc>${u}</loc><lastmod>${date}</lastmod></url>`,
+  ).join('')}</urlset>`;
+
+  for (const status of [200, 403, 429]) {
+    await t.test(`publisher article HTTP ${status}`, async () => {
+      const fx = await addFixture('server:\n  host: 0.0.0.0\n  port: 3000\n');
+      const firecrawlTargets: string[] = [];
+      const stub = stubFetch((request, init) => {
+        const firecrawl = request === 'https://api.firecrawl.dev/v2/scrape';
+        const target = firecrawl ? (JSON.parse(String(init?.body)).url as string) : request;
+        if (firecrawl) firecrawlTargets.push(target);
+        let html: string;
+        if (target === `${origin}/robots.txt`) return new Response(`User-agent: *\nAllow: /\nSitemap: ${origin}/sitemap.xml\n`);
+        if (target === origin || target === `${origin}/`) html = '<html><head><title>Market News</title></head><body>Latest market news</body></html>';
+        else if (target === `${origin}/sitemap.xml`) html = sitemap;
+        else if (articles.includes(target)) {
+          // On the preview base discovery can succeed through Firecrawl, but
+          // the keyless article requests hit its credit limit.
+          if (firecrawl) return new Response('Free-tier credits exhausted', { status: 429, headers: { 'retry-after': '0' } });
+          if (status !== 200) return new Response('', { status, headers: { 'retry-after': '3600' } });
+          html = `<html lang="en"><head><title>Market Technology Story</title><meta property="article:published_time" content="${date}T00:00:00Z"></head><body><article><p>${'A substantial report about payment technology and markets today. '.repeat(12)}</p></article></body></html>`;
+        } else return new Response('', { status: 404 });
+        return firecrawl ? Response.json({ data: { html } }) : new Response(html);
+      });
+      let site: string | undefined;
+      try {
+        const cookie = await login(fx.app);
+        const res = await fx.app.request(`${BASE}/admin/add`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', cookie },
+          body: JSON.stringify({ url: origin, name: 'CoinDesk' }),
+        });
+        assert.equal(res.status, 200);
+        const job = await waitForTerminalJob(fx.app, cookie, origin);
+        site = job.result?.site;
+        const assertNoProviders = () => assert.deepEqual(stub.fetched.filter((u) => new URL(u).origin !== origin), [],
+          `unexpected provider calls, Firecrawl targets: ${firecrawlTargets.join(', ')}; job: ${job.error}`);
+        assertNoProviders();
+        assert.ok(stub.fetched.includes(origin) || stub.fetched.includes(`${origin}/`));
+        assert.ok(stub.fetched.includes(`${origin}/sitemap.xml`));
+        assert.ok(stub.fetched.some((u) => articles.includes(u)));
+        assert.equal(job.state, status === 200 ? 'done' : 'failed', job.error ?? 'unexpected job state');
+        if (status === 200) {
+          assert.ok(site);
+          const config = loadConfig(fx.paths);
+          config.storage = fx.config.storage;
+          stub.fetched.length = 0;
+          const result = await runSiteScrape(fx.db, config, site);
+          assert.equal(result?.newItems, articles.length);
+          assert.ok(stub.fetched.some((u) => articles.includes(u)));
+          assertNoProviders();
+        } else {
+          assert.equal(getSite(fx.db, 'coindesk'), undefined);
+        }
+      } finally {
+        stub.restore();
+        removeGeneratedSite(site);
+        fx.db.close();
+        await removeTempDir(fx.dir);
+      }
+    });
   }
 });
 
