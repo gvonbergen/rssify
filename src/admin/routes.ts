@@ -14,9 +14,10 @@
  *   per-feed schedule    → stored; scheduler timers re-arm on server restart
  *   scrape now (POST)    → launches a background run immediately; the
  *                          response reports the launch state, not the outcome
- *   admin password       → applies immediately (.env is read on every
- *   (POST /admin/password)  sign-in); the caller's session stays, all other
- *                          sessions are revoked
+ *   admin password       → file mode only (403 when process ADMIN_PASSWORD is
+ *   (POST /admin/password)  defined); applies immediately (.env is read on
+ *                          every sign-in); the caller's session stays, all
+ *                          other sessions are revoked
  *   delete article (POST)→ removes the item row + its stored artifacts right
  *                          away; the body must carry {"confirm": "<hash>"} —
  *                          a missing or mismatched confirm is a cancel
@@ -165,7 +166,8 @@ export function createAdminApp(
   });
 
   // ---- admin password change (signed-in operator) ------------------------
-  // POST /admin/password — rotate the .env ADMIN_PASSWORD. The current
+  // POST /admin/password — rotate the .env ADMIN_PASSWORD in file mode only
+  // (403 when the process environment manages ADMIN_PASSWORD). The current
   // password is required (constant-time check through the same auth
   // primitive as login) and the new password must be confirmed; the write
   // reuses the CLI's secret writer (configSet → ADMIN_PASSWORD in .env),

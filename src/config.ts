@@ -502,9 +502,10 @@ export function configGet(path: string, paths: ConfigPaths = {}): unknown {
 
 /**
  * Set a dotted-path config key on-disk. Keys ending in `.api_key` (or
- * containing `KEY`) are treated as secrets and written to `.env` instead of
- * config.yaml. Returns the key name written to .env if it was a secret.
- * `paths` exists so callers can safely target an isolated config directory.
+ * containing `KEY`), plus `admin.password`, are treated as secrets and
+ * written to `.env` instead of config.yaml. Returns the key name written to
+ * .env if it was a secret. `paths` exists so callers can safely target an
+ * isolated config directory.
  */
 export function configSet(path: string, value: string, paths: ConfigPaths = {}): string | null {
   const resolved = resolveConfigPaths(paths);
@@ -575,7 +576,10 @@ export function configWriteValue(path: string, value: unknown, paths: ConfigPath
   writeFileSync(configPath, YAML.stringify(disk), 'utf8');
 }
 
-/** Set one variable in .env (created if missing), leaving the others as they are. */
+/**
+ * Set one variable in .env (created if missing), leaving the others as they
+ * are. Refuses ADMIN_PASSWORD while the process environment defines it.
+ */
 export function setEnvVar(name: string, value: string, paths: ConfigPaths = {}): void {
   if (name === ADMIN_PASSWORD_ENV && isAdminPasswordEnvironmentManaged()) {
     throw new Error(ADMIN_PASSWORD_MANAGED_MESSAGE);

@@ -721,7 +721,7 @@ write `admin.password` while it is defined.
 | `configSet` | `(path, value) → string \| null` | Secrets → `.env` (including `admin.password` → `ADMIN_PASSWORD`, unless defined in the process environment); otherwise YAML write; returns env key name when secret |
 | `resolveConfigPaths` | `(paths) → Required<ConfigPaths>` | Resolves explicit paths or `RSSIFY_CONFIG_PATH` / `RSSIFY_ENV_PATH` overrides |
 | `configWriteValue` | `(dotted path, value, paths?)` | Typed/list-aware YAML writer for the admin settings backend; writes values verbatim and refuses secret paths (`api_key`, `access_key`, `*KEY*`, `admin.password`) |
-| `setEnvVar` | `(name, value, paths?)` | Sets one variable in `.env` (created if missing), keeping the others; used by `configSet` secrets and the admin LLM endpoint keys (`LLM_<NAME>_API_KEY`) |
+| `setEnvVar` | `(name, value, paths?)` | Sets one variable in `.env` (created if missing), keeping the others; refuses `ADMIN_PASSWORD` while the process environment defines it; used by `configSet` secrets and the admin LLM endpoint keys (`LLM_<NAME>_API_KEY`) |
 | `camofoxBaseUrl` / `camofoxConfigured` | `(value) → string \| null` / `(cfg) → boolean` | Canonical base URL (HTTP(S), optional path prefix; rejects credentials, query and fragment) reused by Admin validation, eligibility and dispatch; Camofox is configured only when it returns a URL |
 | `hasFirecrawlApiKey` | `(cfg) → boolean` | True with a non-empty `api_key` |
 | `firecrawlEndpoint` | `(cfg) → string \| null` | Usable `/v2/scrape` endpoint derived from `base_url`: HTTP(S), no embedded credentials/query/hash, trailing slashes trimmed before appending `/v2/scrape`; null otherwise |

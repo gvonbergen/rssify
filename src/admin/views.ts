@@ -36,8 +36,9 @@
  *   rendered for every per-feed field that currently holds an explicit
  *   site-level value (lists included: an explicit [] IS an override)
  * - logout: button[data-admin-logout]
- * - password change: form[data-admin-form][data-admin-password] — its OWN
- *   form (never part of the settings {patch} form), posting a flat
+ * - password change: form[data-admin-form][data-admin-password] (file mode
+ *   only; process-managed passwords render an explanatory note instead) — its
+ *   OWN form (never part of the settings {patch} form), posting a flat
  *   {currentPassword, newPassword, confirmPassword} body to its action
  *   (/admin/password). Success clears the fields and announces in the
  *   status slot (no reload); 400 fills .field-error spans + the alert; a
