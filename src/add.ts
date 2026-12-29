@@ -342,18 +342,24 @@ export type AddEventStage =
 export interface AddEvent {
   stage: AddEventStage;
   provider?: string;
+  apiStatus?: number;
   status?: number;
 }
 
-function candidateFailureFields(err: unknown): { provider?: string; status?: number } {
+function candidateFailureFields(err: unknown): {
+  provider?: string;
+  apiStatus?: number;
+  status?: number;
+} {
   if (!err || typeof err !== 'object') return {};
   const e = err as Record<string, unknown>;
-  const out: { provider?: string; status?: number } = {};
+  const out: { provider?: string; apiStatus?: number; status?: number } = {};
   if (typeof e['provider'] === 'string') out.provider = e['provider'];
+  if (typeof e['apiStatus'] === 'number' && Number.isFinite(e['apiStatus'])) {
+    out.apiStatus = e['apiStatus'];
+  }
   if (typeof e['status'] === 'number' && Number.isFinite(e['status'])) {
     out.status = e['status'];
-  } else if (typeof e['apiStatus'] === 'number' && Number.isFinite(e['apiStatus'])) {
-    out.status = e['apiStatus'];
   }
   return out;
 }
@@ -677,7 +683,6 @@ export async function add(
     updateSiteConfig(db, existingSite.site, JSON.stringify(configInputs));
     replaceSitemapSources(db, existingSite.site, inventory);
     log.push(`Registered section '${section}' on existing site '${existingSite.site}' (index: ${indexUrl})`);
-    emit?.({ stage: 'registered' });
     return { site: existingSite.site, section, newDomain: false, log, sitemapSources: inventory };
   }
 
@@ -876,7 +881,6 @@ async function tryGenericAdd(
   });
   replaceSitemapSources(db, ident, inventory);
   log.push(`Registered site '${ident}' with auto-extracted template (section '${section}', index ${indexUrl})`);
-  onEvent?.({ stage: 'registered' });
   return { ok: true, result: { site: ident, section, newDomain: true, log, sitemapSources: inventory } };
 }
 

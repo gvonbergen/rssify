@@ -89,11 +89,23 @@ export class FirecrawlBackend {
 
     let res = await this.postJson('/v2/scrape', body, url);
     if (!res.ok) {
-      const text = await res.text();
+      const apiStatus = res.status;
+      let text: string;
+      try {
+        text = await res.text();
+      } catch (e) {
+        const err = (e && typeof e === 'object' ? e : new Error(String(e))) as Error & {
+          apiStatus?: number;
+          provider?: string;
+        };
+        err.apiStatus = apiStatus;
+        err.provider = 'firecrawl';
+        throw err;
+      }
       const err = new Error(
-        `firecrawl /v2/scrape -> ${res.status}: ${text.slice(0, 300)}`,
+        `firecrawl /v2/scrape -> ${apiStatus}: ${text.slice(0, 300)}`,
       ) as Error & { apiStatus?: number; provider?: string };
-      err.apiStatus = res.status;
+      err.apiStatus = apiStatus;
       err.provider = 'firecrawl';
       throw err;
     }

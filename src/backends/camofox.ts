@@ -34,12 +34,24 @@ export class CamofoxBackend {
       signal: AbortSignal.timeout(this.cfg.request_timeout_ms),
     });
     if (!res.ok) {
-      const text = await res.text();
-      const err = new Error(`camofox ${method} ${path} -> ${res.status}: ${text.slice(0, 300)}`) as Error & {
+      const apiStatus = res.status;
+      let text: string;
+      try {
+        text = await res.text();
+      } catch (e) {
+        const err = (e && typeof e === 'object' ? e : new Error(String(e))) as Error & {
+          apiStatus?: number;
+          provider?: string;
+        };
+        err.apiStatus = apiStatus;
+        err.provider = 'camofox';
+        throw err;
+      }
+      const err = new Error(`camofox ${method} ${path} -> ${apiStatus}: ${text.slice(0, 300)}`) as Error & {
         apiStatus?: number;
         provider?: string;
       };
-      err.apiStatus = res.status;
+      err.apiStatus = apiStatus;
       err.provider = 'camofox';
       throw err;
     }

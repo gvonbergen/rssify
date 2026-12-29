@@ -84,6 +84,30 @@ test('scrape throws on a non-2xx response and on empty HTML', async () => {
   }
 });
 
+test('scrape preserves provider API status when reading a non-2xx body fails', async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () => ({
+    status: 503,
+    ok: false,
+    headers: new Headers(),
+    async text(): Promise<string> {
+      throw new Error('body read failed');
+    },
+  } as unknown as Response)) as typeof fetch;
+  try {
+    await assert.rejects(backend.scrape('https://firecrawl.dev/x'), (e: unknown) => {
+      const err = e as Error & { apiStatus?: number; provider?: string; status?: number };
+      assert.equal(err.message, 'body read failed');
+      assert.equal(err.provider, 'firecrawl');
+      assert.equal(err.apiStatus, 503);
+      assert.equal(err.status, undefined);
+      return true;
+    });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 test('scrape preserves metadata target status when HTML is empty', async () => {
   for (const statusCode of [404, 410, 429]) {
     const stub = stubFetch([

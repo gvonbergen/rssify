@@ -321,7 +321,6 @@ test('launch: the shared add() service runs in the background; the job reports t
     assert.ok(job.log.some((l) => l.includes('Registered site')));
     assertAddLogSequence(records, 'succeeded');
     assert.ok(records.some((r) => r.event === 'progress' && r.stage === 'robots'));
-    assert.ok(records.some((r) => r.event === 'progress' && r.stage === 'registered'));
     assert.doesNotMatch(output.join(''), /oksite\.test|Ok Site/);
 
     // The registration really happened — same rows `rssify add` commits.
@@ -341,7 +340,7 @@ test('sitemap discovery followed by Firecrawl candidate failures is visible in A
   const origin = 'https://add-log-failure.test';
   const url = `${origin}/news/private-path?token=query-secret#private-fragment`;
   const providerBody = 'Keyless free-tier limit; credential=provider-secret; sign up at https://signup.test/private';
-  const sitemap = `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${origin}/news/private-path/2026-08-12/private-story</loc></url><url><loc>${origin}/news/private-path/2026-08-13/private-second-story</loc></url></urlset>`;
+  const sitemap = `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${origin}/news/private-path/2026-08-12/private-story</loc></url><url><loc>${origin}/news/private-path/2026-08-13/private-target-story</loc></url><url><loc>${origin}/news/private-path/2026-08-14/private-second-story</loc></url></urlset>`;
   const stub = stubFetch((requestUrl, init) => {
     if (requestUrl === `${origin}/robots.txt`) return new Response('', { status: 404 });
     assert.equal(requestUrl, 'https://api.firecrawl.dev/v2/scrape');
@@ -350,6 +349,9 @@ test('sitemap discovery followed by Firecrawl candidate failures is visible in A
     if (target.pathname === '/news/private-path') return Response.json({ data: { html: '<html><title>News</title></html>' } });
     if (target.pathname.endsWith('/private-story')) {
       return new Response(providerBody, { status: 429, headers: { 'Retry-After': '0' } });
+    }
+    if (target.pathname.endsWith('/private-target-story')) {
+      return Response.json({ data: { html: '', metadata: { statusCode: 429 } } });
     }
     assert.match(target.pathname, /private-second-story$/);
     return new Response(providerBody, { status: 503 });
@@ -376,8 +378,12 @@ test('sitemap discovery followed by Firecrawl candidate failures is visible in A
       (r) => r.event === 'progress' && r.stage === 'candidate-parse-failed',
     );
     assert.deepEqual(
-      candidateFailures.map((r) => [r.provider, r.status]),
-      [['firecrawl', 429], ['firecrawl', 503]],
+      candidateFailures.map((r) => [r.provider, r.apiStatus, r.status]),
+      [
+        ['firecrawl', 429, undefined],
+        ['firecrawl', undefined, 429],
+        ['firecrawl', 503, undefined],
+      ],
     );
     const terminal = records.at(-1);
     assert.equal(terminal?.event, 'failed');
@@ -385,7 +391,7 @@ test('sitemap discovery followed by Firecrawl candidate failures is visible in A
     assert.equal(terminal?.stage, undefined);
     assert.equal(terminal?.provider, undefined);
     assert.equal(terminal?.status, undefined);
-    assert.doesNotMatch(output.join(''), /add-log-failure\.test|private-path|query-secret|private-fragment|private-story|private-second-story|Sensitive feed name|provider-secret|signup\.test|Keyless free-tier/);
+    assert.doesNotMatch(output.join(''), /add-log-failure\.test|private-path|query-secret|private-fragment|private-story|private-target-story|private-second-story|Sensitive feed name|provider-secret|signup\.test|Keyless free-tier/);
   } finally {
     stub.restore();
     fx.db.close();
