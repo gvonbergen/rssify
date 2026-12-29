@@ -1,4 +1,4 @@
-import { camofoxConfigured, type AppConfig } from './config.ts';
+import { camofoxConfigured, firecrawlConfigured, type AppConfig } from './config.ts';
 
 /**
  * Config-driven fetch-engine priority ("fetch cascade").
@@ -62,7 +62,9 @@ export function filterConfiguredEngines(
   config: AppConfig,
 ): EngineName[] {
   const candidates = engines.filter((e) => e !== 'camofox' || camofoxConfigured(config.backends.camofox));
-  const usable = candidates.filter((e) => e !== 'firecrawl' || Boolean(config.backends.firecrawl.api_key));
+  const usable = candidates.filter(
+    (e) => e !== 'firecrawl' || firecrawlConfigured(config.backends.firecrawl),
+  );
   if (usable.length > 0) return usable;
   return engines.length === 1 && engines[0] === 'firecrawl' ? engines : [];
 }

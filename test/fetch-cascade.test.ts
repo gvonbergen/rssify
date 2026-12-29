@@ -71,6 +71,11 @@ test('filterConfiguredEngines: firecrawl is skipped without an API key, kept wit
   assert.deepEqual(filterConfiguredEngines(['plain', 'camofox', 'firecrawl'], cfg), ['plain']);
   assert.deepEqual(filterConfiguredEngines(['camofox'], cfg), []);
   assert.deepEqual(filterConfiguredEngines(['camofox', 'firecrawl'], cfg), []);
+  cfg.backends.firecrawl.mode = 'selfhosted';
+  cfg.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+  assert.deepEqual(filterConfiguredEngines(['camofox', 'firecrawl'], cfg), ['firecrawl']);
+  cfg.backends.firecrawl.mode = 'cloud';
+  cfg.backends.firecrawl.base_url = 'https://api.firecrawl.dev';
   cfg.backends.camofox.base_url = 'http://browser.test:9377';
   assert.deepEqual(filterConfiguredEngines(['plain', 'camofox', 'firecrawl'], cfg), ['plain', 'camofox']);
   cfg.backends.firecrawl.api_key = 'test-key';
@@ -755,6 +760,49 @@ export default { site, discover, parse };
     assert.equal(result?.status, 'ok');
     assert.equal(result?.newItems, 1);
     assert.deepEqual(fetches, [watchUrl]);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
+test('runSiteScrape: keyless self-hosted firecrawl works after unconfigured camofox is skipped', async (t) => {
+  const path = 'sites/fm-cascade-fake-selfhosted-firecrawl.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine_priority: ['camofox', 'firecrawl'] });
+  config.backends.firecrawl.mode = 'selfhosted';
+  config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+  config.backends.firecrawl.api_key = '';
+  const requests: { url: string; auth: string | null }[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    requests.push({ url, auth: headers.get('authorization') });
+    return Response.json({
+      data: {
+        html: '<article><p>' + 'Real article body sentence. '.repeat(12) + '</p></article>',
+        metadata: {},
+      },
+    });
+  });
+  const source = `import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export async function discover(_ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  return [{ url: 'https://example.test/news/selfhosted', hintTitle: 'SelfHosted' }];
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  const r = await backends.firecrawl.scrape(item.url, {});
+  return { url: item.url, title: 'SelfHosted', html: r.html, cleaned: true, metadata: r.metadata };
+}
+export default { site, discover, parse };
+`;
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    const result = await runSiteScrape(db, config, 'example');
+    assert.equal(result?.status, 'ok');
+    assert.equal(result?.newItems, 1);
+    assert.deepEqual(requests, [{ url: 'http://firecrawl.test:3002/v2/scrape', auth: null }]);
   } finally {
     await rm(path, { force: true });
     await removeTempDir(dir);

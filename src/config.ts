@@ -220,6 +220,21 @@ export function camofoxConfigured(config: BackendCamofoxConfig): boolean {
   }
 }
 
+export function firecrawlConfigured(config: BackendFirecrawlConfig): boolean {
+  if (typeof config.api_key === 'string' && config.api_key.trim() !== '') return true;
+  if (config.mode !== 'selfhosted') return false;
+  if (typeof config.base_url !== 'string') return false;
+  try {
+    const url = new URL(config.base_url.trim());
+    return (
+      (url.protocol === 'http:' || url.protocol === 'https:') &&
+      url.origin !== 'https://api.firecrawl.dev'
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Effective sitemap recommendation languages, defensively normalized. */
 export function resolveSitemapLanguages(config: AppConfig): string[] {
   const raw = config.defaults?.sitemap_languages;
