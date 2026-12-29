@@ -850,21 +850,19 @@ async function tryGenericAdd(
       sitemapBackoff,
     });
   } catch (e) {
+    let why: string;
     if (e instanceof DryRunInsufficientCandidatesError) {
       log.push(`auto-extraction found only ${e.count} candidate(s)`);
-      rmSync(join(ROOT, modulePath), { force: true });
-      rmSync(configFile, { force: true });
-      return {
-        ok: false,
-        detail: discoveryFailureDetail(url, log, e.message),
-      };
+      why = e.message;
+    } else {
+      log.push(`auto-extraction dry-run failed: ${String(e)}`);
+      why = String(e).replace(/^Error:\s*/, '');
     }
-    log.push(`auto-extraction dry-run failed: ${String(e)}`);
     rmSync(join(ROOT, modulePath), { force: true });
     rmSync(configFile, { force: true });
     return {
       ok: false,
-      detail: discoveryFailureDetail(url, log, String(e).replace(/^Error:\s*/, '')),
+      detail: discoveryFailureDetail(url, log, why),
     };
   }
 

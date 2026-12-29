@@ -1195,8 +1195,21 @@ export async function parse(ctx: ScraperContext, backends: Backends, item: Disco
 }
 export default { site, discover, parse };
 `;
+  const newSitemapUrl = `${origin}/new-sitemap.xml`;
+  const newSitemapXml = `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${candidateUrl}</loc><lastmod>2026-08-12</lastmod></url></urlset>`;
   const stub = stubFetch((url) => {
-    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    if (url === `${origin}/robots.txt`) {
+      return new Response(`User-agent: *\nAllow: /\nSitemap: ${newSitemapUrl}\n`, {
+        status: 200,
+        headers: { 'content-type': 'text/plain' },
+      });
+    }
+    if (url === newSitemapUrl) {
+      return new Response(newSitemapXml, {
+        status: 200,
+        headers: { 'content-type': 'application/xml' },
+      });
+    }
     if (url === candidateUrl) {
       return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
     }
@@ -1226,7 +1239,7 @@ export default { site, discover, parse };
         lastSeenAt: 1,
       },
     ]);
-    db.exec(`CREATE TRIGGER fail_sitemap_write BEFORE DELETE ON sitemap_sources BEGIN SELECT RAISE(ABORT, 'synthetic sitemap write failure'); END;`);
+    db.exec(`CREATE TRIGGER fail_sitemap_write BEFORE INSERT ON sitemap_sources BEGIN SELECT RAISE(ABORT, 'synthetic sitemap write failure'); END;`);
     const beforeSources = db.prepare('SELECT * FROM sitemap_sources WHERE site=? ORDER BY url').all(ident);
     await assert.rejects(
       add(db, config, `${origin}/extra`),
