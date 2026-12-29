@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { ROOT } from './logger.ts';
 import { resolveSitemapLanguages, type AppConfig } from './config.ts';
 import { buildBackends, type EngineName } from './backends/index.ts';
+import { INVALID_SAMPLE_REASON, projectFailureFields, type AddFailureFields } from './backends/diagnostics.ts';
 import type { FirecrawlLogger } from './backends/firecrawl.ts';
 import {
   getSection,
@@ -107,7 +108,7 @@ async function buildAddSnapshot(
   } else {
     html = await backends.plain.fetch(url, {});
   }
-  if (!html) throw new Error(`the '${engine}' engine returned empty content for ${url}`);
+  if (!html) throw new AddValidationError(`the '${engine}' engine returned empty content for ${url}`, 'the fetch engine returned an empty listing page');
 
   const meta = extractMetadata(html, url);
   const pageTitle = meta.title || extractTitle(html) || url;
@@ -269,11 +270,14 @@ function dryRunContext(
       onEvent({ stage: 'sitemap-candidates' });
     } else if (
       msg ===
-        'sitemap: HTTP 429 — per-host backoff recorded; no further sitemap probes and no listing fallback this run' ||
+        'sitemap: HTTP 429 — per-host backoff recorded; no further sitemap probes and no listing fallback this run'
+    ) {
+      onEvent({ stage: 'sitemap-throttled' });
+    } else if (
       msg ===
         'sitemap: host is in a throttle backoff from an earlier run — skipping sitemap probes and listing fallback'
     ) {
-      onEvent({ stage: 'sitemap-throttled' });
+      onEvent({ stage: 'sitemap-cooldown' });
     }
   };
   return {
@@ -302,6 +306,10 @@ function dryRunContext(
   };
 }
 
+function isSitemapThrottledError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: unknown }).name === 'SitemapThrottledError');
+}
+
 /** Log + return the add-time sitemap inventory summary. */
 function sitemapSetupSummary(
   log: string[],
@@ -309,10 +317,14 @@ function sitemapSetupSummary(
   languages: string[],
   autoSelect: boolean,
   onEvent?: (event: AddEvent) => void,
+  inventoryState?: 'partial' | 'throttled',
 ): SitemapSourceRecord[] {
   const selected = sources.filter((s) => s.selected);
   const verified = sources.filter((s) => s.state === 'verified').length;
-  onEvent?.({ stage: 'sitemap-inventory' });
+  onEvent?.({
+    stage: 'sitemap-inventory',
+    ...(inventoryState ? { sitemapInventory: inventoryState } : {}),
+  });
   log.push(
     `sitemap sources: ${sources.length} discovered (${verified} verified), ` +
       `${selected.length} selected for languages ${languages.join(', ') || '(none)'}` +
@@ -331,54 +343,93 @@ function sitemapSetupSummary(
 /** Every dry-run candidate was deferred by the source itself (not an error). */
 export class DryRunDeferredError extends Error {}
 
-export type AddEventStage =
-  | 'robots'
+export type AddPhase =
+  | 'registration-check'
+  | 'robots-check'
   | 'index-fetch'
-  | 'sitemap-candidates'
-  | 'sitemap-throttled'
-  | 'candidate-parse-failed'
-  | 'dry-run-failed'
-  | 'sitemap-inventory'
+  | 'feed-profile'
+  | 'dry-run-discover'
+  | 'dry-run-parse'
+  | 'sitemap-check'
+  | 'channel-resolve'
   | 'channel-feed-check'
-  | 'provider-retry'
-  | 'registered';
+  | 'registration';
 
-export interface AddEvent {
-  stage: AddEventStage;
-  provider?: string;
-  apiStatus?: number;
-  status?: number;
+export type AddTerminalPhase = AddPhase | 'dry-run-validation';
+
+export type RobotsStatus = 'allowed' | 'denied' | 'unavailable' | 'no-file';
+
+export interface AddFailureDetails extends AddFailureFields {
+  phase?: AddTerminalPhase;
+  lastSample?: AddFailureFields;
 }
 
-const KNOWN_PROVIDERS = new Set(['plain', 'camofox', 'firecrawl']);
+export type AddEvent =
+  | { stage: AddPhase }
+  | { stage: 'robots'; robotsStatus: RobotsStatus }
+  | { stage: 'sitemap-candidates' | 'sitemap-throttled' | 'sitemap-cooldown' | 'dry-run-failed' | 'registered' }
+  | { stage: 'sitemap-inventory'; sitemapInventory?: 'partial' | 'throttled' }
+  | ({ stage: 'candidate-parse-failed' } & AddFailureFields)
+  | { stage: 'provider-retry'; provider: 'firecrawl'; apiStatus: 429; waitSeconds: number }
+  | ({ stage: 'provider-retry-failed'; provider: 'firecrawl' } & Omit<AddFailureFields, 'provider'>);
 
-function isHttpStatus(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599;
+export type AddEventStage = AddEvent['stage'];
+
+class AddValidationError extends Error {
+  readonly reason?: string;
+  readonly phase?: AddTerminalPhase;
+
+  constructor(message: string, reason?: string, cause?: unknown, phase?: AddTerminalPhase) {
+    super(message, { cause });
+    this.reason = reason;
+    this.phase = phase;
+  }
+}
+
+class SampleParseError extends AddValidationError {}
+
+/** Only bounded status codes and application-authored categories leave the add service. */
+export function addFailureDetails(error: unknown): AddFailureDetails {
+  let reason: string | undefined;
+  let phase: AddTerminalPhase | undefined;
+  let sampleExhausted = false;
+  while (error instanceof AddValidationError) {
+    reason ??= error.reason;
+    phase ??= error.phase;
+    if (error instanceof SampleParseError) sampleExhausted = true;
+    error = error.cause;
+  }
+  if (error instanceof DryRunDeferredError) reason = 'sample articles were not ready';
+  const causeFields = projectFailureFields(error);
+  const { reason: causeReason, ...causeStatus } = causeFields;
+  const lastSample = sampleExhausted && Object.keys(causeFields).length > 0
+    ? { ...causeStatus, ...(causeReason ? { reason: causeReason } : {}) }
+    : undefined;
+  if (sampleExhausted) {
+    return {
+      ...(phase ? { phase } : {}),
+      reason: reason ?? causeReason,
+      ...(lastSample ? { lastSample } : {}),
+    };
+  }
+  return {
+    ...causeStatus,
+    ...(phase ? { phase } : {}),
+    reason: reason ?? causeReason,
+  };
 }
 
 function providerRetryLogger(onEvent?: (event: AddEvent) => void): FirecrawlLogger | undefined {
   if (!onEvent) return undefined;
   return {
     info: () => {},
-    onRetry: () =>
-      onEvent({ stage: 'provider-retry', provider: 'firecrawl', apiStatus: 429 }),
+    onRetry: (waitSeconds) =>
+      onEvent({ stage: 'provider-retry', provider: 'firecrawl', apiStatus: 429, waitSeconds }),
+    onRetryFailure: (error) => {
+      const { provider: _provider, ...fields } = projectFailureFields(error);
+      onEvent({ stage: 'provider-retry-failed', provider: 'firecrawl', ...fields });
+    },
   };
-}
-
-function candidateFailureFields(err: unknown): {
-  provider?: string;
-  apiStatus?: number;
-  status?: number;
-} {
-  if (!err || typeof err !== 'object') return {};
-  const e = err as Record<string, unknown>;
-  const out: { provider?: string; apiStatus?: number; status?: number } = {};
-  if (typeof e['provider'] === 'string' && KNOWN_PROVIDERS.has(e['provider'])) {
-    out.provider = e['provider'];
-  }
-  if (isHttpStatus(e['apiStatus'])) out.apiStatus = e['apiStatus'];
-  if (isHttpStatus(e['status'])) out.status = e['status'];
-  return out;
 }
 
 /**
@@ -406,7 +457,14 @@ export async function dryRun(opts: {
   sitemapBackoff?: ScraperContext['sitemapBackoff'];
   onEvent?: (event: AddEvent) => void;
 }): Promise<{ candidates: DiscoveredItem[]; article: Article }> {
+  opts.onEvent?.({ stage: 'dry-run-discover' });
   const scraper = await loadScraperFor(opts.site, opts.modulePath);
+  let sitemapBlock: 'cooldown' | 'throttled' | undefined;
+  const trackedEvent = (event: AddEvent): void => {
+    if (event.stage === 'sitemap-cooldown') sitemapBlock = 'cooldown';
+    else if (event.stage === 'sitemap-throttled') sitemapBlock = 'throttled';
+    opts.onEvent?.(event);
+  };
   const ctx = dryRunContext(
     opts.configInputs,
     opts.section.section,
@@ -423,12 +481,18 @@ export async function dryRun(opts: {
       languages: opts.sitemapLanguages,
       backoff: opts.sitemapBackoff,
     },
-    opts.onEvent,
+    trackedEvent,
   );
   const candidates = await scraper.discover(ctx, opts.backends, opts.section);
   if (!candidates || candidates.length === 0) {
-    throw new Error('discover returned no candidates for the index URL');
+    const reason = sitemapBlock === 'cooldown'
+      ? 'publisher sitemap cooldown from an earlier run skipped discovery'
+      : sitemapBlock === 'throttled'
+        ? 'publisher sitemap requests were rate limited before any articles were found'
+        : 'no candidate articles found';
+    throw new AddValidationError('discover returned no candidates for the index URL', reason);
   }
+  opts.onEvent?.({ stage: 'dry-run-parse' });
   const article = await parseFirstValid(
     scraper,
     ctx,
@@ -477,14 +541,16 @@ async function parseFirstValid(
       ) {
         return article;
       }
-      lastErr = new Error(`parse returned an invalid Article for ${cand.url} (url and non-empty html required)`);
-      onEvent?.({ stage: 'candidate-parse-failed' });
+      const invalid = new Error(`parse returned an invalid Article for ${cand.url} (url and non-empty html required)`) as Error & { reason?: string };
+      invalid.reason = INVALID_SAMPLE_REASON;
+      lastErr = invalid;
+      onEvent?.({ stage: 'candidate-parse-failed', reason: INVALID_SAMPLE_REASON });
     } catch (e) {
       lastErr = e;
       logBuf.push(`dry-run parse of ${cand.url} failed: ${String(e).slice(0, 160)}`);
       onEvent?.({
         stage: 'candidate-parse-failed',
-        ...candidateFailureFields(e),
+        ...projectFailureFields(e),
       });
     }
   }
@@ -493,7 +559,7 @@ async function parseFirstValid(
     // configuration error, so the caller must not report a failure.
     throw new DryRunDeferredError(`parse deferred the first candidates: ${String(lastErr)}`);
   }
-  throw new Error(`parse failed for the first candidates: ${String(lastErr)}`);
+  throw new SampleParseError(`parse failed for the first candidates: ${String(lastErr)}`, 'could not parse the sampled articles', lastErr);
 }
 
 export interface AddResult {
@@ -541,13 +607,15 @@ export async function add(
     return await youtubeChannelAdd(db, config, url, name?.trim() ?? '', log, emit);
   }
   if (isYouTubeVideoUrl(url)) {
-    throw new Error(
+    throw new AddValidationError(
       'that is a single video, not a channel — pass the channel page (https://www.youtube.com/@handle or /channel/UC…) to subscribe to its videos',
+      'submit a YouTube channel URL, not a video URL',
     );
   }
   if (isYouTubeUrl(url)) {
-    throw new Error(
+    throw new AddValidationError(
       'unsupported YouTube URL — pass a channel page (https://www.youtube.com/@handle or /channel/UC…) to subscribe to its videos',
+      'unsupported YouTube URL; submit a channel URL',
     );
   }
 
@@ -557,10 +625,10 @@ export async function add(
   // fine without it: the site keeps its existing title (Mode B never used
   // the name argument anyway).
   if ((!name || !name.trim()) && !existingSite) {
-    throw new Error('a display name is required for a new site — pass it with --name (e.g. `rssify add <url> --name "My Feed"`)');
+    throw new AddValidationError('a display name is required for a new site — pass it with --name (e.g. `rssify add <url> --name "My Feed"`)', 'a display name is required for a new feed');
   }
   if (!existingSite && deriveSectionId(url) === 'admin') {
-    throw new Error("derived section 'admin' is invalid or reserved");
+    throw new AddValidationError("derived section 'admin' is invalid or reserved", 'the derived section name is reserved');
   }
   // robots.txt gate (ADD-TIME ONLY) — runs before ANY discovery or
   // registration side effect (no index fetch, no module writes, no DB rows):
@@ -568,13 +636,14 @@ export async function add(
   // --force was explicitly passed. The explicit youtube-channel source above
   // is exempt (it consumes the channel's official Atom feed, not scraped
   // pages); runtime scraping/discovery never consult robots.txt.
+  emit?.({ stage: 'robots-check' });
   const robots = await checkAddRobots({ url, userAgent: crawlerUserAgent(config) });
-  enforceAddRobots(robots, {
-    url,
-    force: opts.force,
-    log,
-  });
-  emit?.({ stage: 'robots' });
+  try {
+    enforceAddRobots(robots, { url, force: opts.force, log });
+  } catch (e) {
+    throw new AddValidationError((e as Error).message, 'robots.txt disallows crawling the requested page');
+  }
+  emit?.({ stage: 'robots', robotsStatus: robots.status });
   // The same robots.txt response also carries the site's advertised sitemap
   // locations (`Sitemap:` directives). They feed registration-time discovery
   // and are persisted with the site config for later runs — runtime
@@ -589,14 +658,15 @@ export async function add(
   const engine = config.defaults.engine;
 
   if (existingSite) {
+    emit?.({ stage: 'registration-check' });
     // ---- Mode B: section add on an existing site ----
     const section = deriveSectionId(url);
     const modulePath = existingSite.module_path;
     if (!isValidIdentifier(section) || RESERVED.has(section)) {
-      throw new Error(`derived section '${section}' is invalid or reserved`);
+      throw new AddValidationError(`derived section '${section}' is invalid or reserved`, 'the derived section name is invalid or reserved');
     }
     if (getSection(db, existingSite.site, section)) {
-      throw new Error(`section '${section}' already registered on site '${existingSite.site}'`);
+      throw new AddValidationError(`section '${section}' already registered on site '${existingSite.site}'`, 'the feed section is already registered');
     }
     let storedConfig: Record<string, unknown> = {};
     try {
@@ -673,7 +743,9 @@ export async function add(
       },
     );
     const existingSelected = existingSources.some((s) => s.selected);
+    emit?.({ stage: 'sitemap-check' });
     let inventory: SitemapSourceRecord[] = [];
+    let inventoryState: 'partial' | 'throttled' | undefined;
     try {
       inventory = await discoverSitemapInventory({
         ctx: inventoryCtx,
@@ -685,10 +757,12 @@ export async function add(
         autoSelect: existingSelected,
       });
     } catch (e) {
+      inventoryState = isSitemapThrottledError(e) ? 'throttled' : 'partial';
       log.push(`sitemap inventory warning: ${String((e as Error)?.message ?? e)}`);
       inventory = await sitemapStore.listSources();
     }
-    sitemapSetupSummary(log, inventory, sitemapLanguages, existingSelected, emit);
+    sitemapSetupSummary(log, inventory, sitemapLanguages, existingSelected, emit, inventoryState);
+    emit?.({ stage: 'registration' });
     insertSection(db, {
       site: existingSite.site,
       section,
@@ -722,13 +796,15 @@ export async function add(
     emit,
   );
   if (auto.ok) return auto.result;
-  throw new Error(auto.detail);
+  throw new AddValidationError(auto.detail, auto.reason, auto.cause, auto.phase);
 }
 
 /** Outcome of the generic auto-extraction attempt: the registered site, or
  *  the actionable reason it could not be registered (a failed attempt writes
  *  nothing back: the generated module/sidecar are removed again). */
-type GenericAddOutcome = { ok: true; result: AddResult } | { ok: false; detail: string };
+type GenericAddOutcome =
+  | { ok: true; result: AddResult }
+  | { ok: false; detail: string; reason?: string; cause?: unknown; phase?: AddTerminalPhase };
 
 /**
  * App-authored site: probe the fetched page, generate a thin generic
@@ -745,6 +821,7 @@ async function tryGenericAdd(
   log: string[],
   onEvent?: (event: AddEvent) => void,
 ): Promise<GenericAddOutcome> {
+  onEvent?.({ stage: 'feed-profile' });
   const backends = buildBackends(config, providerRetryLogger(onEvent));
   const section = deriveSectionId(url);
   const indexUrl = optionalIndexUrl(url, section);
@@ -820,6 +897,7 @@ async function tryGenericAdd(
     return {
       ok: false,
       detail: discoveryFailureDetail(url, log, String(e).replace(/^Error:\s*/, '')),
+      cause: e,
     };
   }
   if (dry.candidates.length < 3) {
@@ -829,6 +907,8 @@ async function tryGenericAdd(
     return {
       ok: false,
       detail: discoveryFailureDetail(url, log, `found only ${dry.candidates.length} candidate(s)`),
+      reason: 'fewer than three candidate articles found',
+      phase: 'dry-run-validation',
     };
   }
 
@@ -855,7 +935,9 @@ async function tryGenericAdd(
       backoff: sitemapBackoffStore(db),
     },
   );
+  onEvent?.({ stage: 'sitemap-check' });
   let inventory: SitemapSourceRecord[] = [];
+  let inventoryState: 'partial' | 'throttled' | undefined;
   try {
     inventory = await discoverSitemapInventory({
       ctx: inventoryCtx,
@@ -869,14 +951,16 @@ async function tryGenericAdd(
   } catch (e) {
     // A 429 during the inventory pass must not undo a successful dry run;
     // the sources probed so far are still persisted below.
+    inventoryState = isSitemapThrottledError(e) ? 'throttled' : 'partial';
     log.push(`sitemap inventory warning: ${String((e as Error)?.message ?? e)}`);
     inventory = await sitemapStore.listSources();
   }
-  sitemapSetupSummary(log, inventory, sitemapLanguages, true, onEvent);
+  sitemapSetupSummary(log, inventory, sitemapLanguages, true, onEvent, inventoryState);
 
   // Feed name is user-provided (mandatory) — never lifted from the page. The
   // sidecar/snapshot title stays available as context only.
   const title = name.trim() || prettify(ident);
+  onEvent?.({ stage: 'registration' });
   insertSite(db, {
     site: ident,
     url: new URL(url).origin,
@@ -1036,23 +1120,26 @@ async function youtubeChannelAdd(
   if (registered) return alreadyRegistered(registered);
 
   if (!channelId) {
+    onEvent?.({ stage: 'channel-resolve' });
     log.push(`add: fetching channel page ${url} …`);
     try {
       const html = await backends.plain.fetch(url);
       channelId = extractChannelId(url, html);
       if (!handle) handle = extractChannelHandle(html);
     } catch (e) {
-      throw new Error(`could not resolve the channel id (UC…) from ${url}: ${String(e)}`);
+      throw new AddValidationError(`could not resolve the channel id (UC…) from ${url}: ${String(e)}`, 'could not resolve the channel ID', e);
     }
   }
-  if (!channelId) throw new Error(`no channel id (UC…) found at ${url}`);
+  if (!channelId) throw new AddValidationError(`no channel id (UC…) found at ${url}`, 'no channel ID found');
   log.push(`add: channel ${channelId}${handle ? ` (${handle})` : ''}`);
+  onEvent?.({ stage: 'registration-check' });
 
   const existingChannel = findYouTubeChannelSite(db, channelId);
   if (existingChannel) return alreadyRegistered(existingChannel);
   if (!name) {
-    throw new Error(
+    throw new AddValidationError(
       'a display name is required for a new YouTube channel feed — pass it with --name (e.g. `rssify add https://www.youtube.com/@handle --name "My Channel"`)',
+      'a display name is required for a new channel feed',
     );
   }
 
@@ -1066,10 +1153,10 @@ async function youtubeChannelAdd(
     });
     feed = parseChannelFeed(xml);
   } catch (e) {
-    throw new Error(`could not fetch the channel feed: ${String(e)}`);
+    throw new AddValidationError(`could not fetch the channel feed: ${String(e)}`, 'could not read the channel feed', e);
   }
   if (feed.videos.length === 0) {
-    throw new Error(`the channel feed has no video entries (${feed.feedTitle || channelId})`);
+    throw new AddValidationError(`the channel feed has no video entries (${feed.feedTitle || channelId})`, 'the channel feed has no video entries');
   }
   const channelName = feed.authorName;
   log.push(`add: feed OK — ${feed.videos.length} video(s), channel "${channelName}"`);
@@ -1100,6 +1187,7 @@ async function youtubeChannelAdd(
     extract: { urlBlacklist: [], skipUrlPatterns: [], enginePriority: ['plain'] },
   };
 
+  onEvent?.({ stage: 'registration' });
   insertSite(db, {
     site: ident,
     url: `https://www.youtube.com/channel/${channelId}`,

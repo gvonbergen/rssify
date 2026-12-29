@@ -1,4 +1,10 @@
 import type { BackendCamofoxConfig } from '../config.ts';
+import {
+  attachFailureDiagnostic,
+  bodyReadFailureReason,
+  responseDecodeReason,
+  transportFailureReason,
+} from './diagnostics.ts';
 
 /**
  * camofox-browser REST API adapter (stealth Firefox). Endpoint is a REST API,
@@ -27,25 +33,28 @@ export class CamofoxBackend {
     path: string,
     body?: unknown,
   ): Promise<unknown> {
-    const res = await fetch(this.base() + path, {
-      method,
-      headers: { 'content-type': 'application/json', ...this.authHeaders() },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(this.cfg.request_timeout_ms),
-    });
+    let res: Response;
+    try {
+      res = await fetch(this.base() + path, {
+        method,
+        headers: { 'content-type': 'application/json', ...this.authHeaders() },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(this.cfg.request_timeout_ms),
+      });
+    } catch (e) {
+      throw attachFailureDiagnostic(e, { provider: 'camofox', reason: transportFailureReason(e) });
+    }
     if (!res.ok) {
       const apiStatus = res.status;
       let text: string;
       try {
         text = await res.text();
       } catch (e) {
-        const err = (e && typeof e === 'object' ? e : new Error(String(e))) as Error & {
-          apiStatus?: number;
-          provider?: string;
-        };
-        err.apiStatus = apiStatus;
-        err.provider = 'camofox';
-        throw err;
+        throw attachFailureDiagnostic(e, {
+          provider: 'camofox',
+          apiStatus,
+          reason: bodyReadFailureReason(e),
+        });
       }
       const err = new Error(`camofox ${method} ${path} -> ${apiStatus}: ${text.slice(0, 300)}`) as Error & {
         apiStatus?: number;
@@ -56,8 +65,15 @@ export class CamofoxBackend {
       throw err;
     }
     const ct = res.headers.get('content-type') ?? '';
-    if (ct.includes('application/json')) return res.json();
-    return res.text();
+    try {
+      if (ct.includes('application/json')) return await res.json();
+      return await res.text();
+    } catch (e) {
+      throw attachFailureDiagnostic(e, {
+        provider: 'camofox',
+        reason: bodyReadFailureReason(e, responseDecodeReason('camofox')),
+      });
+    }
   }
 
   /** Open a tab for url, run JS to return full-page HTML, then close the tab. */
