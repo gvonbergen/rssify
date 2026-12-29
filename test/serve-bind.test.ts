@@ -121,8 +121,27 @@ test('serve CLI binds to the process environment port over conflicting config.ya
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = '';
-  child.stdout.on('data', (d: Buffer) => (output += d.toString()));
-  child.stderr.on('data', (d: Buffer) => (output += d.toString()));
+  let serving = false;
+  let lineBuffer = '';
+  const consume = (d: Buffer) => {
+    const text = d.toString();
+    output += text;
+    lineBuffer += text;
+    const lines = lineBuffer.split('\n');
+    lineBuffer = lines.pop() ?? '';
+    for (const line of lines) {
+      try {
+        const entry = JSON.parse(line) as { msg?: string; host?: string; port?: number };
+        if (entry.msg?.includes('rssify serving') && entry.host === '127.0.0.1' && entry.port === envPort) {
+          serving = true;
+        }
+      } catch {
+        // Not a structured log line.
+      }
+    }
+  };
+  child.stdout.on('data', consume);
+  child.stderr.on('data', consume);
   t.after(async () => {
     if (child.exitCode === null) {
       child.kill('SIGTERM');
@@ -134,14 +153,16 @@ test('serve CLI binds to the process environment port over conflicting config.ya
   let healthy = false;
   while (Date.now() < deadline) {
     if (child.exitCode !== null) break;
-    try {
-      const res = await fetch(`http://127.0.0.1:${envPort}/health`);
-      if (res.ok) {
-        healthy = true;
-        break;
+    if (serving) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${envPort}/health`);
+        if (res.ok && (await res.json() as { status?: string }).status === 'ok') {
+          healthy = true;
+          break;
+        }
+      } catch {
+        // Server not answering yet.
       }
-    } catch {
-      // Server not listening yet.
     }
     await new Promise(resolve => setTimeout(resolve, 100));
   }

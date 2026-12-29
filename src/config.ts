@@ -321,7 +321,7 @@ export function resolveServeBind(
   server: AppConfig['server'],
   flags: { host?: string; port?: string },
 ): { host: string; port: number } {
-  const env = loadEnvFile(resolveConfigPaths().envPath);
+  const env = loadEnvFile(resolveConfigPaths({}).envPath);
   function select(key: 'host' | 'port', variable: 'RSSIFY_HOST' | 'RSSIFY_PORT') {
     if (flags[key] !== undefined) return { value: flags[key], source: `--${key}`, validate: false };
     if (process.env[variable] !== undefined) return { value: process.env[variable], source: `process environment ${variable}`, validate: true };

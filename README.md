@@ -72,9 +72,10 @@ Each bind setting is resolved independently: `rssify serve --host` / `--port`,
 then the process environment, then the RSSify `.env` file, then `config.yaml`,
 then the defaults (`127.0.0.1:3000`). Restart RSSify after changing bind
 settings (recreate the container if its environment changed), and keep
-Dokploy's internal routing port aligned with `RSSIFY_PORT`. The Dockerfile's
-built-in health check probes port 3000; if `RSSIFY_PORT` is not 3000, override
-the container health check to probe the same port (as with the Compose example).
+Dokploy's internal routing port aligned with the effective listening port. The
+Dockerfile's built-in health check probes port 3000; if the effective listening
+port is not 3000, override the container health check to probe that port (as
+with the Compose example).
 
 With Traefik on the same host, label-based discovery works without a custom
 compose file — see the commented `traefik` block in `docker-compose.example.yml`.
