@@ -454,6 +454,23 @@
       if (!input || input.disabled) continue;
       setKey(rendered, input.name, JSON.parse(list.dataset.initial));
     }
+    for (const el of qsa('input[data-preserve-untouched][name], select[data-preserve-untouched][name]', form)) {
+      const field = el.name;
+      if (!field || el.disabled) continue;
+      if (el.tagName === 'SELECT') {
+        const opt = Array.from(el.options).find((o) => o.defaultSelected) || el.options[0];
+        setKey(rendered, field, opt ? opt.value : '');
+      } else if (el.type === 'checkbox' || el.type === 'radio') {
+        setKey(rendered, field, el.defaultChecked);
+      } else if (el.type === 'number') {
+        const raw = String(el.defaultValue).trim();
+        if (raw === '') continue;
+        const n = Number(raw);
+        if (Number.isFinite(n)) setKey(rendered, field, n);
+      } else {
+        setKey(rendered, field, el.defaultValue);
+      }
+    }
     const differs = (patch, key) => JSON.stringify(patch[key]) !== JSON.stringify(rendered[key]);
     const pendingChipInputs = () =>
       qsa('.chip-list[data-field] .chip-input', form).filter((el) => el.value.trim() !== '');

@@ -486,15 +486,9 @@ export function addFailureDetails(error: unknown): AddFailureDetails {
 
 function projectAddFailureFields(error: unknown): AddFailureFields {
   if (!isArticleDeferredError(error)) return projectFailureFields(error);
-  if (error.reason === 'throttle') {
-    return { ...projectFailureFields({ provider: error.engine }), status: 429 };
-  }
-  return {
-    reason:
-      error.reason === 'exhausted'
-        ? 'article already exhausted in this run'
-        : 'article host cooldown active',
-  };
+  return error.reason === 'throttle'
+    ? { ...projectFailureFields({ provider: error.engine }), status: 429 }
+    : { reason: 'article host cooldown active' };
 }
 
 function providerRetryLogger(onEvent?: (event: AddEvent) => void): FirecrawlLogger | undefined {

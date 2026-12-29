@@ -786,29 +786,47 @@ test('global settings: preserve-untouched fields are omitted unless edited', asy
 });
 
 test('global settings: a legacy invalid Camofox URL is preserved unless edited or cleared', async () => {
-  const restoreLegacy = (doc: any) => {
-    doc.querySelector('input[name="camofoxBaseUrl"]').value = 'https://browser.example/proxy?route=api';
+  const renderLegacy = (doc: any) => {
+    const input = doc.querySelector('input[name="camofoxBaseUrl"]');
+    input.setAttribute('value', 'https://browser.example/proxy?route=api');
+    input.value = 'https://browser.example/proxy?route=api';
   };
-  const untouched = loadAdmin('settings.html', 'http://localhost/admin/settings', { restore: restoreLegacy });
+  const untouched = loadAdmin('settings.html', 'http://localhost/admin/settings', { restore: renderLegacy });
   submit(untouched.win, untouched.win.document.querySelector('form[data-admin-form]'));
   await tick();
   const patch = sent(untouched.calls).patch;
   assert.equal('camofoxBaseUrl' in patch, false);
   assert.equal(patch.feedItemLimit, 10);
 
-  const edited = loadAdmin('settings.html', 'http://localhost/admin/settings', { restore: restoreLegacy });
+  const edited = loadAdmin('settings.html', 'http://localhost/admin/settings', { restore: renderLegacy });
   const doc = edited.win.document;
   (doc.querySelector('input[name="camofoxBaseUrl"]') as any).value = 'https://browser.example/proxy';
   submit(edited.win, doc.querySelector('form[data-admin-form]'));
   await tick();
   assert.equal(sent(edited.calls).patch.camofoxBaseUrl, 'https://browser.example/proxy');
 
-  const cleared = loadAdmin('settings.html', 'http://localhost/admin/settings', { restore: restoreLegacy });
+  const cleared = loadAdmin('settings.html', 'http://localhost/admin/settings', { restore: renderLegacy });
   const clearDoc = cleared.win.document;
   (clearDoc.querySelector('input[name="camofoxBaseUrl"]') as any).value = '';
   submit(cleared.win, clearDoc.querySelector('form[data-admin-form]'));
   await tick();
   assert.equal(sent(cleared.calls).patch.camofoxBaseUrl, '');
+});
+
+test('global settings: browser-restored preserve-marked scalars are compared to server-rendered values', async () => {
+  const { win, calls } = loadAdmin('settings.html', 'http://localhost/admin/settings', {
+    restore: (doc) => {
+      doc.querySelector('input[name="camofoxBaseUrl"]').value = '';
+      doc.querySelector('input[name="firecrawlBaseUrl"]').value = 'http://restored.example:3002';
+      doc.querySelector('select[name="engine"]').value = 'plain';
+    },
+  });
+  submit(win, win.document.querySelector('form[data-admin-form]'));
+  await tick();
+  const patch = sent(calls).patch;
+  assert.equal(patch.camofoxBaseUrl, '');
+  assert.equal(patch.firecrawlBaseUrl, 'http://restored.example:3002');
+  assert.equal(patch.engine, 'plain');
 });
 
 test('global settings: untouched engine choices are omitted while edited choices post', async () => {
