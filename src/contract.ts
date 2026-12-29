@@ -55,7 +55,7 @@ export interface Article {
    * for raw page HTML, which the app cleans with @mozilla/readability.
    */
   cleaned?: boolean;
-  /** firecrawl: pass through the scrape response `metadata` object here. */
+  /** Pre-cleaned module path: pass through scrape/module metadata here. */
   metadata?: Record<string, unknown>;
   publishedAt?: string; // ISO 8601 if discoverable
   /** Set by generic parse when publishedAt was derived from page metadata/hint. */
@@ -270,7 +270,7 @@ export interface FetchCascade {
   refetch(engine: string): Promise<Article>;
 }
 
-/** firecrawl scrape result: cleaned HTML plus the scrape response metadata object. */
+/** firecrawl scrape result: requested HTML (main-content by default, raw when requested) plus the scrape response metadata object. */
 export interface FirecrawlResult {
   html: string;
   metadata: Record<string, unknown>;
