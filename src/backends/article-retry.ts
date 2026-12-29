@@ -89,7 +89,7 @@ export async function awaitHostCooldown(
 
 export interface ArticleDestinationOptions {
   url: string;
-  cooldown: SitemapBackoffStore;
+  cooldown: SitemapBackoffStore & { notBeforeSync(host: string): number };
   budget: ArticleWaitBudget;
 }
 
@@ -102,38 +102,22 @@ export function withArticleCooldown(
     if (!sameDestination(requestedUrl, targetUrl)) return start();
     const host = hostnameOf(requestedUrl);
     for (;;) {
-      const read = await cooldown.notBefore(host);
+      const notBefore = cooldown.notBeforeSync(host);
       const now = Date.now();
-      if (read > now) {
-        if (read > ensureWaitBudget(budget, now)) {
-          throw new ArticleDeferredError(
-            requestedUrl,
-            read - now,
-            budget.dispatched === true,
-            'cooldown',
-          );
-        }
-        await new Promise<void>((resolve) => setTimeout(resolve, read - now));
-        continue;
+      const remaining = notBefore - now;
+      if (remaining <= 0) {
+        budget.dispatched = true;
+        return start();
       }
-      const latest =
-        typeof cooldown.notBeforeSync === 'function'
-          ? cooldown.notBeforeSync(host)
-          : read;
-      const checkedAt = Date.now();
-      if (latest > checkedAt) {
-        if (latest > ensureWaitBudget(budget, checkedAt)) {
-          throw new ArticleDeferredError(
-            requestedUrl,
-            latest - checkedAt,
-            budget.dispatched === true,
-            'cooldown',
-          );
-        }
-        continue;
+      if (notBefore > ensureWaitBudget(budget, now)) {
+        throw new ArticleDeferredError(
+          requestedUrl,
+          remaining,
+          budget.dispatched === true,
+          'cooldown',
+        );
       }
-      budget.dispatched = true;
-      return start();
+      await new Promise<void>((resolve) => setTimeout(resolve, remaining));
     }
   };
   const camofox: Backends['camofox'] = {
@@ -234,7 +218,7 @@ export function withArticleRetry(
 
 export function articleBackendsForCandidate(
   backends: Backends,
-  opts: { cooldown: SitemapBackoffStore; url: string },
+  opts: { cooldown: ArticleDestinationOptions['cooldown']; url: string },
   pace: (backends: Backends) => Backends,
 ): Backends {
   const budget = createArticleWaitBudget();

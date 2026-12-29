@@ -189,8 +189,6 @@ export interface ScraperKV {
 export interface SitemapBackoffStore {
   /** Cooldown expiry for a host (epoch ms); 0 when none is stored. */
   notBefore(host: string): Promise<number>;
-  /** Synchronous cooldown read for atomic pre-dispatch checks when available. */
-  notBeforeSync?(host: string): number;
   /** Start/extend a cooldown for a host until an epoch-ms timestamp. */
   setNotBefore(host: string, notBeforeMs: number): Promise<void>;
 }

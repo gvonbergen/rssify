@@ -424,16 +424,15 @@ export function sitemapBackoffStore(db: Db): SitemapBackoffStore {
     async notBefore(host) {
       return sitemapBackoffGet(db, host);
     },
-    notBeforeSync(host) {
-      return sitemapBackoffGet(db, host);
-    },
     async setNotBefore(host, notBeforeMs) {
       sitemapBackoffSet(db, host, notBeforeMs);
     },
   };
 }
 
-export function articleCooldownStore(db: Db): SitemapBackoffStore {
+export function articleCooldownStore(
+  db: Db,
+): SitemapBackoffStore & { notBeforeSync(host: string): number } {
   const key = (host: string) => `article:${host}`;
   return {
     async notBefore(host) {

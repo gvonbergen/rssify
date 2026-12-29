@@ -70,6 +70,7 @@ test('filterConfiguredEngines: firecrawl is skipped without an API key, kept wit
   const cfg = structuredClone(DEFAULT_CONFIG) as AppConfig;
   assert.deepEqual(filterConfiguredEngines(['plain', 'camofox', 'firecrawl'], cfg), ['plain']);
   assert.deepEqual(filterConfiguredEngines(['camofox'], cfg), []);
+  assert.deepEqual(filterConfiguredEngines(['camofox', 'firecrawl'], cfg), []);
   cfg.backends.camofox.base_url = 'http://browser.test:9377';
   assert.deepEqual(filterConfiguredEngines(['plain', 'camofox', 'firecrawl'], cfg), ['plain', 'camofox']);
   cfg.backends.firecrawl.api_key = 'test-key';
@@ -760,11 +761,14 @@ export default { site, discover, parse };
   }
 });
 
-test('runSiteScrape: no configured article engine fails before discovery consumes emissions', async () => {
+test('runSiteScrape: no configured article engine fails before discovery consumes emissions', async (t) => {
   const path = 'sites/fm-cascade-fake-empty-engines.ts';
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir);
-  config.defaults.engine_priority = ['camofox'];
+  config.defaults.engine_priority = ['camofox', 'firecrawl'];
+  t.mock.method(globalThis, 'fetch', async () => {
+    throw new Error('unexpected outbound request');
+  });
   const source = `import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
 export const site = 'example';
 export const attempts: string[] = [];

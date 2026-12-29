@@ -15,7 +15,9 @@ import type { Logger } from '../src/logger.ts';
 const BASE = 1_700_000_000_000;
 const articleUrl = 'https://publisher.test/news/article';
 const noopLogger = { info() {}, warn() {}, error() {}, debug() {} } as unknown as Logger;
-function createMemoryCooldownStore(): SitemapBackoffStore {
+type SyncCooldownStore = SitemapBackoffStore & { notBeforeSync(host: string): number };
+
+function createMemoryCooldownStore(): SyncCooldownStore {
   const deadlines = new Map<string, number>();
   return {
     async notBefore(host) {
@@ -409,12 +411,12 @@ test('a concurrent longer cooldown written during a zero-delay 429 defers with t
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   t.mock.timers.setTime(BASE);
   const cooldown = createMemoryCooldownStore();
-  const racingStore: SitemapBackoffStore = {
+  const racingStore: SyncCooldownStore = {
     async notBefore(host) {
       return cooldown.notBefore(host);
     },
     notBeforeSync(host) {
-      return cooldown.notBeforeSync ? cooldown.notBeforeSync(host) : 0;
+      return cooldown.notBeforeSync(host);
     },
     async setNotBefore(host, notBeforeMs) {
       const concurrent = BASE + 60_000;

@@ -63,7 +63,8 @@ export function filterConfiguredEngines(
 ): EngineName[] {
   const candidates = engines.filter((e) => e !== 'camofox' || camofoxConfigured(config.backends.camofox));
   const usable = candidates.filter((e) => e !== 'firecrawl' || Boolean(config.backends.firecrawl.api_key));
-  return usable.length > 0 ? usable : candidates;
+  if (usable.length > 0) return usable;
+  return engines.length === 1 && engines[0] === 'firecrawl' ? engines : [];
 }
 
 /** The primary engine for a site — the head of its resolved priority list. */
