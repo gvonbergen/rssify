@@ -79,7 +79,7 @@ export class FirecrawlBackend {
           signal: AbortSignal.timeout(this.cfg.request_timeout_ms),
         });
       } catch (e) {
-        throw attachFailureDiagnostic(e, { provider: 'firecrawl', reason: transportFailureReason('firecrawl', e) });
+        throw attachFailureDiagnostic(e, { provider: 'firecrawl', reason: transportFailureReason(e) });
       }
     };
 

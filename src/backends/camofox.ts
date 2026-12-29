@@ -42,7 +42,7 @@ export class CamofoxBackend {
         signal: AbortSignal.timeout(this.cfg.request_timeout_ms),
       });
     } catch (e) {
-      throw attachFailureDiagnostic(e, { provider: 'camofox', reason: transportFailureReason('camofox', e) });
+      throw attachFailureDiagnostic(e, { provider: 'camofox', reason: transportFailureReason(e) });
     }
     if (!res.ok) {
       const apiStatus = res.status;

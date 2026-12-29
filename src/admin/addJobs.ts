@@ -23,11 +23,11 @@ import {
   add,
   addFailureDetails,
   type AddEvent,
-  type AddFailureFields,
   type AddPhase,
   type AddResult,
   type AddTerminalPhase,
 } from '../add.ts';
+import type { AddFailureFields } from '../backends/diagnostics.ts';
 
 const PHASES: Record<AddPhase, [action: string, label: string]> = {
   'registration-check': ['Checking feed registration requirements', 'registration checks'],

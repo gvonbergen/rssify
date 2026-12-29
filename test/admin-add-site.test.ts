@@ -339,7 +339,7 @@ for (const final of [
   { outcome: 'empty-metadata', apiStatus: undefined, status: 403, message: /Publisher returned HTTP 403 \(access denied\)/ },
   { outcome: 'empty-metadata', apiStatus: undefined, status: 200, message: /firecrawl returned no HTML \(Publisher returned HTTP 200\)/ },
   { outcome: 'empty', apiStatus: undefined, status: undefined, message: /firecrawl returned no HTML/ },
-  { outcome: 'network', apiStatus: undefined, status: undefined, message: /firecrawl connection failed/ },
+  { outcome: 'network', apiStatus: undefined, status: undefined, message: /request failed/ },
   { outcome: 'invalid-json', apiStatus: undefined, status: undefined, message: /firecrawl response could not be decoded/ },
   { outcome: 'body-read-failure', apiStatus: undefined, status: undefined, message: /response body could not be read/ },
   { outcome: 'body-timeout', apiStatus: undefined, status: undefined, message: /request timed out/ },

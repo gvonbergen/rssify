@@ -11,8 +11,6 @@ import { resolveSitemapLanguages, type AppConfig } from './config.ts';
 import { buildBackends, type EngineName } from './backends/index.ts';
 import { projectFailureFields, type AddFailureFields } from './backends/diagnostics.ts';
 import type { FirecrawlLogger } from './backends/firecrawl.ts';
-
-export type { AddFailureFields } from './backends/diagnostics.ts';
 import {
   getSection,
   getSite,

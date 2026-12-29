@@ -54,7 +54,7 @@ export class PlainBackend {
         signal: AbortSignal.timeout(this.cfg.request_timeout_ms),
       });
     } catch (e) {
-      throw attachFailureDiagnostic(e, { provider: 'plain', reason: transportFailureReason('plain', e) });
+      throw attachFailureDiagnostic(e, { provider: 'plain', reason: transportFailureReason(e) });
     }
     if (!res.ok && !(allowNotModified && res.status === 304)) {
       const err = new Error(`plain fetch ${url} -> ${res.status}`) as Error & {

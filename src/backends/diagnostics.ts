@@ -5,13 +5,10 @@ export interface AddFailureFields {
   reason?: string;
 }
 
-export const REQUEST_TIMEOUT_REASON = 'request timed out';
-export const BODY_READ_REASON = 'response body could not be read';
+const REQUEST_TIMEOUT_REASON = 'request timed out';
+const REQUEST_FAILED_REASON = 'request failed';
+const BODY_READ_REASON = 'response body could not be read';
 export const FIRECRAWL_EMPTY_HTML_REASON = 'firecrawl returned no HTML';
-
-export function connectionFailureReason(provider: 'plain' | 'camofox' | 'firecrawl'): string {
-  return `${provider} connection failed`;
-}
 
 export function responseDecodeReason(provider: 'firecrawl' | 'camofox'): string {
   return `${provider} response could not be decoded`;
@@ -22,25 +19,23 @@ export const FIRECRAWL_RESPONSE_REASON = responseDecodeReason('firecrawl');
 const KNOWN_PROVIDERS = new Set(['plain', 'camofox', 'firecrawl']);
 const KNOWN_REASONS = new Set([
   REQUEST_TIMEOUT_REASON,
+  REQUEST_FAILED_REASON,
   BODY_READ_REASON,
   FIRECRAWL_EMPTY_HTML_REASON,
   FIRECRAWL_RESPONSE_REASON,
   responseDecodeReason('camofox'),
-  connectionFailureReason('plain'),
-  connectionFailureReason('camofox'),
-  connectionFailureReason('firecrawl'),
 ]);
 
-export function isHttpStatus(value: unknown): value is number {
+function isHttpStatus(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599;
 }
 
-export function isTimeoutError(err: unknown): boolean {
+function isTimeoutError(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && (err as { name?: unknown }).name === 'TimeoutError');
 }
 
-export function transportFailureReason(provider: 'plain' | 'camofox' | 'firecrawl', err: unknown): string {
-  return isTimeoutError(err) ? REQUEST_TIMEOUT_REASON : connectionFailureReason(provider);
+export function transportFailureReason(err: unknown): string {
+  return isTimeoutError(err) ? REQUEST_TIMEOUT_REASON : REQUEST_FAILED_REASON;
 }
 
 export function bodyReadFailureReason(err: unknown, decodeReason?: string): string {
