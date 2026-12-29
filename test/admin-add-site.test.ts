@@ -402,6 +402,11 @@ for (const final of [
       assert.equal(retries.length, 1);
       assert.equal(retries[0]?.waitSeconds, waitSeconds);
       assert.match(String(retries[0]?.msg), new RegExp(`firecrawl API.*429.*retrying in ${waitSeconds}s`));
+      const retryFailures = records.filter((r) => r.stage === 'provider-retry-failed');
+      assert.equal(retryFailures.length, 1);
+      assert.equal(retryFailures[0]?.event, 'progress');
+      assert.equal(retryFailures[0]?.provider, 'firecrawl');
+      assert.match(String(retryFailures[0]?.msg), /^firecrawl request failed after retry/);
       const terminal = records.at(-1);
       assert.equal(terminal?.stage, 'index-fetch');
       assert.equal(terminal?.provider, 'firecrawl');
@@ -496,6 +501,66 @@ test('sitemap discovery followed by Firecrawl candidate failures is visible in A
     assert.match(String(terminal?.reason), /^could not parse the sampled articles \(last sample: request timed out\)$/);
     assert.match(String(terminal?.msg), /dry-run article parsing: could not parse the sampled articles \(last sample: request timed out\)/i);
     assert.doesNotMatch(output.join(''), /add-log-failure\.test|private-path|query-secret|private-fragment|private-story|private-target-story|private-second-story|Sensitive feed name|provider-secret|signup\.test|Keyless free-tier/);
+  } finally {
+    stub.restore();
+    fx.db.close();
+    await removeTempDir(fx.dir);
+  }
+});
+
+test('a failed optional sitemap probe retry is logged with bounded diagnostics', async (t) => {
+  const { records, output } = captureAddLogs(t);
+  const fx = await addFixture('firecrawl');
+  const origin = 'https://sitemap-retry-failure.test';
+  const url = `${origin}/news/private-path`;
+  let sitemapAttempts = 0;
+  const stub = stubFetch((requestUrl, init) => {
+    if (requestUrl === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    assert.equal(requestUrl, 'https://api.firecrawl.dev/v2/scrape');
+    const target = new URL(JSON.parse(String(init?.body)).url);
+    if (target.pathname === '/news/private-path') {
+      return Response.json({ data: { html: '<html><title>News</title></html>' } });
+    }
+    if (target.pathname === '/sitemap.xml') {
+      sitemapAttempts++;
+      if (sitemapAttempts === 1) {
+        return new Response('provider-secret https://signup.test/private', {
+          status: 429,
+          headers: { 'Retry-After': '0' },
+        });
+      }
+      return Response.json({ data: { html: '', metadata: { statusCode: 429.5 } } });
+    }
+    if (target.pathname === '/sitemap_index.xml' || target.pathname === '/wp-sitemap.xml') {
+      return Response.json({ data: { html: '', metadata: { statusCode: 404 } } });
+    }
+    throw new Error(`unexpected fetch ${requestUrl}`);
+  });
+  try {
+    const cookie = await login(fx.app);
+    const res = await fx.app.request(`${BASE}/admin/add`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', cookie },
+      body: JSON.stringify({ url, name: 'Sitemap Retry' }),
+    });
+    assert.deepEqual(await res.json(), { ok: true, status: 'started' });
+    const job = await waitForTerminalJob(fx.app, cookie, url);
+    assert.equal(job.state, 'failed');
+    assertAddLogSequence(records, 'failed');
+    const retryFailure = records.find((r) => r.event === 'progress' && r.stage === 'provider-retry-failed');
+    assert.ok(retryFailure);
+    assert.equal(retryFailure?.provider, 'firecrawl');
+    assert.equal(retryFailure?.apiStatus, undefined);
+    assert.equal(retryFailure?.status, undefined);
+    assert.equal(retryFailure?.reason, 'firecrawl returned no HTML');
+    assert.match(String(retryFailure?.msg), /firecrawl request failed after retry: firecrawl returned no HTML/);
+    const terminal = records.at(-1);
+    assert.equal(terminal?.event, 'failed');
+    assert.equal(terminal?.stage, 'dry-run-discover');
+    assert.equal(terminal?.provider, undefined);
+    assert.equal(terminal?.apiStatus, undefined);
+    assert.match(String(terminal?.msg), /no candidate articles found/);
+    assert.doesNotMatch(output.join(''), /sitemap-retry-failure\.test|private-path|provider-secret|signup\.test/);
   } finally {
     stub.restore();
     fx.db.close();

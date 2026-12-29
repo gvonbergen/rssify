@@ -10,13 +10,13 @@ import { ROOT } from './logger.ts';
 import { resolveSitemapLanguages, type AppConfig } from './config.ts';
 import { buildBackends, type EngineName } from './backends/index.ts';
 import {
-  FIRECRAWL_CONNECTION_REASON,
-  FIRECRAWL_EMPTY_HTML_REASON,
-  FIRECRAWL_RESPONSE_REASON,
-  FIRECRAWL_TIMEOUT_REASON,
-  type FirecrawlLogger,
-  type FirecrawlRetryFailure,
-} from './backends/firecrawl.ts';
+  FIRECRAWL_REQUEST_REASON,
+  projectFailureFields,
+  type AddFailureFields,
+} from './backends/diagnostics.ts';
+import type { FirecrawlLogger } from './backends/firecrawl.ts';
+
+export type { AddFailureFields } from './backends/diagnostics.ts';
 import {
   getSection,
   getSite,
@@ -355,26 +355,7 @@ export type AddPhase =
 
 export type AddTerminalPhase = AddPhase | 'dry-run-validation';
 
-export type AddEventStage =
-  | AddPhase
-  | 'robots'
-  | 'sitemap-candidates'
-  | 'sitemap-throttled'
-  | 'sitemap-cooldown'
-  | 'candidate-parse-failed'
-  | 'dry-run-failed'
-  | 'sitemap-inventory'
-  | 'provider-retry'
-  | 'registered';
-
 export type RobotsStatus = 'allowed' | 'denied' | 'unavailable' | 'no-file';
-
-export interface AddFailureFields {
-  provider?: string;
-  apiStatus?: number;
-  status?: number;
-  reason?: string;
-}
 
 export interface AddFailureDetails extends AddFailureFields {
   phase?: AddTerminalPhase;
@@ -388,6 +369,8 @@ export type AddEvent =
   | ({ stage: 'candidate-parse-failed' } & AddFailureFields)
   | { stage: 'provider-retry'; provider: 'firecrawl'; apiStatus: 429; waitSeconds: number }
   | ({ stage: 'provider-retry-failed'; provider: 'firecrawl' } & Omit<AddFailureFields, 'provider'>);
+
+export type AddEventStage = AddEvent['stage'];
 
 class AddValidationError extends Error {
   readonly reason?: string;
@@ -414,7 +397,7 @@ export function addFailureDetails(error: unknown): AddFailureDetails {
     error = error.cause;
   }
   if (error instanceof DryRunDeferredError) reason = 'sample articles were not ready';
-  const causeFields = candidateFailureFields(error);
+  const causeFields = projectFailureFields(error);
   const { reason: causeReason, ...causeStatus } = causeFields;
   const lastSample = sampleExhausted && Object.keys(causeFields).length > 0
     ? { ...causeStatus, ...(causeReason ? { reason: causeReason } : {}) }
@@ -433,43 +416,20 @@ export function addFailureDetails(error: unknown): AddFailureDetails {
   };
 }
 
-const KNOWN_PROVIDERS = new Set(['plain', 'camofox', 'firecrawl']);
-
-function isHttpStatus(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599;
-}
-
 function providerRetryLogger(onEvent?: (event: AddEvent) => void): FirecrawlLogger | undefined {
   if (!onEvent) return undefined;
   return {
     info: () => {},
     onRetry: (waitSeconds) =>
       onEvent({ stage: 'provider-retry', provider: 'firecrawl', apiStatus: 429, waitSeconds }),
-    onRetryFailure: (failure: FirecrawlRetryFailure) =>
-      onEvent({ stage: 'provider-retry-failed', provider: 'firecrawl', ...failure }),
+    onRetryFailure: (error) => {
+      const fields = projectFailureFields(error);
+      const reason = fields.reason === undefined && fields.apiStatus === undefined && fields.status === undefined
+        ? { reason: FIRECRAWL_REQUEST_REASON }
+        : {};
+      onEvent({ stage: 'provider-retry-failed', provider: 'firecrawl', ...fields, ...reason });
+    },
   };
-}
-
-const KNOWN_FAILURE_REASONS = new Set([
-  FIRECRAWL_EMPTY_HTML_REASON,
-  FIRECRAWL_CONNECTION_REASON,
-  FIRECRAWL_RESPONSE_REASON,
-  FIRECRAWL_TIMEOUT_REASON,
-]);
-
-function candidateFailureFields(err: unknown): AddFailureFields {
-  if (!err || typeof err !== 'object') return {};
-  const e = err as Record<string, unknown>;
-  const out: AddFailureFields = {};
-  if (typeof e['provider'] === 'string' && KNOWN_PROVIDERS.has(e['provider'])) {
-    out.provider = e['provider'];
-  }
-  if (isHttpStatus(e['apiStatus'])) out.apiStatus = e['apiStatus'];
-  if (isHttpStatus(e['status'])) out.status = e['status'];
-  const rawReason = e['reason'];
-  if (typeof rawReason === 'string' && KNOWN_FAILURE_REASONS.has(rawReason)) out.reason = rawReason;
-  else if (e['name'] === 'TimeoutError') out.reason = FIRECRAWL_TIMEOUT_REASON;
-  return out;
 }
 
 /**
@@ -588,7 +548,7 @@ async function parseFirstValid(
       logBuf.push(`dry-run parse of ${cand.url} failed: ${String(e).slice(0, 160)}`);
       onEvent?.({
         stage: 'candidate-parse-failed',
-        ...candidateFailureFields(e),
+        ...projectFailureFields(e),
       });
     }
   }

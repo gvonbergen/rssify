@@ -3,6 +3,21 @@ import type {
   FirecrawlResult,
   FirecrawlScrapeOpts,
 } from '../contract.ts';
+import {
+  FIRECRAWL_EMPTY_HTML_REASON,
+  FIRECRAWL_RESPONSE_REASON,
+  REQUEST_TIMEOUT_REASON,
+  attachFailureDiagnostic,
+  connectionFailureReason,
+  isTimeoutError,
+  transportFailureReason,
+} from './diagnostics.ts';
+
+export {
+  FIRECRAWL_EMPTY_HTML_REASON,
+  FIRECRAWL_RESPONSE_REASON,
+  REQUEST_TIMEOUT_REASON,
+} from './diagnostics.ts';
 
 /**
  * firecrawl adapter — works against both cloud (api.firecrawl.dev) and
@@ -27,62 +42,18 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-export const FIRECRAWL_EMPTY_HTML_REASON = 'firecrawl returned no HTML';
-export const FIRECRAWL_CONNECTION_REASON = 'firecrawl connection failed';
-export const FIRECRAWL_RESPONSE_REASON = 'firecrawl response could not be decoded';
-export const FIRECRAWL_TIMEOUT_REASON = 'request timed out';
-
-export interface FirecrawlRetryFailure {
-  apiStatus?: number;
-  status?: number;
-  reason?: string;
-}
+export const FIRECRAWL_CONNECTION_REASON = connectionFailureReason('firecrawl');
+export const FIRECRAWL_TIMEOUT_REASON = REQUEST_TIMEOUT_REASON;
 
 export interface FirecrawlLogger {
   info(obj: Record<string, unknown>, msg: string): void;
   onRetry?(waitSeconds: number): void;
-  onRetryFailure?(failure: FirecrawlRetryFailure): void;
-}
-
-function isTimeoutError(err: unknown): boolean {
-  return Boolean(err && typeof err === 'object' && (err as { name?: unknown }).name === 'TimeoutError');
-}
-
-function attachDiagnostic(err: unknown, reason: string, apiStatus?: number): unknown {
-  if (err && typeof err === 'object') {
-    const target = err as Record<string, unknown>;
-    target.provider = 'firecrawl';
-    target.reason = reason;
-    if (apiStatus !== undefined) target.apiStatus = apiStatus;
-    return err;
-  }
-  const fallback = new Error(String(err)) as Error & { provider?: string; reason?: string; apiStatus?: number };
-  fallback.provider = 'firecrawl';
-  fallback.reason = reason;
-  if (apiStatus !== undefined) fallback.apiStatus = apiStatus;
-  return fallback;
+  onRetryFailure?(error: unknown): void;
 }
 
 function bodyFailureReason(err: unknown): string {
-  if (isTimeoutError(err)) return FIRECRAWL_TIMEOUT_REASON;
-  return err instanceof SyntaxError ? FIRECRAWL_RESPONSE_REASON : FIRECRAWL_CONNECTION_REASON;
-}
-
-function retryFailureFrom(err: unknown): FirecrawlRetryFailure {
-  if (!err || typeof err !== 'object') return { reason: FIRECRAWL_RESPONSE_REASON };
-  const e = err as Record<string, unknown>;
-  const out: FirecrawlRetryFailure = {};
-  const apiStatus = e['apiStatus'];
-  if (typeof apiStatus === 'number' && apiStatus >= 100 && apiStatus <= 599) out.apiStatus = apiStatus;
-  const status = e['status'];
-  if (typeof status === 'number' && status >= 100 && status <= 599) out.status = status;
-  const rawReason = e['reason'];
-  const reason = typeof rawReason === 'string'
-    ? rawReason
-    : isTimeoutError(err) ? FIRECRAWL_TIMEOUT_REASON : undefined;
-  if (reason) out.reason = reason;
-  if (Object.keys(out).length === 0) out.reason = FIRECRAWL_RESPONSE_REASON;
-  return out;
+  if (isTimeoutError(err)) return REQUEST_TIMEOUT_REASON;
+  return err instanceof SyntaxError ? FIRECRAWL_RESPONSE_REASON : connectionFailureReason('firecrawl');
 }
 
 export class FirecrawlBackend {
@@ -104,7 +75,7 @@ export class FirecrawlBackend {
    * failing the whole call.
    */
   private notifyRetryFailure(err: unknown): void {
-    this.cfg.logger?.onRetryFailure?.(retryFailureFrom(err));
+    this.cfg.logger?.onRetryFailure?.(err);
   }
 
   private async postJson(
@@ -124,7 +95,7 @@ export class FirecrawlBackend {
           signal: AbortSignal.timeout(this.cfg.request_timeout_ms),
         });
       } catch (e) {
-        throw attachDiagnostic(e, isTimeoutError(e) ? FIRECRAWL_TIMEOUT_REASON : FIRECRAWL_CONNECTION_REASON);
+        throw attachFailureDiagnostic(e, { provider: 'firecrawl', reason: transportFailureReason('firecrawl', e) });
       }
     };
 
@@ -169,7 +140,7 @@ export class FirecrawlBackend {
         try {
           text = await res.text();
         } catch (e) {
-          throw attachDiagnostic(e, bodyFailureReason(e), apiStatus);
+          throw attachFailureDiagnostic(e, { provider: 'firecrawl', apiStatus, reason: bodyFailureReason(e) });
         }
         const err = new Error(
           `firecrawl /v2/scrape -> ${apiStatus}: ${text.slice(0, 300)}`,
@@ -182,7 +153,7 @@ export class FirecrawlBackend {
       try {
         json = (await res.json()) as { data?: { html?: string; metadata?: Record<string, unknown> } };
       } catch (e) {
-        throw attachDiagnostic(e, bodyFailureReason(e));
+        throw attachFailureDiagnostic(e, { provider: 'firecrawl', reason: bodyFailureReason(e) });
       }
       const data = json.data ?? {};
       const metadata: Record<string, unknown> =

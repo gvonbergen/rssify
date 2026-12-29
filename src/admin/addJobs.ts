@@ -29,19 +29,24 @@ import {
   type AddTerminalPhase,
 } from '../add.ts';
 
-const PHASES: Record<AddTerminalPhase, [action: string, label: string]> = {
+const PHASES: Record<AddPhase, [action: string, label: string]> = {
   'registration-check': ['Checking feed registration requirements', 'registration checks'],
   'robots-check': ['Checking publisher robots.txt', 'robots.txt check'],
   'index-fetch': ['Fetching the publisher listing page', 'listing page fetch'],
   'feed-profile': ['Preparing automatic feed extraction', 'feed extraction setup'],
   'dry-run-discover': ['Discovering sample articles for the dry run', 'dry-run discovery'],
   'dry-run-parse': ['Fetching and parsing sample articles', 'dry-run article parsing'],
-  'dry-run-validation': ['Validating dry-run sample results', 'dry-run validation'],
   'sitemap-check': ['Checking available sitemap sources', 'sitemap checks'],
   'channel-resolve': ['Resolving the YouTube channel ID', 'YouTube channel resolution'],
   'channel-feed-check': ['Checking the YouTube channel feed', 'YouTube channel feed check'],
   'registration': ['Saving the feed registration', 'saving registration'],
 };
+
+const DRY_RUN_VALIDATION_LABEL = 'dry-run validation';
+
+function phaseLabel(phase: AddTerminalPhase): string {
+  return phase === 'dry-run-validation' ? DRY_RUN_VALIDATION_LABEL : PHASES[phase][1];
+}
 
 function isPhase(stage: AddEvent['stage']): stage is AddPhase {
   return Object.hasOwn(PHASES, stage);
@@ -240,7 +245,7 @@ export function startAdd(
         safeReason = outcomeReason(fields) ?? 'unexpected error';
       }
       log.error({ event: 'failed', stage: failedPhase, ...fields, ...(lastSample ? { lastSample } : {}), reason: safeReason },
-        `Admin add failed during ${PHASES[failedPhase][1]}: ${safeReason}`);
+        `Admin add failed during ${phaseLabel(failedPhase)}: ${safeReason}`);
     },
   );
   return { status: 'started' };
