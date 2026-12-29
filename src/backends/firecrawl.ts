@@ -1,5 +1,6 @@
-import type { BackendFirecrawlConfig } from '../config.ts';
+import { firecrawlEndpoint, hasFirecrawlApiKey, type BackendFirecrawlConfig } from '../config.ts';
 import type {
+  DispatchGate,
   FirecrawlResult,
   FirecrawlScrapeOpts,
 } from '../contract.ts';
@@ -48,10 +49,6 @@ export class FirecrawlBackend {
     this.cfg = cfg;
   }
 
-  base(): string {
-    return this.cfg.base_url.replace(/\/+$/, '');
-  }
-
   /**
    * POST one JSON body to a firecrawl endpoint with the shared auth header
    * and request timeout. Free-tier burst protection: on a 429, honor
@@ -63,24 +60,27 @@ export class FirecrawlBackend {
   }
 
   private async postJson(
-    path: string,
     body: Record<string, unknown>,
     logUrl: string,
+    dispatchGate?: DispatchGate,
   ): Promise<{ res: Response; retried: boolean }> {
     const headers: Record<string, string> = { 'content-type': 'application/json' };
-    if (this.cfg.api_key) headers['authorization'] = `Bearer ${this.cfg.api_key}`;
+    if (hasFirecrawlApiKey(this.cfg)) headers['authorization'] = `Bearer ${this.cfg.api_key}`;
 
-    const post = async (): Promise<Response> => {
-      try {
-        return await fetch(`${this.base()}${path}`, {
+    const endpoint = firecrawlEndpoint(this.cfg);
+    if (!endpoint) throw new Error('firecrawl base_url is not a usable http(s) endpoint');
+
+    const post = (): Promise<Response> => {
+      const start = () =>
+        fetch(endpoint, {
           method: 'POST',
           headers,
           body: JSON.stringify(body),
           signal: AbortSignal.timeout(this.cfg.request_timeout_ms),
+        }).catch((e) => {
+          throw attachFailureDiagnostic(e, { provider: 'firecrawl', reason: transportFailureReason(e) });
         });
-      } catch (e) {
-        throw attachFailureDiagnostic(e, { provider: 'firecrawl', reason: transportFailureReason(e) });
-      }
+      return dispatchGate ? dispatchGate(start) : start();
     };
 
     let res = await post();
@@ -106,16 +106,17 @@ export class FirecrawlBackend {
   }
 
   async scrape(url: string, opts?: FirecrawlScrapeOpts): Promise<FirecrawlResult> {
+    const { dispatchGate, ...apiOpts } = opts ?? {};
     const body: Record<string, unknown> = {
       url,
       formats: ['html'],
       onlyMainContent: true,
-      ...(opts ?? {}),
+      ...apiOpts,
     };
 
     let retried = false;
     try {
-      const attempt = await this.postJson('/v2/scrape', body, url);
+      const attempt = await this.postJson(body, url, dispatchGate);
       const { res } = attempt;
       retried = attempt.retried;
       if (!res.ok) {
@@ -158,6 +159,9 @@ export class FirecrawlBackend {
         err.provider = 'firecrawl';
         err.reason = FIRECRAWL_EMPTY_HTML_REASON;
         throw err;
+      }
+      if (dispatchGate && Number(metadata.statusCode) === 429) {
+        throw Object.assign(new Error(`firecrawl target ${url} -> 429`), { status: 429, provider: 'firecrawl' });
       }
       return { html, metadata };
     } catch (e) {

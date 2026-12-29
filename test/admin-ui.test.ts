@@ -719,8 +719,6 @@ const GLOBAL_BASELINE = {
   websiteItemLimit: 10,
   feedItemLimit: 10,
   keepContentForever: true,
-  engine: 'camofox',
-  enginePriority: ['plain', 'camofox', 'firecrawl'],
   scrapeConcurrency: 2,
   scrapeDelayLowerSec: 2,
   scrapeDelayUpperSec: 5,
@@ -735,11 +733,9 @@ const GLOBAL_BASELINE = {
   skipUrlPatterns: [],
   boilerplateMarkers: ['we use cookies'],
   publicUrl: 'https://rss.example.ch',
-  camofoxBaseUrl: 'http://127.0.0.1:9377',
   camofoxUserId: 'rssify',
   camofoxRequestTimeoutMs: 60000,
   firecrawlMode: 'cloud',
-  firecrawlBaseUrl: 'https://api.firecrawl.dev',
   firecrawlRequestTimeoutMs: 60000,
   plainUserAgent: 'rssify/0.1 (+https://rss.example.ch)',
   plainRequestTimeoutMs: 30000,
@@ -754,6 +750,136 @@ test('global settings build the flat GlobalSettingsPatch', async () => {
   await tick();
   assert.equal(calls[0].url, 'http://localhost/admin/settings');
   assert.deepEqual(sent(calls), { patch: GLOBAL_BASELINE });
+});
+
+test('global settings: preserve-untouched fields are omitted unless edited', async () => {
+  const { win, calls } = loadAdmin('settings.html', 'http://localhost/admin/settings', {
+    restore: (doc) => {
+      doc.querySelector('.chip-list[data-field="skipUrlPatterns"]').setAttribute('data-preserve-untouched', '');
+    },
+  });
+  submit(win, win.document.querySelector('form[data-admin-form]'));
+  await tick();
+  const patch = sent(calls).patch;
+  assert.equal('firecrawlBaseUrl' in patch, false);
+  assert.equal('camofoxBaseUrl' in patch, false);
+  assert.equal('skipUrlPatterns' in patch, false);
+  assert.equal('engine' in patch, false);
+  assert.equal('enginePriority' in patch, false);
+  assert.equal(patch.feedItemLimit, 10);
+
+  const edited = loadAdmin('settings.html', 'http://localhost/admin/settings', {
+    restore: (doc) => {
+      doc.querySelector('.chip-list[data-field="skipUrlPatterns"]').setAttribute('data-preserve-untouched', '');
+    },
+  });
+  const doc = edited.win.document;
+  (doc.querySelector('input[name="firecrawlBaseUrl"]') as any).value = 'http://localhost:3002';
+  const input = doc.querySelector('.chip-list[data-field="skipUrlPatterns"] .chip-input') as any;
+  input.value = 'example.com/quote/*';
+  input.dispatchEvent(new edited.win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  submit(edited.win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  const editedPatch = sent(edited.calls).patch;
+  assert.equal(editedPatch.firecrawlBaseUrl, 'http://localhost:3002');
+  assert.deepEqual(editedPatch.skipUrlPatterns, ['example.com/quote/*']);
+});
+
+test('global settings: a legacy invalid Camofox URL is preserved unless edited or cleared', async () => {
+  const renderLegacy = (doc: any) => {
+    const input = doc.querySelector('input[name="camofoxBaseUrl"]');
+    input.setAttribute('value', 'https://browser.example/proxy?route=api');
+    input.value = 'https://browser.example/proxy?route=api';
+  };
+  const untouched = loadAdmin('settings.html', 'http://localhost/admin/settings', { restore: renderLegacy });
+  submit(untouched.win, untouched.win.document.querySelector('form[data-admin-form]'));
+  await tick();
+  const patch = sent(untouched.calls).patch;
+  assert.equal('camofoxBaseUrl' in patch, false);
+  assert.equal(patch.feedItemLimit, 10);
+
+  const edited = loadAdmin('settings.html', 'http://localhost/admin/settings', { restore: renderLegacy });
+  const doc = edited.win.document;
+  (doc.querySelector('input[name="camofoxBaseUrl"]') as any).value = 'https://browser.example/proxy';
+  submit(edited.win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.equal(sent(edited.calls).patch.camofoxBaseUrl, 'https://browser.example/proxy');
+
+  const cleared = loadAdmin('settings.html', 'http://localhost/admin/settings', { restore: renderLegacy });
+  const clearDoc = cleared.win.document;
+  (clearDoc.querySelector('input[name="camofoxBaseUrl"]') as any).value = '';
+  submit(cleared.win, clearDoc.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.equal(sent(cleared.calls).patch.camofoxBaseUrl, '');
+});
+
+test('global settings: text baseline normalizes browser-stripped line breaks', async () => {
+  const raw = 'https://browser.example/proxy?route=api\n&x=1';
+  const { win, calls } = loadAdmin('settings.html', 'http://localhost/admin/settings', {
+    restore: (doc) => {
+      const input = doc.querySelector('input[name="camofoxBaseUrl"]');
+      input.setAttribute('value', raw);
+      input.value = raw.replace(/[\r\n]/g, '');
+    },
+  });
+  submit(win, win.document.querySelector('form[data-admin-form]'));
+  await tick();
+  const patch = sent(calls).patch;
+  assert.equal('camofoxBaseUrl' in patch, false);
+  assert.equal(patch.feedItemLimit, 10);
+});
+
+test('global settings: browser-restored preserve-marked scalars are compared to server-rendered values', async () => {
+  const { win, calls } = loadAdmin('settings.html', 'http://localhost/admin/settings', {
+    restore: (doc) => {
+      doc.querySelector('input[name="camofoxBaseUrl"]').value = '';
+      doc.querySelector('input[name="firecrawlBaseUrl"]').value = 'http://restored.example:3002';
+      doc.querySelector('select[name="engine"]').value = 'plain';
+    },
+  });
+  submit(win, win.document.querySelector('form[data-admin-form]'));
+  await tick();
+  const patch = sent(calls).patch;
+  assert.equal(patch.camofoxBaseUrl, '');
+  assert.equal(patch.firecrawlBaseUrl, 'http://restored.example:3002');
+  assert.equal(patch.engine, 'plain');
+});
+
+test('global settings: untouched engine choices are omitted while edited choices post', async () => {
+  const { win, calls } = loadAdmin('settings.html', 'http://localhost/admin/settings');
+  const doc = win.document;
+  (doc.querySelector('select[name="engine"]') as any).value = 'firecrawl';
+  const list = doc.querySelector('.reorder-list[data-field="enginePriority"]') as any;
+  click(win, list.querySelector('li[data-name="plain"] [data-reorder="down"]'));
+  submit(win, doc.querySelector('form[data-admin-form]'));
+  await tick();
+  const patch = sent(calls).patch;
+  assert.equal(patch.engine, 'firecrawl');
+  assert.deepEqual(patch.enginePriority, ['camofox', 'plain', 'firecrawl']);
+});
+
+test('global settings: invalid fallback placeholder preserves untouched and repairs to plain', async () => {
+  const withInvalidPlaceholder = (doc: any) => {
+    const select = doc.querySelector('select[name="engine"]');
+    select.innerHTML =
+      '<option value="" selected>Stored value is invalid — select an engine</option>' +
+      '<option value="plain">plain</option><option value="camofox">camofox</option><option value="firecrawl">firecrawl</option>';
+  };
+  const untouched = loadAdmin('settings.html', 'http://localhost/admin/settings', {
+    restore: withInvalidPlaceholder,
+  });
+  submit(untouched.win, untouched.win.document.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.equal('engine' in sent(untouched.calls).patch, false);
+
+  const repaired = loadAdmin('settings.html', 'http://localhost/admin/settings', {
+    restore: withInvalidPlaceholder,
+  });
+  const select = repaired.win.document.querySelector('select[name="engine"]') as any;
+  select.value = 'plain';
+  submit(repaired.win, repaired.win.document.querySelector('form[data-admin-form]'));
+  await tick();
+  assert.equal(sent(repaired.calls).patch.engine, 'plain');
 });
 
 test('global settings: 400 field errors are surfaced', async () => {

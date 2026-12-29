@@ -8,6 +8,7 @@ export const CONFIG_PATH = join(ROOT, 'config.yaml');
 export const ENV_PATH = join(ROOT, '.env');
 
 export interface BackendCamofoxConfig {
+  /** Explicit HTTP(S) endpoint; empty disables Camofox. */
   base_url: string;
   access_key: string;
   user_id: string;
@@ -47,10 +48,11 @@ export interface AppConfig {
      * article pages are fetched through the first engine; on fetch failure,
      * bot gate, or an empty/near-empty cleaned extraction the next engine in
      * the list advances. Plain fetch is tried first by default; camofox and
-     * firecrawl are fallbacks (firecrawl is skipped entirely when no API key
-     * is configured). An empty list disables the cascade and restores exact
-     * single-engine behavior via `engine`. Per-site override: config_json
-     * `extract.enginePriority`. */
+     * firecrawl are fallbacks (camofox is skipped unless its base_url is an
+     * explicit HTTP(S) URL, and firecrawl is skipped unless an API key or an
+     * explicit non-default endpoint is configured). An empty list disables the
+     * cascade and restores exact single-engine behavior via `engine`. Per-site
+     * override: config_json `extract.enginePriority`. */
     engine_priority: Array<'camofox' | 'firecrawl' | 'plain'>;
     /** Source-URL blacklist (host patterns): candidates whose URL — or
      *  canonical URL after a redirect — matches an entry are skipped BEFORE
@@ -145,7 +147,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   server: { host: '127.0.0.1', port: 3000 },
   backends: {
     camofox: {
-      base_url: 'http://192.168.2.95:9377',
+      base_url: '',
       access_key: '',
       user_id: 'rssify',
       request_timeout_ms: 60000,
@@ -207,6 +209,54 @@ export const DEFAULT_CONFIG: AppConfig = {
     keep_content_forever: true,
   },
 };
+
+/** Canonical Camofox base URL: HTTP(S), optional path prefix, no credentials/query/fragment. */
+export function camofoxBaseUrl(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  let url: URL;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+  if (url.username !== '' || url.password !== '') return null;
+  if (url.search !== '' || url.hash !== '') return null;
+  const basePath = url.pathname.replace(/\/+$/, '');
+  return url.origin + basePath;
+}
+
+/** A URL, not an access key or engine preference, enables Camofox. */
+export function camofoxConfigured(config: BackendCamofoxConfig): boolean {
+  return camofoxBaseUrl(config.base_url) !== null;
+}
+
+export function hasFirecrawlApiKey(config: BackendFirecrawlConfig): boolean {
+  return typeof config.api_key === 'string' && config.api_key.trim() !== '';
+}
+
+export function firecrawlEndpoint(config: BackendFirecrawlConfig): string | null {
+  if (typeof config.base_url !== 'string') return null;
+  let url: URL;
+  try {
+    url = new URL(config.base_url.trim());
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+  if (url.username !== '' || url.password !== '') return null;
+  if (url.search !== '' || url.hash !== '') return null;
+  const basePath = url.pathname.replace(/\/+$/, '');
+  url.pathname = `${basePath}/v2/scrape`;
+  return url.toString();
+}
+
+export function firecrawlConfigured(config: BackendFirecrawlConfig): boolean {
+  const endpoint = firecrawlEndpoint(config);
+  if (!endpoint) return false;
+  if (hasFirecrawlApiKey(config)) return true;
+  return new URL(endpoint).origin !== 'https://api.firecrawl.dev';
+}
 
 /** Effective sitemap recommendation languages, defensively normalized. */
 export function resolveSitemapLanguages(config: AppConfig): string[] {
@@ -294,7 +344,23 @@ export function loadConfig(paths: ConfigPaths = {}): AppConfig {
     disk = YAML.parse(readFileSync(resolved.configPath, 'utf8')) ?? {};
   }
   const merged = deepMerge(structuredClone(DEFAULT_CONFIG) as unknown, disk);
-  return walk(merged, env) as AppConfig;
+  preserveExplicitNullConfig(merged, disk);
+  const config = walk(merged, env) as AppConfig;
+  const diskDefaults =
+    disk && typeof disk === 'object' && !Array.isArray(disk)
+      ? (disk as { defaults?: unknown }).defaults
+      : undefined;
+  const hasDiskEngine =
+    !!diskDefaults &&
+    typeof diskDefaults === 'object' &&
+    !Array.isArray(diskDefaults) &&
+    Object.prototype.hasOwnProperty.call(diskDefaults, 'engine');
+  // Keep explicit selections and the legacy default for configured Firecrawl.
+  // With no selection or usable Firecrawl backend, match fresh config files.
+  if (!hasDiskEngine && config.defaults.engine === 'firecrawl' && !firecrawlConfigured(config.backends.firecrawl)) {
+    config.defaults.engine = 'plain';
+  }
+  return config;
 }
 
 /** Ensure config.yaml + .env exist with defaults on first run. */
@@ -302,7 +368,9 @@ export function ensureConfig(paths: ConfigPaths = {}): void {
   const resolved = resolveConfigPaths(paths);
   mkdirSync(dirname(resolved.configPath), { recursive: true });
   if (!existsSync(resolved.configPath)) {
-    writeFileSync(resolved.configPath, YAML.stringify(DEFAULT_CONFIG), 'utf8');
+    const generated = structuredClone(DEFAULT_CONFIG);
+    generated.defaults.engine = 'plain';
+    writeFileSync(resolved.configPath, YAML.stringify(generated), 'utf8');
   }
   mkdirSync(dirname(resolved.envPath), { recursive: true });
   if (!existsSync(resolved.envPath)) {
@@ -329,6 +397,28 @@ export function resolveBoilerplateMarkers(
   if (Array.isArray(perSite)) return perSite.map(String).filter((s) => s.trim() !== '');
   const global = config.defaults.boilerplate_markers;
   return Array.isArray(global) ? global : [];
+}
+
+function preserveExplicitNullConfig(merged: unknown, disk: unknown): void {
+  const isObj = (v: unknown): v is Record<string, unknown> =>
+    !!v && typeof v === 'object' && !Array.isArray(v);
+  if (!isObj(merged) || !isObj(disk)) return;
+  const diskDefaults = disk['defaults'];
+  if (isObj(diskDefaults) && Object.prototype.hasOwnProperty.call(diskDefaults, 'engine_priority') && diskDefaults['engine_priority'] === null) {
+    const mergedDefaults = merged['defaults'];
+    if (isObj(mergedDefaults)) mergedDefaults['engine_priority'] = null;
+  }
+  if (isObj(diskDefaults) && Object.prototype.hasOwnProperty.call(diskDefaults, 'engine') && diskDefaults['engine'] === null) {
+    const mergedDefaults = merged['defaults'];
+    if (isObj(mergedDefaults)) mergedDefaults['engine'] = null;
+  }
+  const diskBackends = disk['backends'];
+  const diskFirecrawl = isObj(diskBackends) ? diskBackends['firecrawl'] : undefined;
+  if (isObj(diskFirecrawl) && Object.prototype.hasOwnProperty.call(diskFirecrawl, 'base_url') && diskFirecrawl['base_url'] === null) {
+    const mergedBackends = merged['backends'];
+    const mergedFirecrawl = isObj(mergedBackends) ? mergedBackends['firecrawl'] : undefined;
+    if (isObj(mergedFirecrawl)) mergedFirecrawl['base_url'] = null;
+  }
 }
 
 function deepMerge(base: unknown, override: unknown): unknown {

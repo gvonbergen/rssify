@@ -6,12 +6,15 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { ROOT } from './logger.ts';
 import { resolveSitemapLanguages, type AppConfig } from './config.ts';
 import { buildBackends, type EngineName } from './backends/index.ts';
+import { resolveArticleEngines } from './engines.ts';
 import { INVALID_SAMPLE_REASON, projectFailureFields, type AddFailureFields } from './backends/diagnostics.ts';
 import type { FirecrawlLogger } from './backends/firecrawl.ts';
 import {
+  articleCooldownStore,
   getSection,
   getSite,
   insertSection,
@@ -35,6 +38,8 @@ import {
   discoverSitemapInventory,
   withAdvertisedSitemaps,
 } from './extract/sitemap.ts';
+import { articleBackendsForCandidate, isArticleDeferredError, type PublisherRetryInfo } from './backends/article-retry.ts';
+import { matchSkipPatterns, matchUrlBlacklist, resolveSkipUrlPatterns, resolveUrlBlacklist } from './skip.ts';
 import { withRateLimit, delayBandMs } from './scraper.ts';
 import { resolveLlmEndpoints, type LlmEndpointConfig } from './llm.ts';
 import {
@@ -216,6 +221,57 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+function articlePolicySnapshot(config: Record<string, unknown> | undefined): Record<string, unknown> {
+  const ext = isPlainObject(config?.['extract']) ? (config['extract'] as Record<string, unknown>) : {};
+  return {
+    enginePriority: ext['enginePriority'],
+    urlBlacklist: ext['urlBlacklist'],
+    url_blacklist: ext['url_blacklist'],
+    skipUrlPatterns: ext['skipUrlPatterns'],
+    skip_url_patterns: ext['skip_url_patterns'],
+  };
+}
+
+class SectionArticlePolicyChangedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SectionArticlePolicyChangedError';
+  }
+}
+
+function assertSectionArticlePolicyUnchanged(
+  db: Db,
+  site: string,
+  expected: Record<string, unknown>,
+): void {
+  const row = getSite(db, site);
+  if (!row) throw new SectionArticlePolicyChangedError(`site '${site}' no longer exists — section add aborted`);
+  let cfg: Record<string, unknown> = {};
+  try {
+    cfg = JSON.parse(row.config_json);
+  } catch {
+    cfg = {};
+  }
+  if (!isDeepStrictEqual(articlePolicySnapshot(cfg), expected)) {
+    throw new SectionArticlePolicyChangedError(`article policy for site '${site}' changed while adding the section — retry the add`);
+  }
+}
+
+function withoutArticlePolicyKeys(config: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...config };
+  const ext = out['extract'];
+  if (isPlainObject(ext)) {
+    const cleaned = { ...ext };
+    delete cleaned['enginePriority'];
+    delete cleaned['urlBlacklist'];
+    delete cleaned['url_blacklist'];
+    delete cleaned['skipUrlPatterns'];
+    delete cleaned['skip_url_patterns'];
+    out['extract'] = cleaned;
+  }
+  return out;
+}
+
 function mergeConfigDefaults(
   defaults: Record<string, unknown>,
   overrides: Record<string, unknown>,
@@ -228,6 +284,81 @@ function mergeConfigDefaults(
       : value;
   }
   return out;
+}
+
+function sameSitemapVerification(a: SitemapSourceRecord, b: SitemapSourceRecord): boolean {
+  return (
+    a.origin === b.origin &&
+    a.state === b.state &&
+    a.kind === b.kind &&
+    a.languages.join('\0') === b.languages.join('\0') &&
+    a.content === b.content &&
+    a.entryCount === b.entryCount &&
+    a.sampleCount === b.sampleCount &&
+    a.lastVerifiedAt === b.lastVerifiedAt &&
+    (a.note ?? null) === (b.note ?? null)
+  );
+}
+
+function sitemapHintsChanged(row: SitemapSourceRecord, prior: SitemapSourceRecord | undefined): boolean {
+  if (!prior) return true;
+  return (
+    (row.parentUrl ?? null) !== (prior.parentUrl ?? null) ||
+    (row.lastmod ?? null) !== (prior.lastmod ?? null) ||
+    row.lastSeenAt !== prior.lastSeenAt
+  );
+}
+
+function reconcileSitemapInventory(
+  current: SitemapSourceRecord[],
+  setup: SitemapSourceRecord[],
+  snapshot: SitemapSourceRecord[],
+  liveHasSelection: boolean,
+): SitemapSourceRecord[] {
+  const setupByUrl = new Map(setup.map((r) => [r.url, r]));
+  const snapshotByUrl = new Map(snapshot.map((r) => [r.url, r]));
+  const snapshotUrls = new Set(snapshot.map((r) => r.url));
+  const currentUrls = new Set(current.map((r) => r.url));
+  const merged: SitemapSourceRecord[] = [];
+  for (const row of current) {
+    const incoming = setupByUrl.get(row.url);
+    if (!incoming) {
+      merged.push({ ...row });
+      continue;
+    }
+    const prior = snapshotByUrl.get(row.url);
+    const liveVerifiedAt = row.lastVerifiedAt;
+    const setupVerifiedAt = incoming.lastVerifiedAt;
+    let liveVerificationWins: boolean;
+    if (liveVerifiedAt !== setupVerifiedAt) {
+      liveVerificationWins =
+        liveVerifiedAt !== null && (setupVerifiedAt === null || liveVerifiedAt > setupVerifiedAt);
+    } else {
+      liveVerificationWins =
+        (!prior || !sameSitemapVerification(row, prior)) &&
+        (!prior || sameSitemapVerification(incoming, prior));
+    }
+    const verification = liveVerificationWins ? row : incoming;
+    const hints = sitemapHintsChanged(row, prior) ? row : incoming;
+    const next: SitemapSourceRecord = { ...verification };
+    if (hints.parentUrl) next.parentUrl = hints.parentUrl;
+    else delete next.parentUrl;
+    if (hints.lastmod) next.lastmod = hints.lastmod;
+    else delete next.lastmod;
+    next.lastSeenAt = hints.lastSeenAt;
+    next.selected = row.selected;
+    next.selectionSource = row.selectionSource;
+    next.firstSeenAt = row.firstSeenAt;
+    merged.push(next);
+  }
+  for (const incoming of setup) {
+    if (currentUrls.has(incoming.url) || snapshotUrls.has(incoming.url)) continue;
+    merged.push({
+      ...incoming,
+      selected: liveHasSelection && incoming.selected,
+    });
+  }
+  return merged;
 }
 
 async function loadScraperFor(site: string, modulePath: string): Promise<SiteScraper> {
@@ -343,6 +474,15 @@ function sitemapSetupSummary(
 /** Every dry-run candidate was deferred by the source itself (not an error). */
 export class DryRunDeferredError extends Error {}
 
+class DryRunInsufficientCandidatesError extends Error {
+  count: number;
+  constructor(count: number) {
+    super(`found only ${count} candidate(s)`);
+    this.name = 'DryRunInsufficientCandidatesError';
+    this.count = count;
+  }
+}
+
 export type AddPhase =
   | 'registration-check'
   | 'robots-check'
@@ -371,6 +511,7 @@ export type AddEvent =
   | { stage: 'sitemap-inventory'; sitemapInventory?: 'partial' | 'throttled' }
   | ({ stage: 'candidate-parse-failed' } & AddFailureFields)
   | { stage: 'provider-retry'; provider: 'firecrawl'; apiStatus: 429; waitSeconds: number }
+  | { stage: 'provider-retry'; provider: PublisherRetryInfo['provider']; status: 429; waitSeconds: number }
   | ({ stage: 'provider-retry-failed'; provider: 'firecrawl' } & Omit<AddFailureFields, 'provider'>);
 
 export type AddEventStage = AddEvent['stage'];
@@ -400,7 +541,7 @@ export function addFailureDetails(error: unknown): AddFailureDetails {
     error = error.cause;
   }
   if (error instanceof DryRunDeferredError) reason = 'sample articles were not ready';
-  const causeFields = projectFailureFields(error);
+  const causeFields = projectAddFailureFields(error);
   const { reason: causeReason, ...causeStatus } = causeFields;
   const lastSample = sampleExhausted && Object.keys(causeFields).length > 0
     ? { ...causeStatus, ...(causeReason ? { reason: causeReason } : {}) }
@@ -419,6 +560,13 @@ export function addFailureDetails(error: unknown): AddFailureDetails {
   };
 }
 
+function projectAddFailureFields(error: unknown): AddFailureFields {
+  if (!isArticleDeferredError(error)) return projectFailureFields(error);
+  return error.reason === 'throttle'
+    ? { ...projectFailureFields({ provider: error.engine }), status: 429 }
+    : { reason: 'article host cooldown active' };
+}
+
 function providerRetryLogger(onEvent?: (event: AddEvent) => void): FirecrawlLogger | undefined {
   if (!onEvent) return undefined;
   return {
@@ -433,10 +581,12 @@ function providerRetryLogger(onEvent?: (event: AddEvent) => void): FirecrawlLogg
 }
 
 /**
- * Side-effect-free dry run: load module, discover on the initial section, then
- * parse ONE candidate. No DB writes, no content files; an LLM-consuming
- * module (youtube-channel) may make its transcript/LLM calls — that is the
- * point of validating the pipeline at add time.
+ * Dry run: load module, discover on the initial section, then parse candidates
+ * until one validates (up to 3 tries). It writes no site/section/content state
+ * and no module files, but a sample that receives a publisher 429 persists the
+ * shared per-host article cooldown in the DB. An LLM-consuming module
+ * (youtube-channel) may make its transcript/LLM calls — that is the point of
+ * validating the pipeline at add time.
  */
 export async function dryRun(opts: {
   site: string;
@@ -451,10 +601,15 @@ export async function dryRun(opts: {
   followDepth?: number;
   followUntil404?: boolean;
   llm?: { endpoints: LlmEndpointConfig[]; language: string };
+  articleEngines: EngineName[];
+  urlBlacklist: string[];
+  skipUrlPatterns: string[];
+  minCandidates?: number;
   sitemapStore?: SitemapStore;
   sitemapProbeCache?: Map<string, SitemapProbeRecord>;
   sitemapLanguages?: string[];
   sitemapBackoff?: ScraperContext['sitemapBackoff'];
+  articleBackendsFor?: (url: string) => Backends;
   onEvent?: (event: AddEvent) => void;
 }): Promise<{ candidates: DiscoveredItem[]; article: Article }> {
   opts.onEvent?.({ stage: 'dry-run-discover' });
@@ -483,8 +638,8 @@ export async function dryRun(opts: {
     },
     trackedEvent,
   );
-  const candidates = await scraper.discover(ctx, opts.backends, opts.section);
-  if (!candidates || candidates.length === 0) {
+  const discovered = await scraper.discover(ctx, opts.backends, opts.section);
+  if (!discovered || discovered.length === 0) {
     const reason = sitemapBlock === 'cooldown'
       ? 'publisher sitemap cooldown from an earlier run skipped discovery'
       : sitemapBlock === 'throttled'
@@ -492,25 +647,38 @@ export async function dryRun(opts: {
         : 'no candidate articles found';
     throw new AddValidationError('discover returned no candidates for the index URL', reason);
   }
+  if (opts.minCandidates !== undefined && discovered.length < opts.minCandidates) {
+    throw new DryRunInsufficientCandidatesError(discovered.length);
+  }
+  const allowedCandidates = discovered.filter(
+    (cand) =>
+      !matchUrlBlacklist(cand.url, opts.urlBlacklist) && !matchSkipPatterns(cand.url, opts.skipUrlPatterns),
+  );
+  if (allowedCandidates.length === 0) {
+    throw new Error('discover returned no usable candidates for the index URL');
+  }
   opts.onEvent?.({ stage: 'dry-run-parse' });
+  const articleBackendsFor = opts.articleBackendsFor ?? (() => opts.backends);
   const article = await parseFirstValid(
     scraper,
     ctx,
-    opts.backends,
-    candidates,
+    allowedCandidates,
     opts.logBuf,
+    articleBackendsFor,
+    opts.articleEngines,
     opts.onEvent,
   );
-  return { candidates, article };
+  return { candidates: discovered, article };
 }
 
 /** Try up to 3 candidates before giving up on the dry-run validation parse. */
 async function parseFirstValid(
   scraper: SiteScraper,
   ctx: ScraperContext,
-  backends: Backends,
   candidates: DiscoveredItem[],
   logBuf: string[],
+  articleBackendsFor: (url: string) => Backends,
+  articleEngines: EngineName[],
   onEvent?: (event: AddEvent) => void,
 ): Promise<Article> {
   let lastErr: unknown = null;
@@ -518,40 +686,42 @@ async function parseFirstValid(
   let deferred = 0;
   for (const cand of candidates.slice(0, 3)) {
     attempted++;
-    try {
-      const article = await scraper.parse(ctx, backends, cand);
-      if (article?.skip) {
-        // A module-declared deferral (e.g. a scheduled YouTube premiere): the
-        // candidate is deliberately not indexed yet — try the next one.
-        deferred++;
-        lastErr = new Error(`parse deferred ${cand.url} (${article.skip})`);
-        logBuf.push(`dry-run parse deferred ${cand.url}: ${article.skip}`);
-        continue;
+    const articleBackends = articleBackendsFor(cand.url);
+    for (const engine of articleEngines) {
+      const attemptCtx = engine === ctx.engine ? ctx : { ...ctx, engine };
+      try {
+        const article = await scraper.parse(attemptCtx, articleBackends, cand);
+        if (article?.skip) {
+          // A module-declared deferral (e.g. a scheduled YouTube premiere): the
+          // candidate is deliberately not indexed yet — try the next one.
+          deferred++;
+          lastErr = new Error(`parse deferred ${cand.url} (${article.skip})`);
+          logBuf.push(`dry-run parse deferred ${cand.url}: ${article.skip}`);
+          break;
+        }
+        // An empty title is valid here: generic modules leave the title to
+        // central metadata extraction so missing sitemap hints cannot shadow a
+        // real page headline with a placeholder (persistArticle supplies the
+        // final fallback when the page truly has none).
+        if (
+          article &&
+          article.url &&
+          typeof article.title === 'string' &&
+          typeof article.html === 'string' &&
+          article.html
+        ) {
+          return article;
+        }
+        lastErr = Object.assign(new Error(`parse returned an invalid Article for ${cand.url} (url and non-empty html required)`), { reason: INVALID_SAMPLE_REASON });
+        onEvent?.({ stage: 'candidate-parse-failed', reason: INVALID_SAMPLE_REASON });
+      } catch (e) {
+        lastErr = e;
+        logBuf.push(`dry-run parse of ${cand.url} via ${engine} failed: ${String(e).slice(0, 160)}`);
+        if (e instanceof SectionArticlePolicyChangedError) throw e;
+        if (isArticleDeferredError(e)) e.engine ??= engine;
+        onEvent?.({ stage: 'candidate-parse-failed', ...projectAddFailureFields(e) });
+        if (isArticleDeferredError(e)) break;
       }
-      // An empty title is valid here: generic modules leave the title to
-      // central metadata extraction so missing sitemap hints cannot shadow a
-      // real page headline with a placeholder (persistArticle supplies the
-      // final fallback when the page truly has none).
-      if (
-        article &&
-        article.url &&
-        typeof article.title === 'string' &&
-        typeof article.html === 'string' &&
-        article.html
-      ) {
-        return article;
-      }
-      const invalid = new Error(`parse returned an invalid Article for ${cand.url} (url and non-empty html required)`) as Error & { reason?: string };
-      invalid.reason = INVALID_SAMPLE_REASON;
-      lastErr = invalid;
-      onEvent?.({ stage: 'candidate-parse-failed', reason: INVALID_SAMPLE_REASON });
-    } catch (e) {
-      lastErr = e;
-      logBuf.push(`dry-run parse of ${cand.url} failed: ${String(e).slice(0, 160)}`);
-      onEvent?.({
-        stage: 'candidate-parse-failed',
-        ...projectFailureFields(e),
-      });
     }
   }
   if (deferred > 0 && deferred === attempted) {
@@ -630,6 +800,26 @@ export async function add(
   if (!existingSite && deriveSectionId(url) === 'admin') {
     throw new AddValidationError("derived section 'admin' is invalid or reserved", 'the derived section name is reserved');
   }
+  let storedSiteConfig: Record<string, unknown> = {};
+  let mergedSiteConfig: Record<string, unknown> = {};
+  let sidecarSiteConfig: Record<string, unknown> | null = null;
+  let savedArticlePolicy: Record<string, unknown> | null = null;
+  if (existingSite) {
+    try {
+      storedSiteConfig = JSON.parse(existingSite.config_json);
+    } catch {
+      storedSiteConfig = {};
+    }
+    const sidecar = sidecarConfig('sites', existingSite.site);
+    sidecarSiteConfig = sidecar ? withoutArticlePolicyKeys(sidecar.config) : null;
+    mergedSiteConfig = sidecarSiteConfig
+      ? mergeConfigDefaults(sidecarSiteConfig, storedSiteConfig)
+      : storedSiteConfig;
+    savedArticlePolicy = articlePolicySnapshot(storedSiteConfig);
+  }
+  const resolvedArticle = resolveArticleEngines(config, existingSite ? storedSiteConfig : {});
+  if (resolvedArticle.error) throw new Error(resolvedArticle.error);
+  const articleEngines = resolvedArticle.engines;
   // robots.txt gate (ADD-TIME ONLY) — runs before ANY discovery or
   // registration side effect (no index fetch, no module writes, no DB rows):
   // a robots.txt that disallows the requested URL refuses the add unless
@@ -668,19 +858,9 @@ export async function add(
     if (getSection(db, existingSite.site, section)) {
       throw new AddValidationError(`section '${section}' already registered on site '${existingSite.site}'`, 'the feed section is already registered');
     }
-    let storedConfig: Record<string, unknown> = {};
-    try {
-      storedConfig = JSON.parse(existingSite.config_json);
-    } catch {
-      /* ignore */
-    }
-    const sidecar = sidecarConfig('sites', existingSite.site);
-    const mergedConfig = sidecar
-      ? mergeConfigDefaults(sidecar.config, storedConfig)
-      : storedConfig;
     // This add's robots.txt capture feeds the registration-time dry run;
     // the persisted site config is refreshed alongside the section commit.
-    const configInputs = withAdvertisedSitemaps(mergedConfig, advertisedSitemaps);
+    const configInputs = withAdvertisedSitemaps(mergedSiteConfig, advertisedSitemaps);
     const indexUrl = optionalIndexUrl(url, section);
     const title = prettify(section);
     const sectionRef: SectionRef = { section, indexUrl };
@@ -690,26 +870,52 @@ export async function add(
     // Every sitemap request (and the dry run's other backend fetches) sleeps
     // in the band first; the wrapper is the only pacer — no second sleep
     // anywhere in the discovery path.
-    const pacedBackends = withRateLimit(
-      backends,
-      delayBandMs(configInputs, config.defaults.scrape_delay),
-      existingSite.site,
-      // The wrapper logs through the pino-shaped Logger; the add path logs
-      // into a string buffer, so the adapter above stands in for it.
-      rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
-    );
+    const sitemapBackoff = sitemapBackoffStore(db);
+    const articleCooldown = articleCooldownStore(db);
+    const band = delayBandMs(configInputs, config.defaults.scrape_delay);
+    const makePaced = (b: Backends): Backends =>
+      withRateLimit(
+        b,
+        band,
+        existingSite.site,
+        // The wrapper logs through the pino-shaped Logger; the add path logs
+        // into a string buffer, so the adapter above stands in for it.
+        rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
+      );
+    const pacedBackends = makePaced(backends);
+    const sectionArticlePolicy = savedArticlePolicy!;
+    const articleBackendsFor = (targetUrl: string): Backends =>
+      articleBackendsForCandidate(
+        backends,
+        {
+          cooldown: articleCooldown,
+          url: targetUrl,
+          onDispatch: () =>
+            assertSectionArticlePolicyUnchanged(db, existingSite.site, sectionArticlePolicy),
+          onPublisherRetry: (info) =>
+            emit?.({ stage: 'provider-retry', provider: info.provider, status: 429, waitSeconds: info.waitSeconds }),
+        },
+        makePaced,
+      );
     const existingSources = listSitemapSources(db, existingSite.site);
     const sitemapStore = createMemorySitemapStore(existingSources, 'setup');
     const sitemapProbeCache = new Map<string, SitemapProbeRecord>();
     const sitemapLanguages = resolveSitemapLanguages(config);
+    if (savedArticlePolicy) assertSectionArticlePolicyUnchanged(db, existingSite.site, savedArticlePolicy);
+    const urlBlacklist = resolveUrlBlacklist(config, storedSiteConfig);
+    const skipUrlPatterns = resolveSkipUrlPatterns(config, storedSiteConfig);
     await dryRun({
       site: existingSite.site,
       modulePath,
       section: sectionRef,
       configInputs,
       backends: pacedBackends,
+      articleBackendsFor,
       logBuf: log,
       engine,
+      articleEngines,
+      urlBlacklist,
+      skipUrlPatterns,
       discoverMax: config.defaults.discover_max,
       follow: config.defaults.follow,
       followDepth: config.defaults.follow_depth,
@@ -717,7 +923,7 @@ export async function add(
       sitemapStore,
       sitemapProbeCache,
       sitemapLanguages,
-      sitemapBackoff: sitemapBackoffStore(db),
+      sitemapBackoff,
       onEvent: emit,
     });
     // Inventory: an existing feed with saved sources may auto-select newly
@@ -739,10 +945,9 @@ export async function add(
         store: sitemapStore,
         probeCache: sitemapProbeCache,
         languages: sitemapLanguages,
-        backoff: sitemapBackoffStore(db),
+        backoff: sitemapBackoff,
       },
     );
-    const existingSelected = existingSources.some((s) => s.selected);
     emit?.({ stage: 'sitemap-check' });
     let inventory: SitemapSourceRecord[] = [];
     let inventoryState: 'partial' | 'throttled' | undefined;
@@ -754,27 +959,53 @@ export async function add(
         config: configInputs,
         store: sitemapStore,
         languages: sitemapLanguages,
-        autoSelect: existingSelected,
+        autoSelect: true,
       });
     } catch (e) {
       inventoryState = isSitemapThrottledError(e) ? 'throttled' : 'partial';
       log.push(`sitemap inventory warning: ${String((e as Error)?.message ?? e)}`);
       inventory = await sitemapStore.listSources();
     }
-    sitemapSetupSummary(log, inventory, sitemapLanguages, existingSelected, emit, inventoryState);
-    emit?.({ stage: 'registration' });
-    insertSection(db, {
-      site: existingSite.site,
-      section,
-      index_url: indexUrl,
-      title,
-      description: '',
-      created_at: nowMs(),
-    });
-    updateSiteConfig(db, existingSite.site, JSON.stringify(configInputs));
-    replaceSitemapSources(db, existingSite.site, inventory);
+    let committedInventory = inventory;
+    db.transaction(() => {
+      assertSectionArticlePolicyUnchanged(db, existingSite.site, sectionArticlePolicy);
+      const currentRow = getSite(db, existingSite.site);
+      let currentConfig: Record<string, unknown> = {};
+      try {
+        currentConfig = JSON.parse(currentRow?.config_json ?? '{}');
+      } catch {
+        currentConfig = {};
+      }
+      const nextConfig = withAdvertisedSitemaps(
+        sidecarSiteConfig
+          ? mergeConfigDefaults(sidecarSiteConfig, currentConfig)
+          : currentConfig,
+        advertisedSitemaps,
+      );
+      const currentSources = listSitemapSources(db, existingSite.site);
+      const liveHasSelection = currentSources.some((s) => s.selected);
+      const reconciled = reconcileSitemapInventory(
+        currentSources,
+        inventory,
+        existingSources,
+        liveHasSelection,
+      );
+      insertSection(db, {
+        site: existingSite.site,
+        section,
+        index_url: indexUrl,
+        title,
+        description: '',
+        created_at: nowMs(),
+      });
+      updateSiteConfig(db, existingSite.site, JSON.stringify(nextConfig));
+      replaceSitemapSources(db, existingSite.site, reconciled);
+      committedInventory = listSitemapSources(db, existingSite.site);
+      sitemapSetupSummary(log, committedInventory, sitemapLanguages, liveHasSelection, emit, inventoryState);
+      emit?.({ stage: 'registration' });
+    })();
     log.push(`Registered section '${section}' on existing site '${existingSite.site}' (index: ${indexUrl})`);
-    return { site: existingSite.site, section, newDomain: false, log, sitemapSources: inventory };
+    return { site: existingSite.site, section, newDomain: false, log, sitemapSources: committedInventory };
   }
 
   // ---- Mode A: the app realizes extraction on its own (generic adaptive
@@ -793,6 +1024,7 @@ export async function add(
     siteName,
     advertisedSitemaps,
     log,
+    articleEngines,
     emit,
   );
   if (auto.ok) return auto.result;
@@ -819,6 +1051,7 @@ async function tryGenericAdd(
   name: string,
   advertisedSitemaps: string[],
   log: string[],
+  articleEngines: EngineName[],
   onEvent?: (event: AddEvent) => void,
 ): Promise<GenericAddOutcome> {
   onEvent?.({ stage: 'feed-profile' });
@@ -858,27 +1091,49 @@ async function tryGenericAdd(
   // Same pacing rule as Mode B: the shared rate-limit wrapper over the
   // effective delay band (a new site has no stored override yet, so the
   // global `defaults.scrape_delay` applies). The wrapper is the only pacer.
-  const pacedBackends = withRateLimit(
-    backends,
-    delayBandMs(configJson, config.defaults.scrape_delay),
-    ident,
-    rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
-  );
+  const sitemapBackoff = sitemapBackoffStore(db);
+  const articleCooldown = articleCooldownStore(db);
+  const band = delayBandMs(configJson, config.defaults.scrape_delay);
+  const makePaced = (b: Backends): Backends =>
+    withRateLimit(
+      b,
+      band,
+      ident,
+      rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
+    );
+  const pacedBackends = makePaced(backends);
+  const articleBackendsFor = (targetUrl: string): Backends =>
+    articleBackendsForCandidate(
+      backends,
+      {
+        cooldown: articleCooldown,
+        url: targetUrl,
+        onPublisherRetry: (info) =>
+          onEvent?.({ stage: 'provider-retry', provider: info.provider, status: 429, waitSeconds: info.waitSeconds }),
+      },
+      makePaced,
+    );
 
   const sectionRef: SectionRef = { section, indexUrl };
   const sitemapStore = createMemorySitemapStore([], 'setup');
   const sitemapProbeCache = new Map<string, SitemapProbeRecord>();
   const sitemapLanguages = resolveSitemapLanguages(config);
-  let dry: { candidates: DiscoveredItem[]; article: Article };
+  const urlBlacklist = resolveUrlBlacklist(config, configJson);
+  const skipUrlPatterns = resolveSkipUrlPatterns(config, configJson);
   try {
-    dry = await dryRun({
+    await dryRun({
       site: ident,
       modulePath,
       section: sectionRef,
       configInputs: configJson,
       backends: pacedBackends,
+      articleBackendsFor,
       logBuf: log,
       engine,
+      articleEngines,
+      urlBlacklist,
+      skipUrlPatterns,
+      minCandidates: 3,
       discoverMax: config.defaults.discover_max,
       follow: config.defaults.follow,
       followDepth: config.defaults.follow_depth,
@@ -886,29 +1141,28 @@ async function tryGenericAdd(
       sitemapStore,
       sitemapProbeCache,
       sitemapLanguages,
-      sitemapBackoff: sitemapBackoffStore(db),
+      sitemapBackoff,
       onEvent,
     });
   } catch (e) {
-    log.push(`auto-extraction dry-run failed: ${String(e)}`);
     onEvent?.({ stage: 'dry-run-failed' });
+    let why: string;
+    if (e instanceof DryRunInsufficientCandidatesError) {
+      log.push(`auto-extraction found only ${e.count} candidate(s)`);
+      why = e.message;
+    } else {
+      log.push(`auto-extraction dry-run failed: ${String(e)}`);
+      why = String(e).replace(/^Error:\s*/, '');
+    }
     rmSync(join(ROOT, modulePath), { force: true });
     rmSync(configFile, { force: true });
     return {
       ok: false,
-      detail: discoveryFailureDetail(url, log, String(e).replace(/^Error:\s*/, '')),
+      detail: discoveryFailureDetail(url, log, why),
       cause: e,
-    };
-  }
-  if (dry.candidates.length < 3) {
-    log.push(`auto-extraction found only ${dry.candidates.length} candidate(s)`);
-    rmSync(join(ROOT, modulePath), { force: true });
-    rmSync(configFile, { force: true });
-    return {
-      ok: false,
-      detail: discoveryFailureDetail(url, log, `found only ${dry.candidates.length} candidate(s)`),
-      reason: 'fewer than three candidate articles found',
-      phase: 'dry-run-validation',
+      ...(e instanceof DryRunInsufficientCandidatesError
+        ? { reason: 'fewer than three candidate articles found', phase: 'dry-run-validation' as const }
+        : {}),
     };
   }
 
@@ -932,7 +1186,7 @@ async function tryGenericAdd(
       store: sitemapStore,
       probeCache: sitemapProbeCache,
       languages: sitemapLanguages,
-      backoff: sitemapBackoffStore(db),
+      backoff: sitemapBackoff,
     },
   );
   onEvent?.({ stage: 'sitemap-check' });
@@ -1221,6 +1475,9 @@ async function youtubeChannelAdd(
       backends,
       logBuf: log,
       engine: config.defaults.engine,
+      articleEngines: ['plain'],
+      urlBlacklist: [],
+      skipUrlPatterns: [],
       discoverMax: config.defaults.discover_max,
       follow: config.defaults.follow,
       followDepth: config.defaults.follow_depth,

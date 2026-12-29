@@ -240,17 +240,23 @@ When updating this file, preserve this bar for all agents and keep entries conci
   (`src/engines.ts`): per-site `extract.enginePriority` → global
   `defaults.engine_priority` (default `['plain','camofox','firecrawl']`) →
   legacy single `defaults.engine`. `filterConfiguredEngines` drops unconfigured
-  firecrawl but never returns an empty list.
+  Camofox and unconfigured Firecrawl (a keyless explicit non-default Firecrawl
+  endpoint stays usable). `resolveArticleEngines` fails before dispatch when a
+  malformed/non-empty invalid priority or an invalid selected fallback
+  `defaults.engine` leaves no usable engine (the fallback is validated only
+  when no non-empty priority list is ahead of it); there is no
+  unconfigured-Firecrawl exception.
 - Two halves: fetch errors advance in `runSiteScrape`'s parse loop; empty/
   near-empty cleaned bodies advance inside `persistArticle` via the
   `FetchCascade` seam (`{ engines, startIndex, refetch }` in src/contract.ts).
   Picture items are exempt (a photo card never triggers fallback-engine spend).
 - Discovery is NOT cascaded and NOT priority-driven — index/listing pages stay
-  on the legacy single `defaults.engine` (the pre-cascade browser default), so
-  JS-rendered listing pages keep their existing engine on upgrade; Google News
-  feed discovery is hardcoded plain HTTP in `sites/googlenews.ts`. `persistArticle`
-  without a cascade is byte-for-byte legacy behavior; `engine_priority: []`
-  restores exact single-engine behavior.
+  on the single `defaults.engine`. `loadConfig` only infers `plain` when
+  `defaults.engine` is omitted and Firecrawl is unconfigured; an explicit
+  setting (including an older generated `firecrawl` or `camofox`) is preserved.
+  Google News feed discovery is hardcoded plain HTTP in `sites/googlenews.ts`.
+  `persistArticle` without a cascade is byte-for-byte legacy behavior;
+  `engine_priority: []` restores exact single-engine behavior.
 - Tests: test/fetch-cascade.test.ts (resolution rules, near-empty advance,
   picture exemption, exhaustion, end-to-end runSiteScrape via a fake module
   written into git-ignored sites/ at test time).

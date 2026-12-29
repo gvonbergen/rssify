@@ -92,7 +92,11 @@ function progressMessage(event: AddEvent): string {
       if (event.sitemapInventory === 'throttled') return 'Publisher sitemap requests were rate limited during inventory; continuing registration with partial results';
       if (event.sitemapInventory === 'partial') return 'Sitemap inventory stopped early; continuing registration with partial results';
       return 'Finished reviewing sitemap sources';
-    case 'provider-retry': return `firecrawl API rate limited the request (HTTP 429); retrying in ${event.waitSeconds}s`;
+    case 'provider-retry':
+      if ('apiStatus' in event) {
+        return `firecrawl API rate limited the request (HTTP 429); retrying in ${event.waitSeconds}s`;
+      }
+      return `Publisher rate limited the request (HTTP 429); cooldown planned for ${event.waitSeconds}s`;
     case 'provider-retry-failed': {
       const reason = outcomeReason(event);
       return `firecrawl request failed after retry${reason ? `: ${reason}` : ''}`;

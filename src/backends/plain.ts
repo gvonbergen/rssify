@@ -65,10 +65,14 @@ export class PlainBackend {
       err.status = res.status;
       err.provider = 'plain';
       if (res.status === 429) {
-        // Surface the server's Retry-After so throttle-aware callers (the
-        // sitemap backoff) can honour it instead of guessing a cooldown.
+        // Surface Retry-After to sitemap backoff and plain article retry.
         const ra = parseRetryAfterMs(res.headers.get('retry-after'));
         if (ra !== null) err.retryAfterMs = ra;
+        try {
+          await res.body?.cancel();
+        } catch {
+          /* ignore cancellation failures */
+        }
       }
       throw err;
     }
