@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { configGet, configSet, DEFAULT_CONFIG, ensureConfig, loadConfig, loadEnvFile } from '../src/config.ts';
+import { configGet, configSet, DEFAULT_CONFIG, ensureConfig, firecrawlConfigured, firecrawlEndpoint, loadConfig, loadEnvFile } from '../src/config.ts';
 import { makeTempDir, removeTempDir } from './helpers.ts';
 
 test('loadEnvFile parses comments, whitespace, quoted values, and malformed lines', async () => {
@@ -76,7 +76,7 @@ test('loadConfig surfaces malformed YAML instead of silently using unsafe defaul
   }
 });
 
-test('ensureConfig writes plain explicitly while an omitted engine keeps the firecrawl fallback', async () => {
+test('an omitted engine matches fresh config unless Firecrawl is configured; explicit choices win', async () => {
   const dir = await makeTempDir();
   try {
     const paths = {
@@ -86,11 +86,64 @@ test('ensureConfig writes plain explicitly while an omitted engine keeps the fir
     ensureConfig(paths);
     assert.equal(loadConfig(paths).defaults.engine, 'plain');
 
-    const legacyPath = join(dir, 'legacy.yaml');
-    await writeFile(legacyPath, 'defaults:\n  follow: false\n', 'utf8');
-    const legacy = loadConfig({ configPath: legacyPath, envPath: join(dir, '.env') });
-    assert.equal(legacy.defaults.engine, 'firecrawl');
+    const existing = { configPath: join(dir, 'existing.yaml'), envPath: join(dir, '.env') };
+    for (const [yaml, engine] of [
+      ['server:\n  host: 0.0.0.0\n  port: 3000\n', 'plain'],
+      ['backends:\n  firecrawl:\n    api_key: test-key\n', 'firecrawl'],
+      ['backends:\n  firecrawl:\n    base_url: http://localhost:3002\n', 'firecrawl'],
+      ['backends:\n  firecrawl:\n    api_key: test-key\n    base_url: ""\n', 'plain'],
+      ['defaults:\n  engine: firecrawl\n', 'firecrawl'],
+      ['defaults:\n  engine: camofox\n', 'camofox'],
+      ['defaults:\n  engine: plain\nbackends:\n  firecrawl:\n    api_key: test-key\n', 'plain'],
+    ]) {
+      await writeFile(existing.configPath, yaml, 'utf8');
+      assert.equal(loadConfig(existing).defaults.engine, engine, yaml);
+    }
   } finally {
     await removeTempDir(dir);
   }
+});
+
+test('loadConfig preserves explicit null engine priority and Firecrawl base URL', async () => {
+  const dir = await makeTempDir();
+  try {
+    const configPath = join(dir, 'config.yaml');
+    await writeFile(
+      configPath,
+      'backends:\n  firecrawl:\n    api_key: test-key\n    base_url: null\ndefaults:\n  engine: plain\n  engine_priority: null\n',
+      'utf8',
+    );
+    const config = loadConfig({ configPath, envPath: join(dir, '.env') });
+    assert.equal(config.defaults.engine_priority as unknown, null);
+    assert.equal(config.backends.firecrawl.base_url as unknown, null);
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
+test('firecrawl endpoint construction rejects unusable URLs and preserves path prefixes', () => {
+  const fc = structuredClone(DEFAULT_CONFIG.backends.firecrawl);
+  fc.api_key = 'test-key';
+  fc.base_url = 'https://firecrawl.example/proxy';
+  assert.equal(firecrawlConfigured(fc), true);
+  assert.equal(firecrawlEndpoint(fc), 'https://firecrawl.example/proxy/v2/scrape');
+
+  fc.base_url = 'https://firecrawl.example/proxy/?route=api';
+  assert.equal(firecrawlConfigured(fc), false);
+  assert.equal(firecrawlEndpoint(fc), null);
+
+  fc.base_url = 'https://firecrawl.example/proxy#fragment';
+  assert.equal(firecrawlConfigured(fc), false);
+  assert.equal(firecrawlEndpoint(fc), null);
+
+  fc.base_url = 'https://user:pass@firecrawl.example';
+  assert.equal(firecrawlConfigured(fc), false);
+  assert.equal(firecrawlEndpoint(fc), null);
+
+  fc.api_key = '';
+  fc.base_url = 'http://localhost:3002/prefix';
+  assert.equal(firecrawlConfigured(fc), true);
+  assert.equal(firecrawlEndpoint(fc), 'http://localhost:3002/prefix/v2/scrape');
+  fc.base_url = 'https://api.firecrawl.dev';
+  assert.equal(firecrawlConfigured(fc), false);
 });

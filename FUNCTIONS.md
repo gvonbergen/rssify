@@ -526,15 +526,16 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
 
 `runSiteScrape(db, config, site, section?)` is the engine. Flow per section:
 
-0. **fetch cascade order**: `resolveEnginePriority(config, siteCfg)` (per-site
-   `extract.enginePriority` → `defaults.engine_priority` → legacy single
-   `defaults.engine`), filtered by `filterConfiguredEngines` (Camofox skipped
-   unless `backends.camofox.base_url` is a valid HTTP(S) URL; Firecrawl skipped
-   unless an API key or an explicit non-default endpoint is configured; returns
-   an empty list when nothing usable remains except the legacy single-Firecrawl
-   error path, and `runSiteScrape` then records a configuration error).
+0. **fetch cascade order**: `resolveArticleEngines(config, siteCfg)` resolves
+   per-site `extract.enginePriority` → `defaults.engine_priority` → single
+   `defaults.engine` and filters the result with `filterConfiguredEngines`
+   (Camofox skipped unless `backends.camofox.base_url` is a valid HTTP(S) URL;
+   Firecrawl skipped unless an API key or an explicit non-default endpoint is
+   configured). A malformed/non-empty invalid priority, invalid
+   `defaults.engine`, or empty eligible list produces a configuration error
+   before any discovery/fetch; there is no unconfigured-Firecrawl exception.
    `youtube-channel` sites always use `plain`. Discovery is NOT cascaded
-   and NOT priority-driven — listing/index discovery uses the legacy
+   and NOT priority-driven — listing/index discovery uses the single
    `defaults.engine`; generic sites run sitemap-first discovery over their
    selected sitemap inventory (§8b), falling back to the registered listing
    page when no selected source is usable; setup/store-less contexts probe
@@ -702,7 +703,7 @@ then `${VAR}` env expansion. Secrets (`*api_key*`) live in `.env`
 | `ConfigPaths` | interface | Optional `configPath` / `envPath` overrides accepted by the loaders and settings writers |
 | `DEFAULT_CONFIG` | const | See below |
 | `loadEnvFile` | `() → Record<string, string>` | Minimal `.env` parser |
-| `loadConfig` | `(paths?) → AppConfig` | deep-merge defaults + disk + env expansion; explicit paths or `RSSIFY_CONFIG_PATH`/`RSSIFY_ENV_PATH` overrides |
+| `loadConfig` | `(paths?) → AppConfig` | deep-merge defaults + disk + env expansion; explicit paths or `RSSIFY_CONFIG_PATH`/`RSSIFY_ENV_PATH` overrides. A null on-disk `defaults.engine_priority` or `backends.firecrawl.base_url` is preserved instead of being replaced by the merge default. When `defaults.engine` is omitted and Firecrawl is unconfigured, the effective engine becomes `plain`; an explicit on-disk engine is preserved |
 | `ensureConfig` | `(paths?)` | Writes default `config.yaml` + `.env` if missing (honors the same path overrides); generated configs explicitly select `defaults.engine: plain` |
 | `configGet` | `(dotted path) → unknown` | |
 | `configSet` | `(path, value) → string \| null` | Secrets → `.env` (including `admin.password` → `ADMIN_PASSWORD`); otherwise YAML write; returns env key name when secret |
@@ -710,7 +711,9 @@ then `${VAR}` env expansion. Secrets (`*api_key*`) live in `.env`
 | `configWriteValue` | `(dotted path, value, paths?)` | Typed/list-aware YAML writer for the admin settings backend; writes values verbatim and refuses secret paths (`api_key`, `access_key`, `*KEY*`, `admin.password`) |
 | `setEnvVar` | `(name, value, paths?)` | Sets one variable in `.env` (created if missing), keeping the others; used by `configSet` secrets and the admin LLM endpoint keys (`LLM_<NAME>_API_KEY`) |
 | `camofoxConfigured` | `(cfg) → boolean` | True only when `backends.camofox.base_url` is a valid `http:`/`https:` URL (empty/invalid disables Camofox) |
-| `firecrawlConfigured` | `(cfg) → boolean` | True with a non-empty `api_key`, or a valid HTTP(S) `base_url` whose origin is not `https://api.firecrawl.dev` (keyless self-hosted/explicit endpoint) |
+| `hasFirecrawlApiKey` | `(cfg) → boolean` | True with a non-empty `api_key` |
+| `firecrawlEndpoint` | `(cfg) → string \| null` | Usable `/v2/scrape` endpoint derived from `base_url`: HTTP(S), no embedded credentials/query/hash, trailing slashes trimmed before appending `/v2/scrape`; null otherwise |
+| `firecrawlConfigured` | `(cfg) → boolean` | True with a non-empty `api_key` and a usable `firecrawlEndpoint`, or a usable endpoint whose origin is not `https://api.firecrawl.dev` (keyless self-hosted/explicit endpoint) |
 | `resolveSitemapLanguages` | `(config) → string[]` | Effective `defaults.sitemap_languages` (defensively normalized; missing/malformed falls back to `['en', 'de']`) |
 
 ### `defaults` keys (with per-site override)
@@ -718,8 +721,8 @@ then `${VAR}` env expansion. Secrets (`*api_key*`) live in `.env`
 | Key | Default | Per-site override |
 |---|---|---|
 | `schedule` | `0 */6 * * *` | per-site `sites.schedule` |
-| `engine` | `firecrawl` (code default); `plain` in `ensureConfig`-generated configs and `config.example.yaml` | none (global); single-engine fallback when `engine_priority` is empty or invalid |
-| `engine_priority` | `['plain','camofox','firecrawl']` (code + `config.example.yaml`) | fetch-cascade order for article pages (`src/engines.ts`); unconfigured Camofox and unconfigured Firecrawl are filtered out; per-site `config_json.extract.enginePriority` replaces the whole list. Empty list → exact legacy single-`engine` behavior |
+| `engine` | `firecrawl` in `DEFAULT_CONFIG` (overridden to `plain` by `loadConfig` when omitted on disk and Firecrawl is unconfigured); `plain` in `ensureConfig`-generated configs and `config.example.yaml` | none (global); single-engine fallback when `engine_priority` is empty; an invalid value is a configuration error |
+| `engine_priority` | `['plain','camofox','firecrawl']` (code + `config.example.yaml`) | fetch-cascade order for article pages (`src/engines.ts`); unconfigured Camofox and unconfigured Firecrawl are filtered out; per-site `config_json.extract.enginePriority` replaces the whole list. Empty list → exact legacy single-`engine` behavior. A non-empty list with no recognized engine (or a non-array) is a configuration error, as is an eligible-list-empty result before dispatch |
 | `website_item_limit` | 10 | HTML index per-feed article count (the index is always a fixed overview); the dedicated `GET /feed/<site>/articles` page falls back to it when `limit` is missing/invalid (hard cap 1000) |
 | `feed_item_limit` | 10 | RSS output; `serve --limit` / `--all` |
 | `scrape_concurrency` | 2 | none |
@@ -833,7 +836,7 @@ Internal: `esc`, `cdata` (safe `]]>` splitting).
 | Class | Key methods | Notes |
 |---|---|---|
 | `CamofoxBackend` (`camofox.ts`) | `fetch(url, opts?: CamofoxFetchOpts) → html`; `fetchWithStatus(url, opts?) → { html, status \| null }`; internals `base`, `authHeaders`, `request`, `fetchOnce` | Stealth Firefox REST API: POST `/tabs` → POST `/tabs/:id/evaluate` (`document.documentElement.outerHTML`; status via `performance.getEntriesByType('navigation')[0].responseStatus`) → DELETE tab. Throws when `backends.camofox.base_url` is not a valid HTTP(S) URL. One retry on 5xx. For article calls (`dispatchGate` set), a target 429 becomes a structured error with `status: 429` (and `cooldownPublished` when the throttle callback persisted a cooldown); non-article calls keep their existing response behavior. |
-| `FirecrawlBackend` (`firecrawl.ts`) | `scrape(url, opts?) → { html, metadata }` | Shared `postJson` (auth header, timeout, dispatch gate, one Retry-After retry on provider 429): POST `/v2/scrape` (`onlyMainContent: true`; `dispatchGate` is stripped from the API body). A still-429 response throws a transport error (`firecrawl /v2/scrape -> 429: <body>`) with no target status — provider-level throttling, not a target-site sitemap throttle (§8b). An empty HTML body preserves `metadata.statusCode` as a structured `status` on the thrown error (target 404/410/429 classification); for article calls (`dispatchGate` set) a non-empty HTML response with `metadata.statusCode === 429` also throws a structured `status: 429`. Cloud or self-hosted |
+| `FirecrawlBackend` (`firecrawl.ts`) | `scrape(url, opts?) → { html, metadata }` | Shared `postJson` resolves the target via `firecrawlEndpoint` (appends `/v2/scrape`, rejects an unusable base URL before fetch) and sends the auth header only with a non-empty API key, timeout, dispatch gate, one Retry-After retry on provider 429 (`onlyMainContent: true`; `dispatchGate` is stripped from the API body). A still-429 response throws a transport error (`firecrawl /v2/scrape -> 429: <body>`) with no target status — provider-level throttling, not a target-site sitemap throttle (§8b). An empty HTML body preserves `metadata.statusCode` as a structured `status` on the thrown error (target 404/410/429 classification); for article calls (`dispatchGate` set) a non-empty HTML response with `metadata.statusCode === 429` also throws a structured `status: 429`. Cloud or self-hosted |
 | `PlainBackend` (`plain.ts`) | `fetch(url, {headers?}) → html`; `fetchConditional(url, {etag?, lastModified?}) → { status, body, etag?, lastModified? }` (304 resolves, never throws); `DEFAULT_PLAIN_USER_AGENT` const | Plain `fetch` with browser-like headers, redirect follow, timeout. The built-in UA is shared with the add-time robots gate ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) so the politeness check evaluates the identity the crawler actually sends. A 429 error carries `status` + `retryAfterMs` (used by both sitemap backoff and article retry) and cancels the unused body. Conditional fetching is the incremental-sitemap revalidation seam (§8b); backends without it force bounded refresh scheduling instead of a silent backend switch. |
 
 `src/backends/retry-after.ts`: `parseRetryAfterMs(header) → number | null` —
@@ -849,9 +852,9 @@ article retry to surface target 429 delays.
 | `ArticleDeferredError` | class | Carries `retryAfterMs`, optional `engine`, `dispatched`, `reason` (`'cooldown' \| 'throttle'`), optional `storageError`; `isArticleDeferredError(err)` type guard |
 | `createArticleWaitBudget` | `() → ArticleWaitBudget` | Shared per-candidate wait budget `{ cutoff?; dispatched? }` |
 | `awaitHostCooldown` | `(url, cooldown, budget) → Promise<void>` | Wait for the `article:<host>` cooldown while it fits the budget, else throw `ArticleDeferredError` (reason `cooldown`) |
-| `withArticleCooldown` | `(backends, { url, cooldown, budget }) → Backends` | Attaches the dispatch gate / throttle callback only to requests whose normalized destination matches the candidate URL; gate records dispatch and enforces the cooldown before `start()` |
-| `withArticleRetry` | `(backends, { url, cooldown, budget }) → Backends` | Wraps plain/camofox/firecrawl article calls matching the candidate: on structured `status: 429` persists the host cooldown from `retryAfterMs` or the 5 s default, waits and retries once inline when it fits the 30 s budget, otherwise throws `ArticleDeferredError` (never silently advances to another engine) |
-| `articleBackendsForCandidate` | `(backends, { url, cooldown }, pace) → Backends` | Composes pacing + cooldown + retry for one article candidate |
+| `withArticleCooldown` | `(backends, { url, cooldown, budget, onDispatch? }) → Backends` | Attaches the dispatch gate / throttle callback only to requests whose normalized destination matches the candidate URL; gate records dispatch and invokes `onDispatch?.()` when it actually dispatches (after cooldown check), then enforces the cooldown before `start()` |
+| `withArticleRetry` | `(backends, { url, cooldown, budget }) → Backends` | Wraps plain/camofox/firecrawl article calls matching the candidate: on structured `status: 429` persists the host cooldown from `retryAfterMs` or the 5 s default, waits and retries once inline when it fits the 30 s budget, otherwise (including a second 429) throws `ArticleDeferredError` (never silently advances to another engine) |
+| `articleBackendsForCandidate` | `(backends, { url, cooldown, onDispatch? }, pace) → Backends` | Composes pacing + cooldown + retry for one article candidate |
 
 ---
 
@@ -1037,7 +1040,13 @@ channel feed.
    keys; nested objects merge) so the dry run validates the same config the
    runtime uses, overlay this add's advertised sitemap hints (an empty capture
    preserves the stored `discovery.sitemaps`), dry-run the module, then commit
-   the section and refresh the site's `config_json` with that merged config.
+   the section, merge non-article config keys back, and refresh the site's
+   `config_json` plus sitemap inventory in one transaction. The stored
+   article-policy keys (`extract.{enginePriority,urlBlacklist,url_blacklist,
+   skipUrlPatterns,skip_url_patterns}`) are never overwritten by a section
+   add: they are snapshotted before the dry run, checked at each article
+   dispatch and before commit, and a concurrent change aborts the add with
+   nothing written.
 
 Both modes' dry runs reuse the runtime page-fetch pacing: the dry-run
 backends are wrapped with the shared `withRateLimit` wrapper over the
@@ -1051,7 +1060,7 @@ gate and the Mode-A snapshot fetch keep their own (unpaced) one-shot fetches.
 | `RESERVED` | Set | `health, opml, item, status, admin` (never valid site/section ids) |
 | `deriveSectionId` | `(url) → string` | Last path segment slugified, fallback `index` |
 | `AddSnapshot` | interface | `{ url; title; html }` |
-| `dryRun` | `(opts) → Promise<{ candidates; article }>` | Discovers + parses the first valid candidate (up to 3 tries) without DB/file writes; a module-declared deferral (`Article.skip`) moves on to the next candidate and is never counted as a parse failure — when every inspected candidate was deferred it throws `DryRunDeferredError` (registration still succeeds, logged as "indexed once playable"); for `youtube-channel` it resolves transcript + LLM calls (the add-time best-effort check), so AI calls (but no DB/file writes) may occur |
+| `dryRun` | `(opts) → Promise<{ candidates; article }>` | Discovers + parses the first valid candidate (up to 3 tries) without DB/file writes. Discovery candidates are filtered by the effective URL blacklist/skip patterns before sampling; `opts.minCandidates` is checked against all discovered candidates BEFORE any article parse (new-site adds require 3, so under-count failures never spend provider credits on sampling). Each candidate is tried across `opts.articleEngines` in configured order. A module-declared deferral (`Article.skip`) or article deferral moves on to the next candidate and is never counted as a parse failure — when every inspected candidate was deferred it throws `DryRunDeferredError` (registration still succeeds, logged as "indexed once playable"); for `youtube-channel` it resolves transcript + LLM calls (the add-time best-effort check), so AI calls (but no DB/file writes) may occur |
 | `DryRunDeferredError` | class | Thrown by `parseFirstValid` when the source itself deferred every inspected dry-run candidate (an upcoming premiere/stream) — not a configuration error, so `youtubeChannelAdd` reports it without a failure warning |
 | `AddResult` | interface | `{ site; section; newDomain; log }` |
 | `add` | `(db, config, url, name?, opts?: { force?: boolean; onLog?: (line: string) => void }) → Promise<AddResult>` | Main registration entry; `opts.force` is the explicit add-time robots override (never persisted); `opts.onLog` receives every progress line as it is produced (the admin "Add feed" launch reports them while the add runs; the CLI passes nothing and keeps the live stderr echo) |
@@ -1218,9 +1227,11 @@ config.yaml, .env                  # global config + secrets
   re-scraping. It does NOT apply the paywall filter (per-site opt-in), but it
   mirrors the scrape-time og:image hero recovery.
 - **Engine priority is global** (`defaults.engine_priority`, falling back to the
-  single `defaults.engine`) for article pages; per-site
-  `config_json.extract.enginePriority` replaces the whole cascade order. Legacy
-  per-site top-level `engine` keys are stripped by `sanitizeSiteConfig`.
+  single `defaults.engine` only when empty) for article pages; per-site
+  `config_json.extract.enginePriority` replaces the whole cascade order.
+  Invalid non-empty priorities/engine values are configuration errors that fail
+  before dispatch, not silent fallbacks. Legacy per-site top-level `engine` keys
+  are stripped by `sanitizeSiteConfig`.
 - **Quality self-correction**: generic sites whose body/date extraction rate
   drops below 60% are auto-reprofiled (6 h cooldown).
 - **Cleaning always runs through a worker thread** (`cleanHtmlAsync`, §10c) —
@@ -1282,7 +1293,7 @@ URL is added again or the process restarts; finished jobs are bounded
 
 | Export | Signature | Notes |
 |---|---|---|
-| `GlobalSettings` | interface | Flat global view: non-secret settings (incl. `sitemapLanguages`), set/unset secret flags (never values), LLM endpoint definitions (`llmEndpoints`, editable) and the LLM order |
+| `GlobalSettings` | interface | Flat global view: non-secret settings (incl. `sitemapLanguages`, `engineInvalid`, `enginePriorityInvalid`), set/unset secret flags (never values), LLM endpoint definitions (`llmEndpoints`, editable) and the LLM order |
 | `GlobalSettingsPatch` | type | Flat patch keys accepted by `POST /admin/settings`, incl. writable `llmEndpoints` (`<i>.<field>` numeric-keyed object or array; endpoint names stay a config.yaml edit), `sitemapLanguages`, and the blank-keeps secret keys `camofoxAccessKey` / `firecrawlApiKey` |
 | `ApplyGlobalResult` | interface | `{ changed }` — setting paths written by the save: dotted config.yaml paths plus `.env`-written secret paths (`backends.camofox.access_key`, `backends.firecrawl.api_key`, `backends.llm.<i>.api_key`) |
 | `LlmOrder`, `LlmEndpointView`, `FieldError` | interfaces/types | Usable/tried LLM endpoints, per-endpoint view (definition + key set flag), validation errors |
@@ -1297,7 +1308,7 @@ URL is added again or the process restarts; finished jobs are bounded
 | Export | Signature | Notes |
 |---|---|---|
 | `FollowMode` | type | `on`, `off`, `until404`, `depth`, or a depth `0–8` |
-| `SiteSetting<T>`, `SiteSettings` | interfaces | `{ value, source: 'site'\|'default', effective }` per-feed view plus LLM order and the sitemap-source inventory |
+| `SiteSetting<T>`, `SiteSettings` | interfaces | `{ value, source: 'site'\|'default', effective }` per-feed view plus LLM order, sitemap-source inventory, and `enginePriorityInvalid` for an invalid stored per-feed priority |
 | `SiteSettingsPatch` | type | Per-feed patch keys; `null` resets to the inherited default; `sitemapSelected`/`sitemapSelectionChanges` persist explicit per-feed sitemap selections without rewriting untouched/concurrent rows |
 | `SiteSettingsRow`, `ApplySiteResult` | interface/type | Row-shape input (`site`, `title`, `schedule`, `config_json`) and `{ changed }` result of `applySiteSettings` |
 | `validateSitePatch` | `(patch, config) → FieldError[]` | CLI-parity validation (cron, caps, delay bounds, follow depth, lists, LLM names) |
@@ -1311,7 +1322,7 @@ URL is added again or the process restarts; finished jobs are bounded
 |---|---|---|
 | `loginPage` | `(error?, hint?) → string` | Password-only login page |
 | `dashboardPage` | `(db, config) → string` | Feeds table with a one-line last-run summary (`succeeded out of attempts`), no per-article URLs; every row carries a "Scrape now" launch button (`data-scrape-now`, accessible name disambiguated by site key); above the table, the "Add a feed" registration form (`data-add-feed`: url/name/force fields, explicit unchecked robots-override checkbox) launching the shared add service |
-| `settingsPage` | `(view: GlobalSettings, passwordSet: boolean) → string` | Global settings + LLM reorder + per-endpoint editor, plus the separate admin-password change form (`data-admin-password`, flat credentials to `/admin/password`; set-only secret UX, the value is never rendered) |
+| `settingsPage` | `(view: GlobalSettings, passwordSet: boolean) → string` | Global settings + LLM reorder + per-endpoint editor, plus the separate admin-password change form (`data-admin-password`, flat credentials to `/admin/password`; set-only secret UX, the value is never rendered). Untouched preserve-marked controls (engine choices, Firecrawl base URL, invalid stored priority lists) are omitted from the submitted patch so saving another field does not overwrite stored config |
 | `Tab` | type | `'controls'`, `'config'` or `'activity'` (`?tab=` value, defaults to `controls`) |
 | `sitePage` | `(db, config, site, view, tab) → string` | Per-feed tabs, displayed in the order Activity, Controls, Extraction config; the Activity tab carries the feed's single "Scrape now" launch button (`data-scrape-now`), per-article delete controls (`data-delete-article`) and the page's single confirmation dialog (`dialog[data-confirm-article]`, native `<dialog>` with a `<form method="dialog">` Cancel [autofocus] / Delete answer) |
 | `logTail` | `(site, maxLines, file=LOG_FILE) → string` | Newest log lines attributed to exactly that site, from a bounded read of the log end |

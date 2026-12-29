@@ -546,6 +546,14 @@
         return;
       }
       const patch = collectPatch(form);
+      for (const list of qsa('.chip-list[data-preserve-untouched][data-field], .reorder-list[data-preserve-untouched][data-field]', form)) {
+        const field = list.dataset.field;
+        if (field && field in patch && !differs(patch, field)) delete patch[field];
+      }
+      for (const el of qsa('input[data-preserve-untouched][name], select[data-preserve-untouched][name]', form)) {
+        const field = el.name;
+        if (field && field in patch && !differs(patch, field)) delete patch[field];
+      }
       if (perFeed) {
         for (const key of Object.keys(patch)) {
           if (!differs(patch, key)) delete patch[key];

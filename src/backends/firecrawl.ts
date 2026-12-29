@@ -1,4 +1,4 @@
-import type { BackendFirecrawlConfig } from '../config.ts';
+import { firecrawlEndpoint, hasFirecrawlApiKey, type BackendFirecrawlConfig } from '../config.ts';
 import type {
   DispatchGate,
   FirecrawlResult,
@@ -40,10 +40,6 @@ export class FirecrawlBackend {
     this.cfg = cfg;
   }
 
-  base(): string {
-    return this.cfg.base_url.trim().replace(/\/+$/, '');
-  }
-
   /**
    * POST one JSON body to a firecrawl endpoint with the shared auth header
    * and request timeout. Free-tier burst protection: on a 429, honor
@@ -51,17 +47,19 @@ export class FirecrawlBackend {
    * failing the whole call.
    */
   private async postJson(
-    path: string,
     body: Record<string, unknown>,
     logUrl: string,
     dispatchGate?: DispatchGate,
   ): Promise<Response> {
     const headers: Record<string, string> = { 'content-type': 'application/json' };
-    if (this.cfg.api_key) headers['authorization'] = `Bearer ${this.cfg.api_key}`;
+    if (hasFirecrawlApiKey(this.cfg)) headers['authorization'] = `Bearer ${this.cfg.api_key}`;
+
+    const endpoint = firecrawlEndpoint(this.cfg);
+    if (!endpoint) throw new Error('firecrawl base_url is not a usable http(s) endpoint');
 
     const post = (): Promise<Response> => {
       const start = () =>
-        fetch(`${this.base()}${path}`, {
+        fetch(endpoint, {
           method: 'POST',
           headers,
           body: JSON.stringify(body),
@@ -93,7 +91,7 @@ export class FirecrawlBackend {
       ...apiOpts,
     };
 
-    let res = await this.postJson('/v2/scrape', body, url, dispatchGate);
+    let res = await this.postJson(body, url, dispatchGate);
     if (!res.ok) {
       const text = await res.text();
       throw new Error(

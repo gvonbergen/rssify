@@ -23,7 +23,7 @@ import {
   type SiteRow,
 } from './db.ts';
 import type { AppConfig } from './config.ts';
-import { resolveBoilerplateMarkers, resolveSitemapLanguages } from './config.ts';
+import { firecrawlConfigured, hasFirecrawlApiKey, resolveBoilerplateMarkers, resolveSitemapLanguages } from './config.ts';
 import { buildBackends } from './backends/index.ts';
 export { buildBackends };
 import { absolutize, extractMetadata, stripAdBlocks, stripBoilerplateBlocks, textFromHtml, withHeroImage } from './clean.ts';
@@ -46,7 +46,7 @@ import {
   articleBackendsForCandidate,
   isArticleDeferredError,
 } from './backends/article-retry.ts';
-import { resolveEnginePriority, filterConfiguredEngines } from './engines.ts';
+import { resolveArticleEngines, type EngineName } from './engines.ts';
 import { resolveLlmEndpoints } from './llm.ts';
 import { looksLikeJunkBody } from './quality.ts';
 import {
@@ -399,15 +399,15 @@ export async function runSiteScrape(
     // pages need a rendered browser keep working; Google News feed discovery
     // is hardcoded plain HTTP in its module.
     const youtubeChannel = siteCfg.template === YOUTUBE_CHANNEL_TEMPLATE;
-    const engines = youtubeChannel
-      ? (['plain'] as ReturnType<typeof resolveEnginePriority>)
-      : filterConfiguredEngines(resolveEnginePriority(config, siteCfg), config);
+    const resolvedEngines = youtubeChannel
+      ? { engines: ['plain'] as EngineName[], error: null as string | null }
+      : resolveArticleEngines(config, siteCfg);
+    const engines = resolvedEngines.engines;
     log.info({ engines }, 'fetch cascade: engine priority for article pages');
-    if (engines.length === 0) {
-      const message = 'No configured article engine: set backends.camofox.base_url or select another engine';
-      log.error({ engines }, message);
+    if (resolvedEngines.error) {
+      log.error({ engines }, resolvedEngines.error);
       status = 'error';
-      errors.push(message);
+      errors.push(resolvedEngines.error);
       return { status, discovered, newItems, error: errors[0] ?? null };
     }
     // Configurable source-URL skip rules (checked BEFORE any fetch):
@@ -612,7 +612,7 @@ export async function runSiteScrape(
           // when firecrawl was NOT already tried by the cascade above (when
           // configured it is part of the engine list and already ran).
           const msg = String(lastErr);
-          if (config.backends.firecrawl.api_key && !engines.includes('firecrawl') && /(->|status|HTTP)\s*403/.test(msg)) {
+          if (hasFirecrawlApiKey(config.backends.firecrawl) && firecrawlConfigured(config.backends.firecrawl) && !engines.includes('firecrawl') && /(->|status|HTTP)\s*403/.test(msg)) {
             try {
               const r = await articleBackends.firecrawl.scrape(cand.url, {});
               if (r?.html) {
@@ -988,7 +988,7 @@ export async function persistArticle(
       // it is configured, then store its cleaned HTML exactly like the native
       // firecrawl path. (When a cascade is active this case is handled by
       // advancing to the firecrawl engine — configured engines include it.)
-      if (cascade === undefined && attempt.cleaned !== true && looksBotGated(attempt.html) && config.backends.firecrawl.api_key) {
+      if (cascade === undefined && attempt.cleaned !== true && looksBotGated(attempt.html) && hasFirecrawlApiKey(config.backends.firecrawl) && firecrawlConfigured(config.backends.firecrawl)) {
         let r: Awaited<ReturnType<Backends['firecrawl']['scrape']>>;
         try {
           r = await backends.firecrawl.scrape(attempt.url, {});

@@ -43,10 +43,11 @@ defaults:
   # src/quality.ts) the next engine in the list advances. Camofox is skipped
   # unless backends.camofox.base_url is set; Firecrawl is skipped entirely
   # while neither an API key nor an explicit non-default endpoint is
-  # configured. `engine` (above) still drives
-  # feed discovery and is the single-engine fallback when this list is empty
-  # or invalid. Set this to an empty list ([]) to restore exact single-engine
-  # behavior. Per-site override in the site's config_json:
+  # configured. `engine` (above) drives feed discovery and is the
+  # single-engine fallback when this list is empty. A non-empty list naming
+  # no recognized engine, a malformed list, or an invalid `engine` is a
+  # configuration error that fails the scrape or add before any external
+  # request. Per-site override in the site's config_json:
   # {"extract": {"enginePriority": ["plain", "camofox"]}}.
   engine_priority: [plain, camofox, firecrawl]
   schedule_jitter_seconds: 1800

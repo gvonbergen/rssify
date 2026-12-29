@@ -94,7 +94,7 @@ export interface ArticleDestinationOptions {
 
 export function withArticleCooldown(
   backends: Backends,
-  opts: ArticleDestinationOptions,
+  opts: ArticleDestinationOptions & { onDispatch?: () => void },
 ): Backends {
   const { cooldown, url: targetUrl, budget } = opts;
   const gateFor = (requestedUrl: string): DispatchGate => async (start) => {
@@ -106,6 +106,7 @@ export function withArticleCooldown(
       const remaining = notBefore - now;
       if (remaining <= 0) {
         budget.dispatched = true;
+        opts.onDispatch?.();
         return start();
       }
       if (notBefore > ensureWaitBudget(budget, now)) {
@@ -222,7 +223,9 @@ export function withArticleRetry(
             throw deferred;
           }
         }
-        if (retried) throw error;
+        if (retried) {
+          throw new ArticleDeferredError(url, remaining, true, 'throttle');
+        }
         retried = true;
       }
     }
@@ -252,12 +255,12 @@ export function withArticleRetry(
 
 export function articleBackendsForCandidate(
   backends: Backends,
-  opts: { cooldown: ArticleDestinationOptions['cooldown']; url: string },
+  opts: { cooldown: ArticleDestinationOptions['cooldown']; url: string; onDispatch?: () => void },
   pace: (backends: Backends) => Backends,
 ): Backends {
   const budget = createArticleWaitBudget();
   return withArticleRetry(
-    pace(withArticleCooldown(backends, { cooldown: opts.cooldown, url: opts.url, budget })),
+    pace(withArticleCooldown(backends, { cooldown: opts.cooldown, url: opts.url, budget, onDispatch: opts.onDispatch })),
     { cooldown: opts.cooldown, url: opts.url, budget },
   );
 }

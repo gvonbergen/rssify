@@ -22,8 +22,7 @@ export type EngineName = (typeof ENGINE_NAMES)[number];
 /**
  * Validate a configured priority list: must be a non-empty array of known
  * engine names (unknown entries are dropped, duplicates removed preserving
- * order). Returns null when nothing usable remains — the caller then falls
- * back to the next level (per-site → global → single `defaults.engine`).
+ * order). Returns null when no recognized entry remains.
  */
 export function validateEnginePriority(value: unknown): EngineName[] | null {
   if (!Array.isArray(value)) return null;
@@ -33,6 +32,61 @@ export function validateEnginePriority(value: unknown): EngineName[] | null {
   );
   const deduped = [...new Set(names)];
   return deduped.length > 0 ? deduped : null;
+}
+
+function resolveEnginePriorityDetailed(
+  config: AppConfig,
+  siteConfig: Record<string, unknown> | undefined,
+): { engines: EngineName[]; error: string | null } {
+  const ext = (siteConfig?.['extract'] ?? {}) as Record<string, unknown>;
+  const perSiteRaw = ext['enginePriority'];
+  if (perSiteRaw !== undefined) {
+    if (!Array.isArray(perSiteRaw)) {
+      return {
+        engines: [],
+        error: `No configured article engine: extract.enginePriority must be a list naming one or more of: ${ENGINE_NAMES.join(', ')}`,
+      };
+    }
+    if (perSiteRaw.length > 0) {
+      const perSite = validateEnginePriority(perSiteRaw);
+      if (perSite) return { engines: perSite, error: null };
+      return {
+        engines: [],
+        error: `No configured article engine: extract.enginePriority must name one or more of: ${ENGINE_NAMES.join(', ')}`,
+      };
+    }
+  }
+  const globalRaw = config.defaults.engine_priority;
+  if (globalRaw !== undefined) {
+    if (!Array.isArray(globalRaw)) {
+      return {
+        engines: [],
+        error: `No configured article engine: defaults.engine_priority must be a list naming one or more of: ${ENGINE_NAMES.join(', ')}`,
+      };
+    }
+    if (globalRaw.length > 0) {
+      const global = validateEnginePriority(globalRaw);
+      if (global) return { engines: global, error: null };
+      return {
+        engines: [],
+        error: `No configured article engine: defaults.engine_priority must name one or more of: ${ENGINE_NAMES.join(', ')}`,
+      };
+    }
+  }
+  const single = config.defaults.engine;
+  if (typeof single === 'string' && (ENGINE_NAMES as readonly string[]).includes(single)) {
+    return { engines: [single as EngineName], error: null };
+  }
+  return {
+    engines: [],
+    error: `No configured article engine: defaults.engine must be one of: ${ENGINE_NAMES.join(', ')}`,
+  };
+}
+
+export function isStoredEnginePriorityInvalid(value: unknown): boolean {
+  if (value === undefined) return false;
+  if (!Array.isArray(value)) return true;
+  return value.length > 0 && validateEnginePriority(value) === null;
 }
 
 /**
@@ -45,28 +99,37 @@ export function resolveEnginePriority(
   config: AppConfig,
   siteConfig: Record<string, unknown> | undefined,
 ): EngineName[] {
-  const ext = (siteConfig?.['extract'] ?? {}) as Record<string, unknown>;
-  const perSite = validateEnginePriority(ext['enginePriority']);
-  if (perSite) return perSite;
-  const global = validateEnginePriority(config.defaults.engine_priority);
-  if (global) return global;
-  return [config.defaults.engine];
+  return resolveEnginePriorityDetailed(config, siteConfig).engines;
 }
 
 /**
- * Never select Camofox without an explicit endpoint. Preserve legacy
- * Firecrawl-only error reporting when no usable engine remains.
+ * Never select an unconfigured backend. Returns an empty list when the
+ * resolved priority has no eligible engine, so callers fail before dispatch.
  */
 export function filterConfiguredEngines(
   engines: EngineName[],
   config: AppConfig,
 ): EngineName[] {
   const candidates = engines.filter((e) => e !== 'camofox' || camofoxConfigured(config.backends.camofox));
-  const usable = candidates.filter(
+  return candidates.filter(
     (e) => e !== 'firecrawl' || firecrawlConfigured(config.backends.firecrawl),
   );
-  if (usable.length > 0) return usable;
-  return engines.length === 1 && engines[0] === 'firecrawl' ? engines : [];
+}
+
+export function resolveArticleEngines(
+  config: AppConfig,
+  siteConfig: Record<string, unknown> | undefined,
+): { engines: EngineName[]; error: string | null } {
+  const resolved = resolveEnginePriorityDetailed(config, siteConfig);
+  if (resolved.error) return { engines: [], error: resolved.error };
+  const engines = filterConfiguredEngines(resolved.engines, config);
+  return {
+    engines,
+    error:
+      engines.length === 0
+        ? 'No configured article engine: the configured article engine priority has no available backend (configure backends.firecrawl.api_key or a self-hosted base_url, backends.camofox.base_url, or select plain)'
+        : null,
+  };
 }
 
 /** The primary engine for a site — the head of its resolved priority list. */

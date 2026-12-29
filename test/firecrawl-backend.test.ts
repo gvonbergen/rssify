@@ -146,3 +146,46 @@ test('scrape honors Retry-After and retries once on a 429', async () => {
     stub.restore();
   }
 });
+
+test('non-string api_key is not sent as an Authorization header', async () => {
+  const stub = stubFetch([
+    { status: 200, body: JSON.stringify({ data: { html: '<p>ok</p>', metadata: {} } }) },
+  ]);
+  const backendWithNumericKey = new FirecrawlBackend({
+    ...cfg,
+    api_key: 123456 as unknown as string,
+    base_url: 'http://firecrawl.test:3002/proxy',
+  });
+  try {
+    await backendWithNumericKey.scrape('https://firecrawl.dev/x');
+    assert.equal(stub.calls[0].url, 'http://firecrawl.test:3002/proxy/v2/scrape');
+    assert.equal(stub.calls[0].auth, undefined);
+  } finally {
+    stub.restore();
+  }
+});
+
+test('scrape dispatches the normalized endpoint for path-prefixed base URLs', async () => {
+  const stub = stubFetch([
+    { status: 200, body: JSON.stringify({ data: { html: '<p>ok</p>', metadata: {} } }) },
+  ]);
+  const withPath = new FirecrawlBackend({ ...cfg, base_url: 'http://firecrawl.test:3002/proxy/' });
+  try {
+    const r = await withPath.scrape('https://firecrawl.dev/x');
+    assert.equal(r.html, '<p>ok</p>');
+    assert.equal(stub.calls[0].url, 'http://firecrawl.test:3002/proxy/v2/scrape');
+  } finally {
+    stub.restore();
+  }
+
+  for (const baseUrl of ['https://user:pass@firecrawl.test', 'http://firecrawl.test:3002/proxy?route=api', 'http://firecrawl.test:3002/proxy#frag']) {
+    const noFetch = stubFetch([{ status: 200, body: '{}' }]);
+    const bad = new FirecrawlBackend({ ...cfg, base_url: baseUrl });
+    try {
+      await assert.rejects(bad.scrape('https://firecrawl.dev/x'), /usable http\(s\) endpoint/);
+      assert.equal(noFetch.calls.length, 0);
+    } finally {
+      noFetch.restore();
+    }
+  }
+});

@@ -6,9 +6,11 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { ROOT } from './logger.ts';
 import { resolveSitemapLanguages, type AppConfig } from './config.ts';
 import { buildBackends, type EngineName } from './backends/index.ts';
+import { resolveArticleEngines } from './engines.ts';
 import {
   articleCooldownStore,
   getSection,
@@ -34,7 +36,8 @@ import {
   discoverSitemapInventory,
   withAdvertisedSitemaps,
 } from './extract/sitemap.ts';
-import { articleBackendsForCandidate } from './backends/article-retry.ts';
+import { articleBackendsForCandidate, isArticleDeferredError } from './backends/article-retry.ts';
+import { matchSkipPatterns, matchUrlBlacklist, resolveSkipUrlPatterns, resolveUrlBlacklist } from './skip.ts';
 import { withRateLimit, delayBandMs } from './scraper.ts';
 import { resolveLlmEndpoints, type LlmEndpointConfig } from './llm.ts';
 import {
@@ -214,6 +217,57 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+function articlePolicySnapshot(config: Record<string, unknown> | undefined): Record<string, unknown> {
+  const ext = isPlainObject(config?.['extract']) ? (config['extract'] as Record<string, unknown>) : {};
+  return {
+    enginePriority: ext['enginePriority'],
+    urlBlacklist: ext['urlBlacklist'],
+    url_blacklist: ext['url_blacklist'],
+    skipUrlPatterns: ext['skipUrlPatterns'],
+    skip_url_patterns: ext['skip_url_patterns'],
+  };
+}
+
+class SectionArticlePolicyChangedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SectionArticlePolicyChangedError';
+  }
+}
+
+function assertSectionArticlePolicyUnchanged(
+  db: Db,
+  site: string,
+  expected: Record<string, unknown>,
+): void {
+  const row = getSite(db, site);
+  if (!row) throw new SectionArticlePolicyChangedError(`site '${site}' no longer exists — section add aborted`);
+  let cfg: Record<string, unknown> = {};
+  try {
+    cfg = JSON.parse(row.config_json);
+  } catch {
+    cfg = {};
+  }
+  if (!isDeepStrictEqual(articlePolicySnapshot(cfg), expected)) {
+    throw new SectionArticlePolicyChangedError(`article policy for site '${site}' changed while adding the section — retry the add`);
+  }
+}
+
+function withoutArticlePolicyKeys(config: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...config };
+  const ext = out['extract'];
+  if (isPlainObject(ext)) {
+    const cleaned = { ...ext };
+    delete cleaned['enginePriority'];
+    delete cleaned['urlBlacklist'];
+    delete cleaned['url_blacklist'];
+    delete cleaned['skipUrlPatterns'];
+    delete cleaned['skip_url_patterns'];
+    out['extract'] = cleaned;
+  }
+  return out;
+}
+
 function mergeConfigDefaults(
   defaults: Record<string, unknown>,
   overrides: Record<string, unknown>,
@@ -310,6 +364,15 @@ function sitemapSetupSummary(
 /** Every dry-run candidate was deferred by the source itself (not an error). */
 export class DryRunDeferredError extends Error {}
 
+class DryRunInsufficientCandidatesError extends Error {
+  count: number;
+  constructor(count: number) {
+    super(`found only ${count} candidate(s)`);
+    this.name = 'DryRunInsufficientCandidatesError';
+    this.count = count;
+  }
+}
+
 /**
  * Side-effect-free dry run: load module, discover on the initial section, then
  * parse ONE candidate. No DB writes, no content files; an LLM-consuming
@@ -329,6 +392,10 @@ export async function dryRun(opts: {
   followDepth?: number;
   followUntil404?: boolean;
   llm?: { endpoints: LlmEndpointConfig[]; language: string };
+  articleEngines: EngineName[];
+  urlBlacklist: string[];
+  skipUrlPatterns: string[];
+  minCandidates?: number;
   sitemapStore?: SitemapStore;
   sitemapProbeCache?: Map<string, SitemapProbeRecord>;
   sitemapLanguages?: string[];
@@ -353,19 +420,30 @@ export async function dryRun(opts: {
       backoff: opts.sitemapBackoff,
     },
   );
-  const candidates = await scraper.discover(ctx, opts.backends, opts.section);
-  if (!candidates || candidates.length === 0) {
+  const discovered = await scraper.discover(ctx, opts.backends, opts.section);
+  if (!discovered || discovered.length === 0) {
     throw new Error('discover returned no candidates for the index URL');
+  }
+  if (opts.minCandidates !== undefined && discovered.length < opts.minCandidates) {
+    throw new DryRunInsufficientCandidatesError(discovered.length);
+  }
+  const allowedCandidates = discovered.filter(
+    (cand) =>
+      !matchUrlBlacklist(cand.url, opts.urlBlacklist) && !matchSkipPatterns(cand.url, opts.skipUrlPatterns),
+  );
+  if (allowedCandidates.length === 0) {
+    throw new Error('discover returned no usable candidates for the index URL');
   }
   const articleBackendsFor = opts.articleBackendsFor ?? (() => opts.backends);
   const article = await parseFirstValid(
     scraper,
     ctx,
-    candidates,
+    allowedCandidates,
     opts.logBuf,
     articleBackendsFor,
+    opts.articleEngines,
   );
-  return { candidates, article };
+  return { candidates: discovered, article };
 }
 
 /** Try up to 3 candidates before giving up on the dry-run validation parse. */
@@ -375,6 +453,7 @@ async function parseFirstValid(
   candidates: DiscoveredItem[],
   logBuf: string[],
   articleBackendsFor: (url: string) => Backends,
+  articleEngines: EngineName[],
 ): Promise<Article> {
   let lastErr: unknown = null;
   let attempted = 0;
@@ -382,33 +461,38 @@ async function parseFirstValid(
   for (const cand of candidates.slice(0, 3)) {
     attempted++;
     const articleBackends = articleBackendsFor(cand.url);
-    try {
-      const article = await scraper.parse(ctx, articleBackends, cand);
-      if (article?.skip) {
-        // A module-declared deferral (e.g. a scheduled YouTube premiere): the
-        // candidate is deliberately not indexed yet — try the next one.
-        deferred++;
-        lastErr = new Error(`parse deferred ${cand.url} (${article.skip})`);
-        logBuf.push(`dry-run parse deferred ${cand.url}: ${article.skip}`);
-        continue;
+    for (const engine of articleEngines) {
+      const attemptCtx = engine === ctx.engine ? ctx : { ...ctx, engine };
+      try {
+        const article = await scraper.parse(attemptCtx, articleBackends, cand);
+        if (article?.skip) {
+          // A module-declared deferral (e.g. a scheduled YouTube premiere): the
+          // candidate is deliberately not indexed yet — try the next one.
+          deferred++;
+          lastErr = new Error(`parse deferred ${cand.url} (${article.skip})`);
+          logBuf.push(`dry-run parse deferred ${cand.url}: ${article.skip}`);
+          break;
+        }
+        // An empty title is valid here: generic modules leave the title to
+        // central metadata extraction so missing sitemap hints cannot shadow a
+        // real page headline with a placeholder (persistArticle supplies the
+        // final fallback when the page truly has none).
+        if (
+          article &&
+          article.url &&
+          typeof article.title === 'string' &&
+          typeof article.html === 'string' &&
+          article.html
+        ) {
+          return article;
+        }
+        lastErr = new Error(`parse returned an invalid Article for ${cand.url} (url and non-empty html required)`);
+      } catch (e) {
+        lastErr = e;
+        logBuf.push(`dry-run parse of ${cand.url} via ${engine} failed: ${String(e).slice(0, 160)}`);
+        if (e instanceof SectionArticlePolicyChangedError) throw e;
+        if (isArticleDeferredError(e)) break;
       }
-      // An empty title is valid here: generic modules leave the title to
-      // central metadata extraction so missing sitemap hints cannot shadow a
-      // real page headline with a placeholder (persistArticle supplies the
-      // final fallback when the page truly has none).
-      if (
-        article &&
-        article.url &&
-        typeof article.title === 'string' &&
-        typeof article.html === 'string' &&
-        article.html
-      ) {
-        return article;
-      }
-      lastErr = new Error(`parse returned an invalid Article for ${cand.url} (url and non-empty html required)`);
-    } catch (e) {
-      lastErr = e;
-      logBuf.push(`dry-run parse of ${cand.url} failed: ${String(e).slice(0, 160)}`);
     }
   }
   if (deferred > 0 && deferred === attempted) {
@@ -480,6 +564,24 @@ export async function add(
   if (!existingSite && deriveSectionId(url) === 'admin') {
     throw new Error("derived section 'admin' is invalid or reserved");
   }
+  let storedSiteConfig: Record<string, unknown> = {};
+  let mergedSiteConfig: Record<string, unknown> = {};
+  let savedArticlePolicy: Record<string, unknown> | null = null;
+  if (existingSite) {
+    try {
+      storedSiteConfig = JSON.parse(existingSite.config_json);
+    } catch {
+      storedSiteConfig = {};
+    }
+    const sidecar = sidecarConfig('sites', existingSite.site);
+    mergedSiteConfig = sidecar
+      ? mergeConfigDefaults(withoutArticlePolicyKeys(sidecar.config), storedSiteConfig)
+      : storedSiteConfig;
+    savedArticlePolicy = articlePolicySnapshot(storedSiteConfig);
+  }
+  const resolvedArticle = resolveArticleEngines(config, existingSite ? storedSiteConfig : {});
+  if (resolvedArticle.error) throw new Error(resolvedArticle.error);
+  const articleEngines = resolvedArticle.engines;
   // robots.txt gate (ADD-TIME ONLY) — runs before ANY discovery or
   // registration side effect (no index fetch, no module writes, no DB rows):
   // a robots.txt that disallows the requested URL refuses the add unless
@@ -515,19 +617,9 @@ export async function add(
     if (getSection(db, existingSite.site, section)) {
       throw new Error(`section '${section}' already registered on site '${existingSite.site}'`);
     }
-    let storedConfig: Record<string, unknown> = {};
-    try {
-      storedConfig = JSON.parse(existingSite.config_json);
-    } catch {
-      /* ignore */
-    }
-    const sidecar = sidecarConfig('sites', existingSite.site);
-    const mergedConfig = sidecar
-      ? mergeConfigDefaults(sidecar.config, storedConfig)
-      : storedConfig;
     // This add's robots.txt capture feeds the registration-time dry run;
     // the persisted site config is refreshed alongside the section commit.
-    const configInputs = withAdvertisedSitemaps(mergedConfig, advertisedSitemaps);
+    const configInputs = withAdvertisedSitemaps(mergedSiteConfig, advertisedSitemaps);
     const indexUrl = optionalIndexUrl(url, section);
     const title = prettify(section);
     const sectionRef: SectionRef = { section, indexUrl };
@@ -550,12 +642,25 @@ export async function add(
         rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
       );
     const pacedBackends = makePaced(backends);
+    const sectionArticlePolicy = savedArticlePolicy!;
     const articleBackendsFor = (targetUrl: string): Backends =>
-      articleBackendsForCandidate(backends, { cooldown: articleCooldown, url: targetUrl }, makePaced);
+      articleBackendsForCandidate(
+        backends,
+        {
+          cooldown: articleCooldown,
+          url: targetUrl,
+          onDispatch: () =>
+            assertSectionArticlePolicyUnchanged(db, existingSite.site, sectionArticlePolicy),
+        },
+        makePaced,
+      );
     const existingSources = listSitemapSources(db, existingSite.site);
     const sitemapStore = createMemorySitemapStore(existingSources, 'setup');
     const sitemapProbeCache = new Map<string, SitemapProbeRecord>();
     const sitemapLanguages = resolveSitemapLanguages(config);
+    if (savedArticlePolicy) assertSectionArticlePolicyUnchanged(db, existingSite.site, savedArticlePolicy);
+    const urlBlacklist = resolveUrlBlacklist(config, storedSiteConfig);
+    const skipUrlPatterns = resolveSkipUrlPatterns(config, storedSiteConfig);
     await dryRun({
       site: existingSite.site,
       modulePath,
@@ -565,6 +670,9 @@ export async function add(
       articleBackendsFor,
       logBuf: log,
       engine,
+      articleEngines,
+      urlBlacklist,
+      skipUrlPatterns,
       discoverMax: config.defaults.discover_max,
       follow: config.defaults.follow,
       followDepth: config.defaults.follow_depth,
@@ -613,16 +721,19 @@ export async function add(
       inventory = await sitemapStore.listSources();
     }
     sitemapSetupSummary(log, inventory, sitemapLanguages, existingSelected);
-    insertSection(db, {
-      site: existingSite.site,
-      section,
-      index_url: indexUrl,
-      title,
-      description: '',
-      created_at: nowMs(),
-    });
-    updateSiteConfig(db, existingSite.site, JSON.stringify(configInputs));
-    replaceSitemapSources(db, existingSite.site, inventory);
+    db.transaction(() => {
+      assertSectionArticlePolicyUnchanged(db, existingSite.site, sectionArticlePolicy);
+      insertSection(db, {
+        site: existingSite.site,
+        section,
+        index_url: indexUrl,
+        title,
+        description: '',
+        created_at: nowMs(),
+      });
+      updateSiteConfig(db, existingSite.site, JSON.stringify(configInputs));
+      replaceSitemapSources(db, existingSite.site, inventory);
+    })();
     log.push(`Registered section '${section}' on existing site '${existingSite.site}' (index: ${indexUrl})`);
     return { site: existingSite.site, section, newDomain: false, log, sitemapSources: inventory };
   }
@@ -634,7 +745,7 @@ export async function add(
   //      site the add fails with an actionable error and nothing is registered.
   const siteName = name as string;
   const snapshot = await buildAddSnapshot(backends, engine, url, log);
-  const auto = await tryGenericAdd(db, config, url, engine, snapshot, siteName, advertisedSitemaps, log);
+  const auto = await tryGenericAdd(db, config, url, engine, snapshot, siteName, advertisedSitemaps, log, articleEngines);
   if (auto.ok) return auto.result;
   throw new Error(auto.detail);
 }
@@ -657,6 +768,7 @@ async function tryGenericAdd(
   name: string,
   advertisedSitemaps: string[],
   log: string[],
+  articleEngines: EngineName[],
 ): Promise<GenericAddOutcome> {
   const backends = buildBackends(config);
   const section = deriveSectionId(url);
@@ -712,9 +824,10 @@ async function tryGenericAdd(
   const sitemapStore = createMemorySitemapStore([], 'setup');
   const sitemapProbeCache = new Map<string, SitemapProbeRecord>();
   const sitemapLanguages = resolveSitemapLanguages(config);
-  let dry: { candidates: DiscoveredItem[]; article: Article };
+  const urlBlacklist = resolveUrlBlacklist(config, configJson);
+  const skipUrlPatterns = resolveSkipUrlPatterns(config, configJson);
   try {
-    dry = await dryRun({
+    await dryRun({
       site: ident,
       modulePath,
       section: sectionRef,
@@ -723,6 +836,10 @@ async function tryGenericAdd(
       articleBackendsFor,
       logBuf: log,
       engine,
+      articleEngines,
+      urlBlacklist,
+      skipUrlPatterns,
+      minCandidates: 3,
       discoverMax: config.defaults.discover_max,
       follow: config.defaults.follow,
       followDepth: config.defaults.follow_depth,
@@ -733,21 +850,19 @@ async function tryGenericAdd(
       sitemapBackoff,
     });
   } catch (e) {
-    log.push(`auto-extraction dry-run failed: ${String(e)}`);
+    let why: string;
+    if (e instanceof DryRunInsufficientCandidatesError) {
+      log.push(`auto-extraction found only ${e.count} candidate(s)`);
+      why = e.message;
+    } else {
+      log.push(`auto-extraction dry-run failed: ${String(e)}`);
+      why = String(e).replace(/^Error:\s*/, '');
+    }
     rmSync(join(ROOT, modulePath), { force: true });
     rmSync(configFile, { force: true });
     return {
       ok: false,
-      detail: discoveryFailureDetail(url, log, String(e).replace(/^Error:\s*/, '')),
-    };
-  }
-  if (dry.candidates.length < 3) {
-    log.push(`auto-extraction found only ${dry.candidates.length} candidate(s)`);
-    rmSync(join(ROOT, modulePath), { force: true });
-    rmSync(configFile, { force: true });
-    return {
-      ok: false,
-      detail: discoveryFailureDetail(url, log, `found only ${dry.candidates.length} candidate(s)`),
+      detail: discoveryFailureDetail(url, log, why),
     };
   }
 
@@ -1049,6 +1164,9 @@ async function youtubeChannelAdd(
       backends,
       logBuf: log,
       engine: config.defaults.engine,
+      articleEngines: ['plain'],
+      urlBlacklist: [],
+      skipUrlPatterns: [],
       discoverMax: config.defaults.discover_max,
       follow: config.defaults.follow,
       followDepth: config.defaults.follow_depth,
