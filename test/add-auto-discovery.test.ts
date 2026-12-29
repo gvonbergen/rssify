@@ -7,7 +7,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.ts';
 import { ROOT } from '../src/logger.ts';
-import { getSite, insertSection, insertSite, listSections, openDb, updateSiteConfig } from '../src/db.ts';
+import { getSite, insertSection, insertSite, listSections, openDb, updateSiteConfig, upsertSitemapSources } from '../src/db.ts';
 import { runSiteScrape } from '../src/scraper.ts';
 import { makeTempDir, openTempDb, removeTempDir, sectionRow, siteRow } from './helpers.ts';
 
@@ -799,8 +799,13 @@ test('add stops article engine fallback when a publisher 429 defers the candidat
     const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['plain', 'firecrawl'] });
     config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
     config.backends.firecrawl.api_key = '';
+    config.defaults.skip_url_patterns = [`${host}/news/2026-08-12/excluded-*`];
+    const excludedLinks = ['alpha', 'beta'].map(
+      (slug) => `${origin}/news/2026-08-12/excluded-${slug}`,
+    );
     const homepage = `<html><head><title>Deferred Add</title></head><body>
 <a href="${articleUrl}">A substantial headline about payment technology</a>
+${excludedLinks.map((u) => `<a href="${u}">An excluded headline about markets today</a>`).join('')}
 </body></html>`;
     const articleHtml = '<html><head><title>Alpha Story</title></head><body><article><p>Full article body text for the dry-run validation parse.</p></article></body></html>';
     const plainArticleRequests: string[] = [];
@@ -1111,6 +1116,126 @@ export default { site, discover, parse };
     assert.deepEqual(listSections(db, ident).map((s) => s.section), ['news']);
   } finally {
     releaseInventory();
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+    if (created) rmSync(join(ROOT, modulePath), { force: true });
+  }
+});
+
+test('new feed rejects too few discovered candidates before provider sampling', async () => {
+  const host = `too-few-${randomUUID().slice(0, 8)}.test`;
+  const origin = `https://${host}`;
+  const articleLinks = ['alpha', 'beta'].map((slug) => `${origin}/news/2026-08-12/${slug}-story`);
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['plain', 'firecrawl'] });
+  config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+  config.backends.firecrawl.api_key = '';
+  const homepage = `<html><head><title>Too Few</title></head><body>${articleLinks
+    .map((u) => `<a href="${u}">A substantial headline about payment technology</a>`)
+    .join('')}</body></html>`;
+  const articleHtml = '<html><head><title>Alpha Story</title></head><body><article><p>Full article body text for the dry-run validation parse.</p></article></body></html>';
+  const articleFetches: string[] = [];
+  const firecrawlTargets: string[] = [];
+  const stub = stubFetch((url, target) => {
+    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    if (url === origin || url === `${origin}/` || url === `${origin}/news`) {
+      return new Response(homepage, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (
+      url === `${origin}/sitemap.xml` ||
+      url === `${origin}/sitemap_index.xml` ||
+      url === `${origin}/wp-sitemap.xml`
+    ) {
+      return new Response('', { status: 404 });
+    }
+    if (url === 'http://firecrawl.test:3002/v2/scrape') {
+      firecrawlTargets.push(String(target));
+      return Response.json({ data: { html: articleHtml, metadata: {} } });
+    }
+    if (articleLinks.includes(url)) {
+      articleFetches.push(url);
+      return new Response('', { status: 403 });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  try {
+    await assert.rejects(
+      add(db, config, `${origin}/news`, 'Too Few'),
+      /found only 2 candidate\(s\)/,
+    );
+    assert.deepEqual(articleFetches, []);
+    assert.deepEqual(firecrawlTargets, []);
+    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('section add rolls back section, config, and sitemap inventory on late SQLite failure', async () => {
+  const id = randomUUID().slice(0, 8);
+  const host = `atomic-rollback-${id}.test`;
+  const origin = `https://${host}`;
+  const candidateUrl = `${origin}/news/2026-08-12/alpha-story`;
+  const ident = `fm-atomic-rollback-${id}`;
+  const modulePath = `sites/${ident}.ts`;
+  const articleHtml = `<html><head><title>Story</title><meta property="article:published_time" content="2026-08-12T00:00:00Z"></head><body><article><p>${'A substantial report about payment technology and markets today. '.repeat(12)}</p></article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['plain'] });
+  const source = `import { fetchHtml } from '../src/extract/generic.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = '${ident}';
+export async function discover(_ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  return [{ url: '${candidateUrl}', hintTitle: 'Story' }];
+}
+export async function parse(ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: item.hintTitle || '', html: await fetchHtml(backends, ctx.engine ?? 'plain', item.url) };
+}
+export default { site, discover, parse };
+`;
+  const stub = stubFetch((url) => {
+    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    if (url === candidateUrl) {
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    return new Response('', { status: 404 });
+  });
+  let created = false;
+  try {
+    await writeFile(modulePath, source, { encoding: 'utf8', flag: 'wx' });
+    created = true;
+    const initialConfig = JSON.stringify({ template: 'generic', extract: { mode: 'auto' } });
+    insertSite(db, { ...siteRow(ident), url: origin, config_json: initialConfig, module_path: modulePath });
+    insertSection(db, sectionRow(ident, 'news'));
+    upsertSitemapSources(db, ident, [
+      {
+        url: `${origin}/sitemap.xml`,
+        origin: 'advertised',
+        state: 'verified',
+        kind: 'urlset',
+        languages: ['en'],
+        content: 'article',
+        selected: true,
+        selectionSource: 'user',
+        entryCount: 1,
+        sampleCount: 1,
+        lastVerifiedAt: 1,
+        firstSeenAt: 1,
+        lastSeenAt: 1,
+      },
+    ]);
+    db.exec(`CREATE TRIGGER fail_sitemap_write BEFORE DELETE ON sitemap_sources BEGIN SELECT RAISE(ABORT, 'synthetic sitemap write failure'); END;`);
+    const beforeSources = db.prepare('SELECT * FROM sitemap_sources WHERE site=? ORDER BY url').all(ident);
+    await assert.rejects(
+      add(db, config, `${origin}/extra`),
+      /synthetic sitemap write failure/,
+    );
+    assert.deepEqual(listSections(db, ident).map((s) => s.section), ['news']);
+    assert.equal(getSite(db, ident)!.config_json, initialConfig);
+    assert.deepEqual(db.prepare('SELECT * FROM sitemap_sources WHERE site=? ORDER BY url').all(ident), beforeSources);
+  } finally {
     stub.restore();
     db.close();
     await removeTempDir(dir);

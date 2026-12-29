@@ -90,12 +90,11 @@ export interface ArticleDestinationOptions {
   url: string;
   cooldown: SitemapBackoffStore & { notBeforeSync(host: string): number };
   budget: ArticleWaitBudget;
-  onDispatch?: () => void;
 }
 
 export function withArticleCooldown(
   backends: Backends,
-  opts: ArticleDestinationOptions,
+  opts: ArticleDestinationOptions & { onDispatch?: () => void },
 ): Backends {
   const { cooldown, url: targetUrl, budget } = opts;
   const gateFor = (requestedUrl: string): DispatchGate => async (start) => {
@@ -262,6 +261,6 @@ export function articleBackendsForCandidate(
   const budget = createArticleWaitBudget();
   return withArticleRetry(
     pace(withArticleCooldown(backends, { cooldown: opts.cooldown, url: opts.url, budget, onDispatch: opts.onDispatch })),
-    { cooldown: opts.cooldown, url: opts.url, budget, onDispatch: opts.onDispatch },
+    { cooldown: opts.cooldown, url: opts.url, budget },
   );
 }

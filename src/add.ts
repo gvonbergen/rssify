@@ -364,6 +364,15 @@ function sitemapSetupSummary(
 /** Every dry-run candidate was deferred by the source itself (not an error). */
 export class DryRunDeferredError extends Error {}
 
+class DryRunInsufficientCandidatesError extends Error {
+  count: number;
+  constructor(count: number) {
+    super(`found only ${count} candidate(s)`);
+    this.name = 'DryRunInsufficientCandidatesError';
+    this.count = count;
+  }
+}
+
 /**
  * Side-effect-free dry run: load module, discover on the initial section, then
  * parse ONE candidate. No DB writes, no content files; an LLM-consuming
@@ -386,6 +395,7 @@ export async function dryRun(opts: {
   articleEngines: EngineName[];
   urlBlacklist: string[];
   skipUrlPatterns: string[];
+  minCandidates?: number;
   sitemapStore?: SitemapStore;
   sitemapProbeCache?: Map<string, SitemapProbeRecord>;
   sitemapLanguages?: string[];
@@ -413,6 +423,9 @@ export async function dryRun(opts: {
   const discovered = await scraper.discover(ctx, opts.backends, opts.section);
   if (!discovered || discovered.length === 0) {
     throw new Error('discover returned no candidates for the index URL');
+  }
+  if (opts.minCandidates !== undefined && discovered.length < opts.minCandidates) {
+    throw new DryRunInsufficientCandidatesError(discovered.length);
   }
   const allowedCandidates = discovered.filter(
     (cand) =>
@@ -813,9 +826,8 @@ async function tryGenericAdd(
   const sitemapLanguages = resolveSitemapLanguages(config);
   const urlBlacklist = resolveUrlBlacklist(config, configJson);
   const skipUrlPatterns = resolveSkipUrlPatterns(config, configJson);
-  let dry: { candidates: DiscoveredItem[]; article: Article };
   try {
-    dry = await dryRun({
+    await dryRun({
       site: ident,
       modulePath,
       section: sectionRef,
@@ -827,6 +839,7 @@ async function tryGenericAdd(
       articleEngines,
       urlBlacklist,
       skipUrlPatterns,
+      minCandidates: 3,
       discoverMax: config.defaults.discover_max,
       follow: config.defaults.follow,
       followDepth: config.defaults.follow_depth,
@@ -837,21 +850,21 @@ async function tryGenericAdd(
       sitemapBackoff,
     });
   } catch (e) {
+    if (e instanceof DryRunInsufficientCandidatesError) {
+      log.push(`auto-extraction found only ${e.count} candidate(s)`);
+      rmSync(join(ROOT, modulePath), { force: true });
+      rmSync(configFile, { force: true });
+      return {
+        ok: false,
+        detail: discoveryFailureDetail(url, log, e.message),
+      };
+    }
     log.push(`auto-extraction dry-run failed: ${String(e)}`);
     rmSync(join(ROOT, modulePath), { force: true });
     rmSync(configFile, { force: true });
     return {
       ok: false,
       detail: discoveryFailureDetail(url, log, String(e).replace(/^Error:\s*/, '')),
-    };
-  }
-  if (dry.candidates.length < 3) {
-    log.push(`auto-extraction found only ${dry.candidates.length} candidate(s)`);
-    rmSync(join(ROOT, modulePath), { force: true });
-    rmSync(configFile, { force: true });
-    return {
-      ok: false,
-      detail: discoveryFailureDetail(url, log, `found only ${dry.candidates.length} candidate(s)`),
     };
   }
 
