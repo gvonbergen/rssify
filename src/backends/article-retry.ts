@@ -134,6 +134,9 @@ export function withArticleCooldown(
   const camofox: Backends['camofox'] = {
     ...backends.camofox,
     async fetch(url, fetchOpts) {
+      if (!sameDestination(url, targetUrl)) {
+        return backends.camofox.fetch(url, fetchOpts);
+      }
       return backends.camofox.fetch(url, {
         ...(fetchOpts ?? {}),
         dispatchGate: gateFor(url),
@@ -147,6 +150,9 @@ export function withArticleCooldown(
     firecrawl: {
       ...backends.firecrawl,
       async scrape(url, scrapeOpts) {
+        if (!sameDestination(url, targetUrl)) {
+          return backends.firecrawl.scrape(url, scrapeOpts);
+        }
         return backends.firecrawl.scrape(url, {
           ...(scrapeOpts ?? {}),
           dispatchGate: gateFor(url),

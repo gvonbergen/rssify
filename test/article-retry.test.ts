@@ -400,6 +400,43 @@ test('Camofox non-article fetchWithStatus returns a publisher 429 status', async
   assert.equal(await backend.fetch(articleUrl), '<html>429 page</html>');
 });
 
+
+test('unmatched requests through the article wrapper keep non-article response contracts', async (t) => {
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    if (String(url).endsWith('/v2/scrape')) {
+      return Response.json({
+        data: { html: '<p>429 page</p>', metadata: { statusCode: 429 } },
+      });
+    }
+    if (String(url).endsWith('/tabs')) return Response.json({ tabId: 'tab1' });
+    if (String(url).endsWith('/evaluate')) {
+      return Response.json({ result: { html: '<html>429 page</html>', status: 429 } });
+    }
+    if (init?.method === 'DELETE') return new Response(null, { status: 204 });
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const camoCfg = structuredClone(DEFAULT_CONFIG.backends.camofox);
+  camoCfg.base_url = 'http://browser.test:9377';
+  const { CamofoxBackend } = await import('../src/backends/camofox.ts');
+  const { FirecrawlBackend } = await import('../src/backends/firecrawl.ts');
+  const gated = withArticleCooldown(
+    {
+      ...fakeBackends({}),
+      camofox: { fetch: (u, o) => new CamofoxBackend(camoCfg).fetch(u, o) },
+      firecrawl: {
+        scrape: (u, o) =>
+          new FirecrawlBackend(structuredClone(DEFAULT_CONFIG.backends.firecrawl)).scrape(u, o),
+      },
+    } as Backends,
+    { cooldown: createMemoryCooldownStore(), url: articleUrl, budget: createArticleWaitBudget() },
+  );
+  const otherUrl = 'https://publisher.test/news/other';
+  assert.equal(await gated.camofox.fetch(otherUrl), '<html>429 page</html>');
+  const fc = await gated.firecrawl.scrape(otherUrl);
+  assert.equal(fc.html, '<p>429 page</p>');
+  assert.equal(fc.metadata?.statusCode, 429);
+});
+
 test('Camofox makes no request without a URL and works with an explicit URL and no key', async (t) => {
   const requests: string[] = [];
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
