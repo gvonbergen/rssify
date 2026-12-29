@@ -1023,7 +1023,7 @@ async function youtubeChannelAdd(
   onEvent?: (event: AddEvent) => void,
 ): Promise<AddResult> {
   log.push('add: YouTube channel URL — creating an explicit `youtube-channel` source (no generic discovery)');
-  const backends = buildBackends(config, providerRetryLogger(onEvent));
+  const backends = buildBackends(config);
 
   const detected = detectYouTubeChannelUrl(url)!;
   let channelId = detected.channelId;
