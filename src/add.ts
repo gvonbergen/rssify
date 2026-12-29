@@ -306,6 +306,10 @@ function dryRunContext(
   };
 }
 
+function isSitemapThrottledError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: unknown }).name === 'SitemapThrottledError');
+}
+
 /** Log + return the add-time sitemap inventory summary. */
 function sitemapSetupSummary(
   log: string[],
@@ -313,10 +317,14 @@ function sitemapSetupSummary(
   languages: string[],
   autoSelect: boolean,
   onEvent?: (event: AddEvent) => void,
+  inventoryState?: 'partial' | 'throttled',
 ): SitemapSourceRecord[] {
   const selected = sources.filter((s) => s.selected);
   const verified = sources.filter((s) => s.state === 'verified').length;
-  onEvent?.({ stage: 'sitemap-inventory' });
+  onEvent?.({
+    stage: 'sitemap-inventory',
+    ...(inventoryState ? { sitemapInventory: inventoryState } : {}),
+  });
   log.push(
     `sitemap sources: ${sources.length} discovered (${verified} verified), ` +
       `${selected.length} selected for languages ${languages.join(', ') || '(none)'}` +
@@ -359,7 +367,8 @@ export interface AddFailureDetails extends AddFailureFields {
 export type AddEvent =
   | { stage: AddPhase }
   | { stage: 'robots'; robotsStatus: RobotsStatus }
-  | { stage: 'sitemap-candidates' | 'sitemap-throttled' | 'sitemap-cooldown' | 'dry-run-failed' | 'sitemap-inventory' | 'registered' }
+  | { stage: 'sitemap-candidates' | 'sitemap-throttled' | 'sitemap-cooldown' | 'dry-run-failed' | 'registered' }
+  | { stage: 'sitemap-inventory'; sitemapInventory?: 'partial' | 'throttled' }
   | ({ stage: 'candidate-parse-failed' } & AddFailureFields)
   | { stage: 'provider-retry'; provider: 'firecrawl'; apiStatus: 429; waitSeconds: number }
   | ({ stage: 'provider-retry-failed'; provider: 'firecrawl' } & Omit<AddFailureFields, 'provider'>);
@@ -734,6 +743,7 @@ export async function add(
     const existingSelected = existingSources.some((s) => s.selected);
     emit?.({ stage: 'sitemap-check' });
     let inventory: SitemapSourceRecord[] = [];
+    let inventoryState: 'partial' | 'throttled' | undefined;
     try {
       inventory = await discoverSitemapInventory({
         ctx: inventoryCtx,
@@ -745,10 +755,11 @@ export async function add(
         autoSelect: existingSelected,
       });
     } catch (e) {
+      inventoryState = isSitemapThrottledError(e) ? 'throttled' : 'partial';
       log.push(`sitemap inventory warning: ${String((e as Error)?.message ?? e)}`);
       inventory = await sitemapStore.listSources();
     }
-    sitemapSetupSummary(log, inventory, sitemapLanguages, existingSelected, emit);
+    sitemapSetupSummary(log, inventory, sitemapLanguages, existingSelected, emit, inventoryState);
     emit?.({ stage: 'registration' });
     insertSection(db, {
       site: existingSite.site,
@@ -924,6 +935,7 @@ async function tryGenericAdd(
   );
   onEvent?.({ stage: 'sitemap-check' });
   let inventory: SitemapSourceRecord[] = [];
+  let inventoryState: 'partial' | 'throttled' | undefined;
   try {
     inventory = await discoverSitemapInventory({
       ctx: inventoryCtx,
@@ -937,10 +949,11 @@ async function tryGenericAdd(
   } catch (e) {
     // A 429 during the inventory pass must not undo a successful dry run;
     // the sources probed so far are still persisted below.
+    inventoryState = isSitemapThrottledError(e) ? 'throttled' : 'partial';
     log.push(`sitemap inventory warning: ${String((e as Error)?.message ?? e)}`);
     inventory = await sitemapStore.listSources();
   }
-  sitemapSetupSummary(log, inventory, sitemapLanguages, true, onEvent);
+  sitemapSetupSummary(log, inventory, sitemapLanguages, true, onEvent, inventoryState);
 
   // Feed name is user-provided (mandatory) — never lifted from the page. The
   // sidecar/snapshot title stays available as context only.

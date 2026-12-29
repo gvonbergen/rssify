@@ -57,7 +57,7 @@ function httpReason({ apiStatus, status, provider }: Pick<AddFailureFields, 'api
   if (code === undefined) return;
   const source = apiStatus !== undefined ? `${provider ?? 'Fetch provider'} API` : 'Publisher';
   const category = code === 429 ? 'rate limited'
-    : code === 401 || code === 403 ? (apiStatus !== undefined ? 'check provider credentials or access' : 'access denied')
+    : (code === 401 || code === 403) && apiStatus === undefined ? 'access denied'
     : code === 404 || code === 410 ? 'resource not found'
     : code >= 500 ? 'service unavailable or failing'
     : undefined;
@@ -88,7 +88,10 @@ function progressMessage(event: AddEvent): string {
       return `Dry run could not parse a sample article${reason ? `: ${reason}` : ''}`;
     }
     case 'dry-run-failed': return 'Automatic feed extraction did not pass the dry run';
-    case 'sitemap-inventory': return 'Finished reviewing sitemap sources';
+    case 'sitemap-inventory':
+      if (event.sitemapInventory === 'throttled') return 'Publisher sitemap requests were rate limited during inventory; continuing registration with partial results';
+      if (event.sitemapInventory === 'partial') return 'Sitemap inventory stopped early; continuing registration with partial results';
+      return 'Finished reviewing sitemap sources';
     case 'provider-retry': return `firecrawl API rate limited the request (HTTP 429); retrying in ${event.waitSeconds}s`;
     case 'provider-retry-failed': {
       const reason = outcomeReason(event);

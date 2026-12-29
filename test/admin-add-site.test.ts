@@ -339,7 +339,7 @@ for (const final of [
   { outcome: 'empty-metadata', apiStatus: undefined, status: 403, retryReason: 'firecrawl returned no HTML', message: /Publisher returned HTTP 403 \(access denied\)/ },
   { outcome: 'empty-metadata', apiStatus: undefined, status: 200, retryReason: 'firecrawl returned no HTML', message: /firecrawl returned no HTML \(Publisher returned HTTP 200\)/ },
   { outcome: 'empty', apiStatus: undefined, status: undefined, retryReason: 'firecrawl returned no HTML', message: /firecrawl returned no HTML/ },
-  { outcome: 'network', apiStatus: undefined, status: undefined, retryReason: 'request failed', message: /request failed/ },
+  { outcome: 'network', apiStatus: undefined, status: undefined, retryReason: 'request failed', message: /request failed$/ },
   { outcome: 'invalid-json', apiStatus: undefined, status: undefined, retryReason: 'firecrawl response could not be decoded', message: /firecrawl response could not be decoded/ },
   { outcome: 'body-read-failure', apiStatus: undefined, status: undefined, retryReason: 'response body could not be read', message: /response body could not be read/ },
   { outcome: 'body-timeout', apiStatus: undefined, status: undefined, retryReason: 'request timed out', message: /request timed out/ },
@@ -419,6 +419,9 @@ for (const final of [
       assert.equal(retryFailures[0]?.status, final.status);
       assert.equal(retryFailures[0]?.reason, final.retryReason);
       assert.match(String(retryFailures[0]?.msg), /^firecrawl request failed after retry/);
+      if (final.retryReason !== undefined) {
+        assert.ok(String(retryFailures[0]?.msg).startsWith(`firecrawl request failed after retry: ${final.retryReason}`));
+      }
       assert.match(String(retryFailures[0]?.msg), final.message);
       const terminal = records.at(-1);
       assert.equal(terminal?.stage, 'index-fetch');
