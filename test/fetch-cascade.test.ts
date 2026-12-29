@@ -334,6 +334,7 @@ export default { site, discover, parse };
     cfg.defaults.engine = 'plain';
     cfg.backends.firecrawl.api_key = 'test-key';
     const rawPage = `<!doctype html><html><head><title>Raw fallback headline</title>` +
+      `<meta property="og:title" content="Raw fallback headline">` +
       `<meta property="article:published_time" content="2027-01-15T09:00:00Z"></head>` +
       `<body><header>Provider nav clutter</header><article><h1>Raw fallback headline</h1><p>${'Real article body sentence. '.repeat(25)}</p></article></body></html>`;
     const bodies: Record<string, unknown>[] = [];

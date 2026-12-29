@@ -57,6 +57,8 @@ export interface Article {
   /** firecrawl: pass through the scrape response `metadata` object here. */
   metadata?: Record<string, unknown>;
   publishedAt?: string; // ISO 8601 if discoverable
+  /** Set by generic parse when publishedAt was derived from page metadata/hint. */
+  publishedAtDerived?: boolean;
   author?: string;
   bylineImage?: string;
   /**

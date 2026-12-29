@@ -210,6 +210,7 @@ export function createGenericScraper(site: string): SiteScraper {
       // usually date-only; the article page carries the full timestamp).
       const meta = extractMetadata(html, item.url);
       article.publishedAt = choosePublishedDate(meta.publishedAt, item.hintDate);
+      article.publishedAtDerived = true;
       return article;
     },
   };

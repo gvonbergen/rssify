@@ -510,6 +510,7 @@ export async function runSiteScrape(
                   title: cand.hintTitle || '',
                   html: raw,
                   publishedAt: choosePublishedDate(rawMeta.publishedAt, cand.hintDate),
+                  publishedAtDerived: true,
                 };
                 const res = await persistArticle(
                   db,
@@ -786,7 +787,6 @@ export async function persistArticle(
   let meta: ReturnType<typeof extractMetadata> = {};
   let attempt: Article = article;
   let engineIdx = usedEngineIndex ?? 0;
-  let currentEngine = sourceEngine ?? (cascade ? cascade.engines[engineIdx] : undefined);
 
   for (;;) {
     let aContent: string = '';
@@ -853,7 +853,7 @@ export async function persistArticle(
       // it is configured, requesting raw HTML so the same Readability
       // pipeline cleans it. (When a cascade is active this case is handled by
       // advancing to the firecrawl engine — configured engines include it.)
-      if (cascade === undefined && attempt.cleaned !== true && currentEngine !== 'firecrawl' && looksBotGated(attempt.html) && config.backends.firecrawl.api_key) {
+      if (cascade === undefined && attempt.cleaned !== true && sourceEngine !== 'firecrawl' && looksBotGated(attempt.html) && config.backends.firecrawl.api_key) {
         let raw: string;
         try {
           raw = await fetchRawArticle(backends, 'firecrawl', attempt.url);
@@ -869,18 +869,12 @@ export async function persistArticle(
           throw new Error('readability could not extract article content (firecrawl fallback extraction failed)');
         }
         const recoveredMeta = extractMetadata(raw, attempt.url);
-        const derivedAttemptDate = choosePublishedDate(
-          extractMetadata(attempt.html, attempt.url).publishedAt,
-          cand.hintDate,
-        );
-        const moduleDate =
-          attempt.publishedAt && attempt.publishedAt !== derivedAttemptDate
-            ? attempt.publishedAt
-            : undefined;
+        const moduleDate = attempt.publishedAtDerived === true ? undefined : attempt.publishedAt;
         attempt = {
           ...attempt,
           html: raw,
           publishedAt: moduleDate ?? choosePublishedDate(recoveredMeta.publishedAt, cand.hintDate),
+          publishedAtDerived: moduleDate === undefined,
         };
         content = cleaned.content;
         text = cleaned.text;
@@ -910,7 +904,6 @@ export async function persistArticle(
       next.url = normalizeUrl(next.url || attempt.url);
       next.title = next.title || attempt.title;
       attempt = next;
-      currentEngine = nextEngine;
     } catch (e) {
       log.warn(
         { url: attempt.url, engine: nextEngine, err: String(e) },

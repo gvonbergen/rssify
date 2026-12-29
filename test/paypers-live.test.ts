@@ -139,6 +139,14 @@ function inlineContent($: ReturnType<typeof load>, element: DomNode): EditorialT
     .filter((part) => typeof part !== 'string' || part.length > 0);
 }
 
+function visibleArticleText(html: string, selector: string, label: string): string {
+  const $ = load(html);
+  const article = $(selector);
+  assert.equal(article.length, 1, `${label}: article root`);
+  article.find('script,style').remove();
+  return article.text().replace(/\s+/g, ' ').trim();
+}
+
 function editorialBlocks(html: string, selector: string, label: string): EditorialBlock[] {
   const $ = load(html);
   const article = $(selector);
@@ -168,6 +176,11 @@ test('live Paypers ingest matches fetched RSSify editorial content and frozen dr
     editorialBlocks(rendered, 'article', 'parity: ingested article'),
     editorialBlocks(stored, 'article', 'parity: stored reference'),
     'parity: ordered editorial blocks with links and images in place',
+  );
+  assert.equal(
+    visibleArticleText(rendered, 'article', 'parity: ingested article'),
+    visibleArticleText(stored, 'article', 'parity: stored reference'),
+    'parity: entire visible article text matches',
   );
   assertEditorialBody(rendered, 'article', 'frozen drift: ingested article');
   assertEditorialBody(stored, 'article', 'frozen drift: stored reference');

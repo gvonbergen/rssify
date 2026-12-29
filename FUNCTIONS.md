@@ -198,7 +198,7 @@ adapters — network access only via the injected `backends`.
 | `Logger` | interface | pino-shaped logger (`info/warn/error/debug`, optional `child`) |
 | `SectionRef` | interface | `{ section: string; indexUrl: string }` |
 | `DiscoveredItem` | interface | `{ url; hintTitle?; hintDate?; payload? }` — `payload` carries source-specific data (e.g. the full Atom feed entry) into `parse` |
-| `Article` | interface | `{ url; title; html; cleaned?; metadata?; publishedAt?; author?; bylineImage?; skip? }` — `cleaned: true` = pre-cleaned main content, unset = raw page for Readability; `skip` = a module-declared transient deferral (the candidate is not indexed now and the module retries it later — `html` may be empty) |
+| `Article` | interface | `{ url; title; html; cleaned?; metadata?; publishedAt?; publishedAtDerived?; author?; bylineImage?; skip? }` — `cleaned: true` = pre-cleaned main content, unset = raw page for Readability; `publishedAtDerived: true` marks a generic-parse page/hint date (module date overrides clear it); `skip` = a module-declared transient deferral (the candidate is not indexed now and the module retries it later — `html` may be empty) |
 | `ScraperKV` | interface | per-site kv: `get/set/del` (backed by `scratch_kv` table) |
 | `SitemapBackoffStore` | interface | `{ notBefore(host) → Promise<number>; setNotBefore(host, ms) → Promise<void> }` — per-host sitemap 429 cooldown over the `sitemap_backoff` table; app-wired, optional on `ScraperContext` (dry-run/test contexts omit it) |
 | `ScraperContext` | interface | `{ logger, config, kv, sitemapBackoff?, engine, discoverMax, follow, followDepth, followUntil404, waitMs, llm? }` — `llm` is the app-resolved `{ endpoints, language, fetch? }` for summarization |
