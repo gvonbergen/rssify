@@ -425,8 +425,10 @@ function providerRetryLogger(onEvent?: (event: AddEvent) => void): FirecrawlLogg
     info: () => {},
     onRetry: (waitSeconds) =>
       onEvent({ stage: 'provider-retry', provider: 'firecrawl', apiStatus: 429, waitSeconds }),
-    onRetryFailure: (error) =>
-      onEvent({ stage: 'provider-retry-failed', provider: 'firecrawl', ...projectFailureFields(error) }),
+    onRetryFailure: (error) => {
+      const { provider: _provider, ...fields } = projectFailureFields(error);
+      onEvent({ stage: 'provider-retry-failed', provider: 'firecrawl', ...fields });
+    },
   };
 }
 
