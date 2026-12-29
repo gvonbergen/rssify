@@ -341,6 +341,8 @@ for (const final of [
   { outcome: 'empty', apiStatus: undefined, status: undefined, message: /firecrawl returned no HTML/ },
   { outcome: 'network', apiStatus: undefined, status: undefined, message: /firecrawl connection failed/ },
   { outcome: 'invalid-json', apiStatus: undefined, status: undefined, message: /firecrawl response could not be decoded/ },
+  { outcome: 'body-timeout', apiStatus: undefined, status: undefined, message: /request timed out/ },
+  { outcome: 'http-body-timeout', apiStatus: 503, status: undefined, message: /request timed out \(firecrawl API returned HTTP 503.*unavailable\)/ },
 ]) {
   test(`listing fetch logs a retry and the terminal outcome ${final.message.source}`, async (t) => {
     const { records, output } = captureAddLogs(t);
@@ -361,6 +363,22 @@ for (const final of [
       if (final.outcome === 'network') throw new TypeError(`fetch failed ${url} ${body}`);
       if (final.outcome === 'invalid-json') {
         return new Response(`<html>${body}</html>`, { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      if (final.outcome === 'body-timeout') {
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers(),
+          async json(): Promise<never> { throw new DOMException(`provider-secret ${url}`, 'TimeoutError'); },
+        } as unknown as Response;
+      }
+      if (final.outcome === 'http-body-timeout') {
+        return {
+          status: 503,
+          ok: false,
+          headers: new Headers(),
+          async text(): Promise<never> { throw new DOMException(`provider-secret ${url}`, 'TimeoutError'); },
+        } as unknown as Response;
       }
       return final.status !== undefined
         ? Response.json({ data: { html: '', metadata: { statusCode: final.status } } })
@@ -440,8 +458,11 @@ test('sitemap discovery followed by Firecrawl candidate failures is visible in A
     assert.equal(job.state, 'failed');
     assert.equal(job.result, null);
     assert.ok(job.log.some((l) => l.includes('sitemap: discovered candidates')));
+    assert.ok(job.log.some((l) => l.includes('Keyless free-tier')));
     assert.ok(job.log.some((l) => l.includes('provider-secret')));
-    assert.ok(job.error?.includes(providerBody));
+    assert.match(String(job.error), /parse failed for the first candidates/);
+    assert.match(String(job.error), /TimeoutError/);
+    assert.doesNotMatch(String(job.error), /Keyless free-tier/);
     assert.ok(job.error?.includes(url));
 
     assertAddLogSequence(records, 'failed');

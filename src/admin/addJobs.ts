@@ -19,9 +19,17 @@ import { randomUUID } from 'node:crypto';
 import { logger, type Logger } from '../logger.ts';
 import type { AppConfig } from '../config.ts';
 import type { Db } from '../db.ts';
-import { add, addFailureDetails, type AddEvent, type AddPhase, type AddResult } from '../add.ts';
+import {
+  add,
+  addFailureDetails,
+  type AddEvent,
+  type AddFailureFields,
+  type AddPhase,
+  type AddResult,
+  type AddTerminalPhase,
+} from '../add.ts';
 
-const PHASES: Record<AddPhase, [action: string, label: string]> = {
+const PHASES: Record<AddTerminalPhase, [action: string, label: string]> = {
   'registration-check': ['Checking feed registration requirements', 'registration checks'],
   'robots-check': ['Checking publisher robots.txt', 'robots.txt check'],
   'index-fetch': ['Fetching the publisher listing page', 'listing page fetch'],
@@ -39,14 +47,7 @@ function isPhase(stage: AddEvent['stage']): stage is AddPhase {
   return Object.hasOwn(PHASES, stage);
 }
 
-interface FailureFields {
-  provider?: string;
-  apiStatus?: number;
-  status?: number;
-  reason?: string;
-}
-
-function httpReason({ apiStatus, status, provider }: Pick<FailureFields, 'apiStatus' | 'status' | 'provider'>): string | undefined {
+function httpReason({ apiStatus, status, provider }: Pick<AddFailureFields, 'apiStatus' | 'status' | 'provider'>): string | undefined {
   const code = apiStatus ?? status;
   if (code === undefined) return;
   const source = apiStatus !== undefined ? `${provider ?? 'Fetch provider'} API` : 'Publisher';
@@ -59,7 +60,7 @@ function httpReason({ apiStatus, status, provider }: Pick<FailureFields, 'apiSta
   return `${source} returned HTTP ${code}${category ? ` (${category})` : ''}`;
 }
 
-function outcomeReason(fields: FailureFields): string | undefined {
+function outcomeReason(fields: AddFailureFields): string | undefined {
   const http = httpReason(fields);
   if (fields.reason) return http ? `${fields.reason} (${http})` : fields.reason;
   return http;
@@ -85,6 +86,10 @@ function progressMessage(event: AddEvent): string {
     case 'dry-run-failed': return 'Automatic feed extraction did not pass the dry run';
     case 'sitemap-inventory': return 'Finished reviewing sitemap sources';
     case 'provider-retry': return `firecrawl API rate limited the request (HTTP 429); retrying in ${event.waitSeconds}s`;
+    case 'provider-retry-failed': {
+      const reason = outcomeReason(event);
+      return `firecrawl request failed after retry${reason ? `: ${reason}` : ''}`;
+    }
     case 'registered': return 'Feed registration saved';
   }
 }

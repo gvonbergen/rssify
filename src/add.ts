@@ -15,6 +15,7 @@ import {
   FIRECRAWL_RESPONSE_REASON,
   FIRECRAWL_TIMEOUT_REASON,
   type FirecrawlLogger,
+  type FirecrawlRetryFailure,
 } from './backends/firecrawl.ts';
 import {
   getSection,
@@ -347,11 +348,12 @@ export type AddPhase =
   | 'feed-profile'
   | 'dry-run-discover'
   | 'dry-run-parse'
-  | 'dry-run-validation'
   | 'sitemap-check'
   | 'channel-resolve'
   | 'channel-feed-check'
   | 'registration';
+
+export type AddTerminalPhase = AddPhase | 'dry-run-validation';
 
 export type AddEventStage =
   | AddPhase
@@ -367,7 +369,7 @@ export type AddEventStage =
 
 export type RobotsStatus = 'allowed' | 'denied' | 'unavailable' | 'no-file';
 
-interface AddFailureFields {
+export interface AddFailureFields {
   provider?: string;
   apiStatus?: number;
   status?: number;
@@ -375,7 +377,7 @@ interface AddFailureFields {
 }
 
 export interface AddFailureDetails extends AddFailureFields {
-  phase?: AddPhase;
+  phase?: AddTerminalPhase;
   lastSample?: AddFailureFields;
 }
 
@@ -384,13 +386,14 @@ export type AddEvent =
   | { stage: 'robots'; robotsStatus: RobotsStatus }
   | { stage: 'sitemap-candidates' | 'sitemap-throttled' | 'sitemap-cooldown' | 'dry-run-failed' | 'sitemap-inventory' | 'registered' }
   | ({ stage: 'candidate-parse-failed' } & AddFailureFields)
-  | { stage: 'provider-retry'; provider: 'firecrawl'; apiStatus: 429; waitSeconds: number };
+  | { stage: 'provider-retry'; provider: 'firecrawl'; apiStatus: 429; waitSeconds: number }
+  | ({ stage: 'provider-retry-failed'; provider: 'firecrawl' } & Omit<AddFailureFields, 'provider'>);
 
 class AddValidationError extends Error {
   readonly reason?: string;
-  readonly phase?: AddPhase;
+  readonly phase?: AddTerminalPhase;
 
-  constructor(message: string, reason?: string, cause?: unknown, phase?: AddPhase) {
+  constructor(message: string, reason?: string, cause?: unknown, phase?: AddTerminalPhase) {
     super(message, { cause });
     this.reason = reason;
     this.phase = phase;
@@ -402,7 +405,7 @@ class SampleParseError extends AddValidationError {}
 /** Only bounded status codes and application-authored categories leave the add service. */
 export function addFailureDetails(error: unknown): AddFailureDetails {
   let reason: string | undefined;
-  let phase: AddPhase | undefined;
+  let phase: AddTerminalPhase | undefined;
   let sampleExhausted = false;
   while (error instanceof AddValidationError) {
     reason ??= error.reason;
@@ -442,6 +445,8 @@ function providerRetryLogger(onEvent?: (event: AddEvent) => void): FirecrawlLogg
     info: () => {},
     onRetry: (waitSeconds) =>
       onEvent({ stage: 'provider-retry', provider: 'firecrawl', apiStatus: 429, waitSeconds }),
+    onRetryFailure: (failure: FirecrawlRetryFailure) =>
+      onEvent({ stage: 'provider-retry-failed', provider: 'firecrawl', ...failure }),
   };
 }
 
@@ -835,7 +840,7 @@ export async function add(
  *  nothing back: the generated module/sidecar are removed again). */
 type GenericAddOutcome =
   | { ok: true; result: AddResult }
-  | { ok: false; detail: string; reason?: string; cause?: unknown; phase?: AddPhase };
+  | { ok: false; detail: string; reason?: string; cause?: unknown; phase?: AddTerminalPhase };
 
 /**
  * App-authored site: probe the fetched page, generate a thin generic
