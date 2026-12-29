@@ -31,6 +31,7 @@ export interface DiscoveredItem {
   url: string;
   hintTitle?: string;
   hintDate?: string;
+  sitemapPriorEmittedAt?: number;
   /**
    * Module-owned payload passed through from discover() to parse() (the app
    * never interprets it). Feed-based sources (e.g. youtube-channel) use it to

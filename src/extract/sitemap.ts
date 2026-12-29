@@ -2257,7 +2257,10 @@ async function discoverFromSelectedSources(
     { selected: selected.length, candidates: kept.length, usable },
     'sitemap: discovered candidates from selected sources',
   );
-  return kept.map((e) => ({ url: e.url }));
+  return kept.map((e) => ({
+    url: e.url,
+    ...(e.lastEmittedAt !== undefined ? { sitemapPriorEmittedAt: e.lastEmittedAt } : {}),
+  }));
 }
 
 /**
