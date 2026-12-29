@@ -35,7 +35,7 @@ const { add } = await import('../src/add.ts');
 /** Stub globalThis.fetch (the boundary the robots-add tests use too):
  *  records every requested URL (and the firecrawl POST body's target url)
  *  and delegates to `routes`. */
-function stubFetch(routes: (url: string, target?: string) => Response): {
+function stubFetch(routes: (url: string, target?: string) => Response | Promise<Response>): {
   fetched: string[];
   restore: () => void;
 } {
@@ -54,7 +54,7 @@ function stubFetch(routes: (url: string, target?: string) => Response): {
         // not a JSON body — no target to route on
       }
     }
-    return routes(url, target);
+    return await routes(url, target);
   }) as typeof fetch;
   return { fetched, restore: () => void (globalThis.fetch = original) };
 }
