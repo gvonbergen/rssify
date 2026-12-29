@@ -622,6 +622,51 @@ test('a concurrent longer cooldown written during a zero-delay 429 defers with t
 });
 
 
+test('the dispatch gate rejects a run-exhausted destination before dispatch', async () => {
+  let dispatches = 0;
+  const base = fakeBackends({
+    plain: async () => {
+      dispatches++;
+      return 'article html';
+    },
+    camofox: async (_url, opts) => {
+      const run = async () => {
+        dispatches++;
+        return 'camo html';
+      };
+      return opts?.dispatchGate ? opts.dispatchGate(run) : run();
+    },
+    firecrawl: async (_url, opts) => {
+      const run = async () => {
+        dispatches++;
+        return { html: 'fire html' };
+      };
+      return opts?.dispatchGate ? opts.dispatchGate(run) : run();
+    },
+  });
+  const cooldown = createMemoryCooldownStore();
+  const gated = withArticleRetry(
+    withArticleCooldown(base, {
+      cooldown,
+      url: articleUrl,
+      budget: createArticleWaitBudget(),
+      isExhaustedUrl: (url) => url === articleUrl,
+    }),
+    { cooldown, url: articleUrl, budget: createArticleWaitBudget() },
+  );
+  for (const request of [
+    gated.plain.fetch(articleUrl),
+    gated.camofox.fetch(articleUrl),
+    gated.firecrawl.scrape(articleUrl),
+  ]) {
+    await assert.rejects(
+      request,
+      (err: unknown) => err instanceof ArticleDeferredError && err.dispatched === false,
+    );
+  }
+  assert.equal(dispatches, 0);
+});
+
 test('article retry covers camofox and firecrawl publisher 429s', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   t.mock.timers.setTime(BASE);

@@ -595,7 +595,15 @@ export async function runSiteScrape(
         let usedIdx = -1;
         const articleBackends = youtubeChannel
           ? backends
-          : articleBackendsForCandidate(rawBackends, { cooldown, url: cand.url }, paceArticle);
+          : articleBackendsForCandidate(
+              rawBackends,
+              {
+                cooldown,
+                url: cand.url,
+                isExhaustedUrl: (url: string) => exhaustedUrls.has(exhaustedUrlKey(url)),
+              },
+              paceArticle,
+            );
         const defer = (err: InstanceType<typeof ArticleDeferredError>) => {
           const dispatched = err.dispatched === true;
           if (dispatched) {

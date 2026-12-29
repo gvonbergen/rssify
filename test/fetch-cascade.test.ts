@@ -1223,6 +1223,104 @@ export default { site, discover, parse };
   }
 });
 
+test('runSiteScrape: a paced trailing-slash twin is skipped at dispatch after its twin exhausts', async (t) => {
+  const BASE = 1_700_000_000_000;
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.timers.setTime(BASE);
+  let randomCalls = 0;
+  t.mock.method(Math, 'random', () => {
+    randomCalls++;
+    return randomCalls === 2 ? 0.999999 : 0;
+  });
+  const path = 'sites/fm-cascade-fake-paced-twin.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, {
+    scrape_concurrency: 2,
+    scrape_delay: { lower_sec: 2, upper_sec: 5 },
+  });
+  const sourceUrl = 'https://example.test/sitemap.xml';
+  const articleUrl = 'https://example.test/news/2026/11/20/story';
+  const twinUrl = 'https://example.test/news/2026/11/20/story/';
+  const requests: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === articleUrl || url === twinUrl) {
+      requests.push(url);
+      return new Response(null, { status: 429, headers: { 'Retry-After': '0' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const source = `import { discoverFromSitemap } from '../src/extract/sitemap.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export async function discover(ctx: ScraperContext, backends: Backends, section: SectionRef): Promise<DiscoveredItem[]> {
+  const items = await discoverFromSitemap(ctx, backends, section, ctx.discoverMax);
+  return items ?? [];
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: 'Story', html: await backends.plain.fetch(item.url), cleaned: true };
+}
+export default { site, discover, parse };
+`;
+  const flush = async (): Promise<void> => {
+    for (let i = 0; i < 8; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    upsertSitemapSources(db, 'example', [
+      {
+        url: sourceUrl,
+        origin: 'advertised',
+        state: 'verified',
+        kind: 'urlset',
+        languages: ['en'],
+        content: 'article',
+        selected: true,
+        selectionSource: 'user',
+        entryCount: 2,
+        sampleCount: 2,
+        lastVerifiedAt: BASE,
+        firstSeenAt: BASE,
+        lastSeenAt: BASE,
+      },
+    ]);
+    const store = sitemapStore(db, 'example');
+    await store.replaceEntries(sourceUrl, [
+      { url: articleUrl, position: 0 },
+      { url: twinUrl, position: 1 },
+    ]);
+    await store.setScan(sourceUrl, {
+      url: sourceUrl,
+      lastScanAt: BASE,
+      nextScanAt: BASE + 2 * DAY_MS,
+      lastStatus: 'ok',
+      entryCount: 2,
+      unchangedCount: 0,
+    });
+
+    const run = runSiteScrape(db, config, 'example');
+    await flush();
+    t.mock.timers.tick(2_000);
+    await flush();
+    t.mock.timers.tick(2_000);
+    await flush();
+    t.mock.timers.tick(1_000);
+    await flush();
+    const result = await run;
+    assert.equal(result?.status, 'ok');
+    assert.equal(result?.newItems, 0);
+    assert.deepEqual(requests, [articleUrl, articleUrl]);
+    const markers = new Map((await store.getEntries(sourceUrl)).map((e) => [e.url, e.lastEmittedAt]));
+    assert.equal(markers.get(articleUrl), BASE - DAY_MS);
+    assert.equal(markers.get(twinUrl), 0);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
 test('runSiteScrape: a Google Alerts topic excludes an exhausted article before its cap', async (t) => {
   const BASE = 1_700_000_000_000;
   t.mock.timers.enable({ apis: ['Date'] });

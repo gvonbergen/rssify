@@ -90,15 +90,19 @@ export interface ArticleDestinationOptions {
   url: string;
   cooldown: SitemapBackoffStore & { notBeforeSync(host: string): number };
   budget: ArticleWaitBudget;
+  isExhaustedUrl?: (url: string) => boolean;
 }
 
 export function withArticleCooldown(
   backends: Backends,
   opts: ArticleDestinationOptions & { onDispatch?: () => void },
 ): Backends {
-  const { cooldown, url: targetUrl, budget } = opts;
+  const { cooldown, url: targetUrl, budget, isExhaustedUrl } = opts;
   const gateFor = (requestedUrl: string): DispatchGate => async (start) => {
     if (!sameDestination(requestedUrl, targetUrl)) return start();
+    if (isExhaustedUrl?.(requestedUrl)) {
+      throw new ArticleDeferredError(requestedUrl, 0, budget.dispatched === true, 'throttle');
+    }
     const host = hostnameOf(requestedUrl);
     for (;;) {
       const notBefore = cooldown.notBeforeSync(host);
@@ -252,12 +256,25 @@ export function withArticleRetry(
 
 export function articleBackendsForCandidate(
   backends: Backends,
-  opts: { cooldown: ArticleDestinationOptions['cooldown']; url: string; onDispatch?: () => void },
+  opts: {
+    cooldown: ArticleDestinationOptions['cooldown'];
+    url: string;
+    onDispatch?: () => void;
+    isExhaustedUrl?: (url: string) => boolean;
+  },
   pace: (backends: Backends) => Backends,
 ): Backends {
   const budget = createArticleWaitBudget();
   return withArticleRetry(
-    pace(withArticleCooldown(backends, { cooldown: opts.cooldown, url: opts.url, budget, onDispatch: opts.onDispatch })),
-    { cooldown: opts.cooldown, url: opts.url, budget },
+    pace(
+      withArticleCooldown(backends, {
+        cooldown: opts.cooldown,
+        url: opts.url,
+        budget,
+        onDispatch: opts.onDispatch,
+        isExhaustedUrl: opts.isExhaustedUrl,
+      }),
+    ),
+    { cooldown: opts.cooldown, url: opts.url, budget, isExhaustedUrl: opts.isExhaustedUrl },
   );
 }

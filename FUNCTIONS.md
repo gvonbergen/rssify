@@ -858,9 +858,9 @@ article retry to surface target 429 delays.
 | `ArticleDeferredError` | class | Carries `retryAfterMs`, optional `engine`, `dispatched`, `reason` (`'cooldown' \| 'throttle'`), optional `storageError`; `isArticleDeferredError(err)` type guard |
 | `createArticleWaitBudget` | `() → ArticleWaitBudget` | Shared per-candidate wait budget `{ cutoff?; dispatched? }` |
 | `awaitHostCooldown` | `(url, cooldown, budget) → Promise<void>` | Wait for the `article:<host>` cooldown while it fits the budget, else throw `ArticleDeferredError` (reason `cooldown`) |
-| `withArticleCooldown` | `(backends, { url, cooldown, budget, onDispatch? }) → Backends` | Attaches the dispatch gate / throttle callback only to requests whose normalized destination matches the candidate URL; gate records dispatch and invokes `onDispatch?.()` when it actually dispatches (after cooldown check), then enforces the cooldown before `start()` |
+| `withArticleCooldown` | `(backends, { url, cooldown, budget, onDispatch?, isExhaustedUrl? }) → Backends` | Attaches the dispatch gate / throttle callback only to requests whose normalized destination matches the candidate URL; the gate rejects a run-exhausted URL (as undispatched when no request was sent yet), records dispatch and invokes `onDispatch?.()` when it actually dispatches (after cooldown check), then enforces the cooldown before `start()` |
 | `withArticleRetry` | `(backends, { url, cooldown, budget }) → Backends` | Wraps plain/camofox/firecrawl article calls matching the candidate: on structured `status: 429` persists the host cooldown from `retryAfterMs` or the 5 s default, waits and retries once inline when it fits the 30 s budget, otherwise (including a second 429) throws `ArticleDeferredError` (never silently advances to another engine) |
-| `articleBackendsForCandidate` | `(backends, { url, cooldown, onDispatch? }, pace) → Backends` | Composes pacing + cooldown + retry for one article candidate |
+| `articleBackendsForCandidate` | `(backends, { url, cooldown, onDispatch?, isExhaustedUrl? }, pace) → Backends` | Composes pacing + cooldown + retry for one article candidate, forwarding the run-local exhausted predicate to the dispatch gate |
 
 `src/backends/diagnostics.ts`: shared adapter diagnostic vocabulary —
 `attachFailureDiagnostic`/`transportFailureReason`/`bodyReadFailureReason`
