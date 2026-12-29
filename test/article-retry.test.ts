@@ -459,6 +459,28 @@ test('Camofox makes no request without a URL and works with an explicit URL and 
   ]);
 });
 
+test('Camofox dispatch preserves a path-prefixed base URL and rejects unusable ones', async (t) => {
+  const requests: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    requests.push(url);
+    if (url.endsWith('/tabs')) return Response.json({ tabId: 'tab' });
+    if (url.endsWith('/evaluate')) return Response.json({ result: { html: '<p>article</p>', status: 200 } });
+    return new Response(null, { status: 204 });
+  });
+  const config = structuredClone(DEFAULT_CONFIG);
+  config.backends.camofox.base_url = 'http://browser.test:9377/proxy/';
+  assert.equal(await buildBackends(config).camofox.fetch(articleUrl), '<p>article</p>');
+  assert.deepEqual(requests, [
+    'http://browser.test:9377/proxy/tabs',
+    'http://browser.test:9377/proxy/tabs/tab/evaluate',
+    'http://browser.test:9377/proxy/tabs/tab?userId=rssify',
+  ]);
+  requests.length = 0;
+  config.backends.camofox.base_url = 'http://browser.test:9377/proxy#fragment';
+  await assert.rejects(buildBackends(config).camofox.fetch(articleUrl), /Camofox is not configured/);
+  assert.deepEqual(requests, []);
+});
+
 test('article cooldown gate matches normalized destination URLs', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   t.mock.timers.setTime(BASE);

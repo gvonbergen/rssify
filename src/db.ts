@@ -4,6 +4,7 @@ import Database from 'better-sqlite3';
 import { ROOT } from './logger.ts';
 import { normalizeUrl, sha1 } from './util.ts';
 import type { AppConfig } from './config.ts';
+import { SITEMAP_EMIT_RETRY_MS } from './contract.ts';
 import type {
   SitemapBackoffStore,
   SitemapContentKind,
@@ -690,6 +691,37 @@ export function sitemapStore(db: Db, site: string, mode: 'runtime' | 'setup' = '
         }
       }
       if (changed) await this.replaceEntries(sourceUrl, entries);
+    },
+    async clearEmitted(urls) {
+      if (!urls.length) return;
+      const norm = (u: string): string => {
+        try {
+          return normalizeUrl(u);
+        } catch {
+          return u;
+        }
+      };
+      const wanted = new Set(urls.map(norm));
+      for (const source of listSitemapSources(db, site)) {
+        const raw = kvGet(db, site, entriesKey(source.url));
+        if (!raw) continue;
+        let entries: SitemapEntryRecord[];
+        try {
+          const parsed = JSON.parse(raw);
+          if (!Array.isArray(parsed)) continue;
+          entries = parsed as SitemapEntryRecord[];
+        } catch {
+          continue;
+        }
+        let changed = false;
+        for (const e of entries) {
+          if (wanted.has(norm(e.url)) && e.lastEmittedAt) {
+            e.lastEmittedAt -= SITEMAP_EMIT_RETRY_MS;
+            changed = true;
+          }
+        }
+        if (changed) kvSet(db, site, entriesKey(source.url), JSON.stringify(entries));
+      }
     },
   };
 }

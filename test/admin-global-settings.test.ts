@@ -308,6 +308,25 @@ test('llmPriority reorders existing endpoints without touching their definitions
   }
 });
 
+test('camofox base URL admin validation reuses the dispatch URL rule', async () => {
+  const { dir, config, paths } = await isolatedConfig();
+  try {
+    assert.deepEqual(validateGlobalPatch({ camofoxBaseUrl: 'https://browser.example/proxy' }, config), []);
+    for (const bad of [
+      'https://browser.example/proxy?route=api',
+      'https://browser.example/proxy#fragment',
+      'https://user:pass@browser.example',
+    ]) {
+      const errors = validateGlobalPatch({ camofoxBaseUrl: bad }, config);
+      assert.equal(errors.some((e) => e.field === 'camofoxBaseUrl'), true, bad);
+      assert.throws(() => applyGlobalSettings({ camofoxBaseUrl: bad }, paths), /camofoxBaseUrl/);
+    }
+    assert.equal(readGlobalSettings(paths).camofox.baseUrl, '');
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
 test('secret values are never written by the admin writer and are never exposed', async () => {
   const { dir, paths, config } = await isolatedConfig();
   try {

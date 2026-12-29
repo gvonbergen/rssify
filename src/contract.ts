@@ -31,6 +31,7 @@ export interface DiscoveredItem {
   url: string;
   hintTitle?: string;
   hintDate?: string;
+  sitemapPriorEmittedAt?: number;
   /**
    * Module-owned payload passed through from discover() to parse() (the app
    * never interprets it). Feed-based sources (e.g. youtube-channel) use it to
@@ -170,6 +171,7 @@ export interface SitemapStore {
   getEntries(url: string): Promise<SitemapEntryRecord[]>;
   replaceEntries(url: string, entries: SitemapEntryRecord[]): Promise<void>;
   markEmitted?(sourceUrl: string, urls: string[], at: number): Promise<void>;
+  clearEmitted?(urls: string[]): Promise<void>;
 }
 
 /** Per-site key/value persistence scoped to the module's own site. */
@@ -270,6 +272,8 @@ export interface FirecrawlResult {
   html: string;
   metadata: Record<string, unknown>;
 }
+
+export const SITEMAP_EMIT_RETRY_MS = 24 * 60 * 60 * 1000;
 
 export type DispatchGate = <T>(start: () => Promise<T>) => Promise<T>;
 

@@ -10,6 +10,8 @@ server:
 backends:
   camofox:
     # Set an explicit HTTP(S) URL to enable Camofox (e.g. http://127.0.0.1:9377).
+  # An optional path prefix is preserved; credentials, query strings and
+  # fragments are rejected.
     base_url: ""
     access_key: ""
     user_id: rssify
@@ -45,9 +47,10 @@ defaults:
   # while neither an API key nor an explicit non-default endpoint is
   # configured. `engine` (above) drives feed discovery and is the
   # single-engine fallback when this list is empty. A non-empty list naming
-  # no recognized engine, a malformed list, or an invalid `engine` is a
-  # configuration error that fails the scrape or add before any external
-  # request. Per-site override in the site's config_json:
+  # no recognized engine or a malformed list is a configuration error. The
+  # fallback `engine` value is validated only when selected, and a resolved
+  # priority with no eligible backend fails the scrape or add before any
+  # external request. Per-site override in the site's config_json:
   # {"extract": {"enginePriority": ["plain", "camofox"]}}.
   engine_priority: [plain, camofox, firecrawl]
   schedule_jitter_seconds: 1800

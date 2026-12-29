@@ -91,16 +91,19 @@ request that gets HTTP 429 shares a per-host cooldown taken from `Retry-After`
 (or 5 seconds without one), waits and retries once inline when the delay fits
 the 30-second inline budget, and otherwise defers the candidate (retaining the
 cooldown) instead of falling back to another engine immediately. Camofox is
-skipped unless `backends.camofox.base_url` is set to an explicit HTTP(S) URL;
-its access key is optional. An existing URL in `config.yaml` is explicit
-configuration, including a URL from an older generated config. Clear it to
-disable Camofox, and change `defaults.engine` if that setting still names it.
-Firecrawl is skipped in the cascade unless an API key or an explicit
+skipped unless `backends.camofox.base_url` is set to an explicit HTTP(S) URL
+with an optional path prefix (credentials, query strings and fragments are
+rejected); its access key is optional. An existing URL in `config.yaml` is
+explicit configuration, including a URL from an older generated config. Clear
+it to disable Camofox, and change `defaults.engine` if that setting still names
+it. Firecrawl is skipped in the cascade unless an API key or an explicit
 non-default endpoint is configured. An empty `engine_priority` selects a
-single engine via `engine`; a non-empty list naming no recognized engine (or a
-malformed list/engine value) is a configuration error, not a silent fallback.
-If the resolved priority has no eligible backend, the scrape or add fails with
-a configuration error before any external request is made. Override per site
+single engine via `engine`; that fallback `engine` value is validated only when
+selected (no non-empty priority list ahead of it). A non-empty list naming no
+recognized engine or a malformed list is a configuration error, not a silent
+fallback. If the resolved priority has no eligible backend, the scrape or add
+fails with a configuration error before any external request is made.
+Override per site
 with
 `{"extract": {"enginePriority": ["plain", "camofox"]}}` in the site's
 config_json. Feed discovery (index/listing pages) is not part of the cascade —

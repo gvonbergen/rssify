@@ -210,15 +210,25 @@ export const DEFAULT_CONFIG: AppConfig = {
   },
 };
 
+/** Canonical Camofox base URL: HTTP(S), optional path prefix, no credentials/query/fragment. */
+export function camofoxBaseUrl(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  let url: URL;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+  if (url.username !== '' || url.password !== '') return null;
+  if (url.search !== '' || url.hash !== '') return null;
+  const basePath = url.pathname.replace(/\/+$/, '');
+  return url.origin + basePath;
+}
+
 /** A URL, not an access key or engine preference, enables Camofox. */
 export function camofoxConfigured(config: BackendCamofoxConfig): boolean {
-  if (typeof config.base_url !== 'string') return false;
-  try {
-    const url = new URL(config.base_url);
-    return url.protocol === 'http:' || url.protocol === 'https:';
-  } catch {
-    return false;
-  }
+  return camofoxBaseUrl(config.base_url) !== null;
 }
 
 export function hasFirecrawlApiKey(config: BackendFirecrawlConfig): boolean {

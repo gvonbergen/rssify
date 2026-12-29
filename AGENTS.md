@@ -242,8 +242,10 @@ When updating this file, preserve this bar for all agents and keep entries conci
   legacy single `defaults.engine`. `filterConfiguredEngines` drops unconfigured
   Camofox and unconfigured Firecrawl (a keyless explicit non-default Firecrawl
   endpoint stays usable). `resolveArticleEngines` fails before dispatch when a
-  malformed/non-empty invalid priority or an invalid `defaults.engine` leaves
-  no usable engine; there is no unconfigured-Firecrawl exception.
+  malformed/non-empty invalid priority or an invalid selected fallback
+  `defaults.engine` leaves no usable engine (the fallback is validated only
+  when no non-empty priority list is ahead of it); there is no
+  unconfigured-Firecrawl exception.
 - Two halves: fetch errors advance in `runSiteScrape`'s parse loop; empty/
   near-empty cleaned bodies advance inside `persistArticle` via the
   `FetchCascade` seam (`{ engines, startIndex, refetch }` in src/contract.ts).

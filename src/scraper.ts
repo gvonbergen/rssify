@@ -39,6 +39,7 @@ import type {
   FetchCascade,
   ScraperContext,
   SiteScraper,
+  SitemapStore,
 } from './contract.ts';
 import {
   ArticleDeferredError,
@@ -297,6 +298,38 @@ export function withRateLimit(
   } as Backends;
 }
 
+function normalizeEmissionUrl(url: string): string {
+  try {
+    return normalizeUrl(url);
+  } catch {
+    return url;
+  }
+}
+
+async function restoreBlockedEmissions(
+  store: SitemapStore,
+  blocked: Map<string, number>,
+): Promise<void> {
+  if (blocked.size === 0) return;
+  const wanted = new Map<string, number>();
+  for (const [url, prior] of blocked) wanted.set(normalizeEmissionUrl(url), prior);
+  for (const source of await store.listSources()) {
+    if (!source.selected) continue;
+    const entries = await store.getEntries(source.url);
+    let changed = false;
+    for (const entry of entries) {
+      const key = normalizeEmissionUrl(entry.url);
+      if (!wanted.has(key)) continue;
+      const target = wanted.get(key) ?? 0;
+      if (entry.lastEmittedAt !== target) {
+        entry.lastEmittedAt = target;
+        changed = true;
+      }
+    }
+    if (changed) await store.replaceEntries(source.url, entries);
+  }
+}
+
 interface ScrapeResult {
   status: 'ok' | 'error' | 'partial';
   discovered: number;
@@ -395,6 +428,7 @@ export async function runSiteScrape(
     const rawBackends = buildBackends(config, log);
     const paceArticle = (b: Backends): Backends => withRateLimit(b, band, site, log);
     const backends: Backends = paceArticle(rawBackends);
+    const runtimeSitemapStore = sitemapStore(db, site);
 
     const sections = section
       ? [getSection(db, site, section)].filter((x): x is NonNullable<typeof x> => !!x)
@@ -414,8 +448,10 @@ export async function runSiteScrape(
       return { status, discovered, newItems, error: errors[0] ?? null };
     }
 
+    const exhaustedUrls = new Set<string>();
     for (const sec of sections) {
       const secLog = siteLogger(site).child({ section: sec.section });
+      const blockedUrls = new Map<string, number>();
       let candidates: DiscoveredItem[];
       try {
         const ctx = makeContext(db, site, config, sec.section);
@@ -447,6 +483,7 @@ export async function runSiteScrape(
       let skippedListing = 0;
       let skippedBlacklisted = 0;
       let skippedFiltered = 0;
+      let skippedDeferred = 0;
       // Safety net on top of discovery's per-section isListing(): a URL whose
       // pathname matches ANY registered section index of this site (same or
       // another section, incl. ?page= variants) is a listing page — it must
@@ -481,6 +518,14 @@ export async function runSiteScrape(
             secLog.info({ url: cand.url, pattern: skipPattern }, 'non-article URL pattern — skipped before fetch');
             return;
           }
+          const normalizedUrl = normalizeEmissionUrl(cand.url);
+          if (exhaustedUrls.has(normalizedUrl)) {
+            skippedDeferred++;
+            if (cand.sitemapPriorEmittedAt !== undefined) {
+              blockedUrls.set(cand.url, cand.sitemapPriorEmittedAt);
+            }
+            return;
+          }
           // Slash-insensitive: sites sometimes link the same article with and
           // without a trailing slash — either form counts as known. Both
           // spellings are checked: a listing may link "/slug" while the
@@ -495,13 +540,14 @@ export async function runSiteScrape(
         }
         fresh.push({ cand, i });
       });
-      if (skippedKnown > 0 || skippedListing > 0 || skippedBlacklisted > 0 || skippedFiltered > 0) {
+      if (skippedKnown > 0 || skippedListing > 0 || skippedBlacklisted > 0 || skippedFiltered > 0 || skippedDeferred > 0) {
         secLog.info(
-          { skippedKnown, skippedListing, skippedBlacklisted, skippedFiltered, total: candidates.length },
-          'parse: skipping already-known, listing, blacklisted or non-article candidates',
+          { skippedKnown, skippedListing, skippedBlacklisted, skippedFiltered, skippedDeferred, total: candidates.length },
+          'parse: skipping already-known, listing, blacklisted, non-article or already-deferred candidates',
         );
       }
       const indexed = fresh.map(({ cand, i }) => ({ cand, i }));
+      const deferredEmissionUrls = new Set<string>();
       const results = await mapLimit(indexed, config.defaults.scrape_concurrency, async ({ cand, i }) => {
         const total = fresh.length;
         const t0 = Date.now();
@@ -517,6 +563,12 @@ export async function runSiteScrape(
           ? backends
           : articleBackendsForCandidate(rawBackends, { cooldown, url: cand.url }, paceArticle);
         const defer = (err: InstanceType<typeof ArticleDeferredError>) => {
+          exhaustedUrls.add(normalizeEmissionUrl(cand.url));
+          const dispatched = err.dispatched === true;
+          if (dispatched) deferredEmissionUrls.add(cand.url);
+          else if (cand.sitemapPriorEmittedAt !== undefined) {
+            blockedUrls.set(cand.url, cand.sitemapPriorEmittedAt);
+          }
           if (err.storageError) {
             secLog.warn(
               { idx: i + 1, total, url: cand.url, err: err.storageError },
@@ -673,6 +725,20 @@ export async function runSiteScrape(
           return { cand: cand.url, ok: false, inserted: 0, bodyGood: false, dateGood: false, paywalled: false, picture: false, dispatched: true } as const;
         }
       });
+      if (deferredEmissionUrls.size > 0) {
+        try {
+          await runtimeSitemapStore.clearEmitted?.([...deferredEmissionUrls]);
+        } catch (e) {
+          secLog.warn({ urls: [...deferredEmissionUrls], err: String(e) }, 'parse: could not release deferred sitemap emissions');
+        }
+      }
+      if (blockedUrls.size > 0) {
+        try {
+          await restoreBlockedEmissions(runtimeSitemapStore, blockedUrls);
+        } catch (e) {
+          secLog.warn({ urls: [...blockedUrls.keys()], err: String(e) }, 'parse: could not restore blocked sitemap emissions');
+        }
+      }
       const { newItems: secNewItems, paywalled, pictures, deferred } = summarizeParseResults(results, quality);
       newItems += secNewItems;
 

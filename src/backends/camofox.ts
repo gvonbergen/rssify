@@ -1,4 +1,4 @@
-import { camofoxConfigured, type BackendCamofoxConfig } from '../config.ts';
+import { camofoxBaseUrl, camofoxConfigured, type BackendCamofoxConfig } from '../config.ts';
 import type { CamofoxFetchOpts } from '../contract.ts';
 import {
   attachFailureDiagnostic,
@@ -21,7 +21,9 @@ export class CamofoxBackend {
   }
 
   base(): string {
-    return this.cfg.base_url.trim().replace(/\/+$/, '');
+    const base = camofoxBaseUrl(this.cfg.base_url);
+    if (!base) throw new Error('Camofox is not configured: set backends.camofox.base_url');
+    return base;
   }
   authHeaders(): Record<string, string> {
     const h: Record<string, string> = {};

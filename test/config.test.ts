@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { configGet, configSet, DEFAULT_CONFIG, ensureConfig, firecrawlConfigured, firecrawlEndpoint, loadConfig, loadEnvFile } from '../src/config.ts';
+import { camofoxBaseUrl, camofoxConfigured, configGet, configSet, DEFAULT_CONFIG, ensureConfig, firecrawlConfigured, firecrawlEndpoint, loadConfig, loadEnvFile } from '../src/config.ts';
 import { makeTempDir, removeTempDir } from './helpers.ts';
 
 test('loadEnvFile parses comments, whitespace, quoted values, and malformed lines', async () => {
@@ -146,4 +146,23 @@ test('firecrawl endpoint construction rejects unusable URLs and preserves path p
   assert.equal(firecrawlEndpoint(fc), 'http://localhost:3002/prefix/v2/scrape');
   fc.base_url = 'https://api.firecrawl.dev';
   assert.equal(firecrawlConfigured(fc), false);
+});
+
+test('camofox base URL rule preserves path prefixes and rejects unusable forms', () => {
+  const camo = structuredClone(DEFAULT_CONFIG.backends.camofox);
+  camo.base_url = 'https://browser.example/proxy/';
+  assert.equal(camofoxBaseUrl(camo.base_url), 'https://browser.example/proxy');
+  assert.equal(camofoxConfigured(camo), true);
+
+  for (const bad of [
+    'https://browser.example/proxy?route=api',
+    'https://browser.example/proxy#fragment',
+    'https://user:pass@browser.example',
+    '',
+    'ftp://browser.example',
+  ]) {
+    camo.base_url = bad;
+    assert.equal(camofoxBaseUrl(bad), null, bad);
+    assert.equal(camofoxConfigured(camo), false, bad);
+  }
 });

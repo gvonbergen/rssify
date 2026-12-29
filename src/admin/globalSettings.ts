@@ -18,7 +18,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import YAML from 'yaml';
-import { configGet, configSet, configWriteValue, firecrawlEndpoint, hasFirecrawlApiKey, loadConfig, loadEnvFile, resolveConfigPaths, resolveSitemapLanguages, setEnvVar, type AppConfig, type ConfigPaths } from '../config.ts';
+import { camofoxBaseUrl, configGet, configSet, configWriteValue, firecrawlEndpoint, hasFirecrawlApiKey, loadConfig, loadEnvFile, resolveConfigPaths, resolveSitemapLanguages, setEnvVar, type AppConfig, type ConfigPaths } from '../config.ts';
 import { validateCron } from '../cron.ts';
 import { ENGINE_NAMES, isStoredEnginePriorityInvalid, validateEnginePriority, type EngineName } from '../engines.ts';
 import { MAX_WEBSITE_ITEM_LIMIT } from '../server.ts';
@@ -277,8 +277,8 @@ export function validateGlobalPatch(patch: GlobalSettingsPatch, config: AppConfi
     } else if (!httpUrl(p.publicUrl.trim()))
       errors.push({ field: 'publicUrl', message: 'must be an http(s) URL (or empty to clear)' });
   }
-  if (p.camofoxBaseUrl !== undefined && p.camofoxBaseUrl !== '' && !httpUrl(p.camofoxBaseUrl))
-    errors.push({ field: 'camofoxBaseUrl', message: 'must be a valid http(s) URL' });
+  if (p.camofoxBaseUrl !== undefined && p.camofoxBaseUrl !== '' && camofoxBaseUrl(p.camofoxBaseUrl) === null)
+    errors.push({ field: 'camofoxBaseUrl', message: 'must be a valid http(s) URL without credentials, query or fragment' });
   if (p.camofoxUserId !== undefined && (typeof p.camofoxUserId !== 'string' || p.camofoxUserId.length > 200))
     errors.push({ field: 'camofoxUserId', message: 'must be a string (≤ 200 chars)' });
   if (p.camofoxRequestTimeoutMs !== undefined && !isPositiveInt(p.camofoxRequestTimeoutMs))
