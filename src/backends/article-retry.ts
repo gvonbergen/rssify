@@ -1,4 +1,4 @@
-import type { Backends, SitemapBackoffStore } from '../contract.ts';
+import type { Backends, DispatchGate, SitemapBackoffStore } from '../contract.ts';
 import { normalizeUrl } from '../util.ts';
 
 export const ARTICLE_RETRY_DEFAULT_MS = 5_000;
@@ -98,17 +98,48 @@ export function withArticleCooldown(
   opts: ArticleDestinationOptions,
 ): Backends {
   const { cooldown, url: targetUrl, budget } = opts;
-  const gateFor = (requestedUrl: string) => async (): Promise<void> => {
-    if (sameDestination(requestedUrl, targetUrl)) {
-      await awaitHostCooldown(requestedUrl, cooldown, budget);
+  const gateFor = (requestedUrl: string): DispatchGate => async (start) => {
+    if (!sameDestination(requestedUrl, targetUrl)) return start();
+    const host = hostnameOf(requestedUrl);
+    for (;;) {
+      const read = await cooldown.notBefore(host);
+      const now = Date.now();
+      if (read > now) {
+        if (read > ensureWaitBudget(budget, now)) {
+          throw new ArticleDeferredError(
+            requestedUrl,
+            read - now,
+            budget.dispatched === true,
+            'cooldown',
+          );
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, read - now));
+        continue;
+      }
+      const latest =
+        typeof cooldown.notBeforeSync === 'function'
+          ? cooldown.notBeforeSync(host)
+          : read;
+      const checkedAt = Date.now();
+      if (latest > checkedAt) {
+        if (latest > ensureWaitBudget(budget, checkedAt)) {
+          throw new ArticleDeferredError(
+            requestedUrl,
+            latest - checkedAt,
+            budget.dispatched === true,
+            'cooldown',
+          );
+        }
+        continue;
+      }
       budget.dispatched = true;
+      return start();
     }
   };
   const camofox: Backends['camofox'] = {
     ...backends.camofox,
     async fetch(url, fetchOpts) {
-      const beforeDispatch = gateFor(url);
-      return backends.camofox.fetch(url, { ...(fetchOpts ?? {}), beforeDispatch });
+      return backends.camofox.fetch(url, { ...(fetchOpts ?? {}), dispatchGate: gateFor(url) });
     },
   };
   return {
@@ -117,15 +148,16 @@ export function withArticleCooldown(
     firecrawl: {
       ...backends.firecrawl,
       async scrape(url, scrapeOpts) {
-        const beforeDispatch = gateFor(url);
-        return backends.firecrawl.scrape(url, { ...(scrapeOpts ?? {}), beforeDispatch });
+        return backends.firecrawl.scrape(url, {
+          ...(scrapeOpts ?? {}),
+          dispatchGate: gateFor(url),
+        });
       },
     },
     plain: {
       ...backends.plain,
       async fetch(url, fetchOpts) {
-        await gateFor(url)();
-        return backends.plain.fetch(url, fetchOpts);
+        return gateFor(url)(() => backends.plain.fetch(url, fetchOpts));
       },
     },
   };

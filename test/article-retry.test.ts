@@ -21,6 +21,9 @@ function createMemoryCooldownStore(): SitemapBackoffStore {
     async notBefore(host) {
       return deadlines.get(host) ?? 0;
     },
+    notBeforeSync(host) {
+      return deadlines.get(host) ?? 0;
+    },
     async setNotBefore(host, notBeforeMs) {
       deadlines.set(host, Math.max(deadlines.get(host) ?? 0, notBeforeMs));
     },
@@ -68,7 +71,9 @@ for (const scenario of [
   });
 }
 
-type DispatchOpts = { beforeDispatch?: () => Promise<void> };
+type DispatchOpts = {
+  dispatchGate?: <T>(start: () => Promise<T>) => Promise<T>;
+};
 
 function fakeBackends(overrides: {
   plain?: (url: string, opts?: DispatchOpts) => Promise<string>;
@@ -156,14 +161,18 @@ test('all article engines observe the cooldown gate after pacing', async (t) => 
   const dispatches: { engine: string; at: number }[] = [];
   const base = fakeBackends({
     camofox: async (_url, opts) => {
-      await opts?.beforeDispatch?.();
-      dispatches.push({ engine: 'camofox', at: Date.now() });
-      return 'camo';
+      const run = async () => {
+        dispatches.push({ engine: 'camofox', at: Date.now() });
+        return 'camo';
+      };
+      return opts?.dispatchGate ? opts.dispatchGate(run) : run();
     },
     firecrawl: async (_url, opts) => {
-      await opts?.beforeDispatch?.();
-      dispatches.push({ engine: 'firecrawl', at: Date.now() });
-      return { html: 'fc' };
+      const run = async () => {
+        dispatches.push({ engine: 'firecrawl', at: Date.now() });
+        return { html: 'fc' };
+      };
+      return opts?.dispatchGate ? opts.dispatchGate(run) : run();
     },
   });
   const budget = createArticleWaitBudget();
@@ -302,9 +311,11 @@ test('article cooldown gate matches normalized destination URLs', async (t) => {
   const dispatches: number[] = [];
   const base = fakeBackends({
     firecrawl: async (_url, opts) => {
-      await opts?.beforeDispatch?.();
-      dispatches.push(Date.now());
-      return { html: 'cleaned' };
+      const run = async () => {
+        dispatches.push(Date.now());
+        return { html: 'cleaned' };
+      };
+      return opts?.dispatchGate ? opts.dispatchGate(run) : run();
     },
   });
   const gated = withArticleCooldown(base, {
@@ -401,6 +412,9 @@ test('a concurrent longer cooldown written during a zero-delay 429 defers with t
   const racingStore: SitemapBackoffStore = {
     async notBefore(host) {
       return cooldown.notBefore(host);
+    },
+    notBeforeSync(host) {
+      return cooldown.notBeforeSync ? cooldown.notBeforeSync(host) : 0;
     },
     async setNotBefore(host, notBeforeMs) {
       const concurrent = BASE + 60_000;

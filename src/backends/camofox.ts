@@ -58,10 +58,13 @@ export class CamofoxBackend {
       throw new Error('Camofox is not configured: set backends.camofox.base_url');
     }
     let lastErr: unknown;
+    const runDispatch = opts?.dispatchGate ?? (<T>(start: () => Promise<T>) => start());
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        await opts?.beforeDispatch?.();
-        return (await this.fetchOnce(url, opts, true)) as { html: string; status: number | null };
+        return (await runDispatch(() => this.fetchOnce(url, opts, true) as Promise<string | { html: string; status: number | null }>)) as {
+          html: string;
+          status: number | null;
+        };
       } catch (e) {
         lastErr = e;
         // Retry transient 5xx once with a short pause — the browser can still

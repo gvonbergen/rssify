@@ -1,5 +1,6 @@
 import type { BackendFirecrawlConfig } from '../config.ts';
 import type {
+  DispatchGate,
   FirecrawlResult,
   FirecrawlScrapeOpts,
 } from '../contract.ts';
@@ -53,19 +54,20 @@ export class FirecrawlBackend {
     path: string,
     body: Record<string, unknown>,
     logUrl: string,
-    beforeDispatch?: () => Promise<void>,
+    dispatchGate?: DispatchGate,
   ): Promise<Response> {
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (this.cfg.api_key) headers['authorization'] = `Bearer ${this.cfg.api_key}`;
 
-    const post = async (): Promise<Response> => {
-      await beforeDispatch?.();
-      return fetch(`${this.base()}${path}`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(this.cfg.request_timeout_ms),
-      });
+    const post = (): Promise<Response> => {
+      const start = () =>
+        fetch(`${this.base()}${path}`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(this.cfg.request_timeout_ms),
+        });
+      return dispatchGate ? dispatchGate(start) : start();
     };
 
     let res = await post();
@@ -83,7 +85,7 @@ export class FirecrawlBackend {
   }
 
   async scrape(url: string, opts?: FirecrawlScrapeOpts): Promise<FirecrawlResult> {
-    const { beforeDispatch, ...apiOpts } = opts ?? {};
+    const { dispatchGate, ...apiOpts } = opts ?? {};
     const body: Record<string, unknown> = {
       url,
       formats: ['html'],
@@ -91,7 +93,7 @@ export class FirecrawlBackend {
       ...apiOpts,
     };
 
-    let res = await this.postJson('/v2/scrape', body, url, beforeDispatch);
+    let res = await this.postJson('/v2/scrape', body, url, dispatchGate);
     if (!res.ok) {
       const text = await res.text();
       throw new Error(

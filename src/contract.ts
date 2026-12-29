@@ -189,6 +189,8 @@ export interface ScraperKV {
 export interface SitemapBackoffStore {
   /** Cooldown expiry for a host (epoch ms); 0 when none is stored. */
   notBefore(host: string): Promise<number>;
+  /** Synchronous cooldown read for atomic pre-dispatch checks when available. */
+  notBeforeSync?(host: string): number;
   /** Start/extend a cooldown for a host until an epoch-ms timestamp. */
   setNotBefore(host: string, notBeforeMs: number): Promise<void>;
 }
@@ -275,10 +277,12 @@ export interface FirecrawlResult {
 
 export const SITEMAP_EMIT_RETRY_MS = 24 * 60 * 60 * 1000;
 
+export type DispatchGate = <T>(start: () => Promise<T>) => Promise<T>;
+
 export interface CamofoxFetchOpts {
   waitMs?: number;
   evaluateJs?: string;
-  beforeDispatch?: () => Promise<void>;
+  dispatchGate?: DispatchGate;
 }
 
 export interface PlainFetchOpts {
@@ -303,7 +307,7 @@ export interface FirecrawlScrapeOpts {
    *  self-hosted builds also accept "6s"-style strings). */
   waitFor?: number | string;
   maxDepth?: number;
-  beforeDispatch?: () => Promise<void>;
+  dispatchGate?: DispatchGate;
   // ... passed through to the firecrawl API as needed
 }
 
