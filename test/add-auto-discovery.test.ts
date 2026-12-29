@@ -547,13 +547,13 @@ test('YAML null engine priority and Firecrawl base URL fail before any outbound 
 test('add skips excluded candidates before plain fetch or provider fallback', async () => {
   const host = `excluded-add-${randomUUID().slice(0, 8)}.test`;
   const origin = `https://${host}`;
-  const excludedUrl = `${origin}/news/excluded-story?token=secret`;
-  const articleLinks = ['alpha', 'beta', 'gamma'].map((slug) => `${origin}/news/2026-08-12/${slug}-story`);
+  const excludedUrl = `${origin}/news/2026-08-12/excluded-story?token=secret`;
+  const articleLinks = ['alpha', 'beta'].map((slug) => `${origin}/news/2026-08-12/${slug}-story`);
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['plain', 'firecrawl'] });
   config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
   config.backends.firecrawl.api_key = '';
-  config.defaults.skip_url_patterns = [`${host}/news/excluded-*`];
+  config.defaults.skip_url_patterns = [`${host}/news/2026-08-12/excluded-*`];
   const homepage = `<html><head><title>Excluded Add</title></head><body>
 <a href="${excludedUrl}">A substantial headline about payment technology</a>
 ${articleLinks.map((u) => `<a href="${u}">A substantial headline about markets today</a>`).join('')}

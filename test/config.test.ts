@@ -121,7 +121,7 @@ test('loadConfig preserves explicit null engine priority and Firecrawl base URL'
   }
 });
 
-test('firecrawl endpoint construction rejects unusable URLs and preserves path/query', () => {
+test('firecrawl endpoint construction rejects unusable URLs and preserves path prefixes', () => {
   const fc = structuredClone(DEFAULT_CONFIG.backends.firecrawl);
   fc.api_key = 'test-key';
   fc.base_url = 'https://firecrawl.example/proxy';
@@ -129,12 +129,12 @@ test('firecrawl endpoint construction rejects unusable URLs and preserves path/q
   assert.equal(firecrawlEndpoint(fc), 'https://firecrawl.example/proxy/v2/scrape');
 
   fc.base_url = 'https://firecrawl.example/proxy/?route=api';
-  assert.equal(firecrawlConfigured(fc), true);
-  assert.equal(firecrawlEndpoint(fc), 'https://firecrawl.example/proxy/v2/scrape?route=api');
+  assert.equal(firecrawlConfigured(fc), false);
+  assert.equal(firecrawlEndpoint(fc), null);
 
   fc.base_url = 'https://firecrawl.example/proxy#fragment';
-  assert.equal(firecrawlConfigured(fc), true);
-  assert.equal(firecrawlEndpoint(fc), 'https://firecrawl.example/proxy/v2/scrape');
+  assert.equal(firecrawlConfigured(fc), false);
+  assert.equal(firecrawlEndpoint(fc), null);
 
   fc.base_url = 'https://user:pass@firecrawl.example';
   assert.equal(firecrawlConfigured(fc), false);

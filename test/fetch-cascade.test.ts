@@ -143,7 +143,6 @@ test('filterConfiguredEngines: firecrawl is skipped without an API key, kept wit
 test('filterConfiguredEngines: an explicit priority with no eligible backend yields no engine', () => {
   const cfg = structuredClone(DEFAULT_CONFIG) as AppConfig;
   assert.deepEqual(filterConfiguredEngines(['firecrawl'], cfg), []);
-  assert.deepEqual(filterConfiguredEngines(['bogus' as EngineName], cfg), []);
   cfg.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
   assert.deepEqual(filterConfiguredEngines(['firecrawl'], cfg), ['firecrawl']);
 });

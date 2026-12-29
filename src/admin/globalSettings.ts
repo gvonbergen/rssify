@@ -18,7 +18,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import YAML from 'yaml';
-import { configGet, configSet, configWriteValue, loadConfig, loadEnvFile, resolveConfigPaths, resolveSitemapLanguages, setEnvVar, type AppConfig, type ConfigPaths } from '../config.ts';
+import { configGet, configSet, configWriteValue, DEFAULT_CONFIG, loadConfig, loadEnvFile, resolveConfigPaths, resolveSitemapLanguages, setEnvVar, type AppConfig, type ConfigPaths } from '../config.ts';
 import { validateCron } from '../cron.ts';
 import { ENGINE_NAMES, type EngineName } from '../engines.ts';
 import { MAX_WEBSITE_ITEM_LIMIT } from '../server.ts';
@@ -402,6 +402,12 @@ export function readGlobalSettings(paths: ConfigPaths = {}): GlobalSettings {
   // fresh install has empty literal keys in config.yaml, so the env check
   // is what makes a configSet(.env) write visible as "set" here.
   const env = loadEnvFile(resolveConfigPaths(paths).envPath);
+  const rawEnginePriority: unknown = cfg.defaults.engine_priority;
+  const enginePriority = Array.isArray(rawEnginePriority)
+    ? [...new Set(rawEnginePriority.filter(
+        (e): e is EngineName => typeof e === 'string' && (ENGINE_NAMES as readonly string[]).includes(e),
+      ))]
+    : [...DEFAULT_CONFIG.defaults.engine_priority];
   const llmEndpoints: LlmEndpointView[] = (cfg.backends.llm ?? [])
     .filter((e): e is LlmEndpointConfig => !!e && typeof e.name === 'string')
     .map((e) => ({
@@ -420,7 +426,7 @@ export function readGlobalSettings(paths: ConfigPaths = {}): GlobalSettings {
     feedItemLimit: cfg.defaults.feed_item_limit,
     keepContentForever: cfg.storage.keep_content_forever,
     engine: cfg.defaults.engine,
-    enginePriority: [...cfg.defaults.engine_priority],
+    enginePriority,
     scrapeConcurrency: cfg.defaults.scrape_concurrency,
     scrapeDelayLowerSec: cfg.defaults.scrape_delay.lower_sec,
     scrapeDelayUpperSec: cfg.defaults.scrape_delay.upper_sec,

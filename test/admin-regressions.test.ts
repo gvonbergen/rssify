@@ -341,6 +341,26 @@ test('empty global engine priority shows the single-engine fallback', () =>
     },
   ));
 
+test('settings page stays readable and editable for invalid stored engine priority', async () => {
+  for (const raw of ['null', 'synthetic-priority-secret']) {
+    await withFixture(async (fx) => {
+      await writeFile(
+        fx.paths.configPath,
+        `defaults:\n  engine_priority: ${raw}\n`,
+        'utf8',
+      );
+      const app = appFor(fx);
+      const { cookie } = await signIn(app);
+      const res = await app.request(`${BASE}/admin/settings`, { headers: { cookie } });
+      assert.equal(res.status, 200);
+      const html = await res.text();
+      const $ = load(html);
+      assert.deepEqual(listInitial($, 'enginePriority'), DEFAULT_CONFIG.defaults.engine_priority);
+      if (raw !== 'null') assert.doesNotMatch(html, new RegExp(raw));
+    });
+  }
+});
+
 test('controls save writes only the changed scalar and leaves inheritance intact', () =>
   withFixture(async (fx) => {
     insertSite(fx.db, siteRow('heise'));

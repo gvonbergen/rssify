@@ -362,7 +362,7 @@ export async function dryRun(opts: {
   if (!discovered || discovered.length === 0) {
     throw new Error('discover returned no candidates for the index URL');
   }
-  const candidates = discovered.filter((cand) => {
+  const allowedCandidates = discovered.filter((cand) => {
     const blEntry = matchUrlBlacklist(cand.url, opts.urlBlacklist);
     if (blEntry) {
       opts.logBuf.push(`dry-run skip candidate ${cand.url}: matches blacklist entry '${blEntry}'`);
@@ -375,19 +375,19 @@ export async function dryRun(opts: {
     }
     return true;
   });
-  if (candidates.length === 0) {
+  if (allowedCandidates.length === 0) {
     throw new Error('discover returned no usable candidates for the index URL');
   }
   const articleBackendsFor = opts.articleBackendsFor ?? (() => opts.backends);
   const article = await parseFirstValid(
     scraper,
     ctx,
-    candidates,
+    allowedCandidates,
     opts.logBuf,
     articleBackendsFor,
     opts.articleEngines,
   );
-  return { candidates, article };
+  return { candidates: discovered, article };
 }
 
 /** Try up to 3 candidates before giving up on the dry-run validation parse. */

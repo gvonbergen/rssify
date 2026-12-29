@@ -104,10 +104,7 @@ export function filterConfiguredEngines(
   engines: EngineName[],
   config: AppConfig,
 ): EngineName[] {
-  const known = engines.filter((e): e is EngineName =>
-    (ENGINE_NAMES as readonly string[]).includes(e),
-  );
-  const candidates = known.filter((e) => e !== 'camofox' || camofoxConfigured(config.backends.camofox));
+  const candidates = engines.filter((e) => e !== 'camofox' || camofoxConfigured(config.backends.camofox));
   return candidates.filter(
     (e) => e !== 'firecrawl' || firecrawlConfigured(config.backends.firecrawl),
   );
