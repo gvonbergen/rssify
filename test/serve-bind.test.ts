@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -42,19 +44,106 @@ test('serve bind resolves each setting independently across all sources', t => {
   assert.deepEqual(server, { host: 'localhost', port: 4000 });
 });
 
-test('serve bind rejects invalid selected values without falling back', t => {
+test('serve bind preserves legacy flag and config semantics', t => {
+  const { configPath } = fixture(t);
+  writeFileSync(configPath, 'server:\n  host: ""\n  port: 0\n');
+  const { server } = loadConfig({ configPath });
+  assert.deepEqual(resolveServeBind(server, {}), { host: '', port: 0 });
+  assert.deepEqual(resolveServeBind(server, { host: '', port: '0' }), { host: '', port: 0 });
+});
+
+test('serve bind rejects invalid environment overrides without falling back', t => {
   const { envPath, configPath } = fixture(t);
   const { server } = loadConfig({ configPath });
   writeFileSync(envPath, 'RSSIFY_PORT=\n');
   assert.throws(() => resolveServeBind(server, {}), /\.env RSSIFY_PORT.*1 to 65535/);
+  writeFileSync(envPath, 'RSSIFY_PORT=0\n');
+  assert.throws(() => resolveServeBind(server, {}), /\.env RSSIFY_PORT.*1 to 65535/);
+  writeFileSync(envPath, 'RSSIFY_HOST=\n');
+  assert.throws(() => resolveServeBind(server, {}), /\.env RSSIFY_HOST.*hostname or IP/);
   process.env.RSSIFY_HOST = ' ';
   process.env.RSSIFY_PORT = '1';
   assert.throws(() => resolveServeBind(server, {}), /process environment RSSIFY_HOST.*hostname or IP/);
   for (const host of ['', 'http://localhost', 'localhost:3000']) {
-    assert.throws(() => resolveServeBind(server, { host }), /--host.*hostname or IP/);
+    process.env.RSSIFY_HOST = host;
+    assert.throws(() => resolveServeBind(server, {}), /process environment RSSIFY_HOST.*hostname or IP/);
   }
+  process.env.RSSIFY_HOST = 'localhost';
   for (const port of ['', '0', '65536', '-1', '1.5', '1e3', 'bad']) {
-    assert.throws(() => resolveServeBind(server, { host: 'localhost', port }), /--port.*1 to 65535/);
+    process.env.RSSIFY_PORT = port;
+    assert.throws(() => resolveServeBind(server, {}), /process environment RSSIFY_PORT.*1 to 65535/);
   }
-  assert.deepEqual(resolveServeBind(server, { host: 'localhost' }), { host: 'localhost', port: 1 });
+  process.env.RSSIFY_PORT = '1';
+  assert.deepEqual(resolveServeBind(server, {}), { host: 'localhost', port: 1 });
+});
+
+function freePorts(count: number): Promise<number[]> {
+  return Promise.all(
+    Array.from({ length: count }, () => new Promise<number>((resolve, reject) => {
+      const server = createServer();
+      server.on('error', reject);
+      server.listen(0, '127.0.0.1', () => {
+        const address = server.address();
+        if (!address || typeof address === 'string') {
+          server.close();
+          reject(new Error('test server has no port'));
+          return;
+        }
+        const { port } = address;
+        server.close(err => err ? reject(err) : resolve(port));
+      });
+    })),
+  );
+}
+
+test('serve CLI binds to the process environment port over conflicting config.yaml', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'rssify-bind-cli-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const [yamlPort, envPort] = await freePorts(2);
+  const configPath = join(dir, 'config.yaml');
+  const envPath = join(dir, '.env');
+  writeFileSync(
+    configPath,
+    `server:\n  host: 127.0.0.1\n  port: ${yamlPort}\nstorage:\n  data_dir: ${JSON.stringify(join(dir, 'data'))}\n  db_path: ${JSON.stringify(join(dir, 'state.sqlite'))}\n`,
+  );
+  writeFileSync(envPath, '');
+
+  const child = spawn(process.execPath, ['src/cli.ts', 'serve'], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      RSSIFY_TEST: '1',
+      RSSIFY_CONFIG_PATH: configPath,
+      RSSIFY_ENV_PATH: envPath,
+      RSSIFY_HOST: '127.0.0.1',
+      RSSIFY_PORT: String(envPort),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  child.stdout.on('data', (d: Buffer) => (output += d.toString()));
+  child.stderr.on('data', (d: Buffer) => (output += d.toString()));
+  t.after(async () => {
+    if (child.exitCode === null) {
+      child.kill('SIGTERM');
+      await new Promise(resolve => child.once('close', resolve));
+    }
+  });
+
+  const deadline = Date.now() + 15_000;
+  let healthy = false;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) break;
+    try {
+      const res = await fetch(`http://127.0.0.1:${envPort}/health`);
+      if (res.ok) {
+        healthy = true;
+        break;
+      }
+    } catch {
+      // Server not listening yet.
+    }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.equal(healthy, true, `expected /health on port ${envPort}; output:\n${output}`);
 });
