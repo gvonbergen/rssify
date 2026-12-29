@@ -275,7 +275,7 @@ export function validateGlobalPatch(patch: GlobalSettingsPatch, config: AppConfi
     } else if (!httpUrl(p.publicUrl.trim()))
       errors.push({ field: 'publicUrl', message: 'must be an http(s) URL (or empty to clear)' });
   }
-  if (p.camofoxBaseUrl !== undefined && !httpUrl(p.camofoxBaseUrl))
+  if (p.camofoxBaseUrl !== undefined && p.camofoxBaseUrl !== '' && !httpUrl(p.camofoxBaseUrl))
     errors.push({ field: 'camofoxBaseUrl', message: 'must be a valid http(s) URL' });
   if (p.camofoxUserId !== undefined && (typeof p.camofoxUserId !== 'string' || p.camofoxUserId.length > 200))
     errors.push({ field: 'camofoxUserId', message: 'must be a string (≤ 200 chars)' });

@@ -39,6 +39,7 @@ import type {
   ScraperContext,
   SiteScraper,
 } from './contract.ts';
+import { withArticleRetry } from './backends/article-retry.ts';
 import { resolveEnginePriority, filterConfiguredEngines } from './engines.ts';
 import { resolveLlmEndpoints } from './llm.ts';
 import { looksLikeJunkBody } from './quality.ts';
@@ -360,6 +361,7 @@ export async function runSiteScrape(
       );
     }
     const backends: Backends = withRateLimit(buildBackends(config, log), band, site, log);
+    const articleBackends = withArticleRetry(backends);
 
     const sections = section
       ? [getSection(db, site, section)].filter((x): x is NonNullable<typeof x> => !!x)
@@ -478,11 +480,13 @@ export async function runSiteScrape(
         // via the FetchCascade seam below. ---
         let article: Article | null = null;
         let usedIdx = -1;
-        let lastErr: unknown = null;
+        let lastErr: unknown = engines.length === 0
+          ? new Error('No configured article engine: set backends.camofox.base_url or select another engine')
+          : null;
         for (let e = 0; e < engines.length; e++) {
           try {
             const ctx = makeContext(db, site, config, sec.section, engines[e]);
-            article = await scraper.parse(ctx, backends, cand);
+            article = await scraper.parse(ctx, articleBackends, cand);
             usedIdx = e;
             break;
           } catch (err) {
@@ -548,7 +552,7 @@ export async function runSiteScrape(
               startIndex: usedIdx,
               refetch: async (engine: string) => {
                 const ctx = makeContext(db, site, config, sec.section, engine);
-                return scraper.parse(ctx, backends, cand);
+                return scraper.parse(ctx, articleBackends, cand);
               },
             }
           : undefined;

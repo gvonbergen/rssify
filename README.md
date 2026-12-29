@@ -84,9 +84,15 @@ single-engine fallback; article pages use the cascade below.
 Article pages are fetched through a **config-driven engine cascade**
 (`defaults.engine_priority`, default `[plain, camofox, firecrawl]`): plain HTTP
 first, then the next configured engine when the fetch fails (bot gate, timeout,
-network error) or the cleaned body comes back empty/near-empty. Firecrawl is
-skipped entirely while no API key is configured. Set `engine_priority: []` to
-restore exact single-engine behavior via `engine`, or override per site with
+network error) or the cleaned body comes back empty/near-empty. A plain article
+request that gets HTTP 429 retries once before falling back: it waits for
+`Retry-After` (or 5 seconds without one), and skips the retry if the server asks
+for more than 30 seconds. Camofox is skipped unless `backends.camofox.base_url`
+is set; its access key is optional. An existing URL in `config.yaml` is explicit
+configuration, including a URL from an older generated config. Clear it to
+disable Camofox, and change `defaults.engine` if that setting still names it.
+Firecrawl is skipped in the cascade when no API key is configured. Set
+`engine_priority: []` to select a single engine via `engine`, or override per site with
 `{"extract": {"enginePriority": ["plain", "camofox"]}}` in the site's
 config_json. Feed discovery (index/listing pages) is not part of the cascade —
 it always stays on the `engine` setting (Google News feed discovery is

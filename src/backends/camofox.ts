@@ -1,4 +1,4 @@
-import type { BackendCamofoxConfig } from '../config.ts';
+import { camofoxConfigured, type BackendCamofoxConfig } from '../config.ts';
 
 /**
  * camofox-browser REST API adapter (stealth Firefox). Endpoint is a REST API,
@@ -14,7 +14,7 @@ export class CamofoxBackend {
   }
 
   base(): string {
-    return this.cfg.base_url.replace(/\/+$/, '');
+    return this.cfg.base_url.trim().replace(/\/+$/, '');
   }
   authHeaders(): Record<string, string> {
     const h: Record<string, string> = {};
@@ -53,6 +53,9 @@ export class CamofoxBackend {
     url: string,
     opts?: { waitMs?: number; evaluateJs?: string },
   ): Promise<{ html: string; status: number | null }> {
+    if (!camofoxConfigured(this.cfg)) {
+      throw new Error('Camofox is not configured: set backends.camofox.base_url');
+    }
     let lastErr: unknown;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {

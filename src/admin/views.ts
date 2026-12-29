@@ -474,7 +474,7 @@ export function settingsPage(view: GlobalSettings, passwordSet: boolean): string
       'Camoufox browser',
       'applies after server restart',
       [
-        textField({ id: 'g-cb', name: 'camofoxBaseUrl', label: 'Base URL', value: view.camofox.baseUrl, help: 'Camofox server URL — use an address reachable from RSSify.' }),
+        textField({ id: 'g-cb', name: 'camofoxBaseUrl', label: 'Base URL', value: view.camofox.baseUrl, help: 'Camofox server URL reachable from RSSify. Leave empty to disable Camofox.' }),
         textField({ id: 'g-cu', name: 'camofoxUserId', label: 'User ID', value: view.camofox.userId, help: 'User identifier RSSify sends to Camofox.' }),
         textField({ id: 'g-ct', name: 'camofoxRequestTimeoutMs', label: 'Timeout (ms)', type: 'number', value: String(view.camofox.requestTimeoutMs), min: 1 }),
         `<div class="admin-field">

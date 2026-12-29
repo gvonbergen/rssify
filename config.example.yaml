@@ -9,7 +9,8 @@ server:
   # public_url: https://rssify.example.com
 backends:
   camofox:
-    base_url: http://127.0.0.1:9377
+    # Set an explicit HTTP(S) URL to enable Camofox (e.g. http://127.0.0.1:9377).
+    base_url: ""
     access_key: ""
     user_id: rssify
     request_timeout_ms: 60000

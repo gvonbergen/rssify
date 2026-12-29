@@ -67,13 +67,16 @@ test('resolveEnginePriority: no priority list configured → exact legacy single
 
 test('filterConfiguredEngines: firecrawl is skipped without an API key, kept with one', () => {
   const cfg = structuredClone(DEFAULT_CONFIG) as AppConfig;
+  assert.deepEqual(filterConfiguredEngines(['plain', 'camofox', 'firecrawl'], cfg), ['plain']);
+  assert.deepEqual(filterConfiguredEngines(['camofox'], cfg), []);
+  cfg.backends.camofox.base_url = 'http://browser.test:9377';
   assert.deepEqual(filterConfiguredEngines(['plain', 'camofox', 'firecrawl'], cfg), ['plain', 'camofox']);
   cfg.backends.firecrawl.api_key = 'test-key';
   assert.deepEqual(filterConfiguredEngines(['plain', 'camofox', 'firecrawl'], cfg), ['plain', 'camofox', 'firecrawl']);
   assert.deepEqual(filterConfiguredEngines([], cfg), []);
 });
 
-test('filterConfiguredEngines: never returns an empty list — degenerate config degrades to attempting engines', () => {
+test('filterConfiguredEngines: preserves the legacy Firecrawl-only error path', () => {
   const cfg = structuredClone(DEFAULT_CONFIG) as AppConfig;
   // A priority list naming ONLY unconfigured firecrawl still fetches (the
   // attempt fails exactly like legacy single-engine firecrawl), instead of
@@ -281,6 +284,7 @@ export default { site, discover, parse };
 test('runSiteScrape: plain-first cascade refetches a near-empty article through camofox', async () => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir);
+  config.backends.camofox.base_url = 'http://browser.test:9377';
   // No firecrawl API key → cascade is [plain, camofox] end to end.
   await writeFile(FAKE_MODULE, FAKE_SOURCE, 'utf8');
   try {
@@ -309,10 +313,45 @@ test('runSiteScrape: plain-first cascade refetches a near-empty article through 
   }
 });
 
+for (const configured of [false, true]) {
+  test(`runSiteScrape: persistent article 429 with Camofox ${configured ? 'configured' : 'absent'}`, async (t) => {
+    const path = `sites/fm-cascade-fake-429-${configured}.ts`;
+    const dir = await makeTempDir();
+    const { db, config } = openTempDb(dir);
+    if (configured) config.backends.camofox.base_url = 'http://browser.test:9377';
+    const calls: string[] = [];
+    t.mock.method(globalThis, 'fetch', async (url: string) => {
+      calls.push(url);
+      if (url === 'https://cascadetest.test/news/a1') {
+        return new Response(null, { status: 429, headers: { 'Retry-After': '0' } });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    });
+    try {
+      await writeFile(path, FAKE_SOURCE.replace(
+        "return { url: item.url, title: item.hintTitle || 'Untitled', html: '<p>stub</p>' };",
+        "return { url: item.url, title: item.hintTitle || 'Untitled', html: await backends.plain.fetch(item.url) };",
+      ), 'utf8');
+      seedSite(db);
+      db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+      const result = await runSiteScrape(db, config, 'example');
+      const fake = (await import(`../${path}`)) as { attempts: string[] };
+      assert.deepEqual(calls, Array(2).fill('https://cascadetest.test/news/a1'));
+      assert.deepEqual(fake.attempts, ['discover:firecrawl', 'parse:plain', ...(configured ? ['parse:camofox'] : [])]);
+      assert.equal(result?.newItems, configured ? 1 : 0);
+      if (!configured) assert.match(result?.error ?? '', /429/);
+    } finally {
+      await rm(path, { force: true });
+      await removeTempDir(dir);
+    }
+  });
+}
+
 test('runSiteScrape: discovery follows legacy defaults.engine, not the plain priority head', async () => {
   const LEGACY_MODULE = 'sites/fm-cascade-fake-legacy.ts';
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine: 'camofox' });
+  config.backends.camofox.base_url = 'http://browser.test:9377';
   await writeFile(LEGACY_MODULE, FAKE_SOURCE, 'utf8');
   try {
     seedSite(db);

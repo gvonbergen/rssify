@@ -8,6 +8,7 @@ export const CONFIG_PATH = join(ROOT, 'config.yaml');
 export const ENV_PATH = join(ROOT, '.env');
 
 export interface BackendCamofoxConfig {
+  /** Explicit HTTP(S) endpoint; empty disables Camofox. */
   base_url: string;
   access_key: string;
   user_id: string;
@@ -145,7 +146,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   server: { host: '127.0.0.1', port: 3000 },
   backends: {
     camofox: {
-      base_url: 'http://192.168.2.95:9377',
+      base_url: '',
       access_key: '',
       user_id: 'rssify',
       request_timeout_ms: 60000,
@@ -207,6 +208,17 @@ export const DEFAULT_CONFIG: AppConfig = {
     keep_content_forever: true,
   },
 };
+
+/** A URL, not an access key or engine preference, enables Camofox. */
+export function camofoxConfigured(config: BackendCamofoxConfig): boolean {
+  if (typeof config.base_url !== 'string') return false;
+  try {
+    const url = new URL(config.base_url);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
 
 /** Effective sitemap recommendation languages, defensively normalized. */
 export function resolveSitemapLanguages(config: AppConfig): string[] {

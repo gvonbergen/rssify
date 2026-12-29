@@ -33,6 +33,7 @@ import {
   discoverSitemapInventory,
   withAdvertisedSitemaps,
 } from './extract/sitemap.ts';
+import { withArticleRetry } from './backends/article-retry.ts';
 import { withRateLimit, delayBandMs } from './scraper.ts';
 import { resolveLlmEndpoints, type LlmEndpointConfig } from './llm.ts';
 import {
@@ -354,7 +355,7 @@ export async function dryRun(opts: {
   if (!candidates || candidates.length === 0) {
     throw new Error('discover returned no candidates for the index URL');
   }
-  const article = await parseFirstValid(scraper, ctx, opts.backends, candidates, opts.logBuf);
+  const article = await parseFirstValid(scraper, ctx, withArticleRetry(opts.backends), candidates, opts.logBuf);
   return { candidates, article };
 }
 

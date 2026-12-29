@@ -44,12 +44,25 @@ test('readGlobalSettings exposes the full non-secret surface and set/not-set sec
     assert.deepEqual(view.urlBlacklist, ['youtube.com', 'youtu.be']);
     assert.equal(view.publicUrl, '');
     assert.equal(view.camofox.accessKeySet, true); // from .env
-    assert.equal(view.camofox.baseUrl, 'http://192.168.2.95:9377');
+    assert.equal(view.camofox.baseUrl, '');
     assert.equal(view.firecrawl.apiKeySet, false);
     assert.equal(view.llmLanguage, 'auto');
     assert.deepEqual(view.llmEndpoints, []);
   } finally {
     void removeTempDir(dir);
+  }
+});
+
+test('clearing the configured Camofox URL disables it without removing the key', async () => {
+  const { dir, paths } = await isolatedConfig();
+  try {
+    applyGlobalSettings({ camofoxBaseUrl: 'http://browser.test:9377' }, paths);
+    applyGlobalSettings({ camofoxBaseUrl: '' }, paths);
+    const view = readGlobalSettings(paths);
+    assert.equal(view.camofox.baseUrl, '');
+    assert.equal(view.camofox.accessKeySet, true);
+  } finally {
+    await removeTempDir(dir);
   }
 });
 

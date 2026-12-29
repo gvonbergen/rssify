@@ -1,4 +1,4 @@
-import type { AppConfig } from './config.ts';
+import { camofoxConfigured, type AppConfig } from './config.ts';
 
 /**
  * Config-driven fetch-engine priority ("fetch cascade").
@@ -54,22 +54,16 @@ export function resolveEnginePriority(
 }
 
 /**
- * Drop engines whose backend is not usable right now. Firecrawl is skipped
- * unless an API key is configured (consistent with the existing bot-gate
- * fallback's availability check); plain and camofox have no such gate.
- * Degenerate guard: if filtering would empty the whole list (e.g. a priority
- * list naming ONLY unconfigured firecrawl), the input list is returned — a
- * misconfigured cascade degrades to attempting the engines (errors surface
- * exactly like the legacy single-engine behavior) rather than never fetching.
+ * Never select Camofox without an explicit endpoint. Preserve legacy
+ * Firecrawl-only error reporting when no usable engine remains.
  */
 export function filterConfiguredEngines(
   engines: EngineName[],
   config: AppConfig,
 ): EngineName[] {
-  const usable = engines.filter(
-    (e) => e !== 'firecrawl' || Boolean(config.backends.firecrawl.api_key),
-  );
-  return usable.length > 0 ? usable : engines;
+  const candidates = engines.filter((e) => e !== 'camofox' || camofoxConfigured(config.backends.camofox));
+  const usable = candidates.filter((e) => e !== 'firecrawl' || Boolean(config.backends.firecrawl.api_key));
+  return usable.length > 0 ? usable : candidates;
 }
 
 /** The primary engine for a site — the head of its resolved priority list. */

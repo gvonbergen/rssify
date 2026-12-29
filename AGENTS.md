@@ -240,7 +240,7 @@ When updating this file, preserve this bar for all agents and keep entries conci
   (`src/engines.ts`): per-site `extract.enginePriority` → global
   `defaults.engine_priority` (default `['plain','camofox','firecrawl']`) →
   legacy single `defaults.engine`. `filterConfiguredEngines` drops unconfigured
-  firecrawl but never returns an empty list.
+  Camofox and Firecrawl (preserving the legacy Firecrawl-only error path).
 - Two halves: fetch errors advance in `runSiteScrape`'s parse loop; empty/
   near-empty cleaned bodies advance inside `persistArticle` via the
   `FetchCascade` seam (`{ engines, startIndex, refetch }` in src/contract.ts).
