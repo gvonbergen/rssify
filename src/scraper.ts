@@ -1154,20 +1154,11 @@ export async function persistArticle(
   const firstSeenMs = nowMs();
   const oneDayMs = 24 * 60 * 60 * 1000;
   const overrideMs = parseIso(cand.publishedAtOverride);
-  const declaredMs = parseIso(article.publishedAt ?? meta.publishedAt);
-  let publishedMs = declaredMs;
-  let explicitDate = article.publishedAtDerived === false && declaredMs !== null;
-  if (overrideMs !== null) {
-    if (overrideMs <= firstSeenMs + oneDayMs) {
-      publishedMs = overrideMs;
-      explicitDate = true;
-    } else {
-      explicitDate = false;
-    }
-  }
-  if (publishedMs !== null && publishedMs > firstSeenMs + oneDayMs) {
-    publishedMs = firstSeenMs;
-    explicitDate = false;
+  let publishedMs = parseIso(article.publishedAt ?? meta.publishedAt);
+  let explicitDate = false;
+  if (overrideMs !== null && overrideMs <= firstSeenMs + oneDayMs) {
+    publishedMs = overrideMs;
+    explicitDate = true;
   }
 
   // --- canonical URL → hash; re-check dedup (canonical may differ) ---
@@ -1284,7 +1275,7 @@ export async function persistArticle(
       url: canonical,
       title,
       published_at: publishedMs,
-      published_at_explicit: explicitDate && publishedMs !== null ? 1 : 0,
+      published_at_explicit: explicitDate ? 1 : 0,
       first_seen: firstSeenMs,
       content_path: contentPath,
       content_hash: sha1(content),

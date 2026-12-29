@@ -12,6 +12,7 @@ import {
   deleteOrphanItems,
   deleteSection,
   deleteSite,
+  getItem,
   getSection,
   getSite,
   insertSection,
@@ -520,10 +521,12 @@ program
             if (!existing) continue;
             matched++;
             if (publishedAt > existing.first_seen + oneDayMs) continue;
-            if (existing.published_at !== publishedAt || existing.published_at_explicit !== 1) {
-              changed += byUrl
-                ? updateItemPublishedAtByUrl(db, GNEWS_SITE, url, publishedAt, 1)
-                : updateItemPublishedAtByHash(db, GNEWS_SITE, existing.hash, publishedAt, 1);
+            if (byUrl) {
+              if (existing.published_at !== publishedAt || existing.published_at_explicit !== 1) {
+                changed += updateItemPublishedAtByUrl(db, GNEWS_SITE, url, publishedAt, 1);
+              }
+            } else if (existing.published_at_explicit !== 1 && existing.published_at !== publishedAt) {
+              changed += updateItemPublishedAtByHash(db, GNEWS_SITE, existing.hash, publishedAt, 0);
             }
           }
         }
@@ -750,13 +753,14 @@ program
           // a byte/item budget so the leak dies with the worker, not the process.
           const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, log });
           const meta = extractMetadata(raw, row.url);
+          const current = getItem(db, site, row.hash) ?? row;
           const updates: Record<string, unknown> = {};
           if (cleaned) {
             // Mirror the scrape-time og:image hero recovery so reprocessed
             // articles gain the same hero image the scrape path would store.
             const newContent = withHeroImage(cleaned.content, meta.image, row.url);
             const newHash = sha1(newContent);
-            if (newHash !== row.content_hash) {
+            if (newHash !== current.content_hash) {
               const absContent = resolve(ROOT, row.content_path);
               mkdirSync(dirname(absContent), { recursive: true });
               writeFileSync(absContent, newContent, 'utf8');
@@ -764,7 +768,7 @@ program
             }
           }
           const oneDayMs = 24 * 60 * 60 * 1000;
-          if (!row.published_at_explicit && meta.publishedAt) {
+          if (!current.published_at_explicit && meta.publishedAt) {
             const t = Date.parse(meta.publishedAt);
             // Reprocess reads the page's metadata, whose visible-text fallback
             // grabs ANY in-text date (a law's effective date, an event
@@ -775,17 +779,17 @@ program
             // never move published_at (it bubbles to the top of feed/overview).
             if (
               Number.isFinite(t) &&
-              t !== row.published_at &&
-              t <= row.first_seen + oneDayMs
+              t !== current.published_at &&
+              t <= current.first_seen + oneDayMs
             ) {
               updates.published_at = t;
             }
           }
-          if (row.published_at !== null && row.published_at > row.first_seen + oneDayMs) {
-            updates.published_at = row.first_seen;
+          if (current.published_at !== null && current.published_at > current.first_seen + oneDayMs) {
+            updates.published_at = current.first_seen;
             updates.published_at_explicit = 0;
           }
-          if ((!row.title || row.title === 'Untitled') && meta.title) {
+          if ((!current.title || current.title === 'Untitled') && meta.title) {
             updates.title = meta.title;
           }
           const keys = Object.keys(updates);

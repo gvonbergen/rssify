@@ -60,7 +60,7 @@ export interface Article {
   /** Pre-cleaned module path: pass through scrape/module metadata here. */
   metadata?: Record<string, unknown>;
   publishedAt?: string; // ISO 8601 if discoverable
-  /** True for a derived page/listing date, false for an explicit source choice. */
+  /** Set by generic parse when publishedAt was derived from page metadata/hint. */
   publishedAtDerived?: boolean;
   author?: string;
   bylineImage?: string;
