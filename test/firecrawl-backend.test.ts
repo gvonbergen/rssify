@@ -84,6 +84,30 @@ test('scrape throws on a non-2xx response and on empty HTML', async () => {
   }
 });
 
+test('scrape preserves provider API status when reading a non-2xx body fails', async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () => ({
+    status: 503,
+    ok: false,
+    headers: new Headers(),
+    async text(): Promise<string> {
+      throw new Error('body read failed');
+    },
+  } as unknown as Response)) as typeof fetch;
+  try {
+    await assert.rejects(backend.scrape('https://firecrawl.dev/x'), (e: unknown) => {
+      const err = e as Error & { apiStatus?: number; provider?: string; status?: number };
+      assert.equal(err.message, 'body read failed');
+      assert.equal(err.provider, 'firecrawl');
+      assert.equal(err.apiStatus, 503);
+      assert.equal(err.status, undefined);
+      return true;
+    });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 test('scrape preserves metadata target status when HTML is empty', async () => {
   for (const statusCode of [404, 410, 429]) {
     const stub = stubFetch([
@@ -129,6 +153,11 @@ test('scrape returns target 429 metadata to non-article callers and throws for a
 });
 
 test('scrape honors Retry-After and retries once on a 429', async () => {
+  let retryObservations = 0;
+  const observedBackend = new FirecrawlBackend({
+    ...cfg,
+    logger: { info() {}, onRetry: () => { retryObservations++; } },
+  });
   const stub = stubFetch([
     { status: 429, body: '{"error":"rate limited"}', headers: { 'retry-after': '0' } },
     {
@@ -137,8 +166,9 @@ test('scrape honors Retry-After and retries once on a 429', async () => {
     },
   ]);
   try {
-    const r = await backend.scrape('https://firecrawl.dev/x');
+    const r = await observedBackend.scrape('https://firecrawl.dev/x');
     assert.equal(r.html, '<p>ok</p>');
+    assert.equal(retryObservations, 1);
     assert.equal(stub.calls.length, 2);
     assert.equal(stub.calls[0].url, 'https://api.firecrawl.dev/v2/scrape');
     assert.equal(stub.calls[1].url, 'https://api.firecrawl.dev/v2/scrape');

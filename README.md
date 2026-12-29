@@ -338,7 +338,12 @@ and a failed add reports the service's own failure message with nothing
 registered. Only one add runs at a time: any submission while an add is
 active (including another URL or alias for the same site) is reported as
 already running and starts nothing; after it finishes the next submission
-starts normally.
+starts normally. The dashboard add also emits structured progress and outcome
+records to RSSify's application logger (visible in Docker container logs and
+`logs/rssify.log`): each phase and any failure reason (including the phase and
+bounded HTTP or validation cause) is stated in the log message itself. These
+records are redacted to avoid exposing the submitted URL, feed name, provider
+response bodies, or other free-form details.
 
 It edits non-secret global settings (applied after a server restart) and
 per-feed settings (applied at the next scrape; schedules re-arm on restart).

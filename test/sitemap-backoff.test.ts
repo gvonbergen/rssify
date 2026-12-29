@@ -16,6 +16,7 @@ import {
   type Db,
 } from '../src/db.ts';
 import { makeTempDir, openTempDb, removeTempDir } from './helpers.ts';
+import { FirecrawlBackend } from '../src/backends/firecrawl.ts';
 import type {
   Backends,
   DiscoveredItem,
@@ -308,6 +309,55 @@ test('a firecrawl provider transport 429 is unavailable, not a target-host throt
       assert.equal(sitemapBackoffGet(db, 't.test'), 0);
     },
   );
+});
+
+test('a real Firecrawl adapter API 429 is diagnostic-only and discovery advances without a host cooldown', async () => {
+  const original = globalThis.fetch;
+  const requestedPaths: string[] = [];
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const requestUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+    assert.equal(requestUrl, 'https://api.firecrawl.dev/v2/scrape');
+    const target = new URL(JSON.parse(String(init?.body)).url);
+    requestedPaths.push(target.pathname);
+    if (target.pathname === '/sitemap.xml') {
+      return new Response('provider quota exceeded', {
+        status: 429,
+        headers: { 'retry-after': '0' },
+      });
+    }
+    if (target.pathname === '/sitemap_index.xml') {
+      return Response.json({
+        data: { html: urlset(['https://t.test/news/after-api-429']) },
+      });
+    }
+    throw new Error(`unexpected target ${target.pathname}`);
+  }) as typeof fetch;
+  const dir = await makeTempDir();
+  const { db } = openTempDb(dir);
+  mock.timers.enable({ apis: ['Date'] });
+  mock.timers.setTime(BASE);
+  try {
+    const adapter = new FirecrawlBackend({
+      mode: 'cloud',
+      base_url: 'https://api.firecrawl.dev',
+      api_key: 'test-key',
+      request_timeout_ms: 5000,
+    });
+    const backends: Backends = {
+      plain: { async fetch() { throw new Error('plain must not be used'); } },
+      camofox: { async fetch() { throw new Error('camofox must not be used'); } },
+      firecrawl: { scrape: (url, opts) => adapter.scrape(url, opts) },
+    };
+    const result = await discoverFromSitemap(ctxFor(db, 'firecrawl'), backends, section, 100);
+    assert.deepEqual(result?.map((i) => i.url), ['https://t.test/news/after-api-429']);
+    assert.equal(sitemapBackoffGet(db, 't.test'), 0);
+    assert.deepEqual(requestedPaths, ['/sitemap.xml', '/sitemap.xml', '/sitemap_index.xml']);
+  } finally {
+    mock.timers.reset();
+    db.close();
+    await removeTempDir(dir);
+    globalThis.fetch = original;
+  }
 });
 
 test('a plain 429 on an index child stops the walk and suppresses the listing crawl', async () => {
