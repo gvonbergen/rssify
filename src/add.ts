@@ -36,7 +36,6 @@ import {
 } from './extract/sitemap.ts';
 import {
   createArticleWaitBudget,
-  isArticleDeferredError,
   withArticleCooldown,
   withArticleRetry,
 } from './backends/article-retry.ts';
@@ -412,12 +411,6 @@ async function parseFirstValid(
       }
       lastErr = new Error(`parse returned an invalid Article for ${cand.url} (url and non-empty html required)`);
     } catch (e) {
-      if (isArticleDeferredError(e)) {
-        deferred++;
-        lastErr = e;
-        logBuf.push(`dry-run parse deferred ${cand.url}: ${String(e).slice(0, 160)}`);
-        continue;
-      }
       lastErr = e;
       logBuf.push(`dry-run parse of ${cand.url} failed: ${String(e).slice(0, 160)}`);
     }

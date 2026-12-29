@@ -721,6 +721,39 @@ export default { site, discover, parse };
   }
 });
 
+test('runSiteScrape: no configured article engine fails before discovery consumes emissions', async () => {
+  const path = 'sites/fm-cascade-fake-empty-engines.ts';
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  config.defaults.engine_priority = ['camofox'];
+  const source = `import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = 'example';
+export const attempts: string[] = [];
+export async function discover(ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  attempts.push('discover:' + ctx.engine);
+  return [{ url: 'https://example.test/news/never-emitted', hintTitle: 'Never' }];
+}
+export async function parse(_ctx: ScraperContext, _backends: Backends, item: DiscoveredItem): Promise<Article> {
+  attempts.push('parse');
+  return { url: item.url, title: 'Never', html: '<p>stub</p>' };
+}
+export default { site, discover, parse };
+`;
+  try {
+    await writeFile(path, source, 'utf8');
+    seedSite(db);
+    db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(path, 'example');
+    const result = await runSiteScrape(db, config, 'example');
+    const fake = (await import(`../${path}`)) as { attempts: string[] };
+    assert.equal(result?.status, 'error');
+    assert.match(result?.error ?? '', /No configured article engine/);
+    assert.deepEqual(fake.attempts, []);
+  } finally {
+    await rm(path, { force: true });
+    await removeTempDir(dir);
+  }
+});
+
 test('runSiteScrape: discovery follows legacy defaults.engine, not the plain priority head', async () => {
   const LEGACY_MODULE = 'sites/fm-cascade-fake-legacy.ts';
   const dir = await makeTempDir();

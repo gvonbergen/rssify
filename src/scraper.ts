@@ -358,6 +358,13 @@ export async function runSiteScrape(
     // is hardcoded plain HTTP in its module.
     const engines = filterConfiguredEngines(resolveEnginePriority(config, siteCfg), config);
     log.info({ engines }, 'fetch cascade: engine priority for article pages');
+    if (engines.length === 0) {
+      const message = 'No configured article engine: set backends.camofox.base_url or select another engine';
+      log.error({ engines }, message);
+      status = 'error';
+      errors.push(message);
+      return { status, discovered, newItems, error: errors[0] ?? null };
+    }
     // Configurable source-URL skip rules (checked BEFORE any fetch):
     //  - url_blacklist — host-pattern skip list (YouTube by default);
     //  - skip_url_patterns — narrow non-article destination filter.
@@ -524,9 +531,7 @@ export async function runSiteScrape(
             deferred: true,
           } as const;
         };
-        let lastErr: unknown = engines.length === 0
-          ? new Error('No configured article engine: set backends.camofox.base_url or select another engine')
-          : null;
+        let lastErr: unknown = null;
         for (let e = 0; e < engines.length; e++) {
           try {
             const ctx = makeContext(db, site, config, sec.section, engines[e]);
