@@ -316,6 +316,14 @@ export function loadEnvFile(path = ENV_PATH): Record<string, string> {
   return out;
 }
 
+export const ADMIN_PASSWORD_ENV = 'ADMIN_PASSWORD';
+export const ADMIN_PASSWORD_MANAGED_MESSAGE =
+  'The admin password is managed by the process environment (ADMIN_PASSWORD). Change it there and restart RSSify.';
+
+export function isAdminPasswordEnvironmentManaged(): boolean {
+  return process.env[ADMIN_PASSWORD_ENV] !== undefined;
+}
+
 /** Resolve startup-only bind settings without modifying the loaded config. */
 export function resolveServeBind(
   server: AppConfig['server'],
@@ -510,7 +518,7 @@ export function configSet(path: string, value: string, paths: ConfigPaths = {}):
       // Admin dashboard password (/admin login). Note: the generic /KEY/-
       //style secret test below does NOT match this path — it is matched
       //explicitly by name here, and configWriteValue refuses it as a secret.
-      'admin.password': 'ADMIN_PASSWORD',
+      'admin.password': ADMIN_PASSWORD_ENV,
     };
     const envName = secretKeys[path];
     if (!envName) throw new Error(`No known secret env var for path '${path}'`);
@@ -569,6 +577,9 @@ export function configWriteValue(path: string, value: unknown, paths: ConfigPath
 
 /** Set one variable in .env (created if missing), leaving the others as they are. */
 export function setEnvVar(name: string, value: string, paths: ConfigPaths = {}): void {
+  if (name === ADMIN_PASSWORD_ENV && isAdminPasswordEnvironmentManaged()) {
+    throw new Error(ADMIN_PASSWORD_MANAGED_MESSAGE);
+  }
   const envPath = resolveConfigPaths(paths).envPath;
   const env = loadEnvFile(envPath);
   env[name] = value;

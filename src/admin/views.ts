@@ -77,7 +77,7 @@ import { countItems, listSites, recentItems, runsForSite, type Db } from '../db.
 import { ENGINE_NAMES } from '../engines.ts';
 import { LOG_FILE } from '../logger.ts';
 import { siteItemHref } from '../server.ts';
-import type { AppConfig } from '../config.ts';
+import { ADMIN_PASSWORD_MANAGED_MESSAGE, type AppConfig } from '../config.ts';
 import type { GlobalSettings, LlmEndpointView } from './globalSettings.ts';
 import type { SiteSetting, SiteSettings } from './siteSettings.ts';
 
@@ -402,7 +402,7 @@ ${rows || '<tr><td colspan="5" class="muted">No feeds yet.</td></tr>'}
   return shell({ title: 'Feeds', h1: 'Feeds', current: 'dashboard', content });
 }
 
-export function settingsPage(view: GlobalSettings, passwordSet: boolean): string {
+export function settingsPage(view: GlobalSettings, passwordSet: boolean, passwordManaged: boolean): string {
   const groups = [
     group(
       'Schedule & storage',
@@ -548,7 +548,10 @@ export function settingsPage(view: GlobalSettings, passwordSet: boolean): string
 ${groups}
 <button type="submit" class="save-btn">Save settings</button>
 </form>
-${passwordGroup(passwordSet)}`;
+${passwordManaged ? `<section class="admin-group">
+<h2>Admin password</h2>
+<p>${ADMIN_PASSWORD_MANAGED_MESSAGE}</p>
+</section>` : passwordGroup(passwordSet)}`;
   return shell({ title: 'Settings', h1: 'Global settings', current: 'settings', content });
 }
 

@@ -113,7 +113,7 @@ Server built by `createApp(db, config, opts)` (`src/server.ts`), bound by `rssif
 | `GET /admin`, `GET /admin/` | Password-protected dashboard (feeds list); redirects to `/admin/login` when unauthenticated |
 | `GET /admin/login`, `POST /admin/login` | Login page / password submit (JSON or native urlencoded form) |
 | `POST /admin/logout` | Clear the admin session (POST only) |
-| `POST /admin/password` | Change the admin password for the signed-in operator: requires the current password (constant-time check) and a confirmed, different new password; writes `ADMIN_PASSWORD` to `.env` via the CLI's `configSet`; the caller's session stays, every other session is revoked; 400 `{error, fields}` for validation, 500 when `.env` is unwritable (never a success claim). JSON or native urlencoded body, like the login route; no GET action exists |
+| `POST /admin/password` | Change the admin password for the signed-in operator: requires the current password (constant-time check) and a confirmed, different new password; writes `ADMIN_PASSWORD` to `.env` via the CLI's `configSet`; the caller's session stays, every other session is revoked; 403 when process `ADMIN_PASSWORD` is defined, 400 `{error, fields}` for validation, 500 when `.env` is unwritable (never a success claim). JSON or native urlencoded body, like the login route; no GET action exists |
 | `GET /admin/settings`, `POST /admin/settings` | Global-settings page / JSON `{patch}` save |
 | `GET /admin/sites/<site>`, `POST /admin/sites/<site>` | Per-feed controls/config/activity page / JSON `{patch}` save |
 | `POST /admin/sites/<site>/scrape` | Manual "Scrape now": body must be a JSON object (`{}`); launches `runSiteScrape` in the background (manual runs always scrape — no due-time gate) and answers the launch state immediately: `{ok, status: 'started'}`, `{ok, status: 'already-running'}` (the scrape service's in-flight set rejected a duplicate), 400 for a non-JSON/non-object body, or 404 for an unknown site. Never blocks on the scrape outcome |
@@ -716,7 +716,7 @@ then `${VAR}` env expansion. Secrets (`*api_key*`) live in `.env`
 | `loadConfig` | `(paths?) → AppConfig` | deep-merge defaults + disk + env expansion; explicit paths or `RSSIFY_CONFIG_PATH`/`RSSIFY_ENV_PATH` overrides. An explicit null on-disk `defaults.engine_priority`, `defaults.engine` or `backends.firecrawl.base_url` is preserved instead of being replaced by the merge default. When `defaults.engine` is omitted and Firecrawl is unconfigured, the effective engine becomes `plain`; an explicit on-disk engine (including null) is preserved |
 | `ensureConfig` | `(paths?)` | Writes default `config.yaml` + `.env` if missing (honors the same path overrides); generated configs explicitly select `defaults.engine: plain` |
 | `configGet` | `(dotted path) → unknown` | |
-| `configSet` | `(path, value) → string \| null` | Secrets → `.env` (including `admin.password` → `ADMIN_PASSWORD`); otherwise YAML write; returns env key name when secret |
+| `configSet` | `(path, value) → string \| null` | Secrets → `.env` (including `admin.password` → `ADMIN_PASSWORD`, unless defined in the process environment); otherwise YAML write; returns env key name when secret |
 | `resolveConfigPaths` | `(paths) → Required<ConfigPaths>` | Resolves explicit paths or `RSSIFY_CONFIG_PATH` / `RSSIFY_ENV_PATH` overrides |
 | `configWriteValue` | `(dotted path, value, paths?)` | Typed/list-aware YAML writer for the admin settings backend; writes values verbatim and refuses secret paths (`api_key`, `access_key`, `*KEY*`, `admin.password`) |
 | `setEnvVar` | `(name, value, paths?)` | Sets one variable in `.env` (created if missing), keeping the others; used by `configSet` secrets and the admin LLM endpoint keys (`LLM_<NAME>_API_KEY`) |
@@ -1287,7 +1287,7 @@ initial bootstrap and recovery (`rssify config set admin.password`).
 |---|---|---|
 | `ADMIN_COOKIE` | const | Session cookie name (`rssify_admin`) |
 | `AdminAuth` | interface | `hasPassword`, `checkPassword`, `signIn`, `authenticate`, `signOut`, `revokeOtherSessions` (password rotation: drop every session except the caller's) |
-| `createAdminAuth` | `(paths?, publicUrl?) → AdminAuth` | Fresh `.env` password read, constant-time compare, 12 h sliding in-memory sessions, cookie issue/refresh/clear |
+| `createAdminAuth` | `(paths?, publicUrl?) → AdminAuth` | Process `ADMIN_PASSWORD` (even if empty) before a fresh `.env` password read, constant-time compare, 12 h sliding in-memory sessions, cookie issue/refresh/clear |
 | `requireAdmin` | `(auth) → middleware` | 302 to the login page for unauthenticated HTML GETs, 401 JSON for other methods |
 
 ### `src/admin/routes.ts`
@@ -1350,7 +1350,7 @@ URL is added again or the process restarts; finished jobs are bounded
 |---|---|---|
 | `loginPage` | `(error?, hint?) → string` | Password-only login page |
 | `dashboardPage` | `(db, config) → string` | Feeds table with a one-line last-run summary (`succeeded out of attempts`), no per-article URLs; every row carries a "Scrape now" launch button (`data-scrape-now`, accessible name disambiguated by site key); above the table, the "Add a feed" registration form (`data-add-feed`: url/name/force fields, explicit unchecked robots-override checkbox) launching the shared add service |
-| `settingsPage` | `(view: GlobalSettings, passwordSet: boolean) → string` | Global settings + LLM reorder + per-endpoint editor, plus the separate admin-password change form (`data-admin-password`, flat credentials to `/admin/password`; set-only secret UX, the value is never rendered). Untouched preserve-marked controls (engine choices, Firecrawl base URL, invalid stored priority lists) are omitted from the submitted patch so saving another field does not overwrite stored config |
+| `settingsPage` | `(view: GlobalSettings, passwordSet: boolean, passwordManaged: boolean) → string` | Global settings + LLM reorder + per-endpoint editor, plus an environment-management note or the separate admin-password change form (`data-admin-password`, flat credentials to `/admin/password`; set-only secret UX, the value is never rendered). Untouched preserve-marked controls (engine choices, Firecrawl base URL, invalid stored priority lists) are omitted from the submitted patch so saving another field does not overwrite stored config |
 | `Tab` | type | `'controls'`, `'config'` or `'activity'` (`?tab=` value, defaults to `controls`) |
 | `sitePage` | `(db, config, site, view, tab) → string` | Per-feed tabs, displayed in the order Activity, Controls, Extraction config; the Activity tab carries the feed's single "Scrape now" launch button (`data-scrape-now`), per-article delete controls (`data-delete-article`) and the page's single confirmation dialog (`dialog[data-confirm-article]`, native `<dialog>` with a `<form method="dialog">` Cancel [autofocus] / Delete answer) |
 | `logTail` | `(site, maxLines, file=LOG_FILE) → string` | Newest log lines attributed to exactly that site, from a bounded read of the log end |

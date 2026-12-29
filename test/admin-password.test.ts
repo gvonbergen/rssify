@@ -22,7 +22,8 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, readFile, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { chmod, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import YAML from 'yaml';
 import { createApp } from '../src/server.ts';
@@ -91,6 +92,93 @@ async function postPassword(
       : new URLSearchParams(body).toString();
   return fx.app.request(`${BASE}/admin/password`, { method: 'POST', headers, body: payload });
 }
+
+test('process password works without a file and shadows blank or conflicting file values', async (t) => {
+  const processPassword = 'synthetic-process-password';
+  const saved = process.env.ADMIN_PASSWORD;
+  t.after(() => {
+    if (saved === undefined) delete process.env.ADMIN_PASSWORD;
+    else process.env.ADMIN_PASSWORD = saved;
+  });
+  process.env.ADMIN_PASSWORD = processPassword;
+  const fx = await adminFixture();
+  t.after(async () => {
+    fx.db.close();
+    await removeTempDir(fx.dir);
+  });
+
+  const postLogin = (password: string) => fx.app.request(`${BASE}/admin/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  });
+  await rm(fx.paths.envPath);
+  const processOnly = await login(fx.app, processPassword);
+  const loginPage = await (await fx.app.request(`${BASE}/admin/login`)).text();
+  assert.doesNotMatch(loginPage, /No admin password configured/);
+  assert.ok(!loginPage.includes(processPassword));
+
+  await writeFile(fx.paths.envPath, 'ADMIN_PASSWORD=\n');
+  await login(fx.app, processPassword);
+  const conflictingFile = `ADMIN_PASSWORD=${OLD_PW}\n`;
+  await writeFile(fx.paths.envPath, conflictingFile);
+  assert.equal((await postLogin(OLD_PW)).status, 401);
+  const anotherSession = await login(fx.app, processPassword);
+
+  const settings = (cookie: string) => fx.app.request(`${BASE}/admin/settings`, { headers: { cookie } });
+  const page = await settings(processOnly);
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  assert.match(html, /managed by the process environment \(ADMIN_PASSWORD\)/);
+  assert.doesNotMatch(html, /data-admin-password|action="\/admin\/password"/);
+  assert.ok(!html.includes(processPassword));
+  for (const contentType of ['application/json', 'application/x-www-form-urlencoded']) {
+    const rejected = await postPassword(fx, passwordBody(processPassword, NEW_PW, NEW_PW), processOnly, contentType);
+    assert.equal(rejected.status, 403);
+    const body = await rejected.text();
+    assert.match(body, /managed by the process environment/);
+    assert.ok(!body.includes(processPassword) && !body.includes(NEW_PW));
+  }
+  assert.equal(await readFile(fx.paths.envPath, 'utf8'), conflictingFile);
+  assert.equal((await settings(anotherSession)).status, 200);
+
+  process.env.ADMIN_PASSWORD = '';
+  const unavailable = await (await fx.app.request(`${BASE}/admin/login`)).text();
+  assert.match(unavailable, /No admin password configured.*managed by the process environment/);
+  for (const password of [OLD_PW, '']) {
+    const rejected = await postLogin(password);
+    assert.equal(rejected.status, 401);
+    assert.equal(rejected.headers.get('set-cookie'), null);
+  }
+  assert.equal((await fx.app.request(`${BASE}/admin/settings`)).status, 302);
+  assert.equal((await postPassword(fx, passwordBody('', NEW_PW, NEW_PW), processOnly)).status, 403);
+  assert.equal(await readFile(fx.paths.envPath, 'utf8'), conflictingFile);
+
+  delete process.env.ADMIN_PASSWORD;
+  await login(fx.app, OLD_PW);
+  assert.equal((await postLogin(processPassword)).status, 401);
+});
+
+test('CLI refuses to write the file password while a process value is defined', async (t) => {
+  const fx = await adminFixture();
+  t.after(async () => {
+    fx.db.close();
+    await removeTempDir(fx.dir);
+  });
+  const before = await readFile(fx.paths.envPath, 'utf8');
+  for (const external of ['synthetic-cli-managed-password', '']) {
+    const result = spawnSync(process.execPath, ['src/cli.ts', 'config', 'set', 'admin.password', NEW_PW], {
+      encoding: 'utf8',
+      env: { ...process.env, ADMIN_PASSWORD: external, RSSIFY_CONFIG_PATH: fx.paths.configPath, RSSIFY_ENV_PATH: fx.paths.envPath },
+    });
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /managed by the process environment/);
+    assert.ok(!result.stderr.includes(NEW_PW));
+    if (external) assert.ok(!result.stderr.includes(external));
+    assert.equal(await readFile(fx.paths.envPath, 'utf8'), before);
+  }
+});
 
 test('settings page renders the change form with the right hints and never the password', async () => {
   const fx = await adminFixture();
