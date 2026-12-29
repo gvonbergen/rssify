@@ -81,12 +81,19 @@ export class FirecrawlBackend {
   async scrape(url: string, opts?: FirecrawlScrapeOpts): Promise<FirecrawlResult> {
     const { rawHtml = false, ...apiOpts } = opts ?? {};
     const format = rawHtml ? 'rawHtml' : 'html';
-    const body: Record<string, unknown> = {
-      url,
-      ...apiOpts,
-      formats: [format],
-      onlyMainContent: !rawHtml,
-    };
+    const body: Record<string, unknown> = rawHtml
+      ? {
+          url,
+          ...apiOpts,
+          formats: ['rawHtml'],
+          onlyMainContent: false,
+        }
+      : {
+          url,
+          formats: ['html'],
+          onlyMainContent: true,
+          ...apiOpts,
+        };
 
     const res = await this.postJson('/v2/scrape', body, url);
     if (!res.ok) {
@@ -100,10 +107,11 @@ export class FirecrawlBackend {
     const metadata: Record<string, unknown> =
       data.metadata && typeof data.metadata === 'object' ? data.metadata : {};
     const html = typeof data[format] === 'string' ? data[format] : '';
+    const missingHtml = rawHtml ? html.trim() === '' : !html;
     const statusCode = Number(metadata.statusCode);
     const hasTargetStatus =
       Number.isFinite(statusCode) && statusCode >= 100 && statusCode <= 599;
-    if (!html) {
+    if (missingHtml) {
       if (rawHtml && hasTargetStatus && statusCode >= 200 && statusCode < 300) {
         throw new Error('firecrawl returned no HTML for ' + url);
       }

@@ -139,6 +139,12 @@ test('reprocess --refetch keeps provider failures nonzero', async () => {
       requests: 1,
       expected: /firecrawl returned no HTML/,
     },
+    {
+      statusCode: 200,
+      body: JSON.stringify({ data: { html: '<p>legacy html</p>', rawHtml: '\n  \t', metadata: { statusCode: 200 } } }),
+      requests: 1,
+      expected: /firecrawl returned no HTML/,
+    },
   ];
   for (const testCase of cases) {
     const dir = await makeTempDir();

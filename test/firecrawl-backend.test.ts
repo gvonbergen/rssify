@@ -69,6 +69,31 @@ test('scrape POSTs /v2/scrape with auth, main-content options, and metadata', as
   }
 });
 
+test('scrape preserves caller options for non-raw requests', async () => {
+  const stub = stubFetch([
+    {
+      status: 200,
+      body: JSON.stringify({ data: { html: '<html><body>full</body></html>', metadata: {} } }),
+    },
+  ]);
+  try {
+    const opts = {
+      waitFor: 500,
+      onlyMainContent: false,
+      formats: ['html', 'links'],
+    } as unknown as Parameters<FirecrawlBackend['scrape']>[1];
+    await backend.scrape('https://firecrawl.dev/x', opts);
+    assert.deepEqual(stub.calls[0].body, {
+      url: 'https://firecrawl.dev/x',
+      formats: ['html', 'links'],
+      onlyMainContent: false,
+      waitFor: 500,
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
 test('scrape throws on a non-2xx response and on empty HTML', async () => {
   const nonOk = stubFetch([{ status: 500, body: 'boom' }]);
   try {
@@ -169,23 +194,33 @@ test('scrape accepts a 2xx target status with HTML', async () => {
 });
 
 test('scrape keeps missing rawHtml on a 2xx target distinct from target errors', async () => {
-  const rawStub = stubFetch([
+  for (const data of [
+    { html: '<p>legacy html</p>', metadata: { statusCode: 200 } },
+    { html: '<p>legacy html</p>', rawHtml: '\n  \t', metadata: { statusCode: 200 } },
+  ]) {
+    const rawStub = stubFetch([{ status: 200, body: JSON.stringify({ data }) }]);
+    try {
+      await assert.rejects(backend.scrape('https://firecrawl.dev/x', { rawHtml: true }), (e: unknown) => {
+        const err = e as Error & { status?: number };
+        assert.equal(err.status, undefined);
+        assert.match(err.message, /firecrawl returned no HTML/);
+        return true;
+      });
+    } finally {
+      rawStub.restore();
+    }
+  }
+  const whitespaceStub = stubFetch([
     {
       status: 200,
-      body: JSON.stringify({
-        data: { html: '<p>legacy html</p>', metadata: { statusCode: 200 } },
-      }),
+      body: JSON.stringify({ data: { html: '   ', metadata: {} } }),
     },
   ]);
   try {
-    await assert.rejects(backend.scrape('https://firecrawl.dev/x', { rawHtml: true }), (e: unknown) => {
-      const err = e as Error & { status?: number };
-      assert.equal(err.status, undefined);
-      assert.match(err.message, /firecrawl returned no HTML/);
-      return true;
-    });
+    const r = await backend.scrape('https://firecrawl.dev/x');
+    assert.equal(r.html, '   ');
   } finally {
-    rawStub.restore();
+    whitespaceStub.restore();
   }
   const discoveryStub = stubFetch([
     {
