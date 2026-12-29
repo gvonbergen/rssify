@@ -32,7 +32,7 @@ const longBody = '<article><p>' + 'Real article body sentence. '.repeat(20) + '<
 const plainError = (url: string, status: number): Error =>
   Object.assign(new Error(`plain fetch ${url} -> ${status}`), { status });
 
-test('sitemap-discovered item stores firecrawl metadata title instead of an Untitled placeholder', async () => {
+test('sitemap-discovered item stores the page og:title from Firecrawl raw HTML', async () => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir);
   const articleUrl = 'https://example.test/news/2026/11/21/prediction-market-regulation-kalshi-cftc.html';
@@ -46,7 +46,10 @@ test('sitemap-discovered item stores firecrawl metadata title instead of an Unti
           return { html: urlset(articleUrl), metadata: {} };
         }
         if (url === articleUrl) {
-          return { html: longBody, metadata: { title: headline } };
+          return {
+            html: `<!doctype html><html><head><meta property="og:title" content="${headline}"></head><body>${longBody}</body></html>`,
+            metadata: { title: 'Provider SEO title' },
+          };
         }
         return { html: '', metadata: { statusCode: 404 } };
       },

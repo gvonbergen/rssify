@@ -6,8 +6,7 @@ import type {
 
 /**
  * firecrawl adapter — works against both cloud (api.firecrawl.dev) and
- * self-hosted base URLs. Produces cleaned main-content HTML natively
- * (`onlyMainContent`), plus passes through the scrape metadata object.
+ * self-hosted base URLs. Returns the requested HTML format and scrape metadata.
  */
 /** Seconds to wait on a 429, honoring Retry-After (header or body) — capped. */
 function retryAfterSeconds(res: Response, bodyText: string): number {
@@ -80,25 +79,27 @@ export class FirecrawlBackend {
   }
 
   async scrape(url: string, opts?: FirecrawlScrapeOpts): Promise<FirecrawlResult> {
+    const { rawHtml = false, ...apiOpts } = opts ?? {};
+    const format = rawHtml ? 'rawHtml' : 'html';
     const body: Record<string, unknown> = {
       url,
-      formats: ['html'],
-      onlyMainContent: true,
-      ...(opts ?? {}),
+      ...apiOpts,
+      formats: [format],
+      onlyMainContent: !rawHtml,
     };
 
-    let res = await this.postJson('/v2/scrape', body, url);
+    const res = await this.postJson('/v2/scrape', body, url);
     if (!res.ok) {
       const text = await res.text();
       throw new Error(
         `firecrawl /v2/scrape -> ${res.status}: ${text.slice(0, 300)}`,
       );
     }
-    const json = (await res.json()) as { data?: { html?: string; metadata?: Record<string, unknown> } };
+    const json = (await res.json()) as { data?: { html?: string; rawHtml?: string; metadata?: Record<string, unknown> } };
     const data = json.data ?? {};
     const metadata: Record<string, unknown> =
       data.metadata && typeof data.metadata === 'object' ? data.metadata : {};
-    const html = typeof data.html === 'string' ? data.html : '';
+    const html = typeof data[format] === 'string' ? data[format] : '';
     if (!html) {
       const statusCode = Number(metadata.statusCode);
       if (Number.isFinite(statusCode) && statusCode >= 100 && statusCode <= 599) {

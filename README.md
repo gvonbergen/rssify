@@ -525,7 +525,7 @@ src/                    # the app (config, db, backends, scraper, scheduler, ser
 ## Backends (pluggable adapter layer)
 
 - `camofox` — stealth Firefox REST API (raw page HTML; app cleans it).
-- `firecrawl` — cloud or self-hosted (returns already-cleaned HTML).
+- `firecrawl` — cloud or self-hosted (generic article fetches request raw HTML for the same local extraction as `plain`).
 - `plain` — plain `fetch` + Readability for simple/static pages.
 - `llm` — named OpenAI-compatible `/chat/completions` endpoints (local vLLM,
   OpenRouter, …) used by the `youtube-channel` source type to summarize video

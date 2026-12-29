@@ -193,22 +193,6 @@ export function createGenericScraper(site: string): SiteScraper {
       item: DiscoveredItem,
     ): Promise<Article> {
       const engine = ctx.engine ?? 'plain';
-      if (engine === 'firecrawl') {
-        const r = await backends.firecrawl.scrape(item.url, {});
-        const meta = extractMetadata(r.html, item.url);
-        return {
-          url: item.url,
-          title: item.hintTitle || '',
-          html: r.html,
-          cleaned: true,
-          metadata: r.metadata,
-          // The article page's own structured date (JSON-LD /
-          // og:article:published_time / <time datetime>) is authoritative;
-          // the discovery-page hint (date-only, e.g. "10 Aug 2026") is a
-          // fallback for pages that expose no date at all.
-          publishedAt: choosePublishedDate(meta.publishedAt, item.hintDate),
-        };
-      }
       // camofox: raw page via stealth browser → readability (same semantics as
       // plain, but the fetch goes through the JS-capable engine). Some sites
       // lazy-load the article body, so honor the render wait knob.
@@ -216,9 +200,11 @@ export function createGenericScraper(site: string): SiteScraper {
       const ext = cfg.extract ?? {};
       const waitMs = Number(ext.waitMs ?? ctx.waitMs ?? 0) || 0;
       const html =
-        engine === 'camofox'
-          ? await backends.camofox.fetch(item.url, { waitMs })
-          : await backends.plain.fetch(item.url, {});
+        engine === 'firecrawl'
+          ? (await backends.firecrawl.scrape(item.url, { rawHtml: true })).html
+          : engine === 'camofox'
+            ? await backends.camofox.fetch(item.url, { waitMs })
+            : await backends.plain.fetch(item.url, {});
       const article: Article = {
         url: item.url,
         title: item.hintTitle || '',

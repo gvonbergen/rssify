@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { FirecrawlBackend } from '../src/backends/firecrawl.ts';
 import { createGenericScraper } from '../src/extract/generic.ts';
 import { persistArticle } from '../src/scraper.ts';
 import { recentItems } from '../src/db.ts';
@@ -34,7 +35,7 @@ const section = { section: 'news', indexUrl: 'https://example.test/news' };
 const plainNotFound = (url: string): Error =>
   Object.assign(new Error(`plain fetch ${url} -> 404`), { status: 404 });
 
-function fakeBackends(routes: Record<string, Route>, engine: string) {
+function fakeBackends(routes: Record<string, Route>, engine: string, articleBackend?: FirecrawlBackend) {
   const requested: string[] = [];
   const backends = {
     plain: {
@@ -53,8 +54,9 @@ function fakeBackends(routes: Record<string, Route>, engine: string) {
       },
     },
     firecrawl: {
-      async scrape(url: string) {
+      async scrape(url: string, opts?: Parameters<FirecrawlBackend['scrape']>[1]) {
         requested.push(`firecrawl:${url}`);
+        if (opts?.rawHtml && articleBackend) return articleBackend.scrape(url, opts);
         if (engine !== 'firecrawl') throw new Error(`firecrawl must not be used: ${url}`);
         if (!Object.prototype.hasOwnProperty.call(routes, url)) {
           return { html: '', metadata: { statusCode: 404 } };
@@ -79,13 +81,14 @@ async function withPipeline(
     app: ReturnType<typeof createApp>;
     requested: string[];
   }) => Promise<void>,
+  articleBackend?: FirecrawlBackend,
 ): Promise<void> {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir);
   try {
     seedSite(db);
     const scraper = createGenericScraper('example');
-    const { backends, requested } = fakeBackends(routes, engine);
+    const { backends, requested } = fakeBackends(routes, engine, articleBackend);
     const discovered = await scraper.discover(ctx(engine), backends, section);
     const articles = [];
     const inserted = [];
@@ -238,17 +241,35 @@ test('genuinely missing page metadata still stores and serves the Untitled fallb
   });
 });
 
-test('firecrawl sitemap metadata populates title, date, lead image, body, and original link end to end', async () => {
+test('Firecrawl requests raw article HTML and extracts the same result as plain', async (t) => {
   const url = 'https://example.test/news/2026/11/14/firecrawl-basics';
   const headline = 'Rail operators publish coordinated winter freight timetable';
   const publishedIso = '2026-11-14T08:00:00Z';
   const leadImage = 'https://cdn.example.test/images/winter-freight.jpg';
-  const firecrawlArticle = JSON.parse(fixture('firecrawl-article.json')) as Route;
-  const routes: Record<string, Route> = {
+  const rawHtml = fixture('firecrawl-article.html');
+  const routes = {
     'https://example.test/sitemap.xml': fixture('sitemap-firecrawl.xml'),
-    [url]: firecrawlArticle,
+    [url]: rawHtml,
   };
+  const backend = new FirecrawlBackend({
+    mode: 'cloud', base_url: 'https://firecrawl.test', api_key: 'test-key', request_timeout_ms: 5000,
+  });
+  const request = t.mock.method(globalThis, 'fetch', async (endpoint: string, init: RequestInit) => {
+    assert.equal(endpoint, 'https://firecrawl.test/v2/scrape');
+    assert.equal(init.method, 'POST');
+    assert.deepEqual(JSON.parse(String(init.body)), { url, formats: ['rawHtml'], onlyMainContent: false });
+    return Response.json({ data: {
+      rawHtml,
+      html: '<p>Provider main-content output</p>',
+      metadata: { title: 'Provider SEO title', datePublished: '2026-11-12T08:00:00Z' },
+    } });
+  });
 
+  let plainContent: string | undefined;
+  await withPipeline('plain', routes, async ({ items }) => {
+    assert.equal(items.length, 1);
+    plainContent = readFileSync(items[0].content_path, 'utf8');
+  });
   await withPipeline('firecrawl', routes, async ({ discovered, articles, inserted, items, app }) => {
     assert.equal(discovered.length, 1);
     assert.equal(discovered[0].hintTitle, undefined);
@@ -261,6 +282,8 @@ test('firecrawl sitemap metadata populates title, date, lead image, body, and or
     assert.equal(row.published_at, Date.parse(publishedIso));
 
     const storedContent = readFileSync(row.content_path, 'utf8');
+    assert.equal(storedContent, plainContent);
+    assert.doesNotMatch(storedContent, /Maximum Storage Duration|Provider main-content output/);
     assert.match(storedContent, /Unique body marker for the firecrawl article/);
     assert.match(storedContent, new RegExp(`<img src="${leadImage}">`));
 
@@ -278,5 +301,6 @@ test('firecrawl sitemap metadata populates title, date, lead image, body, and or
     assert.match(itemHtml, /Unique body marker for the firecrawl article/);
     assert.match(itemHtml, new RegExp(`<img src="${leadImage}">`));
     assert.doesNotMatch(itemHtml, /Untitled/);
-  });
+  }, backend);
+  assert.equal(request.mock.callCount(), 1);
 });
