@@ -91,6 +91,7 @@ test('an omitted engine matches fresh config unless Firecrawl is configured; exp
       ['server:\n  host: 0.0.0.0\n  port: 3000\n', 'plain'],
       ['backends:\n  firecrawl:\n    api_key: test-key\n', 'firecrawl'],
       ['backends:\n  firecrawl:\n    base_url: http://localhost:3002\n', 'firecrawl'],
+      ['backends:\n  firecrawl:\n    api_key: test-key\n    base_url: ""\n', 'plain'],
       ['defaults:\n  engine: firecrawl\n', 'firecrawl'],
       ['defaults:\n  engine: camofox\n', 'camofox'],
       ['defaults:\n  engine: plain\nbackends:\n  firecrawl:\n    api_key: test-key\n', 'plain'],

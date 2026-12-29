@@ -56,9 +56,13 @@ test('resolveEnginePriority: per-site extract.enginePriority wins over the globa
   assert.deepEqual(resolveEnginePriority(DEFAULT_CONFIG, siteCfg), ['camofox', 'plain']);
 });
 
-test('resolveEnginePriority: invalid/empty per-site override falls back to the global list', () => {
+test('resolveEnginePriority: empty per-site override inherits; non-array override is rejected', () => {
   assert.deepEqual(resolveEnginePriority(DEFAULT_CONFIG, { extract: { enginePriority: [] } }), ['plain', 'camofox', 'firecrawl']);
-  assert.deepEqual(resolveEnginePriority(DEFAULT_CONFIG, { extract: { enginePriority: 'plain' } }), ['plain', 'camofox', 'firecrawl']);
+  assert.deepEqual(resolveEnginePriority(DEFAULT_CONFIG, { extract: { enginePriority: 'plain' } }), []);
+  const scalar = resolveArticleEngines(DEFAULT_CONFIG, { extract: { enginePriority: 'synthetic-site-scalar' } });
+  assert.deepEqual(scalar.engines, []);
+  assert.match(scalar.error ?? '', /extract\.enginePriority/);
+  assert.doesNotMatch(scalar.error ?? '', /synthetic-site-scalar/);
 });
 
 test('resolveArticleEngines: nonempty invalid explicit priorities fail without echoing values', () => {
@@ -82,6 +86,14 @@ test('resolveArticleEngines: nonempty invalid explicit priorities fail without e
   });
   assert.deepEqual(nested.engines, []);
   assert.match(nested.error ?? '', /extract\.enginePriority/);
+
+  const globalScalar = structuredClone(DEFAULT_CONFIG) as AppConfig;
+  globalScalar.defaults.engine = 'plain';
+  globalScalar.defaults.engine_priority = 'synthetic-global-scalar' as unknown as EngineName[];
+  const scalar = resolveArticleEngines(globalScalar, {});
+  assert.deepEqual(scalar.engines, []);
+  assert.match(scalar.error ?? '', /defaults\.engine_priority/);
+  assert.doesNotMatch(scalar.error ?? '', /synthetic-global-scalar/);
 
   const badSingle = structuredClone(DEFAULT_CONFIG) as AppConfig;
   badSingle.defaults.engine_priority = [];
@@ -119,6 +131,12 @@ test('filterConfiguredEngines: firecrawl is skipped without an API key, kept wit
   assert.deepEqual(filterConfiguredEngines(['plain', 'camofox', 'firecrawl'], cfg), ['plain', 'camofox']);
   cfg.backends.firecrawl.api_key = 'test-key';
   assert.deepEqual(filterConfiguredEngines(['plain', 'camofox', 'firecrawl'], cfg), ['plain', 'camofox', 'firecrawl']);
+  cfg.backends.firecrawl.base_url = '';
+  assert.deepEqual(filterConfiguredEngines(['plain', 'firecrawl'], cfg), ['plain']);
+  cfg.backends.firecrawl.base_url = 'ftp://firecrawl.test';
+  assert.deepEqual(filterConfiguredEngines(['firecrawl'], cfg), []);
+  cfg.backends.firecrawl.base_url = ' https://api.firecrawl.dev ';
+  assert.deepEqual(filterConfiguredEngines(['plain', 'firecrawl'], cfg), ['plain', 'firecrawl']);
   assert.deepEqual(filterConfiguredEngines([], cfg), []);
 });
 
@@ -938,6 +956,25 @@ test('runSiteScrape: invalid explicit priorities fail before dispatch without le
       siteConfig: JSON.stringify({ extract: { enginePriority: [['firecrawl']] } }),
       setting: /extract\.enginePriority/,
       leaked: null,
+    },
+    {
+      label: 'scalar defaults.engine_priority',
+      setup: (config: AppConfig) => {
+        config.defaults.engine = 'plain';
+        config.defaults.engine_priority = 'synthetic-global-scalar-secret' as unknown as EngineName[];
+      },
+      siteConfig: '{}',
+      setting: /defaults\.engine_priority/,
+      leaked: /synthetic-global-scalar-secret/,
+    },
+    {
+      label: 'scalar saved per-feed priority',
+      setup: (config: AppConfig) => {
+        config.defaults.engine = 'plain';
+      },
+      siteConfig: JSON.stringify({ extract: { enginePriority: 'synthetic-site-scalar-secret' } }),
+      setting: /extract\.enginePriority/,
+      leaked: /synthetic-site-scalar-secret/,
     },
   ];
   for (const entry of cases) {

@@ -40,22 +40,38 @@ function resolveEnginePriorityDetailed(
 ): { engines: EngineName[]; error: string | null } {
   const ext = (siteConfig?.['extract'] ?? {}) as Record<string, unknown>;
   const perSiteRaw = ext['enginePriority'];
-  if (Array.isArray(perSiteRaw) && perSiteRaw.length > 0) {
-    const perSite = validateEnginePriority(perSiteRaw);
-    if (perSite) return { engines: perSite, error: null };
-    return {
-      engines: [],
-      error: `No configured article engine: extract.enginePriority must name one or more of: ${ENGINE_NAMES.join(', ')}`,
-    };
+  if (perSiteRaw !== undefined) {
+    if (!Array.isArray(perSiteRaw)) {
+      return {
+        engines: [],
+        error: `No configured article engine: extract.enginePriority must be a list naming one or more of: ${ENGINE_NAMES.join(', ')}`,
+      };
+    }
+    if (perSiteRaw.length > 0) {
+      const perSite = validateEnginePriority(perSiteRaw);
+      if (perSite) return { engines: perSite, error: null };
+      return {
+        engines: [],
+        error: `No configured article engine: extract.enginePriority must name one or more of: ${ENGINE_NAMES.join(', ')}`,
+      };
+    }
   }
   const globalRaw = config.defaults.engine_priority;
-  if (Array.isArray(globalRaw) && globalRaw.length > 0) {
-    const global = validateEnginePriority(globalRaw);
-    if (global) return { engines: global, error: null };
-    return {
-      engines: [],
-      error: `No configured article engine: defaults.engine_priority must name one or more of: ${ENGINE_NAMES.join(', ')}`,
-    };
+  if (globalRaw !== undefined) {
+    if (!Array.isArray(globalRaw)) {
+      return {
+        engines: [],
+        error: `No configured article engine: defaults.engine_priority must be a list naming one or more of: ${ENGINE_NAMES.join(', ')}`,
+      };
+    }
+    if (globalRaw.length > 0) {
+      const global = validateEnginePriority(globalRaw);
+      if (global) return { engines: global, error: null };
+      return {
+        engines: [],
+        error: `No configured article engine: defaults.engine_priority must name one or more of: ${ENGINE_NAMES.join(', ')}`,
+      };
+    }
   }
   const single = config.defaults.engine;
   if (typeof single === 'string' && (ENGINE_NAMES as readonly string[]).includes(single)) {

@@ -511,6 +511,15 @@ test('add rejects invalid explicit article priorities without leaking values or 
       setting: /defaults\.engine_priority/,
       leaked: null,
     },
+    {
+      label: 'scalar defaults.engine_priority',
+      setup: (config: ReturnType<typeof openTempDb>['config']) => {
+        config.defaults.engine = 'plain';
+        config.defaults.engine_priority = `${secret}-scalar` as never;
+      },
+      setting: /defaults\.engine_priority/,
+      leaked: new RegExp(`${secret}-scalar`),
+    },
   ];
   for (const entry of cases) {
     const host = `invalid-priority-${randomUUID().slice(0, 8)}.test`;

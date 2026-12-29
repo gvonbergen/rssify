@@ -226,14 +226,12 @@ export function hasFirecrawlApiKey(config: BackendFirecrawlConfig): boolean {
 }
 
 export function firecrawlConfigured(config: BackendFirecrawlConfig): boolean {
-  if (hasFirecrawlApiKey(config)) return true;
   if (typeof config.base_url !== 'string') return false;
   try {
     const url = new URL(config.base_url.trim());
-    return (
-      (url.protocol === 'http:' || url.protocol === 'https:') &&
-      url.origin !== 'https://api.firecrawl.dev'
-    );
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+    if (hasFirecrawlApiKey(config)) return true;
+    return url.origin !== 'https://api.firecrawl.dev';
   } catch {
     return false;
   }
