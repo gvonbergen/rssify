@@ -96,7 +96,7 @@ function freePorts(count: number): Promise<number[]> {
   );
 }
 
-test('serve CLI binds to the process environment port over conflicting config.yaml', async t => {
+test('serve CLI binds to process environment host and port over conflicting config.yaml', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'rssify-bind-cli-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const [yamlPort, envPort] = await freePorts(2);
@@ -104,7 +104,7 @@ test('serve CLI binds to the process environment port over conflicting config.ya
   const envPath = join(dir, '.env');
   writeFileSync(
     configPath,
-    `server:\n  host: 127.0.0.1\n  port: ${yamlPort}\nstorage:\n  data_dir: ${JSON.stringify(join(dir, 'data'))}\n  db_path: ${JSON.stringify(join(dir, 'state.sqlite'))}\n`,
+    `server:\n  host: 192.0.2.1\n  port: ${yamlPort}\nstorage:\n  data_dir: ${JSON.stringify(join(dir, 'data'))}\n  db_path: ${JSON.stringify(join(dir, 'state.sqlite'))}\n`,
   );
   writeFileSync(envPath, '');
 
@@ -113,6 +113,7 @@ test('serve CLI binds to the process environment port over conflicting config.ya
     env: {
       ...process.env,
       RSSIFY_TEST: '1',
+      LOG_LEVEL: 'info',
       RSSIFY_CONFIG_PATH: configPath,
       RSSIFY_ENV_PATH: envPath,
       RSSIFY_HOST: '127.0.0.1',
