@@ -96,7 +96,7 @@ function progressMessage(event: AddEvent): string {
       if ('apiStatus' in event) {
         return `firecrawl API rate limited the request (HTTP 429); retrying in ${event.waitSeconds}s`;
       }
-      return `Publisher rate limited the request (HTTP 429); retrying in ${event.waitSeconds}s`;
+      return `Publisher rate limited the request (HTTP 429); cooldown planned for ${event.waitSeconds}s`;
     case 'provider-retry-failed': {
       const reason = outcomeReason(event);
       return `firecrawl request failed after retry${reason ? `: ${reason}` : ''}`;

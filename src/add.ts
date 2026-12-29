@@ -286,10 +286,15 @@ function mergeConfigDefaults(
   return out;
 }
 
+function observationTime(rec: SitemapSourceRecord): number {
+  return Math.max(rec.lastSeenAt ?? 0, rec.lastVerifiedAt ?? 0);
+}
+
 function reconcileSitemapInventory(
   current: SitemapSourceRecord[],
   setup: SitemapSourceRecord[],
   snapshot: SitemapSourceRecord[],
+  liveHasSelection: boolean,
 ): SitemapSourceRecord[] {
   const setupByUrl = new Map(setup.map((r) => [r.url, r]));
   const snapshotUrls = new Set(snapshot.map((r) => r.url));
@@ -297,12 +302,11 @@ function reconcileSitemapInventory(
   const merged: SitemapSourceRecord[] = [];
   for (const row of current) {
     const incoming = setupByUrl.get(row.url);
-    if (!incoming) {
+    if (!incoming || observationTime(row) > observationTime(incoming)) {
       merged.push({ ...row });
       continue;
     }
     merged.push({
-      ...row,
       ...incoming,
       selected: row.selected,
       selectionSource: row.selectionSource,
@@ -311,7 +315,10 @@ function reconcileSitemapInventory(
   }
   for (const incoming of setup) {
     if (currentUrls.has(incoming.url) || snapshotUrls.has(incoming.url)) continue;
-    merged.push({ ...incoming });
+    merged.push({
+      ...incoming,
+      selected: liveHasSelection && incoming.selected,
+    });
   }
   return merged;
 }
@@ -903,7 +910,6 @@ export async function add(
         backoff: sitemapBackoff,
       },
     );
-    const existingSelected = existingSources.some((s) => s.selected);
     emit?.({ stage: 'sitemap-check' });
     let inventory: SitemapSourceRecord[] = [];
     let inventoryState: 'partial' | 'throttled' | undefined;
@@ -915,15 +921,13 @@ export async function add(
         config: configInputs,
         store: sitemapStore,
         languages: sitemapLanguages,
-        autoSelect: existingSelected,
+        autoSelect: true,
       });
     } catch (e) {
       inventoryState = isSitemapThrottledError(e) ? 'throttled' : 'partial';
       log.push(`sitemap inventory warning: ${String((e as Error)?.message ?? e)}`);
       inventory = await sitemapStore.listSources();
     }
-    sitemapSetupSummary(log, inventory, sitemapLanguages, existingSelected, emit, inventoryState);
-    emit?.({ stage: 'registration' });
     let committedInventory = inventory;
     db.transaction(() => {
       assertSectionArticlePolicyUnchanged(db, existingSite.site, sectionArticlePolicy);
@@ -940,11 +944,16 @@ export async function add(
           : currentConfig,
         advertisedSitemaps,
       );
+      const currentSources = listSitemapSources(db, existingSite.site);
+      const liveHasSelection = currentSources.some((s) => s.selected);
       committedInventory = reconcileSitemapInventory(
-        listSitemapSources(db, existingSite.site),
+        currentSources,
         inventory,
         existingSources,
+        liveHasSelection,
       );
+      sitemapSetupSummary(log, committedInventory, sitemapLanguages, liveHasSelection, emit, inventoryState);
+      emit?.({ stage: 'registration' });
       insertSection(db, {
         site: existingSite.site,
         section,

@@ -1163,6 +1163,241 @@ export default { site, discover, parse };
   }
 });
 
+test('section add applies the live sitemap selection to newly qualified sources', async () => {
+  for (const entry of [
+    { label: 'unchecked during add', initialSelected: true, liveSelected: false, expectedNewSelected: false },
+    { label: 'checked during add', initialSelected: false, liveSelected: true, expectedNewSelected: true },
+  ]) {
+    const id = randomUUID().slice(0, 8);
+    const host = `live-selection-${id}.test`;
+    const origin = `https://${host}`;
+    const candidateUrl = `${origin}/news/2026-08-12/alpha-story`;
+    const oldSitemapUrl = `${origin}/old-sitemap.xml`;
+    const newSitemapUrl = `${origin}/sitemap.xml`;
+    const ident = `fm-live-selection-${id}`;
+    const modulePath = `sites/${ident}.ts`;
+    const articleHtml = `<html><head><title>Story</title><meta property="article:published_time" content="2026-08-12T00:00:00Z"></head><body><article><p>${'A substantial report about payment technology and markets today. '.repeat(12)}</p></article></body></html>`;
+    const dir = await makeTempDir();
+    const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['plain'] });
+    const source = `import { fetchHtml } from '../src/extract/generic.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = '${ident}';
+export async function discover(_ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  return [{ url: '${candidateUrl}', hintTitle: 'Story' }];
+}
+export async function parse(ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: item.hintTitle || '', html: await fetchHtml(backends, ctx.engine ?? 'plain', item.url) };
+}
+export default { site, discover, parse };
+`;
+    const sitemapXml = `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${origin}/news/2026-08-12/beta-story</loc><lastmod>2026-08-12</lastmod></url></urlset>`;
+    let updated = false;
+    const stub = stubFetch(async (url) => {
+      if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+      if (url === candidateUrl) {
+        if (!updated) {
+          updated = true;
+          updateSitemapSourceSelections(db, ident, [
+            { url: oldSitemapUrl, selected: entry.liveSelected, selectionSource: 'user' },
+          ]);
+        }
+        return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      if (url === newSitemapUrl) {
+        return new Response(sitemapXml, { status: 200, headers: { 'content-type': 'application/xml' } });
+      }
+      if (
+        url === `${origin}/sitemap_index.xml` ||
+        url === `${origin}/wp-sitemap.xml` ||
+        url === oldSitemapUrl
+      ) {
+        return new Response('', { status: 404 });
+      }
+      throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+    });
+    let created = false;
+    try {
+      await writeFile(modulePath, source, { encoding: 'utf8', flag: 'wx' });
+      created = true;
+      insertSite(db, {
+        ...siteRow(ident),
+        url: origin,
+        config_json: JSON.stringify({ template: 'generic', extract: { mode: 'auto' } }),
+        module_path: modulePath,
+      });
+      insertSection(db, sectionRow(ident, 'news'));
+      upsertSitemapSources(db, ident, [
+        {
+          url: oldSitemapUrl,
+          origin: 'advertised',
+          state: 'verified',
+          kind: 'urlset',
+          languages: ['en'],
+          content: 'article',
+          selected: entry.initialSelected,
+          selectionSource: 'user',
+          entryCount: 1,
+          sampleCount: 1,
+          lastVerifiedAt: 1,
+          firstSeenAt: 1,
+          lastSeenAt: 1,
+        },
+      ]);
+      const result = await add(db, config, `${origin}/extra`);
+      assert.equal(
+        result.sitemapSources?.find((s) => s.url === newSitemapUrl)?.selected,
+        entry.expectedNewSelected,
+        entry.label,
+      );
+      const saved = new Map(listSitemapSources(db, ident).map((s) => [s.url, s]));
+      assert.equal(saved.get(newSitemapUrl)?.selected, entry.expectedNewSelected, entry.label);
+      const expectedSelectedCount = (entry.liveSelected ? 1 : 0) + (entry.expectedNewSelected ? 1 : 0);
+      assert.equal(
+        result.log.some((line) => /sitemap sources: .* \d+ selected/.test(line) &&
+          line.includes(`${expectedSelectedCount} selected`)),
+        true,
+        entry.label,
+      );
+    } finally {
+      stub.restore();
+      db.close();
+      await removeTempDir(dir);
+      if (created) rmSync(join(ROOT, modulePath), { force: true });
+    }
+  }
+});
+
+test('section add keeps newer live sitemap observations and drops superseded optional fields', async () => {
+  const id = randomUUID().slice(0, 8);
+  const host = `live-metadata-${id}.test`;
+  const origin = `https://${host}`;
+  const candidateUrl = `${origin}/news/2026-08-12/alpha-story`;
+  const liveUrl = `${origin}/live-sitemap.xml`;
+  const recoveredUrl = `${origin}/recovered-sitemap.xml`;
+  const ident = `fm-live-metadata-${id}`;
+  const modulePath = `sites/${ident}.ts`;
+  const articleHtml = `<html><head><title>Story</title><meta property="article:published_time" content="2026-08-12T00:00:00Z"></head><body><article><p>${'A substantial report about payment technology and markets today. '.repeat(12)}</p></article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['plain'] });
+  const source = `import { fetchHtml } from '../src/extract/generic.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = '${ident}';
+export async function discover(_ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  return [{ url: '${candidateUrl}', hintTitle: 'Story' }];
+}
+export async function parse(ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: item.hintTitle || '', html: await fetchHtml(backends, ctx.engine ?? 'plain', item.url) };
+}
+export default { site, discover, parse };
+`;
+  const urlset = `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${origin}/news/2026-08-12/beta-story</loc></url></urlset>`;
+  const future = Date.now() + 60_000;
+  let liveUpdated = false;
+  const stub = stubFetch(async (url) => {
+    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    if (url === candidateUrl) {
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (url === liveUrl) {
+      if (!liveUpdated) {
+        liveUpdated = true;
+        upsertSitemapSources(db, ident, [
+          {
+            url: liveUrl,
+            origin: 'advertised',
+            state: 'verified',
+            kind: 'urlset',
+            languages: ['en'],
+            content: 'article',
+            selected: true,
+            selectionSource: 'user',
+            entryCount: 5,
+            sampleCount: 5,
+            lastVerifiedAt: future,
+            firstSeenAt: 1,
+            lastSeenAt: future,
+          },
+        ]);
+      }
+      return new Response('', { status: 500 });
+    }
+    if (url === recoveredUrl) {
+      return new Response(urlset, { status: 200, headers: { 'content-type': 'application/xml' } });
+    }
+    if (
+      url === `${origin}/sitemap.xml` ||
+      url === `${origin}/sitemap_index.xml` ||
+      url === `${origin}/wp-sitemap.xml`
+    ) {
+      return new Response('', { status: 404 });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  let created = false;
+  try {
+    await writeFile(modulePath, source, { encoding: 'utf8', flag: 'wx' });
+    created = true;
+    insertSite(db, {
+      ...siteRow(ident),
+      url: origin,
+      config_json: JSON.stringify({ template: 'generic', extract: { mode: 'auto' } }),
+      module_path: modulePath,
+    });
+    insertSection(db, sectionRow(ident, 'news'));
+    upsertSitemapSources(db, ident, [
+      {
+        url: liveUrl,
+        origin: 'advertised',
+        state: 'failed',
+        kind: 'unknown',
+        languages: ['en'],
+        content: 'unknown',
+        selected: true,
+        selectionSource: 'user',
+        entryCount: 0,
+        sampleCount: 0,
+        lastVerifiedAt: 1,
+        note: 'snapshot note',
+        firstSeenAt: 1,
+        lastSeenAt: 1,
+      },
+      {
+        url: recoveredUrl,
+        origin: 'advertised',
+        state: 'failed',
+        kind: 'unknown',
+        languages: ['en'],
+        content: 'article',
+        selected: true,
+        selectionSource: 'user',
+        entryCount: 0,
+        sampleCount: 0,
+        lastVerifiedAt: 1,
+        note: 'legacy note',
+        lastmod: '2020-01-01',
+        firstSeenAt: 1,
+        lastSeenAt: 1,
+      },
+    ]);
+    const result = await add(db, config, `${origin}/extra`);
+    const saved = new Map(listSitemapSources(db, ident).map((s) => [s.url, s]));
+    const live = saved.get(liveUrl);
+    assert.equal(live?.state, 'verified');
+    assert.equal(live?.entryCount, 5);
+    assert.equal(live?.lastVerifiedAt, future);
+    assert.equal(live?.note, undefined);
+    assert.equal(saved.get(recoveredUrl)?.note, undefined);
+    assert.equal(result.sitemapSources?.find((s) => s.url === liveUrl)?.state, 'verified');
+    assert.equal(result.sitemapSources?.find((s) => s.url === liveUrl)?.lastVerifiedAt, future);
+    assert.equal(result.sitemapSources?.find((s) => s.url === recoveredUrl)?.note, undefined);
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+    if (created) rmSync(join(ROOT, modulePath), { force: true });
+  }
+});
+
 test('section add stops before fallback when article policy changes during plain fetch', async () => {
   const id = randomUUID().slice(0, 8);
   const host = `inflight-fallback-${id}.test`;

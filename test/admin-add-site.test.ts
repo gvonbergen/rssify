@@ -378,7 +378,7 @@ test('Admin add logs a successful publisher 429 retry with bounded fields', asyn
     assert.equal(retries[0]?.status, 429);
     assert.equal(retries[0]?.apiStatus, undefined);
     assert.equal(retries[0]?.waitSeconds, 1);
-    assert.match(String(retries[0]?.msg), /Publisher rate limited the request \(HTTP 429\); retrying in 1s/);
+    assert.match(String(retries[0]?.msg), /Publisher rate limited the request \(HTTP 429\); cooldown planned for 1s/);
     assert.doesNotMatch(output.join(''), /publisher-retry\.test|secret publisher response body|Retry Site/);
   } finally {
     stub.restore();
