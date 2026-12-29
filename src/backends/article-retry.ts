@@ -143,14 +143,13 @@ export function withArticleRetry(
                 ? requested
                 : ARTICLE_RETRY_DEFAULT_MS;
             const host = hostnameOf(url);
-            const now = Date.now();
-            const previous = await cooldown.notBefore(host);
-            await cooldown.setNotBefore(host, Math.max(previous, now + delay));
+            await cooldown.setNotBefore(host, Date.now() + delay);
             const effective = await cooldown.notBefore(host);
-            if (effective > now) {
-              const cutoff = ensureWaitBudget(budget, now);
+            const evaluatedAt = Date.now();
+            if (effective > evaluatedAt) {
+              const cutoff = ensureWaitBudget(budget, evaluatedAt);
               if (effective > cutoff || retried) {
-                throw new ArticleDeferredError(url, Math.max(0, effective - Date.now()));
+                throw new ArticleDeferredError(url, effective - evaluatedAt);
               }
               retried = true;
               await awaitHostCooldown(url, cooldown, budget);
