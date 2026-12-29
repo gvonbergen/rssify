@@ -343,7 +343,7 @@ for (const final of [
   { outcome: 'invalid-json', apiStatus: undefined, status: undefined, retryReason: 'firecrawl response could not be decoded', message: /firecrawl response could not be decoded/ },
   { outcome: 'body-read-failure', apiStatus: undefined, status: undefined, retryReason: 'response body could not be read', message: /response body could not be read/ },
   { outcome: 'body-timeout', apiStatus: undefined, status: undefined, retryReason: 'request timed out', message: /request timed out/ },
-  { outcome: 'http-body-timeout', apiStatus: 503, status: undefined, retryReason: 'request timed out', message: /request timed out \(firecrawl API returned HTTP 503.*unavailable\)/ },
+  { outcome: 'http-body-timeout', apiStatus: 503, status: undefined, retryReason: 'request timed out', message: /request timed out \(firecrawl API returned HTTP 503 \(service unavailable or failing\)\)/ },
 ]) {
   test(`listing fetch logs a retry and the terminal outcome ${final.message.source}`, async (t) => {
     const { records, output } = captureAddLogs(t);
