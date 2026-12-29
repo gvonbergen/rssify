@@ -228,13 +228,20 @@ function articlePolicySnapshot(config: Record<string, unknown> | undefined): Rec
   };
 }
 
+class SectionArticlePolicyChangedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SectionArticlePolicyChangedError';
+  }
+}
+
 function assertSectionArticlePolicyUnchanged(
   db: Db,
   site: string,
   expected: Record<string, unknown>,
 ): void {
   const row = getSite(db, site);
-  if (!row) throw new Error(`site '${site}' no longer exists — section add aborted`);
+  if (!row) throw new SectionArticlePolicyChangedError(`site '${site}' no longer exists — section add aborted`);
   let cfg: Record<string, unknown> = {};
   try {
     cfg = JSON.parse(row.config_json);
@@ -242,7 +249,7 @@ function assertSectionArticlePolicyUnchanged(
     cfg = {};
   }
   if (!isDeepStrictEqual(articlePolicySnapshot(cfg), expected)) {
-    throw new Error(`article policy for site '${site}' changed while adding the section — retry the add`);
+    throw new SectionArticlePolicyChangedError(`article policy for site '${site}' changed while adding the section — retry the add`);
   }
 }
 
@@ -384,7 +391,6 @@ export async function dryRun(opts: {
   sitemapLanguages?: string[];
   sitemapBackoff?: ScraperContext['sitemapBackoff'];
   articleBackendsFor?: (url: string) => Backends;
-  beforeArticleSample?: () => void;
 }): Promise<{ candidates: DiscoveredItem[]; article: Article }> {
   const scraper = await loadScraperFor(opts.site, opts.modulePath);
   const ctx = dryRunContext(
@@ -415,7 +421,6 @@ export async function dryRun(opts: {
   if (allowedCandidates.length === 0) {
     throw new Error('discover returned no usable candidates for the index URL');
   }
-  opts.beforeArticleSample?.();
   const articleBackendsFor = opts.articleBackendsFor ?? (() => opts.backends);
   const article = await parseFirstValid(
     scraper,
@@ -472,6 +477,7 @@ async function parseFirstValid(
       } catch (e) {
         lastErr = e;
         logBuf.push(`dry-run parse of ${cand.url} via ${engine} failed: ${String(e).slice(0, 160)}`);
+        if (e instanceof SectionArticlePolicyChangedError) throw e;
         if (isArticleDeferredError(e)) break;
       }
     }
@@ -623,8 +629,18 @@ export async function add(
         rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
       );
     const pacedBackends = makePaced(backends);
+    const sectionArticlePolicy = savedArticlePolicy!;
     const articleBackendsFor = (targetUrl: string): Backends =>
-      articleBackendsForCandidate(backends, { cooldown: articleCooldown, url: targetUrl }, makePaced);
+      articleBackendsForCandidate(
+        backends,
+        {
+          cooldown: articleCooldown,
+          url: targetUrl,
+          onDispatch: () =>
+            assertSectionArticlePolicyUnchanged(db, existingSite.site, sectionArticlePolicy),
+        },
+        makePaced,
+      );
     const existingSources = listSitemapSources(db, existingSite.site);
     const sitemapStore = createMemorySitemapStore(existingSources, 'setup');
     const sitemapProbeCache = new Map<string, SitemapProbeRecord>();
@@ -644,9 +660,6 @@ export async function add(
       articleEngines,
       urlBlacklist,
       skipUrlPatterns,
-      beforeArticleSample: savedArticlePolicy
-        ? () => assertSectionArticlePolicyUnchanged(db, existingSite.site, savedArticlePolicy!)
-        : undefined,
       discoverMax: config.defaults.discover_max,
       follow: config.defaults.follow,
       followDepth: config.defaults.follow_depth,
@@ -695,17 +708,19 @@ export async function add(
       inventory = await sitemapStore.listSources();
     }
     sitemapSetupSummary(log, inventory, sitemapLanguages, existingSelected);
-    if (savedArticlePolicy) assertSectionArticlePolicyUnchanged(db, existingSite.site, savedArticlePolicy);
-    insertSection(db, {
-      site: existingSite.site,
-      section,
-      index_url: indexUrl,
-      title,
-      description: '',
-      created_at: nowMs(),
-    });
-    updateSiteConfig(db, existingSite.site, JSON.stringify(configInputs));
-    replaceSitemapSources(db, existingSite.site, inventory);
+    db.transaction(() => {
+      assertSectionArticlePolicyUnchanged(db, existingSite.site, sectionArticlePolicy);
+      insertSection(db, {
+        site: existingSite.site,
+        section,
+        index_url: indexUrl,
+        title,
+        description: '',
+        created_at: nowMs(),
+      });
+      updateSiteConfig(db, existingSite.site, JSON.stringify(configInputs));
+      replaceSitemapSources(db, existingSite.site, inventory);
+    })();
     log.push(`Registered section '${section}' on existing site '${existingSite.site}' (index: ${indexUrl})`);
     return { site: existingSite.site, section, newDomain: false, log, sitemapSources: inventory };
   }

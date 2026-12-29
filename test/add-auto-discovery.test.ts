@@ -959,6 +959,165 @@ export default { site, discover, parse };
   }
 });
 
+test('section add stops before fallback when article policy changes during plain fetch', async () => {
+  const id = randomUUID().slice(0, 8);
+  const host = `inflight-fallback-${id}.test`;
+  const origin = `https://${host}`;
+  const candidateUrl = `${origin}/news/2026-08-12/alpha-story`;
+  const ident = `fm-inflight-fallback-${id}`;
+  const modulePath = `sites/${ident}.ts`;
+  const articleHtml = `<html><head><title>Story</title><meta property="article:published_time" content="2026-08-12T00:00:00Z"></head><body><article><p>${'A substantial report about payment technology and markets today. '.repeat(12)}</p></article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['plain'] });
+  config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+  config.backends.firecrawl.api_key = '';
+  const source = `import { fetchHtml } from '../src/extract/generic.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = '${ident}';
+export async function discover(_ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  return [{ url: '${candidateUrl}', hintTitle: 'Story' }];
+}
+export async function parse(ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: item.hintTitle || '', html: await fetchHtml(backends, ctx.engine ?? 'plain', item.url) };
+}
+export default { site, discover, parse };
+`;
+  let releasePlain!: () => void;
+  const plainGate = new Promise<void>((resolve) => { releasePlain = resolve; });
+  let markPlainStarted!: () => void;
+  const plainStarted = new Promise<void>((resolve) => { markPlainStarted = resolve; });
+  let plainStartedFlag = false;
+  const plainFetches: string[] = [];
+  const firecrawlTargets: string[] = [];
+  const stub = stubFetch(async (url, target) => {
+    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    if (url === 'http://firecrawl.test:3002/v2/scrape') {
+      firecrawlTargets.push(String(target));
+      return Response.json({ data: { html: articleHtml, metadata: {} } });
+    }
+    if (url === candidateUrl) {
+      plainFetches.push(url);
+      if (!plainStartedFlag) {
+        plainStartedFlag = true;
+        markPlainStarted();
+        await plainGate;
+      }
+      return new Response('', { status: 403 });
+    }
+    if (
+      url === `${origin}/sitemap.xml` ||
+      url === `${origin}/sitemap_index.xml` ||
+      url === `${origin}/wp-sitemap.xml` ||
+      url === `${origin}/extra`
+    ) {
+      return new Response('', { status: 404 });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  let created = false;
+  try {
+    await writeFile(modulePath, source, { encoding: 'utf8', flag: 'wx' });
+    created = true;
+    insertSite(db, {
+      ...siteRow(ident),
+      url: origin,
+      config_json: JSON.stringify({
+        template: 'generic',
+        extract: { mode: 'auto', enginePriority: ['plain', 'firecrawl'] },
+      }),
+      module_path: modulePath,
+    });
+    insertSection(db, sectionRow(ident, 'news'));
+    const pending = add(db, config, `${origin}/extra`);
+    await plainStarted;
+    const edited = { template: 'generic', extract: { mode: 'auto', enginePriority: ['plain'] } };
+    updateSiteConfig(db, ident, JSON.stringify(edited));
+    releasePlain();
+    await assert.rejects(pending, /article policy for site .* changed while adding the section/);
+    assert.deepEqual(plainFetches, [candidateUrl]);
+    assert.deepEqual(firecrawlTargets, []);
+    const saved = JSON.parse(getSite(db, ident)!.config_json) as { extract: Record<string, unknown> };
+    assert.deepEqual(saved.extract, edited.extract);
+    assert.deepEqual(listSections(db, ident).map((s) => s.section), ['news']);
+  } finally {
+    releasePlain();
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+    if (created) rmSync(join(ROOT, modulePath), { force: true });
+  }
+});
+
+test('section add stops before write-back when article policy changes after sampling', async () => {
+  const id = randomUUID().slice(0, 8);
+  const host = `inflight-writeback-${id}.test`;
+  const origin = `https://${host}`;
+  const candidateUrl = `${origin}/news/2026-08-12/alpha-story`;
+  const ident = `fm-inflight-writeback-${id}`;
+  const modulePath = `sites/${ident}.ts`;
+  const articleHtml = `<html><head><title>Story</title><meta property="article:published_time" content="2026-08-12T00:00:00Z"></head><body><article><p>${'A substantial report about payment technology and markets today. '.repeat(12)}</p></article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['plain'] });
+  const source = `import { fetchHtml } from '../src/extract/generic.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = '${ident}';
+export async function discover(_ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  return [{ url: '${candidateUrl}', hintTitle: 'Story' }];
+}
+export async function parse(ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: item.hintTitle || '', html: await fetchHtml(backends, ctx.engine ?? 'plain', item.url) };
+}
+export default { site, discover, parse };
+`;
+  let releaseInventory!: () => void;
+  const inventoryGate = new Promise<void>((resolve) => { releaseInventory = resolve; });
+  let markInventoryStarted!: () => void;
+  const inventoryStarted = new Promise<void>((resolve) => { markInventoryStarted = resolve; });
+  let pausedInventory = false;
+  const stub = stubFetch(async (url) => {
+    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    if (url === candidateUrl) {
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (!pausedInventory) {
+      pausedInventory = true;
+      markInventoryStarted();
+      await inventoryGate;
+    }
+    return new Response('', { status: 404 });
+  });
+  let created = false;
+  try {
+    await writeFile(modulePath, source, { encoding: 'utf8', flag: 'wx' });
+    created = true;
+    insertSite(db, {
+      ...siteRow(ident),
+      url: origin,
+      config_json: JSON.stringify({ template: 'generic', extract: { mode: 'auto' } }),
+      module_path: modulePath,
+    });
+    insertSection(db, sectionRow(ident, 'news'));
+    const pending = add(db, config, `${origin}/extra`);
+    await inventoryStarted;
+    const edited = {
+      template: 'generic',
+      extract: { mode: 'auto', skipUrlPatterns: [`${host}/news/excluded-*`] },
+    };
+    updateSiteConfig(db, ident, JSON.stringify(edited));
+    releaseInventory();
+    await assert.rejects(pending, /article policy for site .* changed while adding the section/);
+    const saved = JSON.parse(getSite(db, ident)!.config_json) as { extract: Record<string, unknown> };
+    assert.deepEqual(saved.extract, edited.extract);
+    assert.deepEqual(listSections(db, ident).map((s) => s.section), ['news']);
+  } finally {
+    releaseInventory();
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+    if (created) rmSync(join(ROOT, modulePath), { force: true });
+  }
+});
+
 test('add validates articles through the resolved article priority while discovery stays on its own engine', async () => {
   const host = `article-engine-${randomUUID().slice(0, 8)}.test`;
   const origin = `https://${host}`;
