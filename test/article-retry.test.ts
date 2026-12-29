@@ -331,6 +331,56 @@ test('Camofox article 429 publishes the host cooldown before delayed tab cleanup
   assert.equal(calls.filter((call) => call.startsWith('POST') && call.endsWith('/tabs')).length, 1);
 });
 
+
+test('Camofox terminal 429 after slow cleanup still defers without restarting cooldown', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.timers.setTime(BASE);
+  const { CamofoxBackend } = await import('../src/backends/camofox.ts');
+  const cfg = structuredClone(DEFAULT_CONFIG.backends.camofox);
+  cfg.base_url = 'http://browser.test:9377';
+  const backend = new CamofoxBackend(cfg);
+  let tabs = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    if (String(url).endsWith('/tabs')) {
+      tabs += 1;
+      return Response.json({ tabId: `tab${tabs}` });
+    }
+    if (String(url).endsWith('/evaluate')) {
+      return Response.json({ result: { html: '<html>429 page</html>', status: 429 } });
+    }
+    if (init?.method === 'DELETE') {
+      await new Promise<void>((resolve) => setTimeout(resolve, 6_000));
+      return new Response(null, { status: 204 });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const cooldown = createMemoryCooldownStore();
+  const budget = createArticleWaitBudget();
+  const wrapped = withArticleRetry(
+    withArticleCooldown(
+      { ...fakeBackends({}), camofox: { fetch: (u, o) => backend.fetch(u, o) } } as Backends,
+      { cooldown, url: articleUrl, budget },
+    ),
+    { cooldown, url: articleUrl, budget },
+  );
+  const request = wrapped.camofox.fetch(articleUrl);
+  const checked = assert.rejects(
+    request,
+    (err: unknown) =>
+      err instanceof ArticleDeferredError && err.reason === 'throttle',
+  );
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(await cooldown.notBefore('publisher.test'), BASE + 5_000);
+  t.mock.timers.tick(6_000);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(tabs, 2);
+  assert.equal(await cooldown.notBefore('publisher.test'), BASE + 11_000);
+  t.mock.timers.tick(6_000);
+  await checked;
+  assert.equal(tabs, 2);
+  assert.equal(await cooldown.notBefore('publisher.test'), BASE + 11_000);
+});
+
 test('Camofox non-article fetchWithStatus returns a publisher 429 status', async (t) => {
   t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
     if (String(url).endsWith('/tabs')) return Response.json({ tabId: 'tab1' });
