@@ -59,7 +59,7 @@ export class CamofoxBackend {
     }
     let lastErr: unknown;
     const runDispatch = opts?.dispatchGate ?? (<T>(start: () => Promise<T>) => start());
-    const articleCall = opts?.dispatchGate !== undefined || opts?.onPublisherThrottle !== undefined;
+    const articleCall = opts?.dispatchGate !== undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const result = (await runDispatch(() =>
@@ -134,7 +134,7 @@ export class CamofoxBackend {
             html: typeof v.html === 'string' ? v.html : String(v.html ?? ''),
             status: typeof v.status === 'number' ? v.status : null,
           };
-          if (result.status === 429 && opts?.onPublisherThrottle) {
+          if (result.status === 429 && opts?.dispatchGate !== undefined && opts?.onPublisherThrottle) {
             const published = await opts.onPublisherThrottle(url).catch(() => false);
             return { ...result, throttlePublished: published };
           }

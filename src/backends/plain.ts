@@ -60,6 +60,11 @@ export class PlainBackend {
         // Surface Retry-After to sitemap backoff and plain article retry.
         const ra = parseRetryAfterMs(res.headers.get('retry-after'));
         if (ra !== null) err.retryAfterMs = ra;
+        try {
+          await res.body?.cancel();
+        } catch {
+          /* ignore cancellation failures */
+        }
       }
       throw err;
     }
