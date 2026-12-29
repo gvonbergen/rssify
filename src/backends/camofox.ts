@@ -1,4 +1,4 @@
-import { camofoxBaseUrl, camofoxConfigured, type BackendCamofoxConfig } from '../config.ts';
+import { camofoxBaseUrl, type BackendCamofoxConfig } from '../config.ts';
 import type { CamofoxFetchOpts } from '../contract.ts';
 import {
   attachFailureDiagnostic,
@@ -90,9 +90,6 @@ export class CamofoxBackend {
     url: string,
     opts?: CamofoxFetchOpts,
   ): Promise<{ html: string; status: number | null }> {
-    if (!camofoxConfigured(this.cfg)) {
-      throw new Error('Camofox is not configured: set backends.camofox.base_url');
-    }
     let lastErr: unknown;
     const runDispatch = opts?.dispatchGate ?? (<T>(start: () => Promise<T>) => start());
     const articleCall = opts?.dispatchGate !== undefined;

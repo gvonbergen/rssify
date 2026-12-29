@@ -88,11 +88,19 @@ export async function awaitHostCooldown(
   }
 }
 
+export type PublisherEngine = 'plain' | 'camofox' | 'firecrawl';
+
+export interface PublisherRetryInfo {
+  provider: PublisherEngine;
+  waitSeconds: number;
+}
+
 export interface ArticleDestinationOptions {
   url: string;
   cooldown: SitemapBackoffStore & { notBeforeSync(host: string): number };
   budget: ArticleWaitBudget;
   isExhaustedUrl?: (url: string) => boolean;
+  onPublisherRetry?: (info: PublisherRetryInfo) => void;
 }
 
 export function withArticleCooldown(
@@ -180,8 +188,12 @@ export function withArticleRetry(
   backends: Backends,
   opts: ArticleDestinationOptions,
 ): Backends {
-  const { cooldown, url: targetUrl, budget } = opts;
-  const retry = async <T>(url: string, start: () => Promise<T>): Promise<T> => {
+  const { cooldown, url: targetUrl, budget, onPublisherRetry } = opts;
+  const retry = async <T>(
+    url: string,
+    start: () => Promise<T>,
+    provider: PublisherEngine,
+  ): Promise<T> => {
     if (!sameDestination(url, targetUrl)) return start();
     await awaitHostCooldown(url, cooldown, budget);
     let retried = false;
@@ -219,6 +231,7 @@ export function withArticleRetry(
           if (effective > cutoff) {
             throw new ArticleDeferredError(url, remaining, true, 'throttle');
           }
+          onPublisherRetry?.({ provider, waitSeconds: Math.ceil(remaining / 1000) });
           retried = true;
           try {
             await awaitHostCooldown(url, cooldown, budget);
@@ -230,6 +243,7 @@ export function withArticleRetry(
             throw deferred;
           }
         }
+        onPublisherRetry?.({ provider, waitSeconds: 0 });
         retried = true;
       }
     }
@@ -239,19 +253,19 @@ export function withArticleRetry(
     plain: {
       ...backends.plain,
       fetch(url, fetchOpts) {
-        return retry(url, () => backends.plain.fetch(url, fetchOpts));
+        return retry(url, () => backends.plain.fetch(url, fetchOpts), 'plain');
       },
     },
     camofox: {
       ...backends.camofox,
       fetch(url, fetchOpts) {
-        return retry(url, () => backends.camofox.fetch(url, fetchOpts));
+        return retry(url, () => backends.camofox.fetch(url, fetchOpts), 'camofox');
       },
     },
     firecrawl: {
       ...backends.firecrawl,
       scrape(url, scrapeOpts) {
-        return retry(url, () => backends.firecrawl.scrape(url, scrapeOpts));
+        return retry(url, () => backends.firecrawl.scrape(url, scrapeOpts), 'firecrawl');
       },
     },
   };
@@ -264,6 +278,7 @@ export function articleBackendsForCandidate(
     url: string;
     onDispatch?: () => void;
     isExhaustedUrl?: (url: string) => boolean;
+    onPublisherRetry?: (info: PublisherRetryInfo) => void;
   },
   pace: (backends: Backends) => Backends,
 ): Backends {
@@ -278,6 +293,6 @@ export function articleBackendsForCandidate(
         isExhaustedUrl: opts.isExhaustedUrl,
       }),
     ),
-    { cooldown: opts.cooldown, url: opts.url, budget },
+    { cooldown: opts.cooldown, url: opts.url, budget, onPublisherRetry: opts.onPublisherRetry },
   );
 }

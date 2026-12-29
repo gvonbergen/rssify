@@ -38,7 +38,7 @@ import {
   discoverSitemapInventory,
   withAdvertisedSitemaps,
 } from './extract/sitemap.ts';
-import { articleBackendsForCandidate, isArticleDeferredError } from './backends/article-retry.ts';
+import { articleBackendsForCandidate, isArticleDeferredError, type PublisherRetryInfo } from './backends/article-retry.ts';
 import { matchSkipPatterns, matchUrlBlacklist, resolveSkipUrlPatterns, resolveUrlBlacklist } from './skip.ts';
 import { withRateLimit, delayBandMs } from './scraper.ts';
 import { resolveLlmEndpoints, type LlmEndpointConfig } from './llm.ts';
@@ -286,6 +286,36 @@ function mergeConfigDefaults(
   return out;
 }
 
+function reconcileSitemapInventory(
+  current: SitemapSourceRecord[],
+  setup: SitemapSourceRecord[],
+  snapshot: SitemapSourceRecord[],
+): SitemapSourceRecord[] {
+  const setupByUrl = new Map(setup.map((r) => [r.url, r]));
+  const snapshotUrls = new Set(snapshot.map((r) => r.url));
+  const currentUrls = new Set(current.map((r) => r.url));
+  const merged: SitemapSourceRecord[] = [];
+  for (const row of current) {
+    const incoming = setupByUrl.get(row.url);
+    if (!incoming) {
+      merged.push({ ...row });
+      continue;
+    }
+    merged.push({
+      ...row,
+      ...incoming,
+      selected: row.selected,
+      selectionSource: row.selectionSource,
+      firstSeenAt: row.firstSeenAt,
+    });
+  }
+  for (const incoming of setup) {
+    if (currentUrls.has(incoming.url) || snapshotUrls.has(incoming.url)) continue;
+    merged.push({ ...incoming });
+  }
+  return merged;
+}
+
 async function loadScraperFor(site: string, modulePath: string): Promise<SiteScraper> {
   const abs = join(ROOT, modulePath);
   const mod = await import(pathToFileURL(abs).href );
@@ -436,6 +466,7 @@ export type AddEvent =
   | { stage: 'sitemap-inventory'; sitemapInventory?: 'partial' | 'throttled' }
   | ({ stage: 'candidate-parse-failed' } & AddFailureFields)
   | { stage: 'provider-retry'; provider: 'firecrawl'; apiStatus: 429; waitSeconds: number }
+  | { stage: 'provider-retry'; provider: PublisherRetryInfo['provider']; status: 429; waitSeconds: number }
   | ({ stage: 'provider-retry-failed'; provider: 'firecrawl' } & Omit<AddFailureFields, 'provider'>);
 
 export type AddEventStage = AddEvent['stage'];
@@ -816,6 +847,8 @@ export async function add(
           url: targetUrl,
           onDispatch: () =>
             assertSectionArticlePolicyUnchanged(db, existingSite.site, sectionArticlePolicy),
+          onPublisherRetry: (info) =>
+            emit?.({ stage: 'provider-retry', provider: info.provider, status: 429, waitSeconds: info.waitSeconds }),
         },
         makePaced,
       );
@@ -891,6 +924,7 @@ export async function add(
     }
     sitemapSetupSummary(log, inventory, sitemapLanguages, existingSelected, emit, inventoryState);
     emit?.({ stage: 'registration' });
+    let committedInventory = inventory;
     db.transaction(() => {
       assertSectionArticlePolicyUnchanged(db, existingSite.site, sectionArticlePolicy);
       const currentRow = getSite(db, existingSite.site);
@@ -906,6 +940,11 @@ export async function add(
           : currentConfig,
         advertisedSitemaps,
       );
+      committedInventory = reconcileSitemapInventory(
+        listSitemapSources(db, existingSite.site),
+        inventory,
+        existingSources,
+      );
       insertSection(db, {
         site: existingSite.site,
         section,
@@ -915,10 +954,10 @@ export async function add(
         created_at: nowMs(),
       });
       updateSiteConfig(db, existingSite.site, JSON.stringify(nextConfig));
-      replaceSitemapSources(db, existingSite.site, inventory);
+      replaceSitemapSources(db, existingSite.site, committedInventory);
     })();
     log.push(`Registered section '${section}' on existing site '${existingSite.site}' (index: ${indexUrl})`);
-    return { site: existingSite.site, section, newDomain: false, log, sitemapSources: inventory };
+    return { site: existingSite.site, section, newDomain: false, log, sitemapSources: committedInventory };
   }
 
   // ---- Mode A: the app realizes extraction on its own (generic adaptive
@@ -1016,7 +1055,16 @@ async function tryGenericAdd(
     );
   const pacedBackends = makePaced(backends);
   const articleBackendsFor = (targetUrl: string): Backends =>
-    articleBackendsForCandidate(backends, { cooldown: articleCooldown, url: targetUrl }, makePaced);
+    articleBackendsForCandidate(
+      backends,
+      {
+        cooldown: articleCooldown,
+        url: targetUrl,
+        onPublisherRetry: (info) =>
+          onEvent?.({ stage: 'provider-retry', provider: info.provider, status: 429, waitSeconds: info.waitSeconds }),
+      },
+      makePaced,
+    );
 
   const sectionRef: SectionRef = { section, indexUrl };
   const sitemapStore = createMemorySitemapStore([], 'setup');

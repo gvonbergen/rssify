@@ -7,7 +7,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.ts';
 import { ROOT } from '../src/logger.ts';
-import { getSite, insertSection, insertSite, listSections, openDb, updateSiteConfig, upsertSitemapSources } from '../src/db.ts';
+import { getSite, insertSection, insertSite, listSections, listSitemapSources, openDb, updateSiteConfig, updateSitemapSourceSelections, upsertSitemapSources } from '../src/db.ts';
 import { runSiteScrape } from '../src/scraper.ts';
 import { makeTempDir, openTempDb, removeTempDir, sectionRow, siteRow } from './helpers.ts';
 
@@ -1050,6 +1050,112 @@ export default { site, discover, parse };
     assert.deepEqual(listSections(db, ident).map((s) => s.section), ['news', 'extra']);
   } finally {
     releaseRobots();
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+    if (created) rmSync(join(ROOT, modulePath), { force: true });
+  }
+});
+
+test('section add preserves concurrent sitemap selections and rows at commit', async () => {
+  const id = randomUUID().slice(0, 8);
+  const host = `inflight-sitemaps-${id}.test`;
+  const origin = `https://${host}`;
+  const candidateUrl = `${origin}/news/2026-08-12/alpha-story`;
+  const ident = `fm-inflight-sitemaps-${id}`;
+  const modulePath = `sites/${ident}.ts`;
+  const articleHtml = `<html><head><title>Story</title><meta property="article:published_time" content="2026-08-12T00:00:00Z"></head><body><article><p>${'A substantial report about payment technology and markets today. '.repeat(12)}</p></article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: ['plain'] });
+  const source = `import { fetchHtml } from '../src/extract/generic.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = '${ident}';
+export async function discover(_ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  return [{ url: '${candidateUrl}', hintTitle: 'Story' }];
+}
+export async function parse(ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: item.hintTitle || '', html: await fetchHtml(backends, ctx.engine ?? 'plain', item.url) };
+}
+export default { site, discover, parse };
+`;
+  const oldSitemapUrl = `${origin}/old-sitemap.xml`;
+  const concurrentUrl = `${origin}/concurrent-sitemap.xml`;
+  let updated = false;
+  const stub = stubFetch(async (url) => {
+    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    if (url === candidateUrl) {
+      if (!updated) {
+        updated = true;
+        updateSitemapSourceSelections(db, ident, [
+          { url: oldSitemapUrl, selected: false, selectionSource: 'user' },
+        ]);
+        upsertSitemapSources(db, ident, [
+          {
+            url: concurrentUrl,
+            origin: 'advertised',
+            state: 'verified',
+            kind: 'urlset',
+            languages: ['en'],
+            content: 'article',
+            selected: true,
+            selectionSource: 'user',
+            entryCount: 1,
+            sampleCount: 1,
+            lastVerifiedAt: 1,
+            firstSeenAt: 1,
+            lastSeenAt: 1,
+          },
+        ]);
+      }
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (
+      url === `${origin}/sitemap.xml` ||
+      url === `${origin}/sitemap_index.xml` ||
+      url === `${origin}/wp-sitemap.xml` ||
+      url === oldSitemapUrl ||
+      url === concurrentUrl
+    ) {
+      return new Response('', { status: 404 });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  let created = false;
+  try {
+    await writeFile(modulePath, source, { encoding: 'utf8', flag: 'wx' });
+    created = true;
+    insertSite(db, {
+      ...siteRow(ident),
+      url: origin,
+      config_json: JSON.stringify({ template: 'generic', extract: { mode: 'auto' } }),
+      module_path: modulePath,
+    });
+    insertSection(db, sectionRow(ident, 'news'));
+    upsertSitemapSources(db, ident, [
+      {
+        url: oldSitemapUrl,
+        origin: 'advertised',
+        state: 'verified',
+        kind: 'urlset',
+        languages: ['en'],
+        content: 'article',
+        selected: true,
+        selectionSource: 'user',
+        entryCount: 1,
+        sampleCount: 1,
+        lastVerifiedAt: 1,
+        firstSeenAt: 1,
+        lastSeenAt: 1,
+      },
+    ]);
+    const result = await add(db, config, `${origin}/extra`);
+    assert.equal(result.sitemapSources?.find((s) => s.url === oldSitemapUrl)?.selected, false);
+    assert.equal(result.sitemapSources?.find((s) => s.url === concurrentUrl)?.selected, true);
+    const saved = new Map(listSitemapSources(db, ident).map((s) => [s.url, s]));
+    assert.equal(saved.get(oldSitemapUrl)?.selected, false);
+    assert.equal(saved.get(concurrentUrl)?.selected, true);
+    assert.equal(saved.get(concurrentUrl)?.selectionSource, 'user');
+  } finally {
     stub.restore();
     db.close();
     await removeTempDir(dir);

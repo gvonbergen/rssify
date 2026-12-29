@@ -343,6 +343,51 @@ test('launch: the shared add() service runs in the background; the job reports t
   }
 });
 
+test('Admin add logs a successful publisher 429 retry with bounded fields', async (t) => {
+  const { records, output } = captureAddLogs(t);
+  const fx = await addFixture();
+  const baseRoutes = siteRoutes('publisher-retry.test');
+  const origin = 'https://publisher-retry.test';
+  const articleUrl = `${origin}/news/2026-08-12/alpha-story`;
+  let attempts = 0;
+  const stub = stubFetch(async (url) => {
+    if (url === articleUrl && ++attempts === 1) {
+      return new Response('secret publisher response body', {
+        status: 429,
+        headers: { 'Retry-After': '1' },
+      });
+    }
+    return baseRoutes(url);
+  });
+  let site: string | undefined;
+  try {
+    const cookie = await login(fx.app);
+    const res = await fx.app.request(`${BASE}/admin/add`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', cookie },
+      body: JSON.stringify({ url: `${origin}/news`, name: 'Retry Site' }),
+    });
+    assert.deepEqual(await res.json(), { ok: true, status: 'started' });
+    const job = await waitForTerminalJob(fx.app, cookie, `${origin}/news`);
+    site = job.result?.site;
+    assert.equal(job.state, 'done');
+    assert.equal(attempts, 2);
+    const retries = records.filter((r) => r.event === 'progress' && r.stage === 'provider-retry');
+    assert.equal(retries.length, 1);
+    assert.equal(retries[0]?.provider, 'plain');
+    assert.equal(retries[0]?.status, 429);
+    assert.equal(retries[0]?.apiStatus, undefined);
+    assert.equal(retries[0]?.waitSeconds, 1);
+    assert.match(String(retries[0]?.msg), /Publisher rate limited the request \(HTTP 429\); retrying in 1s/);
+    assert.doesNotMatch(output.join(''), /publisher-retry\.test|secret publisher response body|Retry Site/);
+  } finally {
+    stub.restore();
+    removeGeneratedSite(site);
+    fx.db.close();
+    await removeTempDir(fx.dir);
+  }
+});
+
 test('server-only YAML: Admin add and runtime scrape never dispatch to optional providers', async (t) => {
   // Skip pacing without adding any defaults or backend settings to the YAML.
   const delay = DEFAULT_CONFIG.defaults.scrape_delay;
@@ -637,8 +682,11 @@ test('sitemap discovery followed by Firecrawl candidate failures is visible in A
       (r) => r.event === 'progress' && r.stage === 'provider-retry',
     );
     assert.deepEqual(
-      providerRetries.map((r) => [r.provider, r.apiStatus, r.status]),
-      [['firecrawl', 429, undefined]],
+      providerRetries.map((r) => [r.provider, r.apiStatus, r.status, r.waitSeconds]),
+      [
+        ['firecrawl', 429, undefined, 0],
+        ['firecrawl', undefined, 429, 5],
+      ],
     );
     const candidateFailures = records.filter(
       (r) => r.event === 'progress' && r.stage === 'candidate-parse-failed',
