@@ -334,6 +334,63 @@ test('launch: the shared add() service runs in the background; the job reports t
   }
 });
 
+for (const final of [
+  { apiStatus: 429, status: undefined, message: /firecrawl API returned HTTP 429.*rate limited/ },
+  { apiStatus: undefined, status: 403, message: /Publisher returned HTTP 403.*access denied/ },
+]) {
+  test(`listing fetch logs a retry and the actual terminal HTTP ${final.apiStatus ?? final.status}`, async (t) => {
+    const { records, output } = captureAddLogs(t);
+    const fx = await addFixture('firecrawl');
+    const origin = `https://retry-${final.apiStatus ?? final.status}.test`;
+    const url = `${origin}/private-index?token=query-secret#private-fragment`;
+    const body = 'provider-secret https://signup.test/private';
+    const waitSeconds = final.apiStatus === 429 ? 1 : 0;
+    let attempts = 0;
+    const stub = stubFetch((requestUrl, init) => {
+      if (requestUrl === `${origin}/robots.txt`) return new Response('', { status: 404 });
+      assert.equal(requestUrl, 'https://api.firecrawl.dev/v2/scrape');
+      assert.equal(JSON.parse(String(init?.body)).url, url);
+      if (++attempts === 1) {
+        return new Response(body, { status: 429, headers: { 'Retry-After': String(waitSeconds) } });
+      }
+      return final.apiStatus
+        ? new Response(body, { status: final.apiStatus })
+        : Response.json({ data: { html: '', metadata: { statusCode: final.status } } });
+    });
+    try {
+      const cookie = await login(fx.app);
+      const res = await fx.app.request(`${BASE}/admin/add`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', cookie },
+        body: JSON.stringify({ url, name: 'Sensitive feed name' }),
+      });
+      assert.deepEqual(await res.json(), { ok: true, status: 'started' });
+      const job = await waitForTerminalJob(fx.app, cookie, url);
+      assert.equal(job.state, 'failed');
+      assert.equal(attempts, 2);
+      assertAddLogSequence(records, 'failed');
+      assert.match(String(records.find((r) => r.stage === 'robots')?.msg), /robots\.txt/);
+      assert.match(String(records.find((r) => r.stage === 'index-fetch')?.msg), /Fetching the publisher listing page/);
+      const retries = records.filter((r) => r.stage === 'provider-retry');
+      assert.equal(retries.length, 1);
+      assert.equal(retries[0]?.waitSeconds, waitSeconds);
+      assert.match(String(retries[0]?.msg), new RegExp(`firecrawl API.*429.*retrying in ${waitSeconds}s`));
+      const terminal = records.at(-1);
+      assert.equal(terminal?.stage, 'index-fetch');
+      assert.equal(terminal?.provider, 'firecrawl');
+      assert.equal(terminal?.apiStatus, final.apiStatus);
+      assert.equal(terminal?.status, final.status);
+      assert.match(String(terminal?.msg), /failed during listing page fetch/);
+      assert.match(String(terminal?.msg), final.message);
+      assert.doesNotMatch(output.join(''), /retry-\d+\.test|private-index|query-secret|private-fragment|Sensitive feed name|provider-secret|signup\.test|dashboard|Admin add progress/);
+    } finally {
+      stub.restore();
+      fx.db.close();
+      await removeTempDir(fx.dir);
+    }
+  });
+}
+
 test('sitemap discovery followed by Firecrawl candidate failures is visible in Admin and redacted on stdout', async (t) => {
   const { records, output } = captureAddLogs(t);
   const fx = await addFixture('firecrawl');
@@ -400,9 +457,11 @@ test('sitemap discovery followed by Firecrawl candidate failures is visible in A
     const terminal = records.at(-1);
     assert.equal(terminal?.event, 'failed');
     assert.equal(terminal?.level, 50);
-    assert.equal(terminal?.stage, undefined);
-    assert.equal(terminal?.provider, undefined);
+    assert.equal(terminal?.stage, 'dry-run-parse');
+    assert.equal(terminal?.provider, 'firecrawl');
+    assert.equal(terminal?.apiStatus, 503);
     assert.equal(terminal?.status, undefined);
+    assert.match(String(terminal?.msg), /dry-run article parsing: firecrawl API returned HTTP 503.*unavailable/i);
     assert.doesNotMatch(output.join(''), /add-log-failure\.test|private-path|query-secret|private-fragment|private-story|private-target-story|private-second-story|Sensitive feed name|provider-secret|signup\.test|Keyless free-tier/);
   } finally {
     stub.restore();
