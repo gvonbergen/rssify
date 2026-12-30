@@ -353,8 +353,8 @@ or mismatched confirmation deletes nothing. A confirmed delete removes that
 one article and its stored files (the same path as `rssify delete-article`);
 there is no bulk delete in the dashboard.
 
-The Feeds dashboard also carries an **Add a feed** form — the same
-registration as `rssify add` (no separate discovery path): the add-time
+The Feeds dashboard has an **Add a feed** form. For **Website**, it uses
+`rssify add` (no separate discovery path): the add-time
 robots.txt gate runs first, and a URL its robots.txt disallows is refused
 unless the explicit, unchecked-by-default override checkbox is set (the
 override is add-time only and never stored; runtime fetching never consults
@@ -362,8 +362,8 @@ robots.txt). Auto-discovery and the dry run then validate the site before
 anything is committed. The registration runs in the background: progress
 lines show below the form, a committed feed reloads the page into the table,
 and a failed add reports the service's own failure message with nothing
-registered. Only one add runs at a time: any submission while an add is
-active (including another URL or alias for the same site) is reported as
+registered. Only one background add runs at a time: another website or
+YouTube submission while an add is active (including an alias) is reported as
 already running and starts nothing; after it finishes the next submission
 starts normally. The dashboard add also emits structured progress and outcome
 records to RSSify's application logger (visible in Docker container logs and
@@ -371,6 +371,17 @@ records to RSSify's application logger (visible in Docker container logs and
 bounded HTTP or validation cause) is stated in the log message itself. These
 records are redacted to avoid exposing the submitted URL, feed name, provider
 response bodies, or other free-form details.
+
+- **YouTube channel:** Enter a feed name and a channel page in the form
+  `https://www.youtube.com/@handle` or `https://www.youtube.com/channel/UC…`.
+  This uses the same channel registration as `rssify add`. Video, playlist
+  and raw Atom URLs are not accepted.
+- **Google Alerts:** Create or edit an alert, open **Show options**, choose
+  **RSS feed** under **Deliver to**, save the alert, and copy the RSS icon's
+  link. Enter a topic name and that Atom URL. The form also recognizes Alerts
+  URLs pasted under **Website**. This uses `rssify gnews add` registration
+  and keeps the source URL out of RSSify's public pages and logs. Google News
+  RSS URLs are not supported.
 
 It edits non-secret global settings (applied after a server restart) and
 per-feed settings (applied at the next scrape; schedules re-arm on restart).

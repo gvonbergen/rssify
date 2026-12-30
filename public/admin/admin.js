@@ -810,6 +810,30 @@
       remove: (k) => { try { window.sessionStorage.removeItem(k); } catch { /* ignore */ } },
     };
     let pollTimer = null;
+    const feedType = () => qs('input[name="type"]:checked', addForm)?.value || 'website';
+
+    function updateFeedType() {
+      const type = feedType();
+      const website = type === 'website';
+      const alerts = type === 'google-alerts';
+      for (const el of qsa('[data-add-help]', addForm)) el.hidden = el.dataset.addHelp !== type;
+      qs('[data-add-url-label]', addForm).textContent = website ? 'Site or section URL' : alerts ? 'Google Alerts Atom feed URL' : 'YouTube channel URL';
+      qs('[data-add-name-label]', addForm).textContent = alerts ? 'Topic name' : 'Feed name';
+      qs('[data-add-name-required]', addForm).hidden = website;
+      nameInput.required = !website;
+      if (website) nameInput.setAttribute('aria-describedby', 'add-name-help');
+      else nameInput.removeAttribute('aria-describedby');
+      forceInput.disabled = !website;
+    }
+    const typeRadios = qsa('input[name="type"]', addForm);
+    if (typeRadios.length) {
+      updateFeedType();
+      for (const radio of typeRadios) radio.addEventListener('change', () => {
+        clearAddFieldErrors();
+        showAlert('');
+        updateFeedType();
+      });
+    }
 
     const carried = store.get(RESULT_KEY);
     if (carried) {
@@ -828,34 +852,38 @@
         // aria-invalid tracks the visible error state (forms guidance: sync
         // the programmatic state with it, clear once resolved).
         input.setAttribute('aria-invalid', 'true');
+        if (el?.id) input.setAttribute('aria-describedby', [input.getAttribute('aria-describedby'), el.id].filter(Boolean).join(' '));
         const wrap = input.closest('.admin-field');
         if (wrap) wrap.classList.add('field-invalid');
       }
     }
-    function clearAddFieldErrors() {
-      for (const el of qsa('.field-error', addForm)) {
+    function clearAddFieldError(input) {
+      const el = qs('.field-error[data-error-for="' + escAttr(input.name) + '"]', addForm);
+      if (el) {
         el.textContent = '';
         el.hidden = true;
+        const ids = (input.getAttribute('aria-describedby') || '').split(/\s+/).filter((id) => id && id !== el.id);
+        if (ids.length) input.setAttribute('aria-describedby', ids.join(' '));
+        else input.removeAttribute('aria-describedby');
       }
-      for (const input of qsa('input[name]', addForm)) {
-        input.removeAttribute('aria-invalid');
-        const wrap = input.closest('.admin-field');
-        if (wrap) wrap.classList.remove('field-invalid');
-      }
+      input.removeAttribute('aria-invalid');
+      input.closest('.admin-field')?.classList.remove('field-invalid');
     }
-    // An error clears as soon as the user edits its field (validate-on-submit
-    // stays; the error must not linger over a fixed value).
-    for (const input of qsa('input[name]', addForm)) {
-      input.addEventListener('input', () => {
-        const el = qs('.field-error[data-error-for="' + escAttr(input.name) + '"]', addForm);
-        if (el && !el.hidden) {
-          el.textContent = '';
-          el.hidden = true;
-        }
-        input.removeAttribute('aria-invalid');
-        const wrap = input.closest('.admin-field');
-        if (wrap) wrap.classList.remove('field-invalid');
-      });
+    function clearAddFieldErrors() {
+      for (const input of [urlInput, nameInput]) clearAddFieldError(input);
+    }
+    for (const input of [urlInput, nameInput]) {
+      input.addEventListener('input', () => clearAddFieldError(input));
+    }
+
+    function reportRegistered(result, fallback, alerts = false) {
+      const r = result || {};
+      const link = r.site && '/' + [r.site, alerts && r.section].filter(Boolean).map(encodeURIComponent).join('/');
+      let msg = alerts ? 'Registered Google Alerts topic' : 'Registered feed "' + (r.site || fallback) + '"';
+      if (r.section) msg += ' (section: ' + r.section + ')';
+      if (link) msg += ' — live at ' + link;
+      store.set(RESULT_KEY, msg);
+      location.reload();
     }
 
     function stopPolling() {
@@ -904,12 +932,7 @@
         store.remove(URL_KEY);
         if (submitBtn) submitBtn.removeAttribute('aria-disabled');
         if (job.state === 'done') {
-          const r = job.result || {};
-          let msg = 'Registered feed "' + (r.site || url) + '"';
-          if (r.section) msg += ' (section: ' + r.section + ')';
-          if (r.site) msg += ' — live at /' + encodeURIComponent(r.site);
-          store.set(RESULT_KEY, msg);
-          location.reload();
+          reportRegistered(job.result, url);
         } else {
           setStatus('');
           showAlert('Add failed: ' + (job.error || 'unknown error'));
@@ -941,7 +964,8 @@
         res = await postJson(addForm.getAttribute('action') || '/admin/add', {
           url: url,
           name: nameInput && nameInput.value ? nameInput.value.trim() : '',
-          force: !!(forceInput && forceInput.checked),
+          force: feedType() === 'website' && !!(forceInput && forceInput.checked),
+          ...(feedType() === 'website' ? {} : { type: feedType() }),
         });
       } catch (err) {
         if (submitBtn) submitBtn.removeAttribute('aria-disabled');
@@ -951,6 +975,10 @@
       }
       if (res.ok && isJson(res)) {
         const data = await res.json().catch(() => ({}));
+        if (data.status === 'registered') {
+          reportRegistered(data.result, 'Google Alerts', true);
+          return;
+        }
         store.set(URL_KEY, data.url || url);
         if (data.status === 'already-running') {
           setStatus('An add of ' + (data.url || url) + ' is already running — following its progress.');
@@ -967,9 +995,9 @@
       if (isJson(res)) {
         const data = await res.json().catch(() => ({}));
         showErrors(typeof data.error === 'string' ? data.error : 'Add failed (HTTP ' + res.status + ').', data.fields);
-        for (const name of Object.keys(data.fields || {})) {
-          addFieldError(name, String((data.fields || {})[name]));
-        }
+        const names = Object.keys(data.fields || {});
+        for (const name of names) addFieldError(name, String(data.fields[name]));
+        if (names.length) qs('[name="' + escAttr(names[0]) + '"]', addForm)?.focus();
         return;
       }
       if (await swapLoginPage(res)) return;

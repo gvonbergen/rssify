@@ -39,6 +39,8 @@ import {
   type SiteSettingsPatch,
 } from './siteSettings.ts';
 import { getAddJob, startAdd } from './addJobs.ts';
+import { detectYouTubeChannelUrl } from '../add.ts';
+import { GOOGLE_ALERTS_SITE, GoogleAlertsRegistrationError, isGoogleAlertsFeed, isGoogleAlertsPage, registerGoogleAlerts } from '../googleAlerts.ts';
 import {
   ADMIN_PASSWORD_MANAGED_MESSAGE,
   configSet,
@@ -283,6 +285,7 @@ export function createAdminApp(
     const row = getSite(db, site);
     if (!row) return c.json({ error: `no such site: ${site}` }, 404);
     const sections = listSections(db, site);
+    if (site === GOOGLE_ALERTS_SITE) return c.json({ error: 'Google Alerts feeds do not use sitemaps.' }, 400);
     if (sections.length === 0) return c.json({ error: 'no sections registered' }, 400);
     const config = cfg();
     const siteCfg = parseSiteConfig(row);
@@ -399,27 +402,39 @@ export function createAdminApp(
     const body = await readJson(c);
     if (!body) return c.json({ error: 'Invalid request body: expected JSON {"url": …}' }, 400);
     const url = typeof body['url'] === 'string' ? (body['url'] as string).trim() : '';
-    // Input shape only — the add service owns every registration decision
-    // (robots.txt, name-required-for-new-sites, discovery), and its answers
-    // reach the operator through the job's failure report.
-    const fields: Record<string, string> = {};
-    if (!url) {
-      fields['url'] = 'Enter the site or section URL to register.';
-    } else {
-      let parsed: URL | null = null;
+    const type = body['type'] ?? 'website';
+    if (type !== 'website' && type !== 'youtube' && type !== 'google-alerts') {
+      return c.json({ error: 'Choose Website, YouTube channel, or Google Alerts.' }, 400);
+    }
+    const invalid = (field: 'name' | 'url', message: string) =>
+      c.json({ error: 'Check the feed details', fields: { [field]: message } }, 400);
+    const parsed = URL.parse(url);
+    if (!parsed || !/^https?:$/.test(parsed.protocol)) {
+      return invalid('url', 'Enter a full http(s) URL.');
+    }
+    const name = typeof body['name'] === 'string' ? body['name'].trim() : '';
+    // An Alerts URL pasted into the default Website form must never reach
+    // discovery or the URL-keyed job/status API.
+    const alertsPage = isGoogleAlertsPage(parsed);
+    const googleNews = /^news\.google\.com\.?$/.test(parsed.hostname);
+    if (type === 'google-alerts' || (type === 'website' && (alertsPage || googleNews))) {
+      if (!isGoogleAlertsFeed(parsed)) {
+        return invalid('url', 'Use the Atom feed URL copied from Google Alerts after choosing RSS feed delivery (https://www.google.com/alerts/feeds/…). Google News URLs are not supported.');
+      }
       try {
-        parsed = new URL(url);
-      } catch {
-        /* reported below */
-      }
-      if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
-        fields['url'] = 'Enter a full http(s) URL, e.g. https://example.com/news.';
+        const { site, section } = registerGoogleAlerts(db, cfg().defaults.schedule, name, url);
+        return c.json({ ok: true, status: 'registered', result: { site, section } });
+      } catch (e) {
+        if (!(e instanceof GoogleAlertsRegistrationError)) throw e;
+        return invalid(e.field, e.message);
       }
     }
-    if (Object.keys(fields).length > 0) {
-      return c.json({ error: 'Invalid feed URL', fields }, 400);
+    if (type === 'youtube') {
+      if (!detectYouTubeChannelUrl(url)) {
+        return invalid('url', 'Enter a YouTube channel page (https://www.youtube.com/@handle or https://www.youtube.com/channel/UC…). Videos, playlists, and Atom feed URLs are not supported.');
+      }
+      if (!name) return invalid('name', 'Enter a feed name for the YouTube channel.');
     }
-    const name = typeof body['name'] === 'string' ? (body['name'] as string).trim() : '';
     const force = body['force'] === true;
     const launch = startAdd(db, cfg(), url, name || undefined, force);
     return c.json(
@@ -435,7 +450,7 @@ export function createAdminApp(
   app.get('/add/status', (c) => {
     const url = c.req.query('url') ?? '';
     const job = getAddJob(url);
-    if (!job) return c.json({ error: `no add job for URL: ${url}` }, 404);
+    if (!job) return c.json({ error: 'No add job found.' }, 404);
     return c.json({ ok: true, job });
   });
 

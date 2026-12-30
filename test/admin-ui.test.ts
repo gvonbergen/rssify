@@ -1462,6 +1462,45 @@ test('add feed: submit POSTs {url, name, force} and reports the launch in the st
   win.close();
 });
 
+test('add feed: source choices reveal relevant instructions and Alerts registration never polls by URL', async () => {
+  const { win, calls } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
+    fetch: async () => fakeRes(200, {
+      json: { ok: true, status: 'registered', result: { site: 'googlenews', section: 'test-topic' } },
+    }),
+  });
+  const form = addFeedFormEl(win);
+  const name = form.querySelector('#add-name');
+  const force = form.querySelector('#add-force');
+  const select = (type: string) => {
+    const radio = form.querySelector(`input[value="${type}"]`);
+    radio.checked = true;
+    radio.dispatchEvent(new win.Event('change', { bubbles: true }));
+  };
+  assert.equal(name.required, false);
+  assert.equal(force.disabled, false);
+  select('youtube');
+  assert.equal(name.required, true);
+  assert.equal(force.disabled, true);
+  assert.equal(form.querySelector('[data-add-help="youtube"]').hidden, false);
+  assert.match(form.querySelector('[data-add-help="youtube"]').textContent, /@handle.*\/channel\/UC/);
+  select('google-alerts');
+  assert.equal(form.querySelector('[data-add-help="youtube"]').hidden, true);
+  assert.match(form.querySelector('[data-add-help="google-alerts"]').textContent, /RSS feed/);
+  assert.equal(form.querySelector('[data-add-name-label]').textContent, 'Topic name');
+  const url = 'https://www.google.com/alerts/feeds/synthetic-account/synthetic-private-token';
+  name.value = 'Test Topic';
+  form.querySelector('#add-url').value = url;
+  submit(win, form);
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/admin/add');
+  assert.deepEqual(JSON.parse(calls[0].init!.body!), { url, name: 'Test Topic', force: false, type: 'google-alerts' });
+  const result = win.sessionStorage.getItem('rssify-admin-add-result');
+  assert.match(result ?? '', /\/googlenews\/test-topic/);
+  assert.ok(!result?.includes(url));
+  win.close();
+});
+
 test('add feed: progress lines from the job fill the status slot', async () => {
   const { win } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
     fetch: async (url) => {

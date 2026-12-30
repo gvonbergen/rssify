@@ -31,6 +31,7 @@ import { absolutize, extractMetadata, stripAdBlocks, stripBoilerplateBlocks, tex
 import { cleanHtmlAsync } from './cleanRunner.ts';
 import { load } from 'cheerio';
 import { isEligiblePublishedDate, normalizeUrl, sha1, nowMs } from './util.ts';
+import { GOOGLE_ALERTS_SITE } from './googleAlerts.ts';
 import { ROOT, siteLogger, type Logger } from './logger.ts';
 import { choosePublishedDate } from './extract/generic.ts';
 import { reprofileSite, GENERIC_TEMPLATE, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
@@ -206,6 +207,7 @@ export function withRateLimit(
   band: DelayBand,
   site: string,
   log: Logger,
+  privateUrls?: ReadonlySet<string>,
 ): Backends {
   if (band.lowerMs <= 0 && band.upperMs <= 0) return backends;
 
@@ -213,7 +215,7 @@ export function withRateLimit(
     const ms = randomMs(band.lowerMs, band.upperMs);
     if (ms > 0) {
       log.info(
-        { url, delayMs: ms, lowerMs: band.lowerMs, upperMs: band.upperMs },
+        { url: privateUrls?.has(url) ? '[private feed URL]' : url, delayMs: ms, lowerMs: band.lowerMs, upperMs: band.upperMs },
         'rate-limit: sleeping before request',
       );
       await sleep(ms);
@@ -223,6 +225,10 @@ export function withRateLimit(
   const after = (url: string, ms: number, ok: boolean, extra: Record<string, unknown>) => {
     const msg = String(extra.err ?? '');
     const status = extractStatus(msg);
+    if (privateUrls?.has(url)) {
+      url = '[private feed URL]';
+      if (!ok) extra = { ...extra, err: 'Private feed request failed' };
+    }
     if (extra.deferred === true) {
       const { deferred: _deferred, deferredReason, ...rest } = extra;
       log.info(
@@ -453,13 +459,13 @@ export async function runSiteScrape(
     }
     const cooldown = articleCooldownStore(db);
     const rawBackends = buildBackends(config, log);
-    const paceArticle = (b: Backends): Backends => withRateLimit(b, band, site, log);
-    const backends: Backends = paceArticle(rawBackends);
-    const runtimeSitemapStore = sitemapStore(db, site);
-
     const sections = section
       ? [getSection(db, site, section)].filter((x): x is NonNullable<typeof x> => !!x)
       : listSections(db, site);
+    const privateUrls = site === GOOGLE_ALERTS_SITE ? new Set(sections.map((sec) => sec.index_url)) : undefined;
+    const paceArticle = (b: Backends): Backends => withRateLimit(b, band, site, log, privateUrls);
+    const backends: Backends = paceArticle(rawBackends);
+    const runtimeSitemapStore = sitemapStore(db, site);
 
     if (section && sections.length === 0) {
       log.warn(`unknown section '${section}' on site '${site}' — register it first with \`rssify add <section-index-url>\``);
@@ -489,8 +495,9 @@ export async function runSiteScrape(
           indexUrl: sec.index_url,
         });
       } catch (e) {
-        secLog.error({ err: String(e) }, 'discover failed');
-        errors.push(`discover[${sec.section}]: ${String(e)}`);
+        const error = privateUrls?.has(sec.index_url) ? 'Could not read the private Google Alerts feed' : String(e);
+        secLog.error({ err: error }, 'discover failed');
+        errors.push(`discover[${sec.section}]: ${error}`);
         status = 'partial';
         continue;
       }
