@@ -34,7 +34,7 @@ import { reprofileSite, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
 import { createApp } from './server.ts';
 import { Scheduler } from './scheduler.ts';
 import { logger, siteLogger, type Logger, ROOT } from './logger.ts';
-import { extractMetadata, hasConflictingJsonLdStory, textFromHtml, withHeroImage } from './clean.ts';
+import { extractDocumentIdentityUrls, extractMetadata, hasConflictingJsonLdStory, textFromHtml, withHeroImage } from './clean.ts';
 import { cleanHtmlAsync } from './cleanRunner.ts';
 import { sha1, slugify, isEligiblePublishedDate, isValidIdentifier, normalizeUrl, nowMs } from './util.ts';
 import { GOOGLE_ALERTS_SITE, GoogleAlertsRegistrationError, registerGoogleAlerts } from './googleAlerts.ts';
@@ -932,7 +932,8 @@ program
               if (aliasOrigin(candidate) && equivalentCanonical(candidate)) return candidate;
               return null;
             };
-            const selectedHint = selectHint(meta.canonical) ?? selectHint(meta.ogUrl);
+            const rawIdentity = extractDocumentIdentityUrls(raw, row.url);
+            const selectedHint = selectHint(rawIdentity.canonical) ?? selectHint(rawIdentity.ogUrl);
             const trustedCanonical = selectedHint ?? observedDestination;
             if (!trustedCanonical || !equivalentCanonical(trustedCanonical)) {
               failed++;

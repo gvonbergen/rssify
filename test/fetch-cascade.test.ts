@@ -1793,6 +1793,40 @@ test('persistArticle derives the winning date from scoped metadata, not a stale 
   }
 });
 
+test('cleanHtml scopes nested bridge lead without deleting an independently headed orchard ancestor', () => {
+  const build = (body: string) => `<!doctype html><html><head>
+    <title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge">
+    <meta property="og:title" content="${bridgeTitle}">
+    <script type="application/ld+json">{"@type":"NewsArticle","headline":"${bridgeTitle}","url":"/news/bridge"}</script>
+  </head><body>
+    <main><article class="article-content">
+      <h2>Orchard begins pear harvest</h2>
+      <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+      <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+      <article class="article-content"><h1>${bridgeTitle}</h1><p>${body}</p></article>
+    </article></main>
+  </body></html>`;
+  assert.equal(cleanHtml(build('Details to follow.'), bridgeUrl), null);
+  const cleaned = cleanHtml(build(bridgeBody.replace('\n\n', '</p><p>')), bridgeUrl);
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+});
+
+test('extractMetadata keeps listing-page social metadata when story guard sees a conflict', () => {
+  const listing = `<!doctype html><html><head>
+    <meta property="og:title" content="Metro News">
+  </head><body>
+    <header><h1>Metro News</h1></header>
+    <main>
+      <article><h2>First card headline</h2><p>First card summary with enough words for a card.</p></article>
+      <article><h2>Second card headline</h2><p>Second card summary with enough words for a card.</p></article>
+    </main>
+  </body></html>`;
+  const meta = extractMetadata(listing, 'https://www.example.test/');
+  assert.equal(meta.title, 'Metro News');
+});
+
 test('persistArticle never cascades for a picture item (caption + image is legitimate content)', async () => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir);

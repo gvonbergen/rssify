@@ -663,13 +663,17 @@ function resolveStoryDecision(
     const siblingContainers: any[] = [];
     const siblingTitles = new Set<string>();
     for (const candidate of containers) {
-      if (candidate === leadOwner || leadAncestors.includes(candidate)) continue;
+      if (candidate === leadOwner) continue;
       const headline = articleHeadlines.get(candidate);
       if (!headline || headline.key === leadHeading.key) continue;
+      if (leadAncestors.includes(candidate)) {
+        siblingTitles.add(storyHeadlineFromContainer($, candidate, headline.key));
+        continue;
+      }
       if (!siblingContainers.includes(candidate)) siblingContainers.push(candidate);
       siblingTitles.add(storyHeadlineFromContainer($, candidate, headline.key));
     }
-    if (!siblingContainers.length) {
+    if (!siblingContainers.length && !siblingTitles.size) {
       decision = { kind: 'none' };
     } else {
       const matchingNodes = identity.boundNodes
@@ -1287,6 +1291,31 @@ export function textFromHtml(html: string): string {
   return before || $('*').first().text().replace(/\s+/g, ' ').trim();
 }
 
+export function extractDocumentIdentityUrls(
+  rawHtml: string,
+  url: string,
+): { canonical?: string; ogUrl?: string } {
+  let $: ReturnType<typeof load>;
+  try {
+    $ = load(rawHtml);
+  } catch {
+    return {};
+  }
+  const resolveMetaUrl = (value: string): string | undefined => {
+    try {
+      return normalizeUrl(resolveHref(value, url));
+    } catch {
+      return undefined;
+    }
+  };
+  const out: { canonical?: string; ogUrl?: string } = {};
+  const canonical = $('link[rel="canonical"]').first().attr('href');
+  if (canonical) out.canonical = resolveMetaUrl(canonical);
+  const ogUrl = $('meta[property="og:url"]').first().attr('content');
+  if (ogUrl) out.ogUrl = resolveMetaUrl(ogUrl);
+  return out;
+}
+
 /**
  * Extract structured metadata from raw HTML (camofox path): JSON-LD →
  * Open Graph/Twitter meta → <time>/microdata, plus canonical URL.
@@ -1304,7 +1333,10 @@ export function extractMetadata(
   } catch {
     return out;
   }
-  const decision = resolveStoryDecision($, url, opts.expectedStory);
+  let decision = resolveStoryDecision($, url, opts.expectedStory);
+  if (decision.kind === 'conflict' && opts.expectedStory === undefined) {
+    decision = { kind: 'none' };
+  }
   if (decision.kind === 'conflict') return out;
   const lead = decision.kind === 'resolved' ? decision.info : null;
   if (lead) {

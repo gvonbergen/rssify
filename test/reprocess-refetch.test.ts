@@ -563,6 +563,70 @@ test(
   },
 );
 
+test('reprocess --refetch rejects an existing capture whose raw canonical conflicts despite scoped display metadata', async () => {
+  const dir = await makeTempDir();
+  const configPath = join(dir, 'config.yaml');
+  const envPath = join(dir, '.env');
+  const contentPath = join(dir, 'bridge.html');
+  const rawPath = join(dir, 'bridge.raw.html');
+  const oldRaw = '<!doctype html><html><head><title>Old bridge capture</title></head><body><article><p>Old saved capture.</p></article></body></html>';
+  const oldContent = '<p>Old stored bridge body.</p>';
+  const bridgeBody = 'Engineers found corrosion under the eastern deck during the spring inspection. The repairs will replace damaged supports while leaving one lane open for local traffic.\n\nThe council budgeted for a temporary pedestrian crossing and has asked the contractor to finish work before the start of the school term.';
+  const fetchedPage = `<!doctype html><html><head><title>Council approves bridge repairs</title>
+    <link rel="canonical" href="/news/orchard">
+    <meta property="og:title" content="Council approves bridge repairs">
+    <script type="application/ld+json">{"@type":"NewsArticle","headline":"Council approves bridge repairs","url":"/bridge"}</script>
+  </head><body>
+    <article><h1>Council approves bridge repairs</h1><p>${bridgeBody.replace('\n\n', '</p><p>')}</p></article>
+    <article><h2>Orchard begins pear harvest</h2>
+      <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+      <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+    </article>
+  </body></html>`;
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(fetchedPage);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('test server has no port');
+  try {
+    const url = `http://127.0.0.1:${address.port}/bridge`;
+    await writeFile(configPath, YAML.stringify({
+      storage: { data_dir: join(dir, 'data'), db_path: join(dir, 'state.sqlite') },
+      defaults: { engine: 'plain', engine_priority: [], store_raw: false, scrape_delay: { lower_sec: 0, upper_sec: 0 } },
+    }));
+    await writeFile(envPath, '');
+    await writeFile(rawPath, oldRaw);
+    await writeFile(contentPath, oldContent);
+    const { db } = openTempDb(dir);
+    insertSite(db, siteRow('example'));
+    insertSection(db, sectionRow('example', 'news'));
+    const item = itemRow('example', 'bridge', contentPath);
+    item.url = url;
+    item.title = 'Council approves bridge repairs';
+    item.raw_path = rawPath;
+    insertItem(db, item);
+    db.close();
+
+    const res = await runCli(['src/cli.ts', 'reprocess', 'example', '--refetch'], {
+      RSSIFY_CONFIG_PATH: configPath,
+      RSSIFY_ENV_PATH: envPath,
+      RSSIFY_TEST: '1',
+    });
+    assert.equal(res.status, 0, `${res.stderr} ${res.stdout}`);
+    assert.match(res.stdout, /changed=0 same=0 missing\/failed=1/);
+    assert.equal(await readFile(rawPath, 'utf8'), oldRaw);
+    assert.equal(await readFile(contentPath, 'utf8'), oldContent);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+    await removeTempDir(dir);
+  }
+});
+
 test('reprocess --refetch keeps provider failures nonzero', async () => {
   const cases = [
     { statusCode: 401, body: '{"error":"provider rejected request"}', requests: 1, expected: /firecrawl \/v2\/scrape -> 401/ },
