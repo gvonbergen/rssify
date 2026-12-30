@@ -2722,6 +2722,122 @@ export default { site, discover, parse };
   }
 });
 
+test('plain Add propagates a cooldown refusal from generic pagination without sampling', async () => {
+  const id = randomUUID().slice(0, 8);
+  const host = `pagination-cooldown-${id}.test`;
+  const origin = `https://${host}`;
+  const ident = `pagination-cooldown-${id}`;
+  const listingUrl = `${origin}/news`;
+  const followUrl = `${origin}/news/page/2`;
+  const articles = ['alpha', 'beta', 'gamma'].map((name) => `${origin}/news/2026-08-0${['alpha', 'beta', 'gamma'].indexOf(name) + 1}/${name}`);
+  const listingHtml = `<html><head><title>Listings</title></head><body>
+${articles.map((url, i) => `<a href="${url}">A substantial headline about payment technology ${i}</a>`).join('\n')}
+<a href="/news/page/2">Next page</a>
+</body></html>`;
+  const articleHtml = `<html><head><title>Story</title><meta property="article:published_time" content="2026-08-12T00:00:00Z"></head><body><article><p>${'A substantial report about payment technology and markets today. '.repeat(12)}</p></article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, {
+    engine: 'plain',
+    engine_priority: ['plain', 'firecrawl'],
+    scrape_delay: { lower_sec: 0.001, upper_sec: 0.001 },
+  });
+  config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+  config.backends.firecrawl.api_key = '';
+  let listingFetches = 0;
+  let followFetches = 0;
+  const articleRequests: string[] = [];
+  const firecrawlTargets: string[] = [];
+  const stub = stubFetch((url, target) => {
+    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    if (url === listingUrl) {
+      listingFetches++;
+      if (listingFetches === 3) sitemapBackoffSet(db, host, Date.now() + 60_000);
+      return new Response(listingHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (url === followUrl) {
+      followFetches++;
+      return new Response(listingHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (url === 'http://firecrawl.test:3002/v2/scrape') {
+      firecrawlTargets.push(String(target));
+      return Response.json({ data: { html: articleHtml, metadata: {} } });
+    }
+    if (articles.includes(url)) {
+      articleRequests.push(url);
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (
+      url === `${origin}/sitemap.xml` ||
+      url === `${origin}/sitemap_index.xml` ||
+      url === `${origin}/wp-sitemap.xml`
+    ) {
+      return new Response('', { status: 404 });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map<number, { due: number; fn: () => void }>();
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    const timerId = nextId++;
+    timers.set(timerId, { due: now + Number(ms ?? 0), fn: () => fn(...args) });
+    return timerId as unknown as ReturnType<typeof setTimeout>;
+  }) as unknown as typeof setTimeout;
+  globalThis.clearTimeout = ((timerId: unknown) => {
+    timers.delete(Number(timerId));
+  }) as typeof clearTimeout;
+  const flush = async (): Promise<void> => {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  const waitFor = async (condition: () => boolean): Promise<void> => {
+    for (let i = 0; i < 10000 && !condition(); i++) await flush();
+    assert.ok(condition(), 'timed out waiting for the next pacing timer');
+  };
+  const fireEarliest = async (): Promise<void> => {
+    let earliest: [number, { due: number; fn: () => void }] | undefined;
+    for (const entry of timers) {
+      if (!earliest || entry[1].due < earliest[1].due) earliest = entry;
+    }
+    assert.ok(earliest, 'expected a pending pacing timer');
+    const [timerId, entry] = earliest;
+    now = entry.due;
+    timers.delete(timerId);
+    entry.fn();
+    await flush();
+  };
+  let failure: unknown;
+  let settled = false;
+  try {
+    const promise = add(db, config, listingUrl, 'Pagination Cooldown').then(
+      () => { settled = true; },
+      (e: unknown) => { failure = e; settled = true; },
+    );
+    let steps = 0;
+    while (!settled) {
+      await waitFor(() => timers.size > 0 || settled);
+      if (settled) break;
+      await fireEarliest();
+      steps++;
+      assert.ok(steps < 100, 'pacing loop did not converge');
+    }
+    await promise;
+    assert.match(String((failure as unknown as Error)?.message ?? ''), /sitemap cooldown/);
+    assert.equal(followFetches, 0);
+    assert.deepEqual(articleRequests, []);
+    assert.deepEqual(firecrawlTargets, []);
+    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+    assert.equal(readdirSync(join(ROOT, 'sites')).some((f) => f.startsWith(ident)), false);
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
 test('plain Add selects cached eligible children after an inventory 429 without further requests', async () => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine: 'plain', discover_max: 3 });

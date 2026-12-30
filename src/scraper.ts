@@ -32,6 +32,7 @@ import { cleanHtmlAsync } from './cleanRunner.ts';
 import { load } from 'cheerio';
 import { isEligiblePublishedDate, normalizeUrl, sha1, nowMs } from './util.ts';
 import { GOOGLE_ALERTS_SITE } from './googleAlerts.ts';
+import { LocalDispatchCooldownError } from './contract.ts';
 import { ROOT, siteLogger, type Logger } from './logger.ts';
 import { choosePublishedDate } from './extract/generic.ts';
 import { reprofileSite, GENERIC_TEMPLATE, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
@@ -227,14 +228,16 @@ export function withRateLimit(
   if (band.lowerMs <= 0 && band.upperMs <= 0) return backends;
 
   const before = requestPacer(band, log, privateUrls);
-  const after = (url: string, ms: number, ok: boolean, extra: Record<string, unknown>) => {
+  const after = (url: string, ms: number, ok: boolean, extra: Record<string, unknown>, err?: unknown) => {
     const msg = String(extra.err ?? '');
     const status = extractStatus(msg);
     if (privateUrls?.has(url)) {
       url = '[private feed URL]';
       if (!ok) extra = { ...extra, err: 'Private feed request failed' };
     }
-    if (extra.deferred === true) {
+    if (!ok && err instanceof LocalDispatchCooldownError) {
+      log.info({ url, delayMs: ms, ...extra }, 'rate-limit: request skipped — host cooldown active');
+    } else if (extra.deferred === true) {
       const { deferred: _deferred, deferredReason, ...rest } = extra;
       log.info(
         { url, delayMs: ms, ...rest },
@@ -268,7 +271,7 @@ export function withRateLimit(
           ...(isArticleDeferredError(e)
             ? { deferred: true, ...(e.reason === 'exhausted' ? { deferredReason: 'exhausted' } : {}) }
             : {}),
-        });
+        }, e);
         throw e;
       }
     };
@@ -289,7 +292,7 @@ export function withRateLimit(
           ...(isArticleDeferredError(e)
             ? { deferred: true, ...(e.reason === 'exhausted' ? { deferredReason: 'exhausted' } : {}) }
             : {}),
-        });
+        }, e);
         throw e;
       }
     };
@@ -308,7 +311,7 @@ export function withRateLimit(
         after(url, ms, true, { latencyMs: Date.now() - t0, bytes: res.body?.length ?? 0 });
         return res;
       } catch (e) {
-        after(url, ms, false, { latencyMs: Date.now() - t0, err: String((e as Error)?.message ?? e) });
+        after(url, ms, false, { latencyMs: Date.now() - t0, err: String((e as Error)?.message ?? e) }, e);
         throw e;
       }
     };

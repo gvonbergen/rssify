@@ -2284,7 +2284,9 @@ async function discoverFromSelectedSources(
  *
  * Returns null when the caller should use its listing crawl; an empty
  * (non-null) list means a 429 cooldown is active and the listing crawl must
- * be skipped too. Never throws.
+ * be skipped too. Throws LocalDispatchCooldownError when an Add-time local
+ * dispatch guard refuses a probe; ordinary start-of-discovery cooldowns
+ * still return an empty list.
  */
 export async function discoverFromSitemap(
   ctx: ScraperContext,

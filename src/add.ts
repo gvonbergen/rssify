@@ -1207,21 +1207,19 @@ async function tryGenericAdd(
     });
   } catch (e) {
     onEvent?.({ stage: 'dry-run-failed' });
-    if (e instanceof LocalDispatchCooldownError) {
-      rmSync(join(ROOT, modulePath), { force: true });
-      rmSync(configFile, { force: true });
-      throw e;
-    }
-    let why: string;
-    if (e instanceof DryRunInsufficientCandidatesError) {
-      log.push(`auto-extraction found only ${e.count} candidate(s)`);
-      why = e.message;
-    } else {
-      log.push(`auto-extraction dry-run failed: ${String(e)}`);
-      why = String(e).replace(/^Error:\s*/, '');
+    let why = '';
+    if (!(e instanceof LocalDispatchCooldownError)) {
+      if (e instanceof DryRunInsufficientCandidatesError) {
+        log.push(`auto-extraction found only ${e.count} candidate(s)`);
+        why = e.message;
+      } else {
+        log.push(`auto-extraction dry-run failed: ${String(e)}`);
+        why = String(e).replace(/^Error:\s*/, '');
+      }
     }
     rmSync(join(ROOT, modulePath), { force: true });
     rmSync(configFile, { force: true });
+    if (e instanceof LocalDispatchCooldownError) throw e;
     return {
       ok: false,
       detail: discoveryFailureDetail(url, log, why),
