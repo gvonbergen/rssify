@@ -62,6 +62,7 @@ import type {
   SitemapSourceRecord,
   SitemapStore,
 } from './contract.ts';
+import { LocalDispatchCooldownError } from './contract.ts';
 import { isGoogleAlertsFeedPath } from './googleAlerts.ts';
 
 /** Shared module implementing the `youtube-channel` source type: every
@@ -563,6 +564,7 @@ export function addFailureDetails(error: unknown): AddFailureDetails {
 }
 
 function projectAddFailureFields(error: unknown): AddFailureFields {
+  if (error instanceof LocalDispatchCooldownError) return { reason: 'publisher sitemap cooldown active' };
   if (!isArticleDeferredError(error)) return projectFailureFields(error);
   return error.reason === 'throttle'
     ? { ...projectFailureFields({ provider: error.engine }), status: 429 }
@@ -827,11 +829,8 @@ export async function add(
       : storedSiteConfig;
     savedArticlePolicy = articlePolicySnapshot(storedSiteConfig);
   }
-  const cooldownFailure = (hostname: string, until: number): AddValidationError => {
-    const retryAt = new Date(until).toISOString();
-    const message = `Publisher sitemap cooldown for ${hostname} is active; retry at or after ${retryAt}`;
-    return new AddValidationError(message, 'publisher sitemap cooldown active');
-  };
+  const cooldownFailure = (hostname: string, until: number): LocalDispatchCooldownError =>
+    new LocalDispatchCooldownError(hostname, until);
   // A prior sitemap 429 applies to the submitted host before any publisher
   // request, even when --force overrides robots rules. Discovery and inventory
   // retain their own checks in case the cooldown changes later in the Add.
@@ -868,8 +867,30 @@ export async function add(
     await pace(requestUrl);
     assertRequestCooldown(requestUrl);
   };
+  const guardPlain = (b: Backends): Backends => {
+    const plain: Backends['plain'] = {
+      ...b.plain,
+      fetch: async (requestUrl, opts) => {
+        assertRequestCooldown(requestUrl);
+        return b.plain.fetch(requestUrl, opts);
+      },
+    };
+    if (b.plain.fetchDocument) {
+      plain.fetchDocument = async (requestUrl, opts) => {
+        assertRequestCooldown(requestUrl);
+        return b.plain.fetchDocument!(requestUrl, opts);
+      };
+    }
+    if (b.plain.fetchConditional) {
+      plain.fetchConditional = async (requestUrl, opts) => {
+        assertRequestCooldown(requestUrl);
+        return b.plain.fetchConditional!(requestUrl, opts);
+      };
+    }
+    return { ...b, plain };
+  };
   const makePaced = (b: Backends): Backends =>
-    withRateLimit(b, band, existingSite?.site ?? '', pacingLog, undefined, assertRequestCooldown);
+    withRateLimit(b, band, existingSite?.site ?? '', pacingLog);
   // robots.txt gate (ADD-TIME ONLY) — runs before ANY discovery or
   // registration side effect (no index fetch, no module writes, no DB rows):
   // a robots.txt that disallows the requested URL refuses the add unless
@@ -899,7 +920,8 @@ export async function add(
     );
   }
   const backends = buildBackends(config, providerRetryLogger(emit));
-  const pacedBackends = makePaced(backends);
+  const guardedBackends = guardPlain(backends);
+  const pacedBackends = makePaced(guardedBackends);
 
   if (existingSite) {
     emit?.({ stage: 'registration-check' });
@@ -923,7 +945,7 @@ export async function add(
     const sectionArticlePolicy = savedArticlePolicy!;
     const articleBackendsFor = (targetUrl: string): Backends =>
       articleBackendsForCandidate(
-        backends,
+        guardedBackends,
         {
           cooldown: articleCooldown,
           url: targetUrl,
@@ -1062,7 +1084,7 @@ export async function add(
     advertisedSitemaps,
     log,
     articleEngines,
-    { backends, pacedBackends, makePaced },
+    { backends: guardedBackends, pacedBackends, makePaced },
     emit,
   );
   if (auto.ok) return auto.result;

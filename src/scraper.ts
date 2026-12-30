@@ -223,9 +223,8 @@ export function withRateLimit(
   site: string,
   log: Pick<Logger, 'info' | 'warn'>,
   privateUrls?: ReadonlySet<string>,
-  onDispatch?: (url: string) => void,
 ): Backends {
-  if (band.lowerMs <= 0 && band.upperMs <= 0 && !onDispatch) return backends;
+  if (band.lowerMs <= 0 && band.upperMs <= 0) return backends;
 
   const before = requestPacer(band, log, privateUrls);
   const after = (url: string, ms: number, ok: boolean, extra: Record<string, unknown>) => {
@@ -257,7 +256,6 @@ export function withRateLimit(
     (inner: (url: string, opts?: unknown) => Promise<string>) =>
     async (url: string, opts?: unknown): Promise<string> => {
       const ms = await before(url);
-      onDispatch?.(url);
       const t0 = Date.now();
       try {
         const res = await inner(url, opts);
@@ -279,7 +277,6 @@ export function withRateLimit(
     <T extends { html: string }>(inner: (url: string, opts?: unknown) => Promise<T>) =>
     async (url: string, opts?: unknown): Promise<T> => {
       const ms = await before(url);
-      onDispatch?.(url);
       const t0 = Date.now();
       try {
         const res = await inner(url, opts);
@@ -305,7 +302,6 @@ export function withRateLimit(
   if (typeof backends.plain.fetchConditional === 'function') {
     plain.fetchConditional = async (url, opts) => {
       const ms = await before(url);
-      onDispatch?.(url);
       const t0 = Date.now();
       try {
         const res = await backends.plain.fetchConditional!(url, opts);

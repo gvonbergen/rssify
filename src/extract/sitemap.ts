@@ -1,5 +1,5 @@
 import { load } from 'cheerio';
-import { SITEMAP_EMIT_RETRY_MS } from '../contract.ts';
+import { LocalDispatchCooldownError, SITEMAP_EMIT_RETRY_MS } from '../contract.ts';
 import type {
   Backends,
   DiscoveredItem,
@@ -746,6 +746,7 @@ export async function fetchSitemapAtUrl(
       };
     }
   } catch (e) {
+    if (e instanceof LocalDispatchCooldownError) throw e;
     const throttle = throttleSignalFrom(e, url);
     if (throttle) {
       remember({
@@ -867,7 +868,7 @@ async function collectIndexEntries(
         ctx.engine,
       );
     } catch (e) {
-      if (e instanceof SitemapThrottledError) throw e;
+      if (e instanceof SitemapThrottledError || e instanceof LocalDispatchCooldownError) throw e;
       const throttle = throttleSignalFrom(e, norm);
       if (throttle) throw throttle;
       ctx.logger.warn(
@@ -1454,6 +1455,7 @@ export async function discoverSitemapInventory(
   const childrenByParent = new Map<string, Set<string>>();
   let probes = 0;
   let throttleErr: SitemapThrottledError | null = null;
+  let localCooldown: LocalDispatchCooldownError | null = null;
   let cooldownActive = false;
   if (opts.ctx.sitemapBackoff) {
     const notBefore = await opts.ctx.sitemapBackoff.notBefore(hostnameOf(scope.origin));
@@ -1532,6 +1534,7 @@ export async function discoverSitemapInventory(
       if (
         !allowFetch ||
         cooldownActive ||
+        localCooldown !== null ||
         probes >= SITEMAP_INVENTORY_MAX_PROBES ||
         throttleErr
       ) {
@@ -1553,6 +1556,10 @@ export async function discoverSitemapInventory(
           fetchedAt: now,
         };
       } catch (e) {
+        if (e instanceof LocalDispatchCooldownError) {
+          localCooldown = e;
+          return false;
+        }
         if (e instanceof SitemapThrottledError) {
           throttleErr = e;
           probe = {
@@ -1712,6 +1719,7 @@ export async function discoverSitemapInventory(
     await recordSitemapThrottle(opts.ctx, throttleErr);
     throw throttleErr;
   }
+  if (localCooldown) throw localCooldown;
   return bounded;
 }
 
@@ -1858,7 +1866,7 @@ async function collectSelectedSource(
         ctx.engine,
       );
     } catch (e) {
-      if (e instanceof SitemapThrottledError) throw e;
+      if (e instanceof SitemapThrottledError || e instanceof LocalDispatchCooldownError) throw e;
       result = {
         status: 'unavailable',
         url: source.url,
@@ -2307,6 +2315,7 @@ export async function discoverFromSitemap(
     }
     return await discoverFromAllSources(ctx, backends, section, scope, max);
   } catch (err) {
+    if (err instanceof LocalDispatchCooldownError) throw err;
     if (err instanceof SitemapThrottledError) {
       const { backoffMs, notBefore } = await recordSitemapThrottle(ctx, err);
       ctx.logger.info(

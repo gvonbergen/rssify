@@ -282,6 +282,17 @@ export const SITEMAP_EMIT_RETRY_MS = 24 * 60 * 60 * 1000;
 
 export type DispatchGate = <T>(start: () => Promise<T>) => Promise<T>;
 
+export class LocalDispatchCooldownError extends Error {
+  readonly host: string;
+  readonly notBefore: number;
+  constructor(host: string, notBefore: number) {
+    super(`Publisher sitemap cooldown for ${host} is active; retry at or after ${new Date(notBefore).toISOString()}`);
+    this.name = 'LocalDispatchCooldownError';
+    this.host = host;
+    this.notBefore = notBefore;
+  }
+}
+
 export interface CamofoxFetchOpts {
   waitMs?: number;
   evaluateJs?: string;
