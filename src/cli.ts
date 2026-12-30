@@ -497,8 +497,10 @@ program
         let matched = 0;
         let changed = 0;
         const oneDayMs = 24 * 60 * 60 * 1000;
-        const isAtomFeed = (xml: string): boolean =>
-          /^\uFEFF?\s*(?:<\?xml[^>]*\?>\s*)?<feed(?:\s|>)/i.test(xml);
+        const isAtomFeed = (xml: string): boolean => {
+          const doc = xml.replace(/^\uFEFF/, '').trim();
+          return /^(?:<\?xml[^>]*\?>\s*)?<feed(?:\s|\/?>)/i.test(doc) && /(?:<\/feed>|\/>)\s*$/i.test(doc);
+        };
         const feedItems: { url: string; title?: string; publishedAt: number }[] = [];
         let incomplete = false;
         for (const sec of sections) {
@@ -525,6 +527,10 @@ program
           console.log('Google News date repair skipped: could not read every topic Atom feed');
           return;
         }
+        if (feedItems.length === 0) {
+          console.log(`Google News date repair: ${feedEntries} feed entries, 0 stored matches, 0 stored matches updated`);
+          return;
+        }
         const expectedSections = new Map(sections.map((sec) => [sec.section, sec.index_url]));
         const applyRepair = db.transaction(() => {
           const currentSections = listSections(db, GNEWS_SITE);
@@ -539,7 +545,13 @@ program
             published_at: number | null;
             first_seen: number;
           };
-          const rows = db.prepare('SELECT hash, url, title, published_at, first_seen FROM items WHERE site=?').all(GNEWS_SITE) as ItemMatchRow[];
+          const feedUrls = [...new Set(feedItems.map((item) => item.url))];
+          const feedTitles = [...new Set(feedItems.map((item) => item.title).filter((title): title is string => Boolean(title)))];
+          const urlPlaceholders = feedUrls.map(() => '?').join(',');
+          const titleClause = feedTitles.length ? ` OR title IN (${feedTitles.map(() => '?').join(',')})` : '';
+          const rows = db.prepare(
+            `SELECT hash, url, title, published_at, first_seen FROM items WHERE site=? AND (url IN (${urlPlaceholders})${titleClause})`,
+          ).all(GNEWS_SITE, ...feedUrls, ...feedTitles) as ItemMatchRow[];
           const byUrl = new Map<string, ItemMatchRow>();
           const byTitle = new Map<string, { row: ItemMatchRow; count: number }>();
           for (const row of rows) {
