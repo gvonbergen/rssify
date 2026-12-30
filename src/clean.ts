@@ -489,6 +489,21 @@ function isArticleNode(n: Record<string, unknown>): boolean {
   return types.some((x) => ARTICLE_TYPES.has(String(x)));
 }
 
+function jsonLdDeclaresOtherStory(node: Record<string, unknown>, pageUrl: string): boolean {
+  const raw = node['url'];
+  if (typeof raw !== 'string' || raw.trim() === '') return false;
+  try {
+    const declared = new URL(resolveHref(raw.trim(), pageUrl));
+    const page = new URL(pageUrl);
+    if (declared.origin !== page.origin) return true;
+    const declaredPath = declared.pathname.replace(/\/+$/, '') || '/';
+    const pagePath = page.pathname.replace(/\/+$/, '') || '/';
+    return declaredPath !== pagePath;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Parse every `<script type="application/ld+json">` block (leniently — see
  * `parseJsonLdLenient`) and return the unwrapped typed nodes in document
@@ -729,18 +744,20 @@ export function extractMetadata(rawHtml: string, url: string): ParsedMetadata {
   };
   const candidates = collectJsonLdNodes($);
   const jsld = candidates.find(isArticleNode) ?? candidates[0] ?? null;
+  const jsldUnrelated = jsld ? jsonLdDeclaresOtherStory(jsld, url) : false;
   const explicitCandidates: string[] = [];
   if (jsld) {
     const title = first(jsld['headline'], jsld['name'], jsld['title']);
     if (title) out.title = String(title);
     if (
+      !jsldUnrelated &&
       isArticleNode(jsld) &&
       typeof jsld['datePublished'] === 'string' &&
       isDateLike(jsld['datePublished'])
     ) {
       explicitCandidates.push(jsld['datePublished']);
     }
-    const date = first(jsld['datePublished'], jsld['dateModified']);
+    const date = jsldUnrelated ? undefined : first(jsld['datePublished'], jsld['dateModified']);
     if (date) out.publishedAt = String(date);
     const author = authorFromJsonLd(jsld['author']);
     if (author) out.author = author;

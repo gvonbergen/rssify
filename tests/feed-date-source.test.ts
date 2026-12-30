@@ -189,6 +189,7 @@ test('article save bounds dates from every engine and local reprocess preserves 
       { title: 'Malformed metadata date', engines: ['plain'], date: 'not-a-date', expected: null, noSidebar: true },
       { title: 'Second explicit candidate', engines: ['plain'], date: '2027-01-15T10:00:00Z', ogDate: '2026-12-28T10:00:00Z', expected: Date.parse('2026-12-28T10:00:00Z') },
       { title: 'Related JSON-LD ignored', engines: ['plain'], jsonLd: [JSON.stringify({ '@type': 'NewsArticle', datePublished: '2027-01-15T10:00:00Z' }), JSON.stringify({ '@type': 'NewsArticle', url: 'https://example.test/other-story', datePublished: '2026-12-28T10:00:00Z' })], expected: firstSeen },
+      { title: 'Unrelated primary JSON-LD ignored', engines: ['plain'], date: '2027-01-15T10:00:00Z', ogDate: '2026-12-28T10:00:00Z', jsonLd: [JSON.stringify({ '@type': 'NewsArticle', url: '/other-story', datePublished: '2026-12-20T10:00:00Z' })], expected: Date.parse('2026-12-28T10:00:00Z') },
     ];
     const scraper = createGenericScraper('example');
     const log = { info() {}, warn() {} } as unknown as Logger;
@@ -312,6 +313,15 @@ test('reprocess --refetch applies an eligible publisher date discovered later', 
     } else if (path.includes('body-og')) {
       head =
         `<html><head><meta property="article:published_time" content="2027-01-15T10:00:00Z"></head>`;
+    } else if (path.includes('mismatched-first')) {
+      head =
+        `<html><head><script type="application/ld+json">${JSON.stringify({
+          '@type': 'NewsArticle',
+          url: '/other-story',
+          datePublished: '2026-12-20T10:00:00Z',
+        })}</script>` +
+        `<meta property="article:published_time" content="2027-01-15T10:00:00Z">` +
+        `<meta property="article:published_time" content="${published}"></head>`;
     } else if (path.includes('numeric-jsonld')) {
       head =
         `<html><head><script type="application/ld+json">${JSON.stringify({
@@ -387,6 +397,12 @@ test('reprocess --refetch applies an eligible publisher date discovered later', 
     bodyOg.first_seen = firstSeen;
     bodyOg.raw_path = null;
     insertItem(db, bodyOg);
+    const mismatchedFirst = itemRow('example', 'mismatched-first', join(dir, 'mismatched-first.html'));
+    mismatchedFirst.url = `http://127.0.0.1:${port}/mismatched-first`;
+    mismatchedFirst.published_at = Date.parse('2027-01-15T10:00:00Z');
+    mismatchedFirst.first_seen = firstSeen;
+    mismatchedFirst.raw_path = null;
+    insertItem(db, mismatchedFirst);
     db.close();
 
     const expectedDates = new Map([
@@ -400,6 +416,7 @@ test('reprocess --refetch applies an eligible publisher date discovered later', 
       ['repeated-tags', refetchedDate],
       ['numeric-jsonld', refetchedDate],
       ['body-og', firstSeen],
+      ['mismatched-first', refetchedDate],
     ]);
     const assertStored = () => {
       const reopened = openTempDb(dir);
