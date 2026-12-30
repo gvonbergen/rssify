@@ -190,6 +190,15 @@ test('Google Alerts registers like gnews add and keeps the source URL private', 
       [{ section: 'private-topic', title: 'Private Topic', index_url: ALERT_URL }],
       'a duplicate slug must not replace the stored topic',
     );
+    fx.db.prepare('UPDATE sites SET last_error = ? WHERE site = ?').run(
+      `discover failed: ${ALERT_URL}`,
+      'googlenews',
+    );
+    for (const path of ['/', '/googlenews', '/googlenews/private-topic.xml', '/googlenews/status', '/feed/googlenews/articles']) {
+      const response = await fx.app.request(BASE + path);
+      assert.equal(response.status, 200, path);
+      assert.doesNotMatch(await response.text(), /synthetic-account|synthetic-private-token/, path);
+    }
     fx.config.defaults.scrape_delay = { lower_sec: 0.001, upper_sec: 0.001 };
     const scrape = await runSiteScrape(fx.db, fx.config, 'googlenews', 'private-topic');
     assert.ok(scrape);
@@ -281,6 +290,8 @@ test('unsupported feed inputs produce guidance without fetching or echoing the U
       ['website', 'https://www.google.com/%61lerts/feeds/synthetic-account/synthetic-private-%', 'Alerts', /Google Alerts/],
       ['website', 'https://www.google.com/alerts%2Ffeeds/synthetic-account/synthetic-private-token', 'Alerts', /Google Alerts/],
       ['website', 'https://www.google.com/%61lerts%2Ffeeds/synthetic-account/synthetic-private-%', 'Alerts', /Google Alerts/],
+      ['website', 'https://www.google.com//alerts/feeds/synthetic-account/synthetic-private-token', 'Alerts', /Google Alerts/],
+      ['website', 'https://www.google.com/%2Falerts/feeds/synthetic-account/synthetic-private-token', 'Alerts', /Google Alerts/],
       ['google-alerts', 'https://example.test/feed.xml', 'Alerts', /RSS feed delivery/],
       ['google-alerts', 'http://www.google.com/alerts/feeds/synthetic-account/synthetic-private-token', 'Alerts', /HTTPS/],
       ['google-alerts', 'https://google.com/alerts/feeds/synthetic-account/synthetic-private-token', 'Alerts', /HTTPS/],

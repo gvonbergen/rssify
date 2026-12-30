@@ -820,7 +820,8 @@
         const u = new URL(value);
         const hostname = u.hostname.replace(/\.+$/, '').toLowerCase();
         if (hostname !== 'google.com' && hostname !== 'www.google.com') return false;
-        return /^\/alerts(?:\/|$)/i.test(decodeValidEscapes(u.pathname));
+        const normalized = decodeValidEscapes(u.pathname).replace(/\/{2,}/g, '/');
+        return /^\/alerts(?:\/|$)/i.test(normalized);
       } catch {
         return false;
       }
@@ -839,21 +840,22 @@
       else nameInput.removeAttribute('aria-describedby');
       forceInput.disabled = !website;
     }
+    const applyFeedTypeChange = () => {
+      clearAddFieldErrors();
+      showAlert('');
+      updateFeedType();
+    };
     const typeRadios = qsa('input[name="type"]', addForm);
     if (typeRadios.length) {
       updateFeedType();
-      for (const radio of typeRadios) radio.addEventListener('change', () => {
-        clearAddFieldErrors();
-        showAlert('');
-        updateFeedType();
-      });
+      for (const radio of typeRadios) radio.addEventListener('change', applyFeedTypeChange);
     }
     urlInput?.addEventListener('input', () => {
       if (feedType() === 'website' && looksLikeGoogleAlertsUrl(urlInput.value.trim())) {
         const alertsRadio = qs('input[name="type"][value="google-alerts"]', addForm);
         if (alertsRadio) {
           alertsRadio.checked = true;
-          updateFeedType();
+          applyFeedTypeChange();
         }
       }
     });
@@ -907,6 +909,7 @@
       let msg = alerts ? 'Registered Google Alerts topic' : 'Registered feed "' + (r.site || fallback) + '"';
       if (r.section) msg += ' (section: ' + r.section + ')';
       if (link) msg += ' — live at ' + link;
+      if (alerts) msg += ' — use Scrape now for the first fetch; restart to pick up scheduling for a newly created feed.';
       store.set(RESULT_KEY, msg);
       location.reload();
     }

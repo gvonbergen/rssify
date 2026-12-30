@@ -381,7 +381,10 @@ response bodies, or other free-form details.
   link. Enter a topic name and that Atom URL. Alerts URLs submitted under
   **Website** are rejected with guidance to choose **Google Alerts**. This
   uses `rssify gnews add` registration and keeps the source URL out of
-  RSSify's public pages and logs. Google News RSS URLs are not supported.
+  RSSify's public pages and logs. After registering the first topic, use
+  **Scrape now** for its first fetch; restart RSSify to pick up the schedule
+  for a newly created Google Alerts feed. Google News RSS URLs are not
+  supported.
 
 It edits non-secret global settings (applied after a server restart) and
 per-feed settings (applied at the next scrape; schedules re-arm on restart).

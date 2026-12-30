@@ -15,7 +15,8 @@ function decodeValidEscapes(value: string): string {
 export function isGoogleAlertsPage(url: URL): boolean {
   const hostname = url.hostname.replace(/\.+$/, '').toLowerCase();
   if (hostname !== 'google.com' && hostname !== 'www.google.com') return false;
-  return /^\/alerts(?:\/|$)/i.test(decodeValidEscapes(url.pathname));
+  const normalized = decodeValidEscapes(url.pathname).replace(/\/{2,}/g, '/');
+  return /^\/alerts(?:\/|$)/i.test(normalized);
 }
 
 export function isCanonicalGoogleAlertsFeedUrl(value: string): boolean {
