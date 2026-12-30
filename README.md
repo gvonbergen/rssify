@@ -243,13 +243,16 @@ section meaning.
 file at the same path and restores the previous files on handled failures;
 readers can briefly observe new files with the old database row between the
 rename and metadata commit, and process termination during a refresh is not
-crash-recovered. Replacement is refused when effective file access cannot be
-verified and preserved, including POSIX ACLs and direct SELinux/security
-labels, on supported local Linux filesystems; this verification requires Linux
-with `getfacl`/`getfattr` (provided by the `acl` and `attr` packages in the
-Docker image), and
-replacement is refused for unsupported/indeterminate storage or when
-equivalence cannot be established (including on native macOS).
+crash-recovered. For an existing capture, replacement is also refused when the
+fetched target fails, its document base or declared story no longer matches the
+stored article, or the cleaned result is a paywall/access-wall/footer stub.
+Replacement is limited to supported local Linux filesystems and basic mode-only
+access (no extended POSIX ACLs), preserves owner/group/mode, and requires direct
+`security.*` attributes to remain unchanged. The check requires Linux with
+`getfacl`/`getfattr` (provided by the `acl` and `attr` packages in the Docker
+image); replacement is refused for unsupported/indeterminate storage, unreadable
+or changed security attributes, or when equivalence cannot be established
+(including on native macOS).
 
 ## robots.txt at add time (`rssify add --force`)
 

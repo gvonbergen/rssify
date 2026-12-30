@@ -47,7 +47,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | `src/delete-article.ts` | `rssify delete-article` — deletes one item row + its own artifacts (tombstone staging, DB-commit rollback) |
 | `src/itemCommit.ts` | Guarded capture commit for `reprocess --refetch`, local reprocess and raw backfill: transactional item-state/raw-version checks, staged temp/backup replacement, access-preservation checks ([§2 capture replacement](#capture-replacement-srcitemcommitts)) |
 | `src/scraper.ts` | Scrape engine: discovery loop, parse phase, persist, paywall/ad filters, quality tracking, rate limiting |
-| `src/articleFetch.ts` | Shared raw article fetch boundary (`fetchRawArticle`): Firecrawl requests `rawHtml`, camofox uses `fetch`, else plain |
+| `src/articleFetch.ts` | Shared raw article fetch boundary: `fetchRawArticle` (Firecrawl requests `rawHtml`, camofox uses `fetch`, else plain) and `fetchRawArticleWithObservation` (adds target status + final URL for guarded refetch) |
 | `src/clean.ts` | Readability cleaning, ad-block stripping, metadata extraction, image stripping |
 | `src/extract/generic.ts` | Generic scraper used by the generic `sites/<site>.ts` modules |
 | `src/extract/discover.ts` | Layout-agnostic candidate discovery + follow-link crawling |
@@ -107,16 +107,20 @@ and return `stale` when another writer or deletion won the race.
 
 Existing-capture replacement stages every new file beside its target, verifies
 its filesystem is a supported local Linux filesystem and its access is basic
-mode-only (no extended POSIX ACLs), preserves uid/gid/mode and direct
-`security.*` xattrs, and refuses multiply-linked files, special mode bits,
-non-regular files, unreadable security attributes (including `getfattr`
-stderr), or any access change before rename. Handled failures roll back both
-renamed files and the database transaction. Process termination between
-renames and the metadata commit is not crash-recovered.
+mode-only (no extended POSIX ACLs), preserves uid/gid/mode, and requires
+direct `security.*` xattrs to match the original before and after replacement;
+it refuses multiply-linked files, special mode bits, non-regular files,
+unreadable security attributes (including `getfattr` stderr), or any access
+change before rename. Handled failures roll back both renamed files and the
+database transaction. Process termination between renames and the metadata
+commit is not crash-recovered.
 
-Guarded refetch also refuses replacement when the fetched target status is
-non-2xx, the observed destination is missing/invalid or not equivalent to the
-stored URL's canonical identity, or the cleaned result is not cleanable or is
+Guarded refetch (only when the item has an existing raw capture) also refuses
+replacement when the fetched target status is non-2xx, the observed destination
+is missing/invalid or its document base (fragment ignored) differs from the
+stored item URL, the selected canonical/og:url hint is not equivalent to the
+stored URL, the first article JSON-LD node declares a different `url` or
+`mainEntityOfPage` story, or the cleaned result is not cleanable or is
 paywalled/access-wall/footer-plate junk (picture items exempt from the general
 junk verdict).
 
@@ -465,6 +469,7 @@ isolation and the video-only guard), `test/firecrawl-backend.test.ts` (the
 | `withHeroImage` | `(content, imageUrl, baseUrl) → string` | Restores the source-declared hero (og:image/JSON-LD) as a `<figure>` right after `<body>` when the cleaned article has no in-body image; http(s) URLs only, relative URLs absolutized; fragments get the figure prepended |
 | `textFromHtml` | `(html) → string` | Plain-text extraction from cleaned HTML |
 | `extractMetadata` | `(rawHtml, url) → ParsedMetadata` | JSON-LD (prefers Article/NewsArticle/BlogPosting over BreadcrumbList; parsed leniently — raw control characters inside string literals are repaired in one bounded pass instead of discarding the block) → OG/Twitter (incl. `og:article:published_time`) → `<time>` → visible-text date fallback; canonical + og:url. Also records `explicitPublishedAtCandidates` from the primary article JSON-LD `datePublished` string and page-head Open Graph publication tags, rejecting non-date placeholders; ordinary inference otherwise unchanged, except dates from a primary article-typed JSON-LD node that declares a different story (matching fetched URL or effective canonical, with trailing-slash twin equivalence) are skipped |
+| `hasConflictingJsonLdStory` | `(rawHtml, identityUrls) → boolean` | Checks only the first article-typed JSON-LD node against the verified identity URLs (exact or trailing-slash twin), reading both `url` and `mainEntityOfPage` (string or `@id`); unused and site-level JSON-LD nodes never trigger a conflict |
 | `parseJsonLdLenient` | `(txt) → unknown \| undefined` | Strict `JSON.parse` first; on failure, ONE bounded repair pass escaping raw control characters inside JSON string literals (string-boundary aware; short escapes for `\n\r\t\b\f`, `\uXXXX` otherwise), then re-parse; any other malformation stays discarded (undefined) |
 
 Internal: `first`, `unwrapJsonLd`, `authorFromJsonLd`, `imageFromJsonLd`, plus the second-chance recovery helpers (`finalizeClean`, `extractFromArticleElement`, `extractFromJsonLdArticleBody`, `articleBodyFromJsonLd`, `articleBodyToHtml`, `collectJsonLdNodes`, `isArticleNode`, `repairJsonLdControlChars`).
@@ -887,7 +892,7 @@ Internal: `esc`, `cdata` (safe `]]>` splitting).
 
 | Class | Key methods | Notes |
 |---|---|---|
-| `CamofoxBackend` (`camofox.ts`) | `fetch(url, opts?: CamofoxFetchOpts) → html`; `fetchWithStatus(url, opts?) → { html, status \| null }`; `fetchDocument(url, opts?) → { html, status \| null, finalUrl \| null }`; internals `base`, `authHeaders`, `request`, `fetchOnce` | Stealth Firefox REST API: POST `/tabs` → POST `/tabs/:id/evaluate` (`document.documentElement.outerHTML`; status via `performance.getEntriesByType('navigation')[0].responseStatus`) → DELETE tab. Throws when `backends.camofox.base_url` is not a valid HTTP(S) URL. One retry on 5xx. Provider errors include bounded diagnostic fields. For article calls (`dispatchGate` set), a target 429 becomes a structured error with `status: 429` (and `cooldownPublished` when the throttle callback persisted a cooldown); non-article calls keep their existing response behavior. |
+| `CamofoxBackend` (`camofox.ts`) | `fetch(url, opts?: CamofoxFetchOpts) → html`; `fetchWithStatus(url, opts?) → { html, status \| null }`; `fetchDocument(url, opts?) → { html, status \| null, finalUrl \| null }`; internals `base`, `authHeaders`, `request`, `fetchOnce` | Stealth Firefox REST API: POST `/tabs` → POST `/tabs/:id/evaluate` (`document.documentElement.outerHTML`; status via `performance.getEntriesByType('navigation')[0].responseStatus`) → DELETE tab. `fetchDocument` reports `finalUrl` only when the navigation entry URL and `location.href` are the same document (fragment ignored), else `null`. Throws when `backends.camofox.base_url` is not a valid HTTP(S) URL. One retry on 5xx. Provider errors include bounded diagnostic fields. For article calls (`dispatchGate` set), a target 429 becomes a structured error with `status: 429` (and `cooldownPublished` when the throttle callback persisted a cooldown); non-article calls keep their existing response behavior. |
 | `FirecrawlBackend` (`firecrawl.ts`) | `scrape(url, opts?) → { html, metadata }` | Shared `postJson` resolves the target via `firecrawlEndpoint` (appends `/v2/scrape`, rejects an unusable base URL before fetch) and sends the auth header only with a non-empty API key, timeout, dispatch gate, one Retry-After retry on provider 429 (defaults to `html` with `onlyMainContent: true`; `rawHtml: true` forces `formats: ['rawHtml']` and `onlyMainContent: false`; dispatch options never enter the body). A still-429 response throws a transport error (`firecrawl /v2/scrape -> 429: <body>`) with no target status — provider-level throttling, not a target-site sitemap throttle (§8b). An empty HTML body preserves `metadata.statusCode` as a structured `status` on the thrown error (target 404/410/429 classification); for article calls (`dispatchGate` set) a non-empty HTML response with `metadata.statusCode === 429` also throws a structured `status: 429`. Raw responses reject known non-2xx target statuses even when HTML is present; blank raw HTML on a 2xx target has no target status. Provider failures include bounded diagnostics; optional retry callbacks report provider retry progress. Cloud or self-hosted |
 | `PlainBackend` (`plain.ts`) | `fetch(url, {headers?}) → html`; `fetchDocument(url, {headers?}) → { html, status, finalUrl \| null }`; `fetchConditional(url, {etag?, lastModified?}) → { status, body, etag?, lastModified? }` (304 resolves, never throws); `DEFAULT_PLAIN_USER_AGENT` const | Plain `fetch` with browser-like headers, redirect follow, timeout. The built-in UA is shared with the add-time robots gate ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) so the politeness check evaluates the identity the crawler actually sends. A 429 error carries `status` + `retryAfterMs` (used by both sitemap backoff and article retry) and cancels the unused body. Failures include bounded provider/status/reason diagnostics. Conditional fetching is the incremental-sitemap revalidation seam (§8b); backends without it force bounded refresh scheduling instead of a silent backend switch. |
 

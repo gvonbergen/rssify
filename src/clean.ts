@@ -530,9 +530,8 @@ function jsonLdDeclaresOtherStory(
 }
 
 /**
- * Parse every `<script type="application/ld+json">` block (leniently — see
- * `parseJsonLdLenient`) and return the unwrapped typed nodes in document
- * order. Shared by metadata extraction and the `articleBody` body fallback.
+ * True when the first article-typed JSON-LD node declares a different story
+ * via `url` or `mainEntityOfPage`; unused and site-level nodes are ignored.
  */
 export function hasConflictingJsonLdStory(rawHtml: string, identityUrls: string[]): boolean {
   let $: ReturnType<typeof load>;
@@ -547,6 +546,11 @@ export function hasConflictingJsonLdStory(rawHtml: string, identityUrls: string[
   return selected ? jsonLdDeclaresOtherStory(selected, pageUrls, true) : false;
 }
 
+/**
+ * Parse every `<script type="application/ld+json">` block (leniently — see
+ * `parseJsonLdLenient`) and return the unwrapped typed nodes in document
+ * order. Shared by metadata extraction and the `articleBody` body fallback.
+ */
 function collectJsonLdNodes($: ReturnType<typeof load>): Record<string, unknown>[] {
   const out: Record<string, unknown>[] = [];
   $('script[type="application/ld+json"]').each((_i, el) => {
