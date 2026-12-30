@@ -17,6 +17,7 @@ import {
   type Db,
   type ItemRow,
 } from './db.ts';
+import { GOOGLE_ALERTS_HOME, GOOGLE_ALERTS_SITE } from './googleAlerts.ts';
 import { buildRss, ttlFromSchedule, type FeedItem, type FeedMeta } from './rss.ts';
 import { stripImages, textFromHtml } from './clean.ts';
 
@@ -465,7 +466,7 @@ export function createApp(
         ? siteTitle
         : `${siteTitle} - ${secTitle}`;
       meta.description = sec?.description ?? '';
-      meta.link = sec?.index_url ?? '';
+      meta.link = site === GOOGLE_ALERTS_SITE ? GOOGLE_ALERTS_HOME : sec?.index_url ?? '';
     } else {
       const s = getSite(db, site);
       meta.title = s?.title ?? site;
@@ -477,14 +478,19 @@ export function createApp(
     return buildRss(meta);
   }
 
+  function publicScrapeError(site: string, error: string | null): string {
+    if (!error) return '';
+    return site === GOOGLE_ALERTS_SITE ? 'Google Alerts scrape failed; see Admin for details.' : error;
+  }
+
   function siteStatus(site: string): Record<string, unknown> {
     const s = getSite(db, site);
     const sections = listSections(db, site);
     const items = recentItems(db, site, null, 100000);
-    const perSection: Record<string, { indexUrl: string; count: number }> = {};
+    const perSection: Record<string, { indexUrl?: string; count: number }> = {};
     for (const sec of sections) {
       perSection[sec.section] = {
-        indexUrl: sec.index_url,
+        ...(site === GOOGLE_ALERTS_SITE ? {} : { indexUrl: sec.index_url }),
         count: recentItems(db, site, sec.section, 100000).length,
       };
     }
@@ -494,7 +500,7 @@ export function createApp(
       schedule: s?.schedule,
       last_scrape_at: s?.last_scrape_at,
       last_scrape_status: s?.last_scrape_status,
-      last_error: s?.last_error,
+      last_error: s?.last_error ? publicScrapeError(s.site, s.last_error) : s?.last_error,
       sections: Object.keys(perSection).length,
       items: items.length,
       per_section: perSection,
@@ -539,8 +545,9 @@ export function createApp(
           const name = siteTitle.toLowerCase().endsWith(secTitle.toLowerCase())
             ? siteTitle
             : `${siteTitle} - ${secTitle}`;
-          return `<li><a href="/${esc(s.site)}/${esc(sec.section)}">${esc(name)}</a>`
-            + ` <span class="muted">/${esc(s.site)}/${esc(sec.section)} (${count})</span></li>`;
+          const sectionPath = `/${s.site}/${sec.section}${s.site === GOOGLE_ALERTS_SITE ? '.xml' : ''}`;
+          return `<li><a href="${esc(sectionPath)}">${esc(name)}</a>`
+            + ` <span class="muted">${esc(sectionPath)} (${count})</span></li>`;
         })
         .join('');
       const itemRows = items
@@ -557,7 +564,7 @@ export function createApp(
           <span class="muted">(${esc(s.site)})</span></h2>
         <p class="meta muted">
           feed: <a href="/${esc(s.site)}">/${esc(s.site)}</a> · schedule <code>${esc(s.schedule || '')}</code>
-          · last scrape ${esc(fmt(s.last_scrape_at))} (${esc(s.last_scrape_status || 'never')})${s.last_error ? ' · error: ' + esc(s.last_error) : ''}
+          · last scrape ${esc(fmt(s.last_scrape_at))} (${esc(s.last_scrape_status || 'never')})${s.last_error ? ' · error: ' + esc(publicScrapeError(s.site, s.last_error)) : ''}
           · ${totalCount} items${items.length < totalCount ? ` (showing first ${items.length})` : ''}
         </p>
         ${sectionLinks ? `<ul class="sections">${sectionLinks}</ul>` : ''}

@@ -308,6 +308,24 @@
   align-items: baseline;
 }
 
+.feed-type-options {
+  border: 0;
+  padding: 0;
+  margin: 0 0 16px;
+  min-width: 0;
+}
+
+.feed-type-options > legend {
+  font-weight: 600;
+  padding: 0;
+}
+
+.feed-type-options > label {
+  display: inline-block;
+  margin-inline-end: 1rem;
+  padding-block: 0.4rem;
+}
+
 .effect-chip {
   display: inline-block;
   margin: 0 6px 4px 0;

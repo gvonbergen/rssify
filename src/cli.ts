@@ -15,8 +15,6 @@ import {
   deleteSite,
   getSection,
   getSite,
-  insertSection,
-  insertSite,
   listSections,
   listSites,
   openDb,
@@ -39,6 +37,7 @@ import { logger, siteLogger, type Logger, ROOT } from './logger.ts';
 import { extractMetadata, hasConflictingJsonLdStory, textFromHtml, withHeroImage } from './clean.ts';
 import { cleanHtmlAsync } from './cleanRunner.ts';
 import { sha1, slugify, isEligiblePublishedDate, isValidIdentifier, normalizeUrl, nowMs } from './util.ts';
+import { GOOGLE_ALERTS_SITE, GoogleAlertsRegistrationError, registerGoogleAlerts } from './googleAlerts.ts';
 import { parseGoogleAlertsFeed } from '../sites/googlenews.ts';
 import { validateCron, nextCronRun } from './cron.ts';
 import type { ItemRow } from './db.ts';
@@ -475,7 +474,7 @@ program
   .argument('[feedUrl]', "the topic's Google Alerts Atom feed URL (see below)")
   .action(async (action?: string, topic?: string, feedUrl?: string) => {
     // GNEWS_SITE is the fixed site identifier; each topic becomes a section.
-    const GNEWS_SITE = 'googlenews';
+    const GNEWS_SITE = GOOGLE_ALERTS_SITE;
     await withDb(async (db, config) => {
       const printList = () => {
         const s = getSite(db, GNEWS_SITE);
@@ -486,8 +485,7 @@ program
         const sections = listSections(db, GNEWS_SITE);
         console.log(`${s.title} (${s.site}) — ${sections.length} topic(s)`);
         for (const sec of sections) {
-          console.log(`  ${sec.title.trim() || sec.section}  ->  /${GNEWS_SITE}/${sec.section}`);
-          console.log(`       ${sec.index_url}`);
+          console.log(`  ${sec.title.trim() || sec.section}  ->  /${GNEWS_SITE}/${sec.section}.xml`);
         }
         console.log(`merged feed: http://127.0.0.1:3000/${GNEWS_SITE}`);
       };
@@ -663,55 +661,16 @@ program
           process.exitCode = 1;
           return;
         }
-        const section = slugify(topic);
-        if (!isValidIdentifier(section) || section.length === 0) {
-          console.error(`invalid topic name '${topic}' → section id '${section}'`);
-          process.exitCode = 1;
-          return;
-        }
-        let feedUrlOk = false;
         try {
-          const u = new URL(feedUrl);
-          feedUrlOk = /^https?:$/i.test(u.protocol);
-        } catch {
-          feedUrlOk = false;
-        }
-        if (!feedUrlOk) {
-          console.error(`invalid feed url: ${feedUrl}`);
+          const { site, section, title, createdSite } = registerGoogleAlerts(db, config.defaults.schedule, topic, feedUrl);
+          if (createdSite) console.log(`created site '${site}' (module sites/googlenews.ts)`);
+          console.log(`registered Google Alerts topic '${title}' → /${site}/${section}.xml`);
+          console.log(`  next: \`rssify scrape ${site}\` to fetch its articles`);
+        } catch (e) {
+          if (!(e instanceof GoogleAlertsRegistrationError)) throw e;
+          console.error(e.message);
           process.exitCode = 1;
-          return;
         }
-        const existing = getSite(db, GNEWS_SITE);
-        if (!existing) {
-          insertSite(db, {
-            site: GNEWS_SITE,
-            url: 'https://news.google.com/',
-            title: 'Google News',
-            description: 'Google News topics (indexed via Google Alerts feeds)',
-            schedule: config.defaults.schedule,
-            config_json: '{}',
-            module_path: 'sites/googlenews.ts',
-            private: 0,
-            created_at: nowMs(),
-          });
-          console.log(`created site '${GNEWS_SITE}' (module sites/googlenews.ts)`);
-        }
-        if (getSection(db, GNEWS_SITE, section)) {
-          console.error(`topic '${topic}' already registered (section '${section}') — use \`rssify gnews rm ${topic}\` first`);
-          process.exitCode = 1;
-          return;
-        }
-        const title = topic.trim();
-        insertSection(db, {
-          site: GNEWS_SITE,
-          section,
-          index_url: feedUrl.trim(),
-          title,
-          description: '',
-          created_at: nowMs(),
-        });
-        console.log(`registered Google News topic '${title}' → /${GNEWS_SITE}/${section}`);
-        console.log('  next: `rssify scrape ' + GNEWS_SITE + '` to fetch its articles');
         return;
       }
       console.error('usage: rssify gnews <add <topic> <feed-url> | list | rm <topic> | repair-dates>');

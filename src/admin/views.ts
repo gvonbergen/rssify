@@ -63,7 +63,7 @@
  *   nothing deleted), so the dialog answer is backed by the request itself.
  * - add feed: form[data-add-feed][action] on the dashboard (named url,
  *   name, force fields; submit button[data-add-submit]). admin.js POSTs
- *   {url, name, force} JSON, then polls GET /admin/add/status?url=… while
+ *   {url, name, force, type?} JSON, then polls GET /admin/add/status?url=… while
  *   the job runs (the shared `rssify add` service runs in the background);
  *   progress fills the status slot, the registered feed is carried across
  *   a reload via sessionStorage, a failure fills the alert slot. The
@@ -331,30 +331,41 @@ ${fields}
  * service in the background. The robots override is an explicit, unchecked
  * checkbox — the add-time robots.txt gate runs either way (see §20b of
  * FUNCTIONS.md); checking it only proceeds past a denial, add-time only.
- * Field names are plain (url, name, force) — this form is NOT a
- * data-admin-form settings form; admin.js owns its submit/poll contract.
+ * Google Alerts registers a topic directly; its URL must not be polled.
+ * This is not a data-admin-form settings form; admin.js owns submission.
  */
 function addFeedForm(): string {
   return `<form class="admin-form add-feed-form" method="post" action="/admin/add" data-add-feed>
 <fieldset class="admin-group">
 <legend>Add a feed</legend>
-<p class="muted">Runs the same registration as <code>rssify add</code>: the robots.txt gate, auto-discovery and a dry run, then the feed is committed. Fields marked <span aria-hidden="true">*</span> are required. The add runs in the background — progress shows below the form.</p>
+<fieldset class="feed-type-options">
+<legend>Feed type</legend>
+<label><input type="radio" name="type" value="website" checked> Website</label>
+<label><input type="radio" name="type" value="youtube"> YouTube channel</label>
+<label><input type="radio" name="type" value="google-alerts"> Google Alerts</label>
+</fieldset>
 <div class="admin-field">
-<label for="add-url">Site or section URL <span aria-hidden="true">*</span></label>
-<input id="add-url" name="url" type="url" required placeholder="https://example.com/news" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="add-url-help">
-<p class="field-help" id="add-url-help">The index URL of a new site, or of a section area within an already-registered site.</p>
-<p class="field-error" data-error-for="url" hidden></p>
+<label for="add-url"><span data-add-url-label>Site or section URL</span> <span aria-hidden="true">*</span></label>
+<p class="field-help" id="add-url-help">
+<span data-add-help="website">Enter a listing page, such as https://example.com/news. Discovery and a dry run run in the background.</span>
+<span data-add-help="youtube" hidden>Use https://www.youtube.com/@handle or https://www.youtube.com/channel/UC…. Individual videos, playlists and raw Atom URLs are not channel inputs.</span>
+<span data-add-help="google-alerts" hidden>In Google Alerts, create or edit an alert, open Show options, and choose RSS feed under Deliver to. Save the alert and copy the URL of its RSS icon (https://www.google.com/alerts/feeds/…). Keep that URL private.</span>
+</p>
+<input id="add-url" name="url" type="url" required autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="add-url-help">
+<p class="field-error" id="add-url-error" data-error-for="url" hidden></p>
 </div>
 <div class="admin-field">
-<label for="add-name">Feed name</label>
-<input id="add-name" name="name" type="text" placeholder="required for a new site" autocomplete="off" aria-describedby="add-name-help">
-<p class="field-help" id="add-name-help">Required when registering a new site; a section added to an existing site keeps that site's name.</p>
-<p class="field-error" data-error-for="name" hidden></p>
+<label for="add-name"><span data-add-name-label>Feed name</span> <span data-add-name-required aria-hidden="true" hidden>*</span></label>
+<p class="field-help" id="add-name-help" data-add-help="website">Required for a new site. A section added to an existing site keeps that site's name.</p>
+<input id="add-name" name="name" type="text" autocomplete="off" aria-describedby="add-name-help">
+<p class="field-error" id="add-name-error" data-error-for="name" hidden></p>
 </div>
+<div data-add-help="website">
 <div class="admin-field admin-field-check">
 <label for="add-force">Override a robots.txt denial</label>
 <input id="add-force" name="force" type="checkbox" aria-describedby="add-force-help">
 <p class="field-help" id="add-force-help">Unchecked (default): a robots.txt that disallows the URL refuses the add. Checking it proceeds anyway — the override is add-time only, never stored, and runtime fetching never consults robots.txt.</p>
+</div>
 </div>
 <button type="submit" class="save-btn" data-add-submit>Add feed</button>
 </fieldset>
@@ -646,9 +657,10 @@ export function sitePage(
   else if (tab === 'config') content = siteConfig(view);
   else content = siteActivity(db, site);
 
+  const displayTitle = view.title || site;
   return shell({
-    title: `${view.title || site} — feed`,
-    h1: view.title || site,
+    title: `${displayTitle} — feed`,
+    h1: displayTitle,
     current: 'dashboard',
     content: `<p class="muted">${esc(site)} · <a href="/${encodeURIComponent(site)}" target="_blank" rel="noopener">public feed</a></p>
 <nav class="admin-tabs" aria-label="Feed sections">

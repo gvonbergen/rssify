@@ -61,6 +61,7 @@ import type {
   SitemapSourceRecord,
   SitemapStore,
 } from './contract.ts';
+import { isGoogleAlertsFeedPath } from './googleAlerts.ts';
 
 /** Shared module implementing the `youtube-channel` source type: every
  * `rssify add <channel-url>` creates its own site row (config_json carries
@@ -151,9 +152,9 @@ export function detectYouTubeChannelUrl(
     return null;
   }
   if (!/(^|\.)youtube\.com$/i.test(u.hostname)) return null;
-  const ch = u.pathname.match(/^\/channel\/(UC[A-Za-z0-9_-]{22})/);
+  const ch = u.pathname.match(/^\/channel\/(UC[A-Za-z0-9_-]{22})\/?$/);
   if (ch) return { channelId: ch[1], handle: null };
-  const h = u.pathname.match(/^\/@([A-Za-z0-9._-]+)(?:\/|$)/);
+  const h = u.pathname.match(/^\/@([A-Za-z0-9._-]+)\/?$/);
   if (h) return { channelId: null, handle: `@${h[1]}` };
   return null;
 }
@@ -769,6 +770,14 @@ export async function add(
 ): Promise<AddResult> {
   const log: string[] = liveLog(opts.onLog);
   const emit = opts.onEvent;
+
+  const parsedAlertsUrl = URL.parse(url);
+  if (parsedAlertsUrl && isGoogleAlertsFeedPath(parsedAlertsUrl)) {
+    throw new AddValidationError(
+      'private Google Alerts URLs must be registered with `rssify gnews add <topic> <feed-url>`, not the generic add command',
+      'register Google Alerts feeds with `rssify gnews add`',
+    );
+  }
 
   // A YouTube channel URL is an explicit source type: it gets a dedicated
   // site record backed by the shared youtube-channel module — neither the
