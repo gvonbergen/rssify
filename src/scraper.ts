@@ -262,9 +262,9 @@ export function withRateLimit(
       }
     };
 
-  const wrapScrape =
-    (inner: (url: string, opts?: unknown) => Promise<{ html: string; metadata?: Record<string, unknown> }>) =>
-    async (url: string, opts?: unknown): Promise<{ html: string; metadata?: Record<string, unknown> }> => {
+  const wrapHtmlResult =
+    <T extends { html: string }>(inner: (url: string, opts?: unknown) => Promise<T>) =>
+    async (url: string, opts?: unknown): Promise<T> => {
       const ms = await before(url);
       const t0 = Date.now();
       try {
@@ -282,29 +282,11 @@ export function withRateLimit(
         throw e;
       }
     };
-
-  const wrapDocument =
-    (inner: (url: string, opts?: unknown) => Promise<{ html: string; status: number | null; finalUrl: string | null }>) =>
-    async (url: string, opts?: unknown): Promise<{ html: string; status: number | null; finalUrl: string | null }> => {
-      const ms = await before(url);
-      const t0 = Date.now();
-      try {
-        const res = await inner(url, opts);
-        after(url, ms, true, { latencyMs: Date.now() - t0, bytes: res.html?.length ?? 0 });
-        return res;
-      } catch (e) {
-        after(url, ms, false, {
-          latencyMs: Date.now() - t0,
-          err: String((e as Error)?.message ?? e),
-        });
-        throw e;
-      }
-    };
   const plain: Backends['plain'] = {
     fetch: wrapFetch((u, o) => backends.plain.fetch(u, o as never)),
   };
   if (typeof backends.plain.fetchDocument === 'function') {
-    plain.fetchDocument = wrapDocument((u, o) => backends.plain.fetchDocument!(u, o as never));
+    plain.fetchDocument = wrapHtmlResult((u, o) => backends.plain.fetchDocument!(u, o as never));
   }
   if (typeof backends.plain.fetchConditional === 'function') {
     plain.fetchConditional = async (url, opts) => {
@@ -324,12 +306,12 @@ export function withRateLimit(
     fetch: wrapFetch((u, o) => backends.camofox.fetch(u, o as never)),
   };
   if (typeof backends.camofox.fetchDocument === 'function') {
-    camofox.fetchDocument = wrapDocument((u, o) => backends.camofox.fetchDocument!(u, o as never));
+    camofox.fetchDocument = wrapHtmlResult((u, o) => backends.camofox.fetchDocument!(u, o as never));
   }
   return {
     camofox,
     firecrawl: {
-      scrape: wrapScrape((u, o) => backends.firecrawl.scrape(u, o as never)),
+      scrape: wrapHtmlResult((u, o) => backends.firecrawl.scrape(u, o as never)),
     },
     plain,
   } as Backends;

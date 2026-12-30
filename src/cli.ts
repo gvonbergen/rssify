@@ -909,23 +909,53 @@ program
             console.log(`FAIL refetched HTML destination unknown ${row.url}`);
             continue;
           }
-          const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, log });
-          const meta = extractMetadata(raw, observedDestination ?? row.url);
-          const newContent = cleaned ? withHeroImage(cleaned.content, meta.image, row.url) : null;
           if (guarded) {
-            const identityUrl = new URL(observedDestination as string);
-            const resolutionBase = (value: string): string => {
+            const documentKey = (value: string): string | null => {
               try {
-                return new URL('.', new URL(value)).href;
+                return new URL(normalizeUrl(value)).toString();
               } catch {
-                return value;
+                return null;
               }
             };
-            if (resolutionBase(observedDestination as string) !== resolutionBase(row.url)) {
+            const observedKey = documentKey(observedDestination as string);
+            if (!observedKey || observedKey !== documentKey(row.url)) {
               failed++;
               console.log(`FAIL refetched redirect changes document base ${row.url}`);
               continue;
             }
+          }
+          const identityUrls = (() => {
+            if (!guarded || !observedDestination) return undefined;
+            const urls = new Set<string>();
+            for (const value of [observedDestination, row.url]) {
+              try {
+                const base = new URL(normalizeUrl(value));
+                urls.add(base.toString());
+                const alternate = new URL(base.toString());
+                alternate.hostname = /^www\./i.test(alternate.hostname)
+                  ? alternate.hostname.replace(/^www\./i, '')
+                  : `www.${alternate.hostname}`;
+                urls.add(alternate.toString());
+              } catch {
+                /* ignore malformed candidate */
+              }
+            }
+            return [...urls];
+          })();
+          const cleaned = await cleanHtmlAsync(raw, row.url, {
+            adMarkers,
+            boilerplateMarkers,
+            log,
+            ...(identityUrls ? { identityUrls } : {}),
+          });
+          const meta = extractMetadata(
+            raw,
+            observedDestination ?? row.url,
+            identityUrls ? { identityUrls } : undefined,
+          );
+          const newContent = cleaned ? withHeroImage(cleaned.content, meta.image, row.url) : null;
+          if (guarded) {
+            const identityUrl = new URL(observedDestination as string);
             const canonicalHost = (value: URL): string => value.host.replace(/^www\./i, '');
             const exactOrigin = (candidate: string | undefined): boolean => {
               if (!candidate) return false;
