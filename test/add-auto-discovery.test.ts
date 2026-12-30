@@ -2434,6 +2434,123 @@ test('plain Add sleeps once per dispatch from robots through sitemap inventory',
   }
 });
 
+test('plain Add snapshot pacing omits the submitted URL', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, {
+    engine: 'plain',
+    scrape_delay: { lower_sec: 0.001, upper_sec: 0.001 },
+  });
+  const host = 'redacted-add.test';
+  const origin = `https://${host}`;
+  const submittedUrl = `${origin}/news?token=secret-token`;
+  const stub = stubFetch((url) => {
+    if (url === `${origin}/robots.txt`) return new Response('User-agent: *\nDisallow:\n');
+    if (url === submittedUrl || url === `${origin}/news`) {
+      return new Response(PACED_INDEX_HTML, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (
+      url === `${origin}/sitemap.xml` ||
+      url === `${origin}/sitemap_index.xml` ||
+      url === `${origin}/wp-sitemap.xml`
+    ) {
+      return new Response('', { status: 404 });
+    }
+    const articleMatch = url.match(new RegExp(`^https://${host}/news/2026-08-0[1-3]/([a-z]+)$`));
+    if (articleMatch) {
+      return new Response(pacedArticleHtml(articleMatch[1]), {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  let siteId = '';
+  try {
+    const result = await runOneDelayPerFetch(
+      () => add(db, config, submittedUrl, 'Redacted'),
+      stub.fetched,
+      1,
+    );
+    siteId = result.site;
+    assert.ok(stub.fetched.includes(submittedUrl));
+    assert.ok(result.log.some((line) => line.includes('rate-limit: sleeping before request')));
+    assert.ok(!result.log.some((line) => line.includes('rate-limit') && line.includes('secret-token')));
+    assert.ok(result.log.some((line) => line.includes('[private feed URL]')));
+  } finally {
+    stub.restore();
+    if (siteId) {
+      rmSync(join(ROOT, 'sites', `${siteId}.ts`), { force: true });
+      rmSync(join(ROOT, 'sites', `${siteId}.config.json`), { force: true });
+    }
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('non-plain Add does not apply the plain sitemap cooldown guard', async () => {
+  const id = randomUUID().slice(0, 8);
+  const host = `firecrawl-cooldown-${id}.test`;
+  const origin = `https://${host}`;
+  const candidateUrl = `${origin}/news/2026-08-12/alpha-story`;
+  const ident = `fm-firecrawl-cooldown-${id}`;
+  const modulePath = `sites/${ident}.ts`;
+  const articleHtml = `<html><head><title>Story</title><meta property="article:published_time" content="2026-08-12T00:00:00Z"></head><body><article><p>${'A substantial report about payment technology and markets today. '.repeat(12)}</p></article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'firecrawl' });
+  config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+  config.backends.firecrawl.api_key = '';
+  const source = `import { fetchHtml } from '../src/extract/generic.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = '${ident}';
+export async function discover(_ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  return [{ url: '${candidateUrl}', hintTitle: 'Story' }];
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: item.hintTitle || '', html: await fetchHtml(backends, 'plain', item.url) };
+}
+export default { site, discover, parse };
+`;
+  const stub = stubFetch((url) => {
+    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    if (url === `${origin}/extra`) return new Response('', { status: 404 });
+    if (url === candidateUrl) {
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (url === 'http://firecrawl.test:3002/v2/scrape') {
+      return Response.json({ data: { html: '', metadata: { statusCode: 404 } } });
+    }
+    if (
+      url === `${origin}/sitemap.xml` ||
+      url === `${origin}/sitemap_index.xml` ||
+      url === `${origin}/wp-sitemap.xml`
+    ) {
+      return new Response('', { status: 404 });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  let created = false;
+  try {
+    await writeFile(modulePath, source, { encoding: 'utf8', flag: 'wx' });
+    created = true;
+    insertSite(db, {
+      ...siteRow(ident),
+      url: origin,
+      config_json: JSON.stringify({ template: 'generic', extract: { mode: 'auto' } }),
+      module_path: modulePath,
+    });
+    insertSection(db, sectionRow(ident, 'news'));
+    sitemapBackoffSet(db, host, Date.now() + 60_000);
+    const result = await add(db, config, `${origin}/extra`);
+    assert.equal(result.section, 'extra');
+    assert.ok(stub.fetched.includes(candidateUrl));
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+    if (created) rmSync(join(ROOT, modulePath), { force: true });
+  }
+});
+
 test('plain Add selects cached eligible children after an inventory 429 without further requests', async () => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine: 'plain', discover_max: 3 });

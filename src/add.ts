@@ -899,8 +899,8 @@ export async function add(
     }
     return { ...b, plain };
   };
-  const makePaced = (b: Backends): Backends =>
-    withRateLimit(b, band, existingSite?.site ?? '', pacingLog);
+  const makePaced = (b: Backends, privateUrls?: ReadonlySet<string>): Backends =>
+    withRateLimit(b, band, existingSite?.site ?? '', pacingLog, privateUrls);
   // robots.txt gate (ADD-TIME ONLY) — runs before ANY discovery or
   // registration side effect (no index fetch, no module writes, no DB rows):
   // a robots.txt that disallows the requested URL refuses the add unless
@@ -930,8 +930,8 @@ export async function add(
     );
   }
   const backends = buildBackends(config, providerRetryLogger(emit));
-  const guardedBackends = guardPlain(backends);
-  const pacedBackends = makePaced(guardedBackends);
+  const registrationBackends = engine === 'plain' ? guardPlain(backends) : backends;
+  const pacedBackends = makePaced(registrationBackends);
 
   if (existingSite) {
     emit?.({ stage: 'registration-check' });
@@ -955,7 +955,7 @@ export async function add(
     const sectionArticlePolicy = savedArticlePolicy!;
     const articleBackendsFor = (targetUrl: string): Backends =>
       articleBackendsForCandidate(
-        guardedBackends,
+        registrationBackends,
         {
           cooldown: articleCooldown,
           url: targetUrl,
@@ -1083,7 +1083,10 @@ export async function add(
   //      There is no escalation path: when auto-discovery cannot cover the
   //      site the add fails with an actionable error and nothing is registered.
   const siteName = name as string;
-  const snapshot = await buildAddSnapshot(engine === 'plain' ? pacedBackends : backends, engine, url, log, emit);
+  const snapshotBackends = engine === 'plain'
+    ? makePaced(registrationBackends, new Set([url]))
+    : backends;
+  const snapshot = await buildAddSnapshot(snapshotBackends, engine, url, log, emit);
   const auto = await tryGenericAdd(
     db,
     config,
@@ -1094,7 +1097,7 @@ export async function add(
     advertisedSitemaps,
     log,
     articleEngines,
-    { backends: guardedBackends, pacedBackends, makePaced },
+    { backends: registrationBackends, pacedBackends, makePaced },
     emit,
   );
   if (auto.ok) return auto.result;
