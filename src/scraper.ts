@@ -935,6 +935,17 @@ export function looksLikePictureItem(content: string, text: string): boolean {
  * Exported as a test seam (backend-injected persistence without a scrape run);
  * behavior is identical to the internal call path.
  */
+export function isPaywalledText(text: string, siteCfg: Record<string, unknown>): boolean {
+  if (!text) return false;
+  const extract = (siteCfg['extract'] ?? {}) as Record<string, unknown>;
+  const markers = Array.isArray(extract['paywall_markers'])
+    ? (extract['paywall_markers'] as unknown[]).map(String)
+    : [];
+  if (markers.length === 0) return false;
+  const lower = text.toLowerCase();
+  return markers.some((m) => m && lower.includes(m.toLowerCase()));
+}
+
 export async function persistArticle(
   db: Db,
   config: AppConfig,
@@ -1136,15 +1147,8 @@ export async function persistArticle(
   } catch {
     paywallSiteCfg = {};
   }
-  const paywallExtract = (paywallSiteCfg['extract'] ?? {}) as Record<string, unknown>;
-  const paywallMarkers = Array.isArray(paywallExtract['paywall_markers'])
-    ? (paywallExtract['paywall_markers'] as unknown[]).map(String)
-    : [];
-  if (paywallMarkers.length > 0 && text) {
-    const t = text.toLowerCase();
-    if (paywallMarkers.some((m) => m && t.includes(m.toLowerCase()))) {
-      return { inserted: 0, bodyGood: false, dateGood: false, paywalled: true };
-    }
+  if (isPaywalledText(text, paywallSiteCfg)) {
+    return { inserted: 0, bodyGood: false, dateGood: false, paywalled: true };
   }
 
   // --- field precedence: module explicit > structured metadata > hint ---

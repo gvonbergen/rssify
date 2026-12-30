@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Register the .js→.ts relative-import loader hook before anything loads.
 import './loader.ts';
-import { readFileSync, existsSync, rmSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { readFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Command } from 'commander';
 import { load as cheerioLoad } from 'cheerio';
@@ -29,7 +29,7 @@ import {
 } from './db.ts';
 import { add, RESERVED } from './add.ts';
 import { refreshSiteSitemaps, type SitemapRefreshOutcome } from './sitemap-refresh.ts';
-import { runSiteScrape, withRateLimit, buildBackends, delayBandMs, makeContext, looksLikePictureItem, type StoredItemRefresher } from './scraper.ts';
+import { runSiteScrape, withRateLimit, buildBackends, delayBandMs, makeContext, looksLikePictureItem, isPaywalledText, type StoredItemRefresher } from './scraper.ts';
 import { fetchRawArticle } from './articleFetch.ts';
 import { reprofileSite, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
 import { createApp } from './server.ts';
@@ -42,7 +42,7 @@ import { parseGoogleAlertsFeed } from '../sites/googlenews.ts';
 import { validateCron, nextCronRun } from './cron.ts';
 import type { ItemRow } from './db.ts';
 import { deleteStoredArticle } from './delete-article.ts';
-import { looksLikeJunkBody } from './quality.ts';
+import { looksLikeJunkBody, looksLikeAccessWall } from './quality.ts';
 import { commitItemFilesAndMetadata, rawFileVersion, type ItemFileWrite, type RawSnapshot } from './itemCommit.ts';
 
 function withDb<T>(fn: (db: Db, config: ReturnType<typeof loadConfig>) => Promise<T> | T): Promise<T> {
@@ -815,6 +815,17 @@ program
           }
           try {
             raw = await fetchRawArticle(backends, engine as string, row.url);
+            if (!recordedRawPath && engine !== 'firecrawl') {
+              const dataDir = resolve(ROOT, config.storage.data_dir, site);
+              mkdirSync(dataDir, { recursive: true });
+              const rawFileName = `${row.hash}.raw.html`;
+              writeFileSync(join(dataDir, rawFileName), raw, 'utf8');
+              db.prepare('UPDATE items SET raw_path=? WHERE site=? AND hash=?').run(
+                join(config.storage.data_dir, site, rawFileName),
+                site,
+                row.hash,
+              );
+            }
           } catch (e) {
             const msg = e instanceof Error ? e.message : String(e);
             const targetError = e instanceof Error &&
@@ -825,29 +836,6 @@ program
             console.log(`FAIL ${String(e).slice(0, 160)} ${row.url}`);
             continue;
           }
-          if (!recordedRawPath && engine !== 'firecrawl') {
-            const rawPath = join(config.storage.data_dir, site, `${row.hash}.raw.html`);
-            let outcome: 'updated' | 'stale' = 'stale';
-            try {
-              outcome = commitItemFilesAndMetadata(
-                db,
-                row,
-                { raw_path: rawPath },
-                [{ path: resolve(ROOT, rawPath), content: raw, ensureDir: true }],
-              );
-            } catch (e) {
-              failed++;
-              console.log(`FAIL ${String(e).slice(0, 160)} ${row.url}`);
-              continue;
-            }
-            if (outcome === 'stale') {
-              failed++;
-              console.log(`FAIL item changed or was removed during reprocess ${row.url}`);
-              continue;
-            }
-            row.raw_path = rawPath;
-            expectedRaw = { path: resolve(ROOT, rawPath), version: sha1(raw) };
-          }
         } else {
           const rawPath = resolve(ROOT, row.raw_path as string);
           if (!existsSync(rawPath)) {
@@ -857,7 +845,6 @@ program
           }
           try {
             raw = readFileSync(rawPath, 'utf8');
-            expectedRaw = { path: rawPath, version: sha1(raw) };
           } catch (e) {
             failed++;
             console.log(`FAIL ${String(e).slice(0, 160)} ${row.url}`);
@@ -869,9 +856,6 @@ program
           const adMarkers = Array.isArray(ext['ad_markers'])
             ? (ext['ad_markers'] as unknown[]).map(String)
             : [];
-          const paywallMarkers = Array.isArray(ext['paywall_markers'])
-            ? (ext['paywall_markers'] as unknown[]).map(String)
-            : [];
           const boilerplateMarkers = resolveBoilerplateMarkers(config, siteCfg);
           const hadExistingRawFile = Boolean(recordedRawPath && expectedRaw?.version !== null);
           // Worker-threaded cleaner: jsdom 29 retains one window per parse
@@ -881,17 +865,18 @@ program
           const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, log });
           const meta = extractMetadata(raw, row.url);
           const newContent = cleaned ? withHeroImage(cleaned.content, meta.image, row.url) : null;
-          if (opts.refetch && hadExistingRawFile) {
-            const verdict = cleaned && newContent ? looksLikeJunkBody(cleaned.text, newContent) : null;
+          const guarded = opts.refetch && hadExistingRawFile;
+          if (guarded) {
+            const verdict = cleaned ? looksLikeJunkBody(cleaned.text, cleaned.content) : null;
             const picture = cleaned && newContent ? looksLikePictureItem(newContent, cleaned.text) : false;
-            const reason = verdict?.reason ?? '';
-            const accessWall =
-              reason.startsWith('gate-marker:') ||
-              reason.startsWith('subscription-offer') ||
-              reason.startsWith('consent-only');
-            const textLower = cleaned ? cleaned.text.toLowerCase() : '';
-            const paywalled = paywallMarkers.some((m) => m && textLower.includes(m.toLowerCase()));
-            if (!cleaned || paywalled || (verdict?.junk === true && (!picture || accessWall))) {
+            const accessWall = cleaned ? looksLikeAccessWall(cleaned.text) : false;
+            const footerPlate = verdict?.reason?.startsWith('footer-only') ?? false;
+            const paywalled = cleaned ? isPaywalledText(cleaned.text, siteCfg) : false;
+            if (
+              !cleaned ||
+              paywalled ||
+              (verdict?.junk === true && (!picture || accessWall || footerPlate))
+            ) {
               failed++;
               console.log(`FAIL refetched HTML could not be cleaned ${row.url}`);
               continue;
@@ -903,21 +888,25 @@ program
             const newHash = sha1(newContent);
             if (newHash !== row.content_hash) {
               updates.content_hash = newHash;
-              files.push({
-                path: resolve(ROOT, row.content_path),
-                content: newContent,
-                ensureDir: !recordedRawPath,
-              });
+              if (guarded) {
+                files.push({
+                  path: resolve(ROOT, row.content_path),
+                  content: newContent,
+                  ensureDir: false,
+                });
+              } else {
+                const absContent = resolve(ROOT, row.content_path);
+                mkdirSync(dirname(absContent), { recursive: true });
+                writeFileSync(absContent, newContent, 'utf8');
+              }
             }
           }
-          if (opts.refetch && hadExistingRawFile) {
-            if (sha1(raw) !== expectedRaw?.version) {
-              files.push({
-                path: resolve(ROOT, recordedRawPath as string),
-                content: raw,
-                ensureDir: false,
-              });
-            }
+          if (guarded && sha1(raw) !== expectedRaw?.version) {
+            files.push({
+              path: resolve(ROOT, recordedRawPath as string),
+              content: raw,
+              ensureDir: false,
+            });
           }
           // Use the original first_seen, not the time of reprocessing: a
           // future event in the raw page must not become a publication date.
@@ -965,21 +954,37 @@ program
             if (dateWriteMode === 'invalid') updates.published_at_explicit = 0;
           }
           const keys = Object.keys(updates);
-          if (keys.length === 0 && files.length === 0) {
-            same++;
-            continue;
+          if (guarded) {
+            if (keys.length === 0 && files.length === 0) {
+              same++;
+              continue;
+            }
+            const warnings: Array<string> = [];
+            const outcome = commitItemFilesAndMetadata(db, row, updates, files, expectedRaw, (message) =>
+              warnings.push(message),
+            );
+            if (outcome === 'stale') {
+              failed++;
+              console.log(`FAIL item changed or was removed during reprocess ${row.url}`);
+              continue;
+            }
+            for (const warning of warnings) console.warn(`WARN ${warning} ${row.url}`);
+            if (keys.length === 0) {
+              same++;
+              continue;
+            }
+            changed++;
+          } else {
+            if (keys.length === 0) {
+              same++;
+              continue;
+            }
+            changed++;
+            const setSql = keys.map((k) => `${k}=@${k}`).join(', ');
+            db.prepare(
+              `UPDATE items SET ${setSql} WHERE site=@site AND hash=@hash`,
+            ).run({ site, hash: row.hash, ...updates });
           }
-          const outcome = commitItemFilesAndMetadata(db, row, updates, files, expectedRaw);
-          if (outcome === 'stale') {
-            failed++;
-            console.log(`FAIL item changed or was removed during reprocess ${row.url}`);
-            continue;
-          }
-          if (keys.every((key) => key === 'raw_path')) {
-            same++;
-            continue;
-          }
-          changed++;
           const bits = [
             updates.content_hash ? 'content' : '',
             updates.published_at

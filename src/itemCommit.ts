@@ -1,10 +1,9 @@
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   closeSync,
-  constants,
   existsSync,
-  fstatSync,
-  ftruncateSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -39,8 +38,8 @@ export function rawFileVersion(path: string): string | null {
 interface StagedWrite {
   path: string;
   kind: 'existing' | 'new';
-  temp: string | null;
-  original: Buffer | null;
+  temp: string;
+  backup: string | null;
   content: string;
   expected: { dev: number; ino: number; uid: number; gid: number; mode: number } | null;
   installed: boolean;
@@ -60,33 +59,27 @@ function sameItemState(a: ItemRow, b: ItemRow): boolean {
   );
 }
 
-function noFollowFlag(): number {
-  return constants.O_NOFOLLOW ?? 0;
-}
-
 function restoreStagedFiles(staged: StagedWrite[]): void {
   let firstError: unknown = null;
   for (const item of [...staged].reverse()) {
-    if (item.kind === 'new') {
+    try {
+      unlinkSync(item.temp);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') firstError ??= error;
+    }
+    if (item.backup) {
       try {
-        if (item.installed) unlinkSync(item.path);
-        else if (item.temp) unlinkSync(item.temp);
+        if (item.installed) renameSync(item.backup, item.path);
+        else unlinkSync(item.backup);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') firstError ??= error;
       }
-      continue;
-    }
-    if (!item.installed) continue;
-    try {
-      const fd = openSync(item.path, constants.O_WRONLY | noFollowFlag());
+    } else if (item.installed && item.kind === 'new') {
       try {
-        ftruncateSync(fd, 0);
-        writeFileSync(fd, item.original ?? Buffer.alloc(0));
-      } finally {
-        closeSync(fd);
+        unlinkSync(item.path);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') firstError ??= error;
       }
-    } catch (error) {
-      firstError ??= error;
     }
   }
   if (firstError) throw firstError;
@@ -104,14 +97,14 @@ function stageFile(file: ItemFileWrite, staged: StagedWrite[]): void {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
+  const temp = join(dirname(file.path), `.${basename(file.path)}.${randomUUID()}.tmp`);
   if (info === null) {
-    const temp = join(dirname(file.path), `.${basename(file.path)}.${randomUUID()}.tmp`);
     const fd = openSync(temp, 'wx', 0o666);
     staged.push({
       path: file.path,
       kind: 'new',
       temp,
-      original: null,
+      backup: null,
       content: file.content,
       expected: null,
       installed: false,
@@ -126,38 +119,47 @@ function stageFile(file: ItemFileWrite, staged: StagedWrite[]): void {
   if (!info.isFile()) throw new Error(`refusing to replace non-regular capture: ${file.path}`);
   if (info.nlink !== 1) throw new Error(`refusing to replace multiply-linked capture: ${file.path}`);
   if ((info.mode & 0o6000) !== 0) throw new Error(`refusing to replace capture with special mode bits: ${file.path}`);
-  const fd = openSync(file.path, constants.O_RDWR | noFollowFlag());
-  try {
-    const current = fstatSync(fd);
-    if (
-      !current.isFile() ||
-      current.dev !== info.dev ||
-      current.ino !== info.ino ||
-      current.uid !== info.uid ||
-      current.gid !== info.gid ||
-      current.mode !== info.mode
-    ) {
-      throw new Error(`capture access changed before replacement: ${file.path}`);
-    }
-    const original = readFileSync(fd);
-    staged.push({
-      path: file.path,
-      kind: 'existing',
-      temp: null,
-      original,
-      content: file.content,
-      expected: {
-        dev: current.dev,
-        ino: current.ino,
-        uid: current.uid,
-        gid: current.gid,
-        mode: current.mode,
-      },
-      installed: false,
-    });
-  } finally {
-    closeSync(fd);
+  const fd = openSync(temp, 'wx', 0o600);
+  closeSync(fd);
+  staged.push({
+    path: file.path,
+    kind: 'existing',
+    temp,
+    backup: null,
+    content: file.content,
+    expected: {
+      dev: info.dev,
+      ino: info.ino,
+      uid: info.uid,
+      gid: info.gid,
+      mode: info.mode,
+    },
+    installed: false,
+  });
+  execFileSync('cp', ['-p', file.path, temp], { stdio: 'ignore' });
+  const tempInfo = lstatSync(temp);
+  if (
+    !tempInfo.isFile() ||
+    tempInfo.uid !== info.uid ||
+    tempInfo.gid !== info.gid ||
+    tempInfo.mode !== info.mode
+  ) {
+    throw new Error(`could not preserve capture access for replacement: ${file.path}`);
   }
+  writeFileSync(temp, file.content, 'utf8');
+}
+
+function cleanupBackups(staged: StagedWrite[]): Array<string> {
+  const warnings: Array<string> = [];
+  for (const item of staged) {
+    if (!item.backup) continue;
+    try {
+      unlinkSync(item.backup);
+    } catch (error) {
+      warnings.push(`artifact backup cleanup failed (${item.backup}): ${errorMessage(error)}`);
+    }
+  }
+  return warnings;
 }
 
 export function commitItemFilesAndMetadata(
@@ -166,6 +168,7 @@ export function commitItemFilesAndMetadata(
   updates: Record<string, unknown>,
   files: ItemFileWrite[],
   expectedRaw?: RawSnapshot,
+  warn: (message: string) => void = (message) => console.warn(message),
 ): ItemCommitResult {
   const staged: StagedWrite[] = [];
   let result: ItemCommitResult = 'stale';
@@ -189,31 +192,26 @@ export function commitItemFilesAndMetadata(
       }
       for (const file of files) stageFile(file, staged);
       for (const item of staged) {
-        if (item.kind === 'new') {
-          renameSync(item.temp as string, item.path);
-          item.installed = true;
-          continue;
-        }
-        const fd = openSync(item.path, constants.O_WRONLY | noFollowFlag());
-        try {
-          const currentFile = fstatSync(fd);
+        if (item.kind === 'existing') {
+          const info = lstatSync(item.path);
           const exp = item.expected as NonNullable<StagedWrite['expected']>;
           if (
-            !currentFile.isFile() ||
-            currentFile.dev !== exp.dev ||
-            currentFile.ino !== exp.ino ||
-            currentFile.uid !== exp.uid ||
-            currentFile.gid !== exp.gid ||
-            currentFile.mode !== exp.mode
+            !info.isFile() ||
+            info.nlink !== 1 ||
+            info.dev !== exp.dev ||
+            info.ino !== exp.ino ||
+            info.uid !== exp.uid ||
+            info.gid !== exp.gid ||
+            info.mode !== exp.mode
           ) {
             throw new Error(`capture access changed before replacement: ${item.path}`);
           }
-          ftruncateSync(fd, 0);
-          item.installed = true;
-          writeFileSync(fd, item.content, 'utf8');
-        } finally {
-          closeSync(fd);
+          const backup = join(dirname(item.path), `.${basename(item.path)}.${randomUUID()}.bak`);
+          linkSync(item.path, backup);
+          item.backup = backup;
         }
+        renameSync(item.temp, item.path);
+        item.installed = true;
       }
       const keys = Object.keys(updates);
       if (keys.length > 0) {
@@ -240,5 +238,7 @@ export function commitItemFilesAndMetadata(
     }
     throw failure;
   }
+  if (result === 'stale') return result;
+  for (const warning of cleanupBackups(staged)) warn(warning);
   return result;
 }

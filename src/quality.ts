@@ -142,6 +142,47 @@ function hasSubstantialParagraph(text: string, content?: string): boolean {
   return paras.some((p) => p.length >= SUBSTANTIAL_PARAGRAPH_CHARS);
 }
 
+function gateMarker(norm: string): string | null {
+  for (const marker of GATE_MARKERS) {
+    if (norm.includes(marker)) return marker;
+  }
+  return null;
+}
+
+function subscriptionOfferReason(norm: string, words: number): string | null {
+  const offerHits = OFFER_MARKERS.filter((m) => norm.includes(m));
+  if (offerHits.length >= 2) return `subscription-offer (${offerHits.length} offer markers)`;
+  if (offerHits.length === 1 && words < OFFER_SINGLE_MAX_WORDS) {
+    return `subscription-offer (${offerHits[0]} in a ${words}-word body)`;
+  }
+  return null;
+}
+
+function consentOnlyReason(norm: string, words: number): string | null {
+  const consentHits = CONSENT_MARKERS.filter((m) => norm.includes(m));
+  if (consentHits.length === 0 || words >= CONSENT_MAX_WORDS) return null;
+  const firstIdx = Math.min(
+    ...consentHits.map((m) => norm.indexOf(m)).filter((i) => i >= 0),
+  );
+  const tailWords = wordCount(norm.slice(firstIdx));
+  if (words > 0 && tailWords / words >= CONSENT_TAIL_SHARE) {
+    return `consent-only (consent tail is ${Math.round((tailWords / words) * 100)}% of a ${words}-word body)`;
+  }
+  return null;
+}
+
+export function looksLikeAccessWall(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  const words = wordCount(trimmed);
+  const norm = normText(trimmed);
+  return (
+    gateMarker(norm) !== null ||
+    subscriptionOfferReason(norm, words) !== null ||
+    consentOnlyReason(norm, words) !== null
+  );
+}
+
 /**
  * Classify a cleaned article body as junk (gate/error/consent/offer/footer
  * response instead of an article). `text` is the plain text of the cleaned
@@ -156,37 +197,8 @@ export function looksLikeJunkBody(text: string, content?: string): JunkVerdict {
   const words = wordCount(trimmed);
   const norm = normText(trimmed);
 
-  for (const marker of GATE_MARKERS) {
-    if (norm.includes(marker)) {
-      return { junk: true, reason: `gate-marker: ${marker}` };
-    }
-  }
-
-  // Subscription offers: two distinct markers, or one in a short body.
-  const offerHits = OFFER_MARKERS.filter((m) => norm.includes(m));
-  if (offerHits.length >= 2) {
-    return { junk: true, reason: `subscription-offer (${offerHits.length} offer markers)` };
-  }
-  if (offerHits.length === 1 && words < OFFER_SINGLE_MAX_WORDS) {
-    return { junk: true, reason: `subscription-offer (${offerHits[0]} in a ${words}-word body)` };
-  }
-
-  // Consent-only / consent-dominated bodies.
-  const consentHits = CONSENT_MARKERS.filter((m) => norm.includes(m));
-  if (consentHits.length > 0 && words < CONSENT_MAX_WORDS) {
-    // The consent TAIL must dominate: everything from the first consent
-    // marker onward. A complete article with a small banner tail stays.
-    const firstIdx = Math.min(
-      ...consentHits.map((m) => norm.indexOf(m)).filter((i) => i >= 0),
-    );
-    const tailWords = wordCount(norm.slice(firstIdx));
-    if (words > 0 && tailWords / words >= CONSENT_TAIL_SHARE) {
-      return {
-        junk: true,
-        reason: `consent-only (consent tail is ${Math.round((tailWords / words) * 100)}% of a ${words}-word body)`,
-      };
-    }
-  }
+  const gate = gateMarker(norm);
+  if (gate) return { junk: true, reason: `gate-marker: ${gate}` };
 
   // Structure-thin: a handful of nav/ticker fragments (DNA India stored 17
   // words of topic-page nav) with no substantial paragraph. Real short posts
@@ -194,6 +206,13 @@ export function looksLikeJunkBody(text: string, content?: string): JunkVerdict {
   if (words < THIN_BODY_WORDS && !hasSubstantialParagraph(trimmed, content)) {
     return { junk: true, reason: `structure-thin (${words} words, no substantial paragraph)` };
   }
+
+  const offerReason = subscriptionOfferReason(norm, words);
+  if (offerReason) return { junk: true, reason: offerReason };
+
+  const consentReason = consentOnlyReason(norm, words);
+  if (consentReason) return { junk: true, reason: consentReason };
+
   // Copyright/footer-only plates: a short body that LEADS with the ©/rights
   // marker (TradingView's FactSet/ICE plate and CoinDesk's ©+disclosure plate
   // both open with it; a real article only ever mentions such text later, in
