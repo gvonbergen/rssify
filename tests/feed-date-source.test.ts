@@ -224,8 +224,11 @@ test('article save bounds dates from every engine and local reprocess preserves 
     const rows = () => db.prepare('SELECT * FROM items').all() as ItemRow[];
     const checkDatesAndFeed = async () => {
       const stored = new Map(rows().map((r) => [r.url, [r.published_at, r.first_seen]]));
-      for (const [i, { expected }] of cases.entries()) {
-        assert.deepEqual(stored.get(`https://example.test/news/story-${i}`), [expected, firstSeen]);
+      for (const [i, { expected, canonical }] of cases.entries()) {
+        assert.deepEqual(
+          stored.get(canonical ?? `https://example.test/news/story-${i}`),
+          [expected, firstSeen],
+        );
       }
       const rss = parseRss(
         await (await createApp(db, config, { feedLimit: 0 }).request('http://internal.test/example')).text(),

@@ -493,14 +493,8 @@ function jsonLdDeclaresOtherStory(node: Record<string, unknown>, pageUrls: strin
   const raw = node['url'];
   if (typeof raw !== 'string' || raw.trim() === '') return false;
   try {
-    const declared = new URL(resolveHref(raw.trim(), pageUrls[0]));
-    const declaredPath = declared.pathname.replace(/\/+$/, '') || '/';
-    for (const pageUrl of pageUrls) {
-      const page = new URL(pageUrl);
-      const pagePath = page.pathname.replace(/\/+$/, '') || '/';
-      if (declared.origin === page.origin && declaredPath === pagePath) return false;
-    }
-    return true;
+    const declared = normalizeUrl(resolveHref(raw.trim(), pageUrls[0]));
+    return !pageUrls.includes(declared);
   } catch {
     return false;
   }
@@ -746,13 +740,26 @@ export function extractMetadata(rawHtml: string, url: string): ParsedMetadata {
   };
   const candidates = collectJsonLdNodes($);
   const jsld = candidates.find(isArticleNode) ?? candidates[0] ?? null;
-  const pageIdentityUrls = [url];
-  for (const candidate of [out.canonical, out.ogUrl]) {
-    if (!candidate) continue;
-    try {
-      if (new URL(candidate).origin === new URL(url).origin) pageIdentityUrls.push(candidate);
-    } catch {
-    }
+  let pageIdentityUrls: string[] = [];
+  try {
+    const pageOrigin = new URL(url).origin;
+    const sameOrigin = (candidate: string | undefined): boolean => {
+      if (!candidate) return false;
+      try {
+        return new URL(candidate).origin === pageOrigin;
+      } catch {
+        return false;
+      }
+    };
+    const effectiveCanonical = sameOrigin(out.canonical)
+      ? out.canonical
+      : sameOrigin(out.ogUrl)
+        ? out.ogUrl
+        : undefined;
+    pageIdentityUrls = [normalizeUrl(url)];
+    if (effectiveCanonical) pageIdentityUrls.push(normalizeUrl(effectiveCanonical));
+  } catch {
+    pageIdentityUrls = [];
   }
   const jsldUnrelated = jsld ? jsonLdDeclaresOtherStory(jsld, pageIdentityUrls) : false;
   const explicitCandidates: string[] = [];
