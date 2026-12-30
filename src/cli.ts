@@ -30,9 +30,7 @@ import {
 import { add, RESERVED } from './add.ts';
 import { refreshSiteSitemaps, type SitemapRefreshOutcome } from './sitemap-refresh.ts';
 import { runSiteScrape, withRateLimit, buildBackends, delayBandMs, makeContext, looksLikePictureItem, isPaywalledText, type StoredItemRefresher } from './scraper.ts';
-import { fetchRawArticle } from './articleFetch.ts';
-import { PlainBackend } from './backends/plain.ts';
-import { CamofoxBackend } from './backends/camofox.ts';
+import { fetchRawArticle, fetchRawArticleWithObservation } from './articleFetch.ts';
 import type { Backends } from './contract.ts';
 import { reprofileSite, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
 import { createApp } from './server.ts';
@@ -804,43 +802,7 @@ program
       }
       const log: Logger = siteLogger(site);
       const band = delayBandMs(siteCfg, config.defaults.scrape_delay);
-      const rawBackends = buildBackends(config, log);
-      const backends = withRateLimit(rawBackends, band, site, log);
-      let captureObservation: { status: number | null; finalUrl: string | null } | null = null;
-      const plainCapture = new PlainBackend(config.backends.plain);
-      const camofoxCapture = new CamofoxBackend(config.backends.camofox);
-      const captureBase: Backends = {
-        ...rawBackends,
-        plain: {
-          ...rawBackends.plain,
-          async fetch(url, opts) {
-            const result = await plainCapture.fetchDocument(url, opts);
-            captureObservation = { status: result.status, finalUrl: result.finalUrl };
-            return result.html;
-          },
-        },
-        camofox: {
-          ...rawBackends.camofox,
-          async fetch(url, opts) {
-            const result = await camofoxCapture.fetchDocument(url, opts);
-            captureObservation = { status: result.status, finalUrl: result.finalUrl };
-            return result.html;
-          },
-        },
-        firecrawl: {
-          ...rawBackends.firecrawl,
-          async scrape(url, opts) {
-            const result = await rawBackends.firecrawl.scrape(url, opts);
-            const reportedUrl = result.metadata?.['url'];
-            captureObservation = {
-              status: null,
-              finalUrl: typeof reportedUrl === 'string' && reportedUrl.length > 0 ? reportedUrl : null,
-            };
-            return result;
-          },
-        },
-      };
-      const captureBackends = withRateLimit(captureBase, band, site, log);
+      const backends = withRateLimit(buildBackends(config, log), band, site, log);
       let changed = 0;
       let same = 0;
       let failed = 0;
@@ -866,11 +828,10 @@ program
           const existingCaptureFetch = Boolean(recordedRawPath && expectedRaw && expectedRaw.version !== null);
           try {
             if (existingCaptureFetch) {
-              captureObservation = null;
-              raw = await fetchRawArticle(captureBackends, engine as string, row.url);
-              observedCapture = captureObservation as { status: number | null; finalUrl: string | null } | null;
+              const fetched = await fetchRawArticleWithObservation(backends, engine as string, row.url);
+              raw = fetched.html;
+              observedCapture = { status: fetched.status, finalUrl: fetched.finalUrl };
               if (
-                observedCapture &&
                 observedCapture.status !== null &&
                 (observedCapture.status < 200 || observedCapture.status >= 300)
               ) {
@@ -941,16 +902,27 @@ program
               return null;
             }
           })();
+          const guarded = opts.refetch && existingRaw !== null;
+          if (guarded && !observedDestination) {
+            failed++;
+            console.log(`FAIL refetched HTML destination unknown ${row.url}`);
+            continue;
+          }
           const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, log });
           const meta = extractMetadata(raw, observedDestination ?? row.url);
           const newContent = cleaned ? withHeroImage(cleaned.content, meta.image, row.url) : null;
-          const guarded = opts.refetch && existingRaw !== null;
           if (guarded) {
-            const identityOrigin = observedDestination ?? row.url;
+            const identityUrl = new URL(observedDestination as string);
+            const canonicalHost = (value: URL): string => value.host.replace(/^www\./i, '');
             const sameOrigin = (candidate: string | undefined): candidate is string => {
               if (!candidate) return false;
               try {
-                return new URL(candidate).origin === new URL(identityOrigin).origin;
+                const parsed = new URL(candidate);
+                return (
+                  parsed.protocol === identityUrl.protocol &&
+                  parsed.port === identityUrl.port &&
+                  canonicalHost(parsed) === canonicalHost(identityUrl)
+                );
               } catch {
                 return false;
               }
@@ -965,6 +937,7 @@ program
                 const normalize = (value: string) => {
                   const parsed = new URL(normalizeUrl(value));
                   parsed.pathname = parsed.pathname.replace(/\/+$/, '');
+                  parsed.hostname = parsed.hostname.replace(/^www\./i, '');
                   return parsed.toString();
                 };
                 return normalize(candidate) === normalize(row.url);
@@ -979,7 +952,7 @@ program
             }
             const finalText = cleaned ? textFromHtml(cleaned.content) : '';
             const verdict = cleaned ? looksLikeJunkBody(finalText, cleaned.content) : null;
-            const picture = cleaned && newContent ? looksLikePictureItem(newContent, finalText) : false;
+            const picture = cleaned ? looksLikePictureItem(cleaned.content, finalText) : false;
             const accessWall = cleaned ? looksLikeAccessWall(finalText) : false;
             const footerPlate = cleaned ? looksLikeFooterPlate(finalText) : false;
             const paywalled = cleaned ? isPaywalledText(cleaned.text, siteCfg) : false;
