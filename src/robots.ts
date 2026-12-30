@@ -94,6 +94,8 @@ export type RobotsCheckWithSitemaps = RobotsCheckResult & {
 export interface CheckAddRobotsOptions {
   /** Optional Add pacing, applied before the per-request timeout starts. */
   beforeRequest?: (url: string) => Promise<unknown>;
+  /** Optional synchronous pre-dispatch guard run in the same turn as fetch. */
+  beforeDispatch?: (url: string) => void;
   /** The URL being added — its origin hosts robots.txt, its path+query
    *  (and each redirect target along its chain) is matched against the
    *  rules. */
@@ -307,6 +309,7 @@ async function loadOriginRobots(
 ): Promise<OriginRobots> {
   const robotsUrl = `${origin}/robots.txt`;
   if (opts.beforeRequest) await opts.beforeRequest(robotsUrl);
+  opts.beforeDispatch?.(robotsUrl);
   let res: Response;
   try {
     res = await fetchFn(robotsUrl, {
@@ -442,6 +445,7 @@ export async function checkAddRobots(
     }
 
     if (opts.beforeRequest) await opts.beforeRequest(current.href);
+    opts.beforeDispatch?.(current.href);
     let probe: Response;
     try {
       probe = await fetchFn(current.href, {

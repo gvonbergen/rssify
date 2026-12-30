@@ -103,32 +103,35 @@ async function runOneDelayPerFetch<T>(
     (error) => { failure = error; settled = true; },
   );
   try {
+    let completed = 0;
     await waitFor(() => timers.size > 0 || settled);
     assert.equal(settled, false, 'add completed before its first pacing delay');
     assert.equal(fetched.length, 0, 'first request dispatched before its pacing delay');
     let dispatches = 0;
     while (!settled) {
       await waitFor(() => timers.size > 0 || settled);
+      assert.equal(fetched.length, completed, 'request dispatched between pacing boundaries');
       if (settled) break;
       const timer = earliestTimer();
       assert.ok(timer, 'expected a pending pacing timer');
       const [id, entry] = timer;
       assert.equal(entry.due - now, delayMs, `expected a ${delayMs}ms pacing delay`);
-      const before: number = fetched.length;
       now = entry.due - 1;
-      assert.equal(fetched.length, before, `request dispatched before ${delayMs}ms pacing delay`);
+      assert.equal(fetched.length, completed, `request dispatched before ${delayMs}ms pacing delay`);
       now = entry.due;
       timers.delete(id);
       entry.fn();
       await flush();
+      completed++;
       assert.equal(
         fetched.length,
-        before + 1,
+        completed,
         `expected exactly one request at the ${delayMs}ms pacing boundary`,
       );
       dispatches++;
       assert.ok(dispatches < 100, 'pacing loop did not converge');
     }
+    assert.equal(fetched.length, completed, 'request dispatched without pacing');
     if (failure) throw failure;
     return result;
   } finally {
@@ -2429,6 +2432,57 @@ test('plain Add sleeps once per dispatch from robots through sitemap inventory',
       rmSync(join(ROOT, 'sites', `${siteId}.ts`), { force: true });
       rmSync(join(ROOT, 'sites', `${siteId}.config.json`), { force: true });
     }
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('plain Add rechecks sitemap cooldown after the preflight pacing wait', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, {
+    engine: 'plain',
+    scrape_delay: { lower_sec: 0.001, upper_sec: 0.001 },
+  });
+  const host = 'cooldown-during-wait.test';
+  const origin = `https://${host}`;
+  const stub = stubFetch((url) => {
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map<number, { due: number; fn: () => void }>();
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    const id = nextId++;
+    timers.set(id, { due: now + Number(ms ?? 0), fn: () => fn(...args) });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  }) as unknown as typeof setTimeout;
+  globalThis.clearTimeout = ((id: unknown) => {
+    timers.delete(Number(id));
+  }) as typeof clearTimeout;
+  const flush = async (): Promise<void> => {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  let failure: unknown;
+  try {
+    const promise = add(db, config, `${origin}/news`, 'Cooldown').catch((e: unknown) => {
+      failure = e;
+    });
+    for (let i = 0; i < 10000 && timers.size === 0 && failure === undefined; i++) await flush();
+    assert.ok(timers.size > 0, 'expected a pending preflight pacing timer');
+    sitemapBackoffSet(db, host, Date.now() + 60_000);
+    const entry = [...timers.values()].sort((a, b) => a.due - b.due)[0];
+    now = entry.due;
+    timers.clear();
+    entry.fn();
+    await promise;
+    assert.match(String((failure as Error)?.message ?? ''), /sitemap cooldown/);
+    assert.deepEqual(stub.fetched, []);
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    stub.restore();
     db.close();
     await removeTempDir(dir);
   }

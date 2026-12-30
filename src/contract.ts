@@ -288,13 +288,9 @@ export function formatSitemapDeadline(notBefore: number): string {
 }
 
 export class LocalDispatchCooldownError extends Error {
-  readonly host: string;
-  readonly notBefore: number;
   constructor(host: string, notBefore: number) {
     super(`Publisher sitemap cooldown for ${host} is active; retry at or after ${formatSitemapDeadline(notBefore)}`);
     this.name = 'LocalDispatchCooldownError';
-    this.host = host;
-    this.notBefore = notBefore;
   }
 }
 

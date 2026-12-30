@@ -829,8 +829,6 @@ export async function add(
       : storedSiteConfig;
     savedArticlePolicy = articlePolicySnapshot(storedSiteConfig);
   }
-  const cooldownFailure = (hostname: string, until: number): LocalDispatchCooldownError =>
-    new LocalDispatchCooldownError(hostname, until);
   // A prior sitemap 429 applies to the submitted host before any publisher
   // request, even when --force overrides robots rules. Discovery and inventory
   // retain their own checks in case the cooldown changes later in the Add.
@@ -840,7 +838,7 @@ export async function add(
     const retryAt = formatSitemapDeadline(notBefore);
     log.push(`host=${host} retryAt=${retryAt} sitemap: registration skipped — host cooldown active`);
     emit?.({ stage: 'sitemap-cooldown' });
-    throw cooldownFailure(host, notBefore);
+    throw new LocalDispatchCooldownError(host, notBefore);
   }
   const assertRequestCooldown = (requestUrl: string): void => {
     let requestHost: string;
@@ -853,7 +851,7 @@ export async function add(
     if (until > nowMs()) {
       const retryAt = formatSitemapDeadline(until);
       log.push(`host=${requestHost} retryAt=${retryAt} sitemap: request skipped — host cooldown active`);
-      throw cooldownFailure(requestHost, until);
+      throw new LocalDispatchCooldownError(requestHost, until);
     }
   };
   const resolvedArticle = resolveArticleEngines(config, existingSite ? storedSiteConfig : {});
@@ -875,7 +873,6 @@ export async function add(
   });
   const beforeRequest = async (requestUrl: string): Promise<void> => {
     await preflightPacer(requestUrl);
-    assertRequestCooldown(requestUrl);
   };
   const guardPlain = (b: Backends): Backends => {
     const plain: Backends['plain'] = {
@@ -911,7 +908,7 @@ export async function add(
   const robots = await checkAddRobots({
     url,
     userAgent: crawlerUserAgent(config),
-    ...(engine === 'plain' ? { beforeRequest } : {}),
+    ...(engine === 'plain' ? { beforeRequest, beforeDispatch: assertRequestCooldown } : {}),
   });
   try {
     enforceAddRobots(robots, { url, force: opts.force, log });
