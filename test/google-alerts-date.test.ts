@@ -211,7 +211,6 @@ test('future Atom override falls back to the publisher date and healing clears p
   }
 });
 
-
 test('title-only repair matches never grant or overwrite Atom provenance', async () => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: [], store_raw: true });
@@ -276,10 +275,19 @@ test('reprocess keeps a repair committed while a refetch is pending', async () =
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: [], store_raw: true });
   const articlePath = join(dir, 'article.html');
+  const initialDate = '2026-12-25T10:00:00Z';
   let articleRequested!: () => void;
   const requested = new Promise<void>((resolve) => { articleRequested = resolve; });
   let releaseArticle!: () => void;
   const release = new Promise<void>((resolve) => { releaseArticle = resolve; });
+  let released = false;
+  const releaseOnce = () => {
+    if (!released) {
+      released = true;
+      releaseArticle();
+    }
+  };
+  let reprocess: Promise<unknown> | undefined;
   let articleUrl = '';
   let feedUrl = '';
   const server = createServer(async (req, res) => {
@@ -306,7 +314,7 @@ test('reprocess keeps a repair committed while a refetch is pending', async () =
       ...itemRow('googlenews', 'pending', articlePath),
       url: articleUrl,
       title: 'Alert headline',
-      published_at: Date.parse(pageDate),
+      published_at: Date.parse(initialDate),
       published_at_explicit: 0,
       first_seen: Date.parse(scrapeTime),
       content_hash: null,
@@ -316,22 +324,64 @@ test('reprocess keeps a repair committed while a refetch is pending', async () =
     await writeFile(configPath, YAML.stringify({ storage: config.storage, defaults: config.defaults }));
     await writeFile(envPath, '');
     const env = { ...process.env, RSSIFY_CONFIG_PATH: configPath, RSSIFY_ENV_PATH: envPath, RSSIFY_TEST: '1' };
-    const reprocess = promisify(execFile)(process.execPath, ['src/cli.ts', 'reprocess', 'googlenews', '--refetch'], { env });
+    reprocess = promisify(execFile)(process.execPath, ['src/cli.ts', 'reprocess', 'googlenews', '--refetch'], { env });
     await requested;
     await promisify(execFile)(process.execPath, ['src/cli.ts', 'gnews', 'repair-dates'], { env });
     assert.equal(getItem(db, 'googlenews', 'pending')?.published_at_explicit, 1);
-    releaseArticle();
+    releaseOnce();
     await reprocess;
     const row = getItem(db, 'googlenews', 'pending');
     assert.equal(row?.published_at, Date.parse(atomDate));
     assert.equal(row?.published_at_explicit, 1);
     assert.match(await readFile(articlePath, 'utf8'), /Recovered article body sentence/);
   } finally {
+    releaseOnce();
+    if (reprocess) await reprocess.catch(() => {});
     server.close();
     db.close();
     await removeTempDir(dir);
   }
 });
+
+for (const mode of ['success', '403', 'blocked'] as const) {
+  test(`rejected future Atom date does not re-enter as hint through ${mode} recovery`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'] });
+    t.mock.timers.setTime(Date.parse(scrapeTime));
+    const dir = await makeTempDir();
+    const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: [], store_raw: true });
+    const futureAtom = '2027-01-02T10:00:00Z';
+    const undatedPage = `<html><head><title>Publisher headline</title></head>
+<body><article><p>${'Recovered article body sentence. '.repeat(25)}</p></article></body></html>`;
+    const url = 'https://example.test/future-article';
+    const api = 'https://firecrawl.example.test';
+    config.backends.firecrawl = { ...config.backends.firecrawl, mode: 'cloud', base_url: api, api_key: 'test-key' };
+    try {
+      seedSite(db, 'example', 'latest');
+      t.mock.method(globalThis, 'fetch', async (input: string) => {
+        if (input === 'https://example.test/latest') {
+          return new Response(`<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Alert headline</title><link href="${url}"/><published>${futureAtom}</published></entry></feed>`);
+        }
+        if (input === url) {
+          if (mode === '403') return new Response(null, { status: 403 });
+          if (mode === 'blocked') return new Response(`<html><body><script src="/cdn-cgi/challenge-platform/test.js">${' '.repeat(200)}</script></body></html>`);
+          return new Response(undatedPage);
+        }
+        if (input === `${api}/v2/scrape`) {
+          return Response.json({ data: { rawHtml: undatedPage, metadata: { statusCode: 200 } } });
+        }
+        throw new Error(`unexpected fetch: ${input}`);
+      });
+      const result = await runSiteScrape(db, config, 'example');
+      assert.equal(result?.newItems, 1);
+      const stored = recentItems(db, 'example', null, 10)[0];
+      assert.equal(stored.published_at, Date.parse(scrapeTime));
+      assert.equal(stored.published_at_explicit, 0);
+    } finally {
+      db.close();
+      await removeTempDir(dir);
+    }
+  });
+}
 
 test('generic future page dates are not rewritten to first_seen at ingest', async (t) => {
   t.mock.timers.enable({ apis: ['Date'] });

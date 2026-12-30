@@ -326,11 +326,11 @@ export function insertItem(db: Db, it: ItemRow): void {
 export function deleteItem(db: Db, site: string, hash: string): number {
   return db.prepare('DELETE FROM items WHERE site=? AND hash=?').run(site, hash).changes;
 }
-export function updateItemPublishedAtByUrl(db: Db, site: string, url: string, publishedAt: number, explicit: 0 | 1 = 0): number {
-  return db.prepare('UPDATE items SET published_at=?, published_at_explicit=? WHERE site=? AND url=?').run(publishedAt, explicit, site, url).changes;
+export function updateItemPublishedAtByUrl(db: Db, site: string, url: string, publishedAt: number): number {
+  return db.prepare('UPDATE items SET published_at=?, published_at_explicit=1 WHERE site=? AND url=?').run(publishedAt, site, url).changes;
 }
-export function updateItemPublishedAtByHash(db: Db, site: string, hash: string, publishedAt: number, explicit: 0 | 1 = 0): number {
-  return db.prepare('UPDATE items SET published_at=?, published_at_explicit=? WHERE site=? AND hash=?').run(publishedAt, explicit, site, hash).changes;
+export function updateItemPublishedAtByHash(db: Db, site: string, hash: string, publishedAt: number): number {
+  return db.prepare('UPDATE items SET published_at=? WHERE site=? AND hash=? AND published_at_explicit=0').run(publishedAt, site, hash).changes;
 }
 export function addItemSection(db: Db, site: string, section: string, hash: string): void {
   db.prepare('INSERT OR IGNORE INTO item_sections (site,section,hash) VALUES (?,?,?)').run(site, section, hash);

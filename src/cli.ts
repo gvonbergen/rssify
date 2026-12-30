@@ -12,7 +12,6 @@ import {
   deleteOrphanItems,
   deleteSection,
   deleteSite,
-  getItem,
   getSection,
   getSite,
   insertSection,
@@ -523,10 +522,10 @@ program
             if (publishedAt > existing.first_seen + oneDayMs) continue;
             if (byUrl) {
               if (existing.published_at !== publishedAt || existing.published_at_explicit !== 1) {
-                changed += updateItemPublishedAtByUrl(db, GNEWS_SITE, url, publishedAt, 1);
+                changed += updateItemPublishedAtByUrl(db, GNEWS_SITE, url, publishedAt);
               }
             } else if (existing.published_at_explicit !== 1 && existing.published_at !== publishedAt) {
-              changed += updateItemPublishedAtByHash(db, GNEWS_SITE, existing.hash, publishedAt, 0);
+              changed += updateItemPublishedAtByHash(db, GNEWS_SITE, existing.hash, publishedAt);
             }
           }
         }
@@ -753,14 +752,13 @@ program
           // a byte/item budget so the leak dies with the worker, not the process.
           const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, log });
           const meta = extractMetadata(raw, row.url);
-          const current = getItem(db, site, row.hash) ?? row;
           const updates: Record<string, unknown> = {};
           if (cleaned) {
             // Mirror the scrape-time og:image hero recovery so reprocessed
             // articles gain the same hero image the scrape path would store.
             const newContent = withHeroImage(cleaned.content, meta.image, row.url);
             const newHash = sha1(newContent);
-            if (newHash !== current.content_hash) {
+            if (newHash !== row.content_hash) {
               const absContent = resolve(ROOT, row.content_path);
               mkdirSync(dirname(absContent), { recursive: true });
               writeFileSync(absContent, newContent, 'utf8');
@@ -768,8 +766,9 @@ program
             }
           }
           const oneDayMs = 24 * 60 * 60 * 1000;
-          if (!current.published_at_explicit && meta.publishedAt) {
-            const t = Date.parse(meta.publishedAt);
+          const pageDateMs = meta.publishedAt ? Date.parse(meta.publishedAt) : NaN;
+          let dateWritten: number | null = null;
+          if (Number.isFinite(pageDateMs)) {
             // Reprocess reads the page's metadata, whose visible-text fallback
             // grabs ANY in-text date (a law's effective date, an event
             // registration date) — including ones in the future. Mirror the
@@ -777,23 +776,28 @@ program
             // an article cannot have been published more than a day after it
             // was discovered, so a later page date is implausible and must
             // never move published_at (it bubbles to the top of feed/overview).
-            if (
-              Number.isFinite(t) &&
-              t !== current.published_at &&
-              t <= current.first_seen + oneDayMs
-            ) {
-              updates.published_at = t;
-            }
+            const pageUpdate = db.prepare(
+              `UPDATE items SET published_at=?
+               WHERE site=? AND hash=?
+                 AND published_at_explicit=0
+                 AND (published_at IS NULL OR published_at != ?)
+                 AND (published_at IS NULL OR published_at <= first_seen + ?)
+                 AND ? <= first_seen + ?`,
+            ).run(pageDateMs, site, row.hash, pageDateMs, oneDayMs, pageDateMs, oneDayMs);
+            if (pageUpdate.changes > 0) dateWritten = pageDateMs;
           }
-          if (current.published_at !== null && current.published_at > current.first_seen + oneDayMs) {
-            updates.published_at = current.first_seen;
-            updates.published_at_explicit = 0;
-          }
-          if ((!current.title || current.title === 'Untitled') && meta.title) {
+          const futureReset = db.prepare(
+            `UPDATE items SET published_at=first_seen, published_at_explicit=0
+             WHERE site=? AND hash=?
+               AND published_at IS NOT NULL
+               AND published_at > first_seen + ?`,
+          ).run(site, row.hash, oneDayMs);
+          if (futureReset.changes > 0) dateWritten = row.first_seen;
+          if ((!row.title || row.title === 'Untitled') && meta.title) {
             updates.title = meta.title;
           }
           const keys = Object.keys(updates);
-          if (keys.length === 0) {
+          if (keys.length === 0 && dateWritten === null) {
             same++;
             continue;
           }
@@ -806,10 +810,8 @@ program
           }
           const bits = [
             updates.content_hash ? 'content' : '',
-            updates.published_at
-              ? `date=${new Date(updates.published_at as number).toISOString()}`
-              : '',
-            updates.title ? `title` : '',
+            dateWritten !== null ? `date=${new Date(dateWritten).toISOString()}` : '',
+            updates.title ? 'title' : '',
           ].filter(Boolean);
           console.log(`updated [${bits.join(', ')}] ${row.url}`);
         } catch (e) {
