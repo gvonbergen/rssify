@@ -451,6 +451,64 @@ test('exact-URL repair keeps an already eligible verified date across topics', a
   }
 });
 
+const conflictingTopics = [
+  { section: 'alerts-a', path: '/feed-a', published: '2026-12-30T10:00:00Z' },
+  { section: 'alerts-b', path: '/feed-b', published: '2026-12-28T10:00:00Z' },
+];
+
+for (const orderedTopics of [conflictingTopics, [...conflictingTopics].reverse()]) {
+  test(`conflicting eligible Atom dates leave a legacy row unverified (${orderedTopics.map((t) => t.section).join(' then ')})`, async () => {
+    const dir = await makeTempDir();
+    const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: [], store_raw: true });
+    const articlePath = join(dir, 'article.html');
+    const articleUrl = 'https://example.test/conflicting-article';
+    const initialDate = Date.parse('2026-12-27T10:00:00Z');
+    const server = createServer((req, res) => {
+      const topic = conflictingTopics.find((t) => t.path === req.url);
+      res.end(`<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Alert headline</title><link href="${articleUrl}"/><published>${topic?.published ?? '2026-12-25T10:00:00Z'}</published></entry></feed>`);
+    });
+    try {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      assert.ok(address && typeof address !== 'string');
+      const base = `http://127.0.0.1:${address.port}`;
+      await writeFile(articlePath, '<p>Legacy content</p>');
+      insertSite(db, { ...siteRow('googlenews'), module_path: 'sites/googlenews.ts' });
+      orderedTopics.forEach((topic, index) => {
+        insertSection(db, {
+          ...sectionRow('googlenews', topic.section),
+          index_url: `${base}${topic.path}`,
+          created_at: 1_700_000_000_001 + index,
+        });
+      });
+      insertItem(db, {
+        ...itemRow('googlenews', 'legacy-conflict', articlePath),
+        url: articleUrl,
+        title: 'Alert headline',
+        published_at: initialDate,
+        published_at_explicit: 0,
+        first_seen: Date.parse(scrapeTime),
+      });
+
+      const configPath = join(dir, 'config.yaml');
+      const envPath = join(dir, '.env');
+      await writeFile(configPath, YAML.stringify({ storage: config.storage, defaults: config.defaults }));
+      await writeFile(envPath, '');
+      await promisify(execFile)(process.execPath, ['src/cli.ts', 'gnews', 'repair-dates'], {
+        env: { ...process.env, RSSIFY_CONFIG_PATH: configPath, RSSIFY_ENV_PATH: envPath, RSSIFY_TEST: '1' },
+      });
+      const row = getItem(db, 'googlenews', 'legacy-conflict');
+      assert.equal(row?.published_at, initialDate);
+      assert.equal(row?.published_at_explicit, 0);
+    } finally {
+      server.close();
+      db.close();
+      await removeTempDir(dir);
+    }
+  });
+}
+
 test('generic future page dates are not rewritten to first_seen at ingest', async (t) => {
   t.mock.timers.enable({ apis: ['Date'] });
   t.mock.timers.setTime(Date.parse(scrapeTime));
