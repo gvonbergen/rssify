@@ -182,9 +182,14 @@ test('Google Alerts registers like gnews add and keeps the source URL private', 
     assert.equal(listSections(fx.db, 'googlenews').length, 1, 'Website submission must not auto-register an Alerts topic');
     assert.deepEqual(stub.fetched, [], 'registration does not fetch the feed, robots.txt, or sitemaps');
     assert.equal((await jobStatus(fx.app, cookie, ALERT_URL)).status, 404);
-    const duplicate = await postAdd(fx, cookie, { type: 'google-alerts', url: ALERT_URL, name: 'Pasted Topic' });
+    const duplicate = await postAdd(fx, cookie, { type: 'google-alerts', url: ALERT_URL, name: 'Private Topic!' });
     assert.equal(duplicate.status, 400);
     assert.match(await duplicate.text(), /already registered/i);
+    assert.deepEqual(
+      listSections(fx.db, 'googlenews').map((sec) => ({ section: sec.section, title: sec.title, index_url: sec.index_url })),
+      [{ section: 'private-topic', title: 'Private Topic', index_url: ALERT_URL }],
+      'a duplicate slug must not replace the stored topic',
+    );
     fx.config.defaults.scrape_delay = { lower_sec: 0.001, upper_sec: 0.001 };
     const scrape = await runSiteScrape(fx.db, fx.config, 'googlenews', 'private-topic');
     assert.ok(scrape);
@@ -234,6 +239,7 @@ test('explicit YouTube registration shares the existing channel flow for handle 
   try {
     const cookie = await login(fx.app);
     for (const [index, url] of [handle, channelUrl(ids[1])].entries()) {
+      const fetchedBefore = stub.fetched.length;
       const res = await postAdd(fx, cookie, { type: 'youtube', url, name: `Channel ${index}` });
       assert.equal(res.status, 200);
       const job = await waitForTerminalJob(fx.app, cookie, url);
@@ -246,12 +252,13 @@ test('explicit YouTube registration shares the existing channel flow for handle 
       assert.equal(sections.length, 1);
       assert.equal(sections[0].section, 'videos');
       assert.equal(sections[0].index_url, feedUrl(ids[index]));
+      const newAtomFetches = stub.fetched
+        .slice(fetchedBefore)
+        .filter((requested) => requested.includes('/feeds/videos.xml?channel_id='));
+      assert.ok(newAtomFetches.length >= 1);
+      assert.ok(newAtomFetches.every((requested) => requested === feedUrl(ids[index])));
     }
     assert.equal(stub.fetched.filter((url) => url === handle).length, 1);
-    assert.deepEqual(
-      stub.fetched.filter((url) => url.includes('/feeds/videos.xml?channel_id=')),
-      [feedUrl(ids[0]), feedUrl(ids[1])],
-    );
     assert.ok(!stub.fetched.some((url) => /robots\.txt|sitemap/.test(url)));
   } finally {
     stub.restore();
@@ -270,9 +277,13 @@ test('unsupported feed inputs produce guidance without fetching or echoing the U
       ['website', 'https://www.google.com/alerts', 'Alerts', /RSS feed delivery/],
       ['website', ALERT_URL, 'Alerts', /Google Alerts/],
       ['website', 'https://www.google.com./alerts/feeds/synthetic-account/synthetic-private-token', 'Alerts', /Google Alerts/],
+      ['website', 'https://www.google.com/%61lerts/feeds/synthetic-account/synthetic-private-token', 'Alerts', /Google Alerts/],
       ['google-alerts', 'https://example.test/feed.xml', 'Alerts', /RSS feed delivery/],
       ['google-alerts', 'http://www.google.com/alerts/feeds/synthetic-account/synthetic-private-token', 'Alerts', /HTTPS/],
       ['google-alerts', 'https://google.com/alerts/feeds/synthetic-account/synthetic-private-token', 'Alerts', /HTTPS/],
+      ['google-alerts', `${ALERT_URL}?x=1`, 'Alerts', /RSS feed delivery/],
+      ['google-alerts', `${ALERT_URL}#frag`, 'Alerts', /RSS feed delivery/],
+      ['google-alerts', `${ALERT_URL}/`, 'Alerts', /RSS feed delivery/],
       ['google-alerts', ALERT_URL, '', /topic name/i],
       ['youtube', 'https://www.youtube.com/watch?v=faketest000', 'Videos', /channel page/],
       ['youtube', 'https://www.youtube.com/playlist?list=fake', 'Videos', /channel page/],

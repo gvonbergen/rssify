@@ -5,10 +5,18 @@ export const GOOGLE_ALERTS_SITE = 'googlenews';
 export const GOOGLE_ALERTS_HOME = 'https://www.google.com/alerts';
 export const GOOGLE_ALERTS_TITLE = 'Google Alerts';
 
+function normalizedPathForDetection(pathname: string): string {
+  try {
+    return decodeURIComponent(pathname);
+  } catch {
+    return pathname;
+  }
+}
+
 export function isGoogleAlertsPage(url: URL): boolean {
   const hostname = url.hostname.replace(/\.+$/, '').toLowerCase();
   return (hostname === 'google.com' || hostname === 'www.google.com') &&
-    /^\/alerts(?:\/|$)/i.test(url.pathname);
+    /^\/alerts(?:\/|$)/i.test(normalizedPathForDetection(url.pathname));
 }
 
 export function displaySiteTitle(site: string, title: string | null | undefined): string {
@@ -19,7 +27,8 @@ export function displaySiteTitle(site: string, title: string | null | undefined)
 export function isGoogleAlertsFeed(url: URL): boolean {
   return url.protocol === 'https:' && url.hostname === 'www.google.com' &&
     !url.username && !url.password && !url.port &&
-    /^\/alerts\/feeds\/[\w-]+\/[\w-]+\/?$/.test(url.pathname);
+    url.search === '' && url.hash === '' &&
+    /^\/alerts\/feeds\/[\w-]+\/[\w-]+$/.test(url.pathname);
 }
 
 export class GoogleAlertsRegistrationError extends Error {

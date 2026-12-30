@@ -815,7 +815,9 @@
       try {
         const u = new URL(value);
         const hostname = u.hostname.replace(/\.+$/, '').toLowerCase();
-        return (hostname === 'google.com' || hostname === 'www.google.com') && /^\/alerts(?:\/|$)/i.test(u.pathname);
+        let pathname = u.pathname;
+        try { pathname = decodeURIComponent(pathname); } catch { /* keep raw path */ }
+        return (hostname === 'google.com' || hostname === 'www.google.com') && /^\/alerts(?:\/|$)/i.test(pathname);
       } catch {
         return false;
       }
@@ -1002,20 +1004,32 @@
       const alertsSubmission = selectedType === 'google-alerts' || looksLikeGoogleAlertsUrl(url);
       if (res.ok && isJson(res)) {
         const data = await res.json().catch(() => null);
-        if (data && data.status === 'registered') {
-          reportRegistered(data.result, 'Google Alerts', alertsSubmission);
+        if (alertsSubmission) {
+          const result = data && data.status === 'registered' ? data.result : null;
+          const section = result && typeof result.section === 'string' ? result.section : '';
+          if (result && result.site === 'googlenews' && /^[a-z0-9-]{1,40}$/.test(section)) {
+            reportRegistered({ site: 'googlenews', section }, 'Google Alerts', true);
+            return;
+          }
+          if (submitBtn) submitBtn.removeAttribute('aria-disabled');
+          setStatus('');
+          showAlert('Could not confirm the Google Alerts registration — check the Feeds list before submitting again.');
           return;
         }
         const recognizedJob = data && (data.status === 'started' || data.status === 'already-running');
-        if (alertsSubmission || !recognizedJob) {
+        if (!recognizedJob) {
           if (submitBtn) submitBtn.removeAttribute('aria-disabled');
           setStatus('');
-          showAlert(alertsSubmission
-            ? 'Could not confirm the Google Alerts registration — check the Feeds list before submitting again.'
-            : (data && typeof data.error === 'string' ? data.error : 'Add failed (HTTP ' + res.status + ').'));
+          showAlert(data && typeof data.error === 'string' ? data.error : 'Add failed (HTTP ' + res.status + ').');
           return;
         }
-        const jobUrl = data.url || url;
+        const jobUrl = typeof data.url === 'string' && data.url ? data.url : url;
+        if (looksLikeGoogleAlertsUrl(jobUrl)) {
+          if (submitBtn) submitBtn.removeAttribute('aria-disabled');
+          setStatus('');
+          showAlert('Could not follow the add job — check the Feeds list before submitting again.');
+          return;
+        }
         store.set(URL_KEY, jobUrl);
         if (data.status === 'already-running') {
           setStatus('An add of ' + jobUrl + ' is already running — following its progress.');
