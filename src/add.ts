@@ -62,7 +62,7 @@ import type {
   SitemapSourceRecord,
   SitemapStore,
 } from './contract.ts';
-import { LocalDispatchCooldownError } from './contract.ts';
+import { LocalDispatchCooldownError, formatSitemapDeadline } from './contract.ts';
 import { isGoogleAlertsFeedPath } from './googleAlerts.ts';
 
 /** Shared module implementing the `youtube-channel` source type: every
@@ -835,9 +835,9 @@ export async function add(
   // request, even when --force overrides robots rules. Discovery and inventory
   // retain their own checks in case the cooldown changes later in the Add.
   const host = parsedUrl?.hostname;
-  const notBefore = host ? sitemapBackoffGet(db, host) : 0;
+  const notBefore = host && config.defaults.engine === 'plain' ? sitemapBackoffGet(db, host) : 0;
   if (host && notBefore > nowMs()) {
-    const retryAt = new Date(notBefore).toISOString();
+    const retryAt = formatSitemapDeadline(notBefore);
     log.push(`host=${host} retryAt=${retryAt} sitemap: registration skipped — host cooldown active`);
     emit?.({ stage: 'sitemap-cooldown' });
     throw cooldownFailure(host, notBefore);
@@ -851,7 +851,7 @@ export async function add(
     }
     const until = sitemapBackoffGet(db, requestHost);
     if (until > nowMs()) {
-      const retryAt = new Date(until).toISOString();
+      const retryAt = formatSitemapDeadline(until);
       log.push(`host=${requestHost} retryAt=${retryAt} sitemap: request skipped — host cooldown active`);
       throw cooldownFailure(requestHost, until);
     }
@@ -862,9 +862,19 @@ export async function add(
   const engine = config.defaults.engine;
   const band = delayBandMs(mergedSiteConfig, config.defaults.scrape_delay);
   const pacingLog = rateLimitLogger(log);
-  const pace = requestPacer(band, pacingLog);
+  const preflightPacer = requestPacer(band, {
+    info: (...args: unknown[]) => {
+      const [fields, ...rest] = args;
+      if (fields && typeof fields === 'object' && 'url' in fields) {
+        const { url: _url, ...withoutUrl } = fields as Record<string, unknown>;
+        pacingLog.info(withoutUrl, ...rest);
+      } else {
+        pacingLog.info(...args);
+      }
+    },
+  });
   const beforeRequest = async (requestUrl: string): Promise<void> => {
-    await pace(requestUrl);
+    await preflightPacer(requestUrl);
     assertRequestCooldown(requestUrl);
   };
   const guardPlain = (b: Backends): Backends => {

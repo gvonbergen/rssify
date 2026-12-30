@@ -1866,7 +1866,7 @@ async function collectSelectedSource(
         ctx.engine,
       );
     } catch (e) {
-      if (e instanceof SitemapThrottledError || e instanceof LocalDispatchCooldownError) throw e;
+      if (e instanceof SitemapThrottledError) throw e;
       result = {
         status: 'unavailable',
         url: source.url,

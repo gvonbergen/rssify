@@ -1132,7 +1132,7 @@ backends are wrapped with the shared `withRateLimit` wrapper over the
 effective `scrape_delay` band (site override, else global default), so every
 sitemap probe and page fetch sleeps in the band first, with no second sleep
 in discovery. Plain Add also applies that band before each robots preflight
-request and the Mode-A snapshot. Before preflight, generic Add checks the
+request and the Mode-A snapshot. Before preflight, plain Add checks the
 submitted hostname's saved sitemap cooldown and reports its retry time
 without sending any publisher requests if it is still active.
 

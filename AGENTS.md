@@ -269,7 +269,7 @@ When updating this file, preserve this bar for all agents and keep entries conci
 - Add-time dry runs wrap their backends with the SAME `withRateLimit` +
   `delayBandMs` pacing the runtime applies (`src/add.ts`); never add a sleep
   inside discovery. Plain Add also uses that delay band for robots preflight
-  and the Mode-A snapshot. Generic Add checks the saved sitemap cooldown for
+  and the Mode-A snapshot. Plain Add checks the saved sitemap cooldown for
   the submitted host before preflight.
 - Target-site sitemap HTTP 429 is throttling, not "unavailable": the internal
   `SitemapThrottledError` stops every remaining probe (index children
