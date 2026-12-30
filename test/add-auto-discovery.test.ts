@@ -7,7 +7,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.ts';
 import { ROOT } from '../src/logger.ts';
-import { getSite, insertSection, insertSite, listSections, listSitemapSources, openDb, updateSiteConfig, updateSitemapSourceSelections, upsertSitemapSources } from '../src/db.ts';
+import { getSite, insertSection, insertSite, listSections, listSitemapSources, openDb, sitemapBackoffGet, updateSiteConfig, updateSitemapSourceSelections, upsertSitemapSources } from '../src/db.ts';
 import { runSiteScrape } from '../src/scraper.ts';
 import { makeTempDir, openTempDb, removeTempDir, sectionRow, siteRow } from './helpers.ts';
 
@@ -2270,6 +2270,76 @@ test('add-time discovery paces its sitemap requests with the effective page dela
         `expected a pacing sleep before ${path}; log: ${result.log.join('\n')}`,
       );
     }
+  } finally {
+    stub.restore();
+    if (siteId) {
+      rmSync(join(ROOT, 'sites', `${siteId}.ts`), { force: true });
+      rmSync(join(ROOT, 'sites', `${siteId}.config.json`), { force: true });
+    }
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('plain Add selects cached eligible children after an inventory 429 without further requests', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', discover_max: 3 });
+  const host = 'cached-inventory.test';
+  const origin = `https://${host}`;
+  const index = `${origin}/advertised.xml`;
+  const throttled = `${origin}/sitemap.xml`;
+  const uncached = `${origin}/uncached.xml`;
+  const maps = Array.from({ length: 4 }, (_, i) => `${origin}/articles-${i + 1}.xml`);
+  const articles = maps.map((_, i) => `${origin}/news/2026-08-01/headline-${i + 1}`);
+  // Discovery's 20-child budget leaves the final child uncached; inventory
+  // would sample it because it is at the end of the index.
+  const unavailable = Array.from({ length: 16 }, (_, i) => `${origin}/missing-${i + 1}.xml`);
+  const xml = (body: string) => new Response(body, { headers: { 'content-type': 'application/xml' } });
+  let throttleAt = 0;
+  const stub = stubFetch((url) => {
+    if (url === `${origin}/robots.txt`) return new Response(`User-agent: *\nDisallow:\nSitemap: ${index}\n`);
+    if (url === `${origin}/news`) return new Response(PACED_INDEX_HTML, { headers: { 'content-type': 'text/html' } });
+    if (url === index) {
+      const children = [...maps, ...unavailable, uncached];
+      return xml(`<sitemapindex>${children.map((child) => `<sitemap><loc>${child}</loc></sitemap>`).join('')}</sitemapindex>`);
+    }
+    const i = maps.indexOf(url);
+    if (i !== -1) return xml(`<urlset><url><loc>${articles[i]}</loc></url></urlset>`);
+    if (unavailable.includes(url)) return new Response('', { status: 404 });
+    if (articles.includes(url)) return new Response(pacedArticleHtml('Headline'), { headers: { 'content-type': 'text/html' } });
+    if (url === throttled) {
+      throttleAt = Date.now();
+      return new Response('', { status: 429, headers: { 'Retry-After': '7' } });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  let siteId = '';
+  let inventoryState: string | undefined;
+  try {
+    const result = await add(db, config, `${origin}/news`, 'Cached Inventory', {
+      onEvent: (event) => {
+        if (event.stage === 'sitemap-inventory') inventoryState = event.sitemapInventory;
+      },
+    });
+    siteId = result.site;
+    assert.ok(getSite(db, siteId));
+    assert.equal(inventoryState, 'throttled');
+    assert.ok(result.log.some((line) => line.startsWith('sitemap inventory warning:') && line.includes(throttled)));
+    assert.equal(stub.fetched.at(-1), throttled);
+    assert.ok(throttleAt > 0 && sitemapBackoffGet(db, host) >= throttleAt + 7000);
+    assert.ok(sitemapBackoffGet(db, host) <= Date.now() + 7000);
+    for (const url of [index, ...maps, throttled]) {
+      assert.equal(stub.fetched.filter((fetched) => fetched === url).length, 1, url);
+    }
+    assert.ok(!stub.fetched.includes(uncached));
+    const records = listSitemapSources(db, siteId);
+    assert.deepEqual(records.filter((row) => row.selected).map((row) => row.url).sort(), [index, ...maps].sort());
+    for (const url of maps) {
+      const row = records.find((record) => record.url === url);
+      assert.equal(row?.state, 'verified', url);
+      assert.equal(row?.parentUrl, index, url);
+    }
+    assert.equal(records.find((row) => row.url === uncached)?.state, 'unverified');
   } finally {
     stub.restore();
     if (siteId) {
