@@ -690,6 +690,7 @@ const incompleteEvidenceCases = [
     secondFeed: '<html><body>Sign in to continue</body></html>',
     expectedDate: Date.parse('2026-12-28T10:00:00Z'),
     expectedExplicit: 0,
+    expectedSkipped: 1,
   },
   {
     label: 'HTTP 503 topic response',
@@ -697,36 +698,42 @@ const incompleteEvidenceCases = [
     secondStatus: 503,
     expectedDate: Date.parse('2026-12-28T10:00:00Z'),
     expectedExplicit: 0,
+    expectedSkipped: 1,
   },
   {
     label: 'truncated Atom topic response',
     secondFeed: '<feed xmlns="http://www.w3.org/2005/Atom">',
     expectedDate: Date.parse('2026-12-28T10:00:00Z'),
     expectedExplicit: 0,
+    expectedSkipped: 1,
   },
   {
     label: 'truncated Atom topic response after child',
     secondFeed: '<feed xmlns="http://www.w3.org/2005/Atom"><entry><link href="https://example.test/article"/>',
     expectedDate: Date.parse('2026-12-28T10:00:00Z'),
     expectedExplicit: 0,
+    expectedSkipped: 1,
   },
   {
     label: 'valid empty Atom feed',
     secondFeed: '<feed xmlns="http://www.w3.org/2005/Atom"></feed>',
     expectedDate: Date.parse('2026-12-28T10:00:00Z'),
     expectedExplicit: 0,
+    expectedSkipped: 0,
   },
   {
     label: 'self-closing empty Atom feed',
     secondFeed: '<feed xmlns="http://www.w3.org/2005/Atom"/>',
     expectedDate: Date.parse('2026-12-28T10:00:00Z'),
     expectedExplicit: 0,
+    expectedSkipped: 0,
   },
   {
     label: 'empty Atom feed followed by comment',
     secondFeed: '<feed xmlns="http://www.w3.org/2005/Atom"></feed><!-- cached -->',
     expectedDate: Date.parse('2026-12-28T10:00:00Z'),
     expectedExplicit: 0,
+    expectedSkipped: 0,
   },
 ];
 
@@ -770,9 +777,12 @@ for (const testCase of incompleteEvidenceCases) {
       const envPath = join(dir, '.env');
       await writeFile(configPath, YAML.stringify({ storage: config.storage, defaults: config.defaults }));
       await writeFile(envPath, '');
-      await promisify(execFile)(process.execPath, ['src/cli.ts', 'gnews', 'repair-dates'], {
+      const output = await promisify(execFile)(process.execPath, ['src/cli.ts', 'gnews', 'repair-dates'], {
         env: { ...process.env, RSSIFY_CONFIG_PATH: configPath, RSSIFY_ENV_PATH: envPath, RSSIFY_TEST: '1' },
       });
+      const skippedMatch = /(\d+) skipped topics/.exec(output.stdout);
+      assert.ok(skippedMatch, output.stdout);
+      assert.equal(Number(skippedMatch[1]), testCase.expectedSkipped);
       const row = getItem(db, 'googlenews', 'evidence');
       assert.equal(row?.published_at, testCase.expectedDate);
       assert.equal(row?.published_at_explicit, testCase.expectedExplicit);
@@ -1068,6 +1078,57 @@ export default {
     }
   });
 }
+
+test('repair exits nonzero for a sole failed topic and zero for a sole valid empty feed', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: [], store_raw: true });
+  let feedStatus = 503;
+  let feedBody = 'Service unavailable';
+  const server = createServer((_req, res) => {
+    res.statusCode = feedStatus;
+    res.end(feedBody);
+  });
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const base = `http://127.0.0.1:${address.port}`;
+    insertSite(db, { ...siteRow('googlenews'), module_path: 'sites/googlenews.ts' });
+    insertSection(db, { ...sectionRow('googlenews', 'alerts'), index_url: `${base}/feed` });
+    const configPath = join(dir, 'config.yaml');
+    const envPath = join(dir, '.env');
+    await writeFile(configPath, YAML.stringify({ storage: config.storage, defaults: config.defaults }));
+    await writeFile(envPath, '');
+    const env = { ...process.env, RSSIFY_CONFIG_PATH: configPath, RSSIFY_ENV_PATH: envPath, RSSIFY_TEST: '1' };
+    const cases = [
+      { status: 503, body: 'Service unavailable', expectedExit: 1, expectedSkipped: 1 },
+      { status: 200, body: '<feed xmlns="http://www.w3.org/2005/Atom"></feed>', expectedExit: 0, expectedSkipped: 0 },
+    ];
+    for (const testCase of cases) {
+      feedStatus = testCase.status;
+      feedBody = testCase.body;
+      if (testCase.expectedExit === 0) {
+        const output = await promisify(execFile)(process.execPath, ['src/cli.ts', 'gnews', 'repair-dates'], { env });
+        assert.match(output.stdout, new RegExp(`${testCase.expectedSkipped} skipped topics`));
+      } else {
+        await assert.rejects(
+          promisify(execFile)(process.execPath, ['src/cli.ts', 'gnews', 'repair-dates'], { env }),
+          (error: unknown) => {
+            const err = error as { code?: number; stdout?: string };
+            assert.equal(err.code, testCase.expectedExit);
+            assert.match(String(err.stdout), new RegExp(`${testCase.expectedSkipped} skipped topics`));
+            return true;
+          },
+        );
+      }
+    }
+  } finally {
+    server.close();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
 
 test('generic future page dates are not rewritten to first_seen at ingest', async (t) => {
   t.mock.timers.enable({ apis: ['Date'] });
