@@ -88,7 +88,7 @@ All commands open the DB via `withDb()` (creates config if missing). Invoke:
 | `images <site> [action]` | View/set picture stripping: `on \| off \| none`. Applied at serve time. | |
 | `reprofile <site>` | Re-fetch index, re-detect extraction mode, update saved profile. Skips explicit `youtube-channel` sources (never rewrites their channel config) and Google Alerts (`googlenews`, private Atom feeds). | |
 | `sitemap refresh <site>` | Read the site's robots.txt ONCE on demand and save its advertised `Sitemap:` URLs to the existing feed (`discovery.sitemaps`) — the explicit opt-in for feeds registered before the add-time capture ([§20c](#20c-srcsitemap-refreshts--explicit-sitemap-hint-refresh)). Discovery modules that cannot use hints (`youtube-channel`, googlenews) are refused before any fetch/write; failed/empty reads never erase valid persisted hints. | `--sitemap-url <url>` (repeatable; saves explicit URLs instead of reading robots.txt); `--dry-run` |
-| `reprocess <site>` | Re-clean **stored items from saved raw HTML** (no re-scrape). Updates content hash and title. Dates are checked against the stored `first_seen` with the one-day tolerance: an implausible future `published_at` is reset to `first_seen` (or, on `--refetch`, to the first eligible explicit publisher date) with its explicit provenance cleared, an undated row may be filled from eligible page metadata, and `--refetch` may replace a valid generic date with an eligible explicit publisher date; local reprocess preserves valid stored dates. An eligible verified Google Alerts Atom date is marked explicit only by ingest and is never replaced by reprocess (an out-of-window date is still repaired with its provenance cleared); `gnews repair-dates` only updates unverified legacy dates without granting provenance, because current topic membership and URL cannot prove the original Alert occurrence (legacy rows associated with multiple topics or with conflicting eligible matches in their section are left untouched; other topics' matches are ignored), already-verified dates are preserved, and older rows lacking verified Atom evidence stay unprotected (provenance is never guessed or bulk-marked). For an explicit `youtube-channel` source it never re-cleans stored summaries but instead runs that module's in-place premature-item refresh (`refreshStoredItems` with `explicit: true`, §18c). | `--refetch` (re-fetch pages instead of using raw and guarded-replace existing raw/cleaned captures) |
+| `reprocess <site>` | Re-clean **stored items from saved raw HTML** (no re-scrape), passing the stored title as `expectedStory` so a page whose visible story no longer matches is not re-cleaned. Updates content hash and title. Dates are checked against the stored `first_seen` with the one-day tolerance: an implausible future `published_at` is reset to `first_seen` (or, on `--refetch`, to the first eligible explicit publisher date) with its explicit provenance cleared, an undated row may be filled from eligible page metadata, and `--refetch` may replace a valid generic date with an eligible explicit publisher date; local reprocess preserves valid stored dates. An eligible verified Google Alerts Atom date is marked explicit only by ingest and is never replaced by reprocess (an out-of-window date is still repaired with its provenance cleared); `gnews repair-dates` only updates unverified legacy dates without granting provenance, because current topic membership and URL cannot prove the original Alert occurrence (legacy rows associated with multiple topics or with conflicting eligible matches in their section are left untouched; other topics' matches are ignored), already-verified dates are preserved, and older rows lacking verified Atom evidence stay unprotected (provenance is never guessed or bulk-marked). For an explicit `youtube-channel` source it never re-cleans stored summaries but instead runs that module's in-place premature-item refresh (`refreshStoredItems` with `explicit: true`, §18c). | `--refetch` (re-fetch pages instead of using raw and guarded-replace existing raw/cleaned captures) |
 | `scrape <site> [section]` | Manual scrape; `<site>` may be `<site>/<section>`. | `--force` |
 | `serve` | Start HTTP server + scheduler. | `--port`, `--host`, `--all`, `--limit <n>` |
 | `remove <site> [section]` | Unregister site (deletes `sites/<site>.ts` + `.config.json` only when the site owns that module path; keeps `data/` unless `--purge`) or one section. | `--purge` |
@@ -456,30 +456,33 @@ isolation and the video-only guard), `test/firecrawl-backend.test.ts` (the
 |---|---|---|
 | `ParsedMetadata` | interface | `{ title?; author?; publishedAt?; explicitPublishedAtCandidates?: string[]; image?; canonical?; ogUrl? }` |
 | `CleanResult` | interface | `{ content: string; text: string }` |
-| `CleanOpts` | interface | `{ adMarkers?: string[]; boilerplateMarkers?: string[]; log?: JsdomWarningSink }` |
+| `ExpectedStory` | interface | `{ title?: string; siblings?: string[] }` — requested/stored story identity plus known sibling headlines from earlier attempts |
+| `CleanOpts` | interface | `{ adMarkers?: string[]; boilerplateMarkers?: string[]; expectedStory?: ExpectedStory; log?: JsdomWarningSink }` |
 | `JsdomWarningSink` | interface | `{ warn(fields, msg) }` — minimal pino-shaped sink the jsdom warning router needs (tests pass a capturing fake) |
 | `openAttributedDom` | `(html, url, sink = logger) → JSDOM` | JSDOM with a virtual console routing recoverable `jsdomError`s — e.g. "Could not parse CSS stylesheet" — to the RSSify logger WITH the page URL and truncated offending-CSS snippet instead of jsdom's bare `console.error`; non-fatal. Every `new JSDOM` in the app builds through here |
 | `stripImages` | `(html) → string` | Text-only mode: removes `<picture>` wrappers, `<img>`, `<figcaption>` (caption without picture = noise) and now-empty `<figure>`/`<div>` wrappers (regex; used at serve time for `ignore_images`) |
 | `stripPrintBoilerplate` | `(html) → string` | Removes print-header/"An article from" paragraphs, breadcrumbs, footers, nav |
 | `stripAdBlocks` | `(html, markers: string[]) → string` | Removes whole blocks (any of div/section/article/…/p/span/a) whose own text (≤600 chars) contains a marker phrase; length guard protects real bodies |
-| `cleanHtml` | `(rawHtml, baseUrl, opts?) → CleanResult \| null` | Runs `revealInlineHiddenContent` first (neutralizes inline `visibility:hidden` reveal-clamps that would make Readability drop the real body), then JSDOM + `@mozilla/readability` → content, then `stripPrintBoilerplate` + optional `stripBoilerplateBlocks` + optional `stripAdBlocks`; null when readability finds nothing. When the primary result is missing, junk-classified (§10b), or near-empty (< 200 chars), two GENERIC second-chance recoveries run before giving up: (1) re-run Readability scoped to the raw page's largest `<article>` element (accepted only if the recovered body is non-junk and fuller than a merely-near-empty primary), then (2) sanitize an article-typed JSON-LD `articleBody` (≥ 200 chars) into plain `<p>` paragraphs (never replaces a picture-item-shaped primary). Recovered content passes the same stripper chain. CSS errors are routed per-URL (non-fatal) and windows closed eagerly; long-lived loops use the worker front end `cleanHtmlAsync` (§10c) |
+| `cleanHtml` | `(rawHtml, baseUrl, opts?) → CleanResult \| null` | Resolves story identity before extraction: on clearly labeled multi-story pages it scopes to the identified lead and removes unrelated sibling containers, while a page positively identifying a different story (or conflicting with `opts.expectedStory`) returns null so the caller can try another engine. Then runs `revealInlineHiddenContent` (neutralizes inline `visibility:hidden` reveal-clamps that would make Readability drop the real body), JSDOM + `@mozilla/readability` → content, `stripPrintBoilerplate` + optional `stripBoilerplateBlocks` + optional `stripAdBlocks`. When the primary result is missing, junk-classified (§10b), or near-empty (< 200 chars), second-chance recoveries run: (1) re-run Readability scoped to the raw page's largest `<article>` element (accepted only if the recovered body is non-junk and fuller than a merely-near-empty primary), then (2) sanitize an article-typed JSON-LD `articleBody` (≥ 200 chars) into plain `<p>` paragraphs (never replaces a picture-item-shaped primary; rejects nodes bound to a different/sibling story). Recovered content passes the same stripper chain. CSS errors are routed per-URL (non-fatal) and windows closed eagerly; long-lived loops use the worker front end `cleanHtmlAsync` (§10c) |
+| `inspectStory` | `(rawHtml, baseUrl, expected?) → { title?; siblings: string[] } \| null` | Extracts the identified lead headline and sibling container headlines from a page for story-aware cascade/reprocess evidence |
+| `storyTitleKey` | `(value) → string` | Normalizes story titles (NFC, whitespace-collapsed, lowercased) for identity comparison |
 | `revealInlineHiddenContent` | `(html) → string` | Parsed-DOM pre-pass: drops `visibility:hidden` (optional `!important`) declarations from element `style` attributes (declaration-boundary exact, so sibling `content-visibility`/`backface-visibility` are untouched). Neutralizes SSR "reveal clamp" containers (e.g. The Paypers Nuxt site) so Readability's `_isProbablyVisible` does not drop the real body before scoring; script bodies, comments, and onclick handlers (text nodes in the DOM) can never be corrupted |
 | `absolutize` | `(html, baseUrl) → string` | Resolves relative `src/href/srcset` to absolute |
 | `blockMarkerHit` | `(text, marker) → boolean` | Marker matcher for the block strippers: phrase markers substring-match, single-token markers match on word boundaries (so `advt` never bites into `adventure`) |
 | `stripBoilerplateBlocks` | `(html, markers) → string` | Removes short (< 600 chars, < half the document text) boilerplate blocks matching `defaults.boilerplate_markers` / `extract.boilerplateMarkers` — consent banners, "Preferred Sources" widgets, "Advt" labels, app promos, © footer plates, related-content tails; long article text is never touched |
 | `withHeroImage` | `(content, imageUrl, baseUrl) → string` | Restores the source-declared hero (og:image/JSON-LD) as a `<figure>` right after `<body>` when the cleaned article has no in-body image; http(s) URLs only, relative URLs absolutized; fragments get the figure prepended |
 | `textFromHtml` | `(html) → string` | Plain-text extraction from cleaned HTML |
-| `extractMetadata` | `(rawHtml, url) → ParsedMetadata` | JSON-LD (prefers Article/NewsArticle/BlogPosting over BreadcrumbList; parsed leniently — raw control characters inside string literals are repaired in one bounded pass instead of discarding the block) → OG/Twitter (incl. `og:article:published_time`) → `<time>` → visible-text date fallback; canonical + og:url. Also records `explicitPublishedAtCandidates` from the primary article JSON-LD `datePublished` string and page-head Open Graph publication tags, rejecting non-date placeholders; ordinary inference otherwise unchanged, except dates from a primary article-typed JSON-LD node that declares a different story (matching fetched URL or effective canonical, with trailing-slash twin equivalence) are skipped |
+| `extractMetadata` | `(rawHtml, url, opts?) → ParsedMetadata` | JSON-LD (prefers Article/NewsArticle/BlogPosting over BreadcrumbList; parsed leniently — raw control characters inside string literals are repaired in one bounded pass instead of discarding the block) → OG/Twitter (incl. `og:article:published_time`) → `<time>` → visible-text date fallback; canonical + og:url. Honors `opts.expectedStory`: returns empty metadata on a story conflict, excludes sibling story containers, OG/Twitter declarations, URLs, and JSON-LD nodes that belong to another story. Also records `explicitPublishedAtCandidates` from the primary article JSON-LD `datePublished` string and page-head Open Graph publication tags, rejecting non-date placeholders; ordinary inference otherwise unchanged, except dates from a primary article-typed JSON-LD node that declares a different story (matching fetched URL or effective canonical, with trailing-slash twin equivalence) are skipped |
 | `hasConflictingJsonLdStory` | `(rawHtml, identityUrls) → boolean` | Checks only the first article-typed JSON-LD node against the verified identity URLs (exact or trailing-slash twin), reading both `url` and `mainEntityOfPage` (string or `@id`); unused and site-level JSON-LD nodes never trigger a conflict |
 | `parseJsonLdLenient` | `(txt) → unknown \| undefined` | Strict `JSON.parse` first; on failure, ONE bounded repair pass escaping raw control characters inside JSON string literals (string-boundary aware; short escapes for `\n\r\t\b\f`, `\uXXXX` otherwise), then re-parse; any other malformation stays discarded (undefined) |
 
-Internal: `first`, `unwrapJsonLd`, `authorFromJsonLd`, `imageFromJsonLd`, plus the second-chance recovery helpers (`finalizeClean`, `extractFromArticleElement`, `extractFromJsonLdArticleBody`, `articleBodyFromJsonLd`, `articleBodyToHtml`, `collectJsonLdNodes`, `isArticleNode`, `repairJsonLdControlChars`).
+Internal: `first`, `unwrapJsonLd`, `authorFromJsonLd`, `imageFromJsonLd`, story-identity helpers (`resolvePageStoryIdentity`, `resolveStoryDecision`, `collectArticleHeadlines`, `nodeBoundToStory`, `selectMetadataJsonLdNode`), plus the second-chance recovery helpers (`finalizeClean`, `extractFromArticleElement`, `extractFromJsonLdArticleBody`, `finalizeJsonLdBody`, `articleBodyToHtml`, `collectJsonLdNodes`, `isArticleNode`, `repairJsonLdControlChars`).
 
 ---
 
 ## 10b. `src/quality.ts` — junk-body classification
 
-`looksLikeJunkBody(text, content?) → { junk: boolean; reason: string | null }`
+`looksLikeJunkBody(text, content?, opts?) → { junk: boolean; reason: string | null }` (`opts.ignoreStructureThin` skips the structure-thin check when distinguishing a caption-only picture item)
 classifies a cleaned article body as junk when it is really a gate/error/
 consent/offer/footer response, not an article. Marker tiers (verified against
 the 2026-09 audit fixtures):
@@ -643,9 +646,19 @@ fails or the cleaned text is near-empty OR junk-classified
 (`looksLikeJunkBody`: gate/error/consent/offer/footer bodies, below
 `MIN_QUALITY_BODY` and NOT a picture item — a photo card is legitimate
 content), the next engine in `cascade.engines` is re-fetched via `refetch`
-and the attempt repeats; the last attempt is stored (flagged weak) when the
-list is exhausted, and the winning attempt feeds title/date/metadata
-downstream.
+and the attempt repeats; the last successful weak attempt is stored (flagged
+weak) when the list is exhausted, and the winning attempt feeds
+title/date/metadata downstream. Story identity is carried across attempts
+(`expectedStory`: candidate title plus `inspectStory` lead/sibling evidence);
+clean/metadata rejections due to a conflicting or sibling story prevent that
+attempt from being stored, and an exhausted cascade throws instead of
+publishing a mismatched body. Sibling titles are filtered from the final
+title. Page dates are taken from the first eligible candidate (≤ `first_seen + 1 day`)
+among the Atom `publishedAtOverride`, the winning attempt's date (module explicit,
+or for `publishedAtDerived` recomputed from the winning scoped metadata with
+`choosePublishedDate`), explicit metadata candidates, ordinary metadata and the
+discovery hint; when finite candidates exist but none is eligible it stores
+`first_seen`, otherwise `NULL`.
 Without a cascade the junk gate does not advance; the legacy bot-gate
 Firecrawl fallback still runs inside step 2, fetching raw HTML through the
 same Readability pipeline (preserving a module's explicit date override and
@@ -654,18 +667,22 @@ re-deriving a generic-parsed date).
 1. Normalizes URL/title; reads site config for `ad_markers` + `boilerplateMarkers`.
 2. Cleans: pre-cleaned module path (`article.cleaned`) → `absolutizeBody` + `stripBoilerplateBlocks`
    + `stripAdBlocks` + `textFromHtml`; raw path (Firecrawl/camofox/plain) → `cleanHtmlAsync(raw, url, { adMarkers,
-   boilerplateMarkers, log })` (worker-threaded, §10c; jsdom CSS warnings
-   attributed to the URL). Near-empty OR junk-classified cleaned bodies advance
-   the cascade (step 2 repeats through `refetch`).
+   boilerplateMarkers, expectedStory, log })` (worker-threaded, §10c; jsdom CSS
+   warnings attributed to the URL), with `inspectStory` updating expected
+   lead/sibling evidence for later attempts. Near-empty, junk-classified, or
+   story-rejected cleaned bodies advance the cascade (step 2 repeats through
+   `refetch`).
 3. **Paywall filter** (before any insert): if `extract.paywall_markers` non-empty
    and the cleaned plain text contains any marker → returns
    `{ inserted: 0, paywalled: true }` (never stored, not counted as failure).
-4. Field precedence: module explicit > `extractMetadata` > hint > `Untitled`.
-   The stored date is the first eligible candidate (≤ `first_seen + 1 day`) among
-   the Atom `publishedAtOverride`, `article.publishedAt` (module explicit or
-   generic-derived), explicit metadata candidates, ordinary metadata and the
-   discovery hint; when finite candidates exist but none is eligible it stores
-   `first_seen`, otherwise `NULL`.
+4. Field precedence: module explicit > `extractMetadata` > hint > `Untitled`;
+   known sibling titles are excluded from each candidate title. The stored date
+   is the first eligible candidate (≤ `first_seen + 1 day`) among the Atom
+   `publishedAtOverride`, the winning attempt's date (module explicit, or
+   recomputed from the winning scoped metadata when `publishedAtDerived`),
+   explicit metadata candidates, ordinary metadata and the discovery hint; when
+   finite candidates exist but none is eligible it stores `first_seen`, otherwise
+   `NULL`.
 5. Canonical URL (same-origin only, fallback `og:url` → fetched URL) → sha1 hash;
    re-checks dedup (slash-insensitive) → `addItemSection` if known.
 6. Writes `data/<site>/<hash>.html` (+ `.raw.html` when `storeRaw`,

@@ -27,6 +27,150 @@ function runCli(
   });
 }
 
+test('reprocess preserves stored content when the raw page only has a sibling body', async () => {
+  const dir = await makeTempDir();
+  try {
+    const configPath = join(dir, 'config.yaml');
+    const envPath = join(dir, '.env');
+    const rawPath = join(dir, 'bridge.raw.html');
+    const contentPath = join(dir, 'bridge.html');
+    const oldBody = '<p>Previously saved lead body</p>';
+    await writeFile(envPath, '');
+    await writeFile(rawPath, await readFile(join(import.meta.dirname, 'fixtures', 'primary-story.html')));
+    await writeFile(contentPath, oldBody);
+    const { db, config } = openTempDb(dir);
+    await writeFile(configPath, YAML.stringify(config));
+    insertSite(db, siteRow('example'));
+    insertSection(db, sectionRow('example', 'news'));
+    const item = itemRow('example', 'bridge', contentPath);
+    item.url = 'https://example.test/news/bridge';
+    item.raw_path = rawPath;
+    insertItem(db, item);
+    db.close();
+
+    const res = await runCli(['src/cli.ts', 'reprocess', 'example'], {
+      RSSIFY_CONFIG_PATH: configPath,
+      RSSIFY_ENV_PATH: envPath,
+      RSSIFY_TEST: '1',
+    });
+    assert.equal(res.status, 0, `${res.stderr} ${res.stdout}`);
+    assert.equal(await readFile(contentPath, 'utf8'), oldBody);
+    const reopened = openTempDb(dir);
+    try {
+      const stored = reopened.db.prepare('SELECT content_hash FROM items WHERE hash=?').get('bridge');
+      assert.ok(stored && typeof stored === 'object', 'expected item row');
+      assert.deepEqual({ ...stored }, { content_hash: item.content_hash });
+    } finally {
+      reopened.db.close();
+    }
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
+test('reprocess --refetch keeps stored content when the refetched page has only a sibling body', async () => {
+  const dir = await makeTempDir();
+  const rawPage = await readFile(join(import.meta.dirname, 'fixtures', 'primary-story.html'), 'utf8');
+  const requests: string[] = [];
+  const server = createServer((req, res) => {
+    requests.push(req.url ?? '');
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end(rawPage);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('test server has no port');
+  try {
+    const url = `http://127.0.0.1:${address.port}/news/bridge`;
+    const configPath = join(dir, 'config.yaml');
+    const envPath = join(dir, '.env');
+    const contentPath = join(dir, 'bridge.html');
+    const oldBody = '<p>Previously saved bridge body</p>';
+    await writeFile(envPath, '');
+    await writeFile(contentPath, oldBody);
+    await writeFile(configPath, YAML.stringify({
+      storage: { data_dir: join(dir, 'data'), db_path: join(dir, 'state.sqlite') },
+      defaults: { engine: 'plain', engine_priority: [], store_raw: false, scrape_delay: { lower_sec: 0, upper_sec: 0 } },
+    }));
+    const { db } = openTempDb(dir);
+    insertSite(db, siteRow('example'));
+    insertSection(db, sectionRow('example', 'news'));
+    const item = itemRow('example', 'bridge', contentPath);
+    item.url = url;
+    item.title = 'Council approves bridge repairs';
+    insertItem(db, item);
+    db.close();
+
+    const res = await runCli(['src/cli.ts', 'reprocess', 'example', '--refetch'], {
+      RSSIFY_CONFIG_PATH: configPath,
+      RSSIFY_ENV_PATH: envPath,
+      RSSIFY_TEST: '1',
+    });
+    assert.equal(res.status, 0, `${res.stderr} ${res.stdout}`);
+    assert.deepEqual(requests, ['/news/bridge']);
+    assert.equal(await readFile(contentPath, 'utf8'), oldBody);
+    const reopened = openTempDb(dir);
+    try {
+      const stored = reopened.db.prepare('SELECT title, content_hash FROM items WHERE site=? AND hash=?').get('example', 'bridge');
+      assert.deepEqual({ ...(stored as object) }, { title: 'Council approves bridge repairs', content_hash: item.content_hash });
+    } finally {
+      reopened.db.close();
+    }
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+    await removeTempDir(dir);
+  }
+});
+
+test('reprocess preserves stored bridge content when saved raw only contains Orchard', async () => {
+  const dir = await makeTempDir();
+  try {
+    const configPath = join(dir, 'config.yaml');
+    const envPath = join(dir, '.env');
+    const rawPath = join(dir, 'bridge.raw.html');
+    const contentPath = join(dir, 'bridge.html');
+    const oldBody = '<p>Previously saved lead body</p>';
+    const orchardOnly = `<!doctype html><html><head><title>Orchard begins pear harvest</title>
+      <link rel="canonical" href="/news/orchard"><meta property="og:title" content="Orchard begins pear harvest">
+      <script type="application/ld+json">{"@type":"NewsArticle","headline":"Orchard begins pear harvest","url":"/news/orchard"}</script>
+      </head><body><article><h1>Orchard begins pear harvest</h1>
+      <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+      <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+      <p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+      </article></body></html>`;
+    await writeFile(envPath, '');
+    await writeFile(rawPath, orchardOnly);
+    await writeFile(contentPath, oldBody);
+    const { db, config } = openTempDb(dir);
+    await writeFile(configPath, YAML.stringify(config));
+    insertSite(db, siteRow('example'));
+    insertSection(db, sectionRow('example', 'news'));
+    const item = itemRow('example', 'bridge', contentPath);
+    item.url = 'https://example.test/news/bridge';
+    item.title = 'Council approves bridge repairs';
+    item.raw_path = rawPath;
+    insertItem(db, item);
+    db.close();
+
+    const res = await runCli(['src/cli.ts', 'reprocess', 'example'], {
+      RSSIFY_CONFIG_PATH: configPath,
+      RSSIFY_ENV_PATH: envPath,
+      RSSIFY_TEST: '1',
+    });
+    assert.equal(res.status, 0, `${res.stderr} ${res.stdout}`);
+    assert.equal(await readFile(contentPath, 'utf8'), oldBody);
+    const reopened = openTempDb(dir);
+    try {
+      const stored = reopened.db.prepare('SELECT title, content_hash FROM items WHERE site=? AND hash=?').get('example', 'bridge');
+      assert.deepEqual({ ...(stored as object) }, { title: 'Council approves bridge repairs', content_hash: item.content_hash });
+    } finally {
+      reopened.db.close();
+    }
+  } finally {
+    await removeTempDir(dir);
+  }
+});
+
 test('reprocess --refetch isolates a Firecrawl target 404 and updates later rows without backfilling raw', async () => {
   const dir = await makeTempDir();
   const missingUrl = 'https://example.test/news/missing';

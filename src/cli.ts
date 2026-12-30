@@ -885,8 +885,9 @@ program
               continue;
             }
           }
-          const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, log });
-          const meta = extractMetadata(raw, row.url);
+          const expectedStory = { title: row.title || undefined };
+          const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, expectedStory, log });
+          const meta = extractMetadata(raw, row.url, { expectedStory });
           const newContent = cleaned ? withHeroImage(cleaned.content, meta.image, row.url) : null;
           if (guarded) {
             const identityUrl = new URL(observedDestination as string);

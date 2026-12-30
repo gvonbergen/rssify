@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
+import { cleanHtml, extractMetadata } from '../src/clean.ts';
 import { join } from 'node:path';
 import { writeFile, rm } from 'node:fs/promises';
 import { DEFAULT_CONFIG, type AppConfig } from '../src/config.ts';
@@ -180,6 +181,1614 @@ test('persistArticle advances through engines on a near-empty extraction and sto
     assert.equal(stored.length, 1);
     assert.equal(stored[0].title, 'Better title');
   } finally {
+    await removeTempDir(dir);
+  }
+});
+
+const bridgeUrl = 'https://www.example.test/news/bridge';
+const bridgeTitle = 'Council approves bridge repairs';
+const incompleteBridge = readFileSync(join(FIXTURES, 'primary-story.html'), 'utf8');
+const bridgeBody = 'Engineers found corrosion under the eastern deck during the spring inspection. The repairs will replace damaged supports while leaving one lane open for local traffic.\n\nThe council budgeted for a temporary pedestrian crossing and has asked the contractor to finish work before the start of the school term.';
+const completeBridge = incompleteBridge.replace('<p>Details to follow.</p>', `<p>${bridgeBody.replace('\n\n', '</p><p>')}</p>`);
+
+test('cleanHtml scopes a multi-story page to the identified lead, including nested siblings', () => {
+  assert.equal(cleanHtml(incompleteBridge, bridgeUrl), null);
+  const nested = completeBridge.replace('</article>\n  </main>\n  <article', '<article')
+    .replace('</body>', '</article></main></body>');
+  for (const html of [completeBridge, nested]) {
+    const cleaned = cleanHtml(html, bridgeUrl);
+    assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+    assert.doesNotMatch(cleaned?.content ?? '', /Orchard crews|pear harvest/);
+  }
+});
+
+test('cleanHtml treats repeated lead headings in one article as one story', () => {
+  const duplicateHeading = '<h1>Council approves bridge repairs</h1><h1>Council approves bridge repairs</h1>';
+  const repeatedIncomplete = incompleteBridge.replace('<h1>Council approves bridge repairs</h1>', duplicateHeading);
+  const repeatedComplete = completeBridge.replace('<h1>Council approves bridge repairs</h1>', duplicateHeading);
+  assert.equal(cleanHtml(repeatedIncomplete, bridgeUrl), null);
+  const cleaned = cleanHtml(repeatedComplete, bridgeUrl);
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews|pear harvest/);
+});
+
+test('cleanHtml scopes a lead confirmed by the expected heading when page metadata has a suffix', () => {
+  const withSuffix = completeBridge
+    .replace('<title>Council approves bridge repairs</title>', '<title>Council approves bridge repairs | Example News</title>')
+    .replace('<meta property="og:title" content="Council approves bridge repairs">', '<meta property="og:title" content="Council approves bridge repairs | Example News">')
+    .replace(/<script type="application\/ld\+json">[\s\S]*?<\/script>/, '');
+  const incomplete = withSuffix.replace(/<p>Engineers found corrosion[\s\S]*?<\/p><p>The council budgeted[\s\S]*?<\/p>/, '<p>Details to follow.</p>');
+  const expectedStory = { title: bridgeTitle };
+  assert.equal(cleanHtml(incomplete, bridgeUrl, { expectedStory }), null);
+  const cleaned = cleanHtml(withSuffix, bridgeUrl, { expectedStory });
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews|pear harvest/);
+});
+
+test('cleanHtml scopes a URL-only page using its exact document title over a branded OG title', () => {
+  const branded = completeBridge
+    .replace('<meta property="og:title" content="Council approves bridge repairs">', '<meta property="og:title" content="Council approves bridge repairs | Example News">')
+    .replace(/<script type="application\/ld\+json">[\s\S]*?<\/script>/, '');
+  const incomplete = branded.replace(/<p>Engineers found corrosion[\s\S]*?<\/p><p>The council budgeted[\s\S]*?<\/p>/, '<p>Details to follow.</p>');
+  assert.equal(cleanHtml(incomplete, bridgeUrl), null);
+  const cleaned = cleanHtml(branded, bridgeUrl);
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews|pear harvest/);
+});
+
+test('cleanHtml accepts a canonical alias with an edited listing label', () => {
+  const html = `<!doctype html><html><head>
+    <title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge">
+  </head><body><article><h1>${bridgeTitle}</h1>
+    <p>Engineers found corrosion under the eastern deck during the spring inspection. The repairs will replace damaged supports while leaving one lane open for local traffic.</p>
+    <p>The council budgeted for a temporary pedestrian crossing and has asked the contractor to finish work before the start of the school term.</p>
+  </article></body></html>`;
+  const cleaned = cleanHtml(html, 'https://www.example.test/amp/bridge', {
+    expectedStory: { title: 'Bridge vote' },
+  });
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+});
+
+test('cleanHtml removes a nested sibling container even with an empty leading heading', () => {
+  const nested = completeBridge
+    .replace('</article>\n  </main>\n  <article', '<article')
+    .replace('<h2>Orchard begins pear harvest</h2>', '<h2></h2><h2>Orchard begins pear harvest</h2>')
+    .replace('</body>', '</article></main></body>');
+  const incomplete = nested.replace(/<p>Engineers found corrosion[\s\S]*?<\/p><p>The council budgeted[\s\S]*?<\/p>/, '<p>Details to follow.</p>');
+  assert.equal(cleanHtml(incomplete, bridgeUrl), null);
+  const cleaned = cleanHtml(nested, bridgeUrl);
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+});
+
+test('scoped metadata ignores sibling times and conflicting social fields', () => {
+  const siblingDateAndSocial = completeBridge
+    .replace('</head>', '<meta property="article:published_time" content="2026-08-01T01:00:00Z"><meta property="article:author" content="Orchard desk"><meta property="og:image" content="https://cdn.example.test/orchard.jpg"></head>')
+    .replace('<meta property="og:title" content="Council approves bridge repairs">', '<meta property="og:title" content="Orchard begins pear harvest">')
+    .replace('<p>The farm cooperative plans to sell the first shipment at Saturday\'s market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>', '<time datetime="2026-08-03">August 3, 2026</time><p>The farm cooperative plans to sell the first shipment at Saturday\'s market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>');
+  const meta = extractMetadata(siblingDateAndSocial, bridgeUrl);
+  assert.notEqual(meta.title, 'Orchard begins pear harvest');
+  assert.equal(meta.publishedAt, undefined);
+  assert.equal(meta.author, undefined);
+  assert.equal(meta.image, undefined);
+});
+
+test('cleanHtml resolves a promoted sibling H1 with sibling OG metadata to the bridge lead', () => {
+  const promoted = completeBridge
+    .replace('<h2>Orchard begins pear harvest</h2>', '<h1>Orchard begins pear harvest</h1>')
+    .replace('<meta property="og:title" content="Council approves bridge repairs">', '<meta property="og:title" content="Orchard begins pear harvest">');
+  const incomplete = promoted.replace(/<p>Engineers found corrosion[\s\S]*?<\/p><p>The council budgeted[\s\S]*?<\/p>/, '<p>Details to follow.</p>');
+  assert.equal(cleanHtml(incomplete, bridgeUrl), null);
+  const cleaned = cleanHtml(promoted, bridgeUrl);
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+});
+
+test('cleanHtml rejects an external lead H1 that cannot bind to an article in its region', () => {
+  const html = `<!doctype html><html><head>
+    <title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge">
+    <meta property="og:title" content="${bridgeTitle}">
+    <script type="application/ld+json">{"@type":"NewsArticle","headline":"${bridgeTitle}","url":"/news/bridge"}</script>
+  </head><body>
+    <main><h1>${bridgeTitle}</h1><div><p>Details to follow.</p></div></main>
+    <article><h1>Orchard begins pear harvest</h1>
+      <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+      <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+      <p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+    </article>
+    <article><h2>Market opens at noon</h2>
+      <p>The Saturday market will open at noon with produce stalls and a new covered seating area for visitors.</p>
+    </article>
+  </body></html>`;
+  assert.equal(cleanHtml(html, bridgeUrl), null);
+});
+
+test('cleanHtml rejects conflicting exact lead claims instead of falling back to unscoped extraction', () => {
+  const conflicted = completeBridge.replace(
+    '<script type="application/ld+json">{"@type":"NewsArticle","headline":"Council approves bridge repairs","url":"/news/bridge"}</script>',
+    '<script type="application/ld+json">{"@type":"NewsArticle","headline":"Orchard begins pear harvest","url":"/news/bridge"}</script>',
+  ).replace('<h2>Orchard begins pear harvest</h2>', '<h1>Orchard begins pear harvest</h1>');
+  assert.equal(cleanHtml(conflicted, bridgeUrl), null);
+});
+
+test('cleanHtml scopes a bridge lead whose H1 sits just outside its article in main', () => {
+  const html = (body: string) => `<!doctype html><html><head>
+    <title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge">
+    <meta property="og:title" content="${bridgeTitle}">
+    <script type="application/ld+json">{"@type":"NewsArticle","headline":"${bridgeTitle}","url":"/news/bridge"}</script>
+  </head><body>
+    <main><h1>${bridgeTitle}</h1><article><p>${body}</p></article></main>
+    <article><h2>Orchard begins pear harvest</h2>
+      <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+      <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+      <p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+    </article>
+  </body></html>`;
+  assert.equal(cleanHtml(html('Details to follow.'), bridgeUrl), null);
+  const cleaned = cleanHtml(html(bridgeBody.replace('\n\n', '</p><p>')), bridgeUrl);
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+});
+
+test('cleanHtml rejects a sibling OG or canonical identity from binding its structured body', () => {
+  const siblingOg = incompleteBridge
+    .replace('<link rel="canonical" href="/news/bridge">', '<link rel="canonical" href="/news/orchard">')
+    .replace('<meta property="og:title" content="Council approves bridge repairs">',
+      '<meta property="og:title" content="Orchard begins pear harvest"><meta property="og:url" content="/news/orchard">')
+    .replace('</head>',
+      `<script type="application/ld+json">${JSON.stringify({
+        '@type': 'NewsArticle',
+        headline: bridgeTitle,
+        url: '/news/orchard',
+        articleBody: bridgeBody,
+      })}</script></head>`);
+  assert.equal(cleanHtml(siblingOg, bridgeUrl), null);
+  const meta = extractMetadata(siblingOg, bridgeUrl);
+  assert.notEqual(meta.title, 'Orchard begins pear harvest');
+  assert.equal(meta.canonical, undefined);
+  assert.equal(meta.ogUrl, undefined);
+});
+
+test('scoped metadata excludes a sibling suffix title and outside-card dates', async () => {
+  const siblingTitle = 'Council approves bridge repairs after legal challenge';
+  const page = completeBridge
+    .replace('<h2>Orchard begins pear harvest</h2>', `<h2>${siblingTitle}</h2>`)
+    .replace('<meta property="og:title" content="Council approves bridge repairs">',
+      `<meta property="og:title" content="${siblingTitle}"><meta property="og:url" content="/news/orchard">`)
+    .replace('</main>', '</main><aside class="related-card"><time datetime="2026-09-09">September 9, 2026</time></aside>');
+  const meta = extractMetadata(page, bridgeUrl);
+  assert.equal(meta.title, bridgeTitle);
+  assert.equal(meta.publishedAt, undefined);
+  assert.equal(meta.author, undefined);
+  assert.equal(meta.image, undefined);
+
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const res = await persistArticle(
+      db, config, 'example', 'news', { url: bridgeUrl, hintTitle: siblingTitle },
+      { url: bridgeUrl, title: siblingTitle, html: page },
+      backendsMock, noopLogger,
+    );
+    assert.equal(res.inserted, 1);
+    const { recentItems } = await import('../src/db.ts');
+    const [row] = recentItems(db, 'example', null, 10);
+    assert.equal(row.title, bridgeTitle);
+    assert.equal(row.published_at, null);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('cleanHtml accepts a single story whose article starts with a section heading', () => {
+  const html = `<!doctype html><html><head>
+    <title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge">
+    <meta property="og:title" content="${bridgeTitle}">
+  </head><body>
+    <header><h1>${bridgeTitle}</h1></header>
+    <article><h2>Work starts this spring</h2>
+      <p>Engineers found corrosion under the eastern deck during the spring inspection. The repairs will replace damaged supports while leaving one lane open for local traffic.</p>
+      <p>The council budgeted for a temporary pedestrian crossing and has asked the contractor to finish work before the start of the school term.</p>
+    </article>
+  </body></html>`;
+  const cleaned = cleanHtml(html, bridgeUrl, { expectedStory: { title: bridgeTitle } });
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+});
+
+test('cleanHtml preserves scoped briefs and photo captions on multi-story pages', () => {
+  const brief = incompleteBridge.replace('Details to follow.', bridgeBody.split('\n')[0]);
+  const photo = incompleteBridge.replace('<p>Details to follow.</p>', '<img src="/bridge.jpg"><p>The bridge at dawn.</p>');
+  const cleanedBrief = cleanHtml(brief, bridgeUrl);
+  const cleanedPhoto = cleanHtml(photo, bridgeUrl);
+  assert.match(cleanedBrief?.text ?? '', /Engineers found corrosion/);
+  assert.match(cleanedPhoto?.text ?? '', /The bridge at dawn/);
+  assert.match(cleanedPhoto?.content ?? '', /src="https:\/\/www\.example\.test\/bridge\.jpg"/);
+  assert.doesNotMatch(`${cleanedBrief?.content}${cleanedPhoto?.content}`, /Orchard crews/);
+});
+
+test('cleanHtml only recovers JSON-LD bodies associated with the identified lead', () => {
+  const addBody = (headline: string, url: string) => incompleteBridge.replace('</head>',
+    `<script type="application/ld+json">${JSON.stringify({ '@type': 'NewsArticle', headline, url, articleBody: bridgeBody })}</script></head>`);
+  assert.equal(cleanHtml(addBody('Orchard begins pear harvest', '/news/orchard'), bridgeUrl), null);
+  assert.equal(cleanHtml(addBody(bridgeTitle, '/news/orchard'), bridgeUrl), null);
+  const unbound = incompleteBridge.replace('</head>',
+    `<script type="application/ld+json">${JSON.stringify({ '@type': 'NewsArticle', headline: bridgeTitle, articleBody: bridgeBody })}</script></head>`);
+  assert.equal(cleanHtml(unbound, bridgeUrl), null);
+  const matching = incompleteBridge.replace('"url":"/news/bridge"', `"url":"/news/bridge","articleBody":${JSON.stringify(bridgeBody)}`);
+  assert.match(cleanHtml(matching, bridgeUrl)?.text ?? '', /Engineers found corrosion/);
+  const withBodylessDuplicate = matching.replace('</head>',
+    `<script type="application/ld+json">${JSON.stringify({ '@type': 'NewsArticle', headline: bridgeTitle, url: '/news/bridge' })}</script></head>`);
+  assert.match(cleanHtml(withBodylessDuplicate, bridgeUrl)?.text ?? '', /Engineers found corrosion/);
+});
+
+test('cleanHtml rejects a structured body with conflicting article URLs', () => {
+  const conflicted = incompleteBridge
+    .replace('</head>', '<meta property="og:url" content="/news/orchard"></head>')
+    .replace('</head>',
+      `<script type="application/ld+json">${JSON.stringify({
+        '@type': 'NewsArticle',
+        headline: bridgeTitle,
+        url: '/news/orchard',
+        mainEntityOfPage: { '@id': '/news/bridge' },
+        articleBody: bridgeBody,
+      })}</script></head>`);
+  assert.equal(cleanHtml(conflicted, bridgeUrl), null);
+});
+
+test('cleanHtml preserves the document base for scoped lead extraction', () => {
+  const withBase = completeBridge
+    .replace('<head>', '<head><base href="https://cdn.example.test/features/">')
+    .replace('<h1>Council approves bridge repairs</h1>',
+      '<h1>Council approves bridge repairs</h1><img src="bridge.jpg"><p><a href="related.html">related coverage</a></p>');
+  const cleaned = cleanHtml(withBase, bridgeUrl);
+  assert.match(cleaned?.content ?? '', /src="https:\/\/cdn\.example\.test\/features\/bridge\.jpg"/);
+  assert.match(cleaned?.content ?? '', /href="https:\/\/cdn\.example\.test\/features\/related\.html"/);
+});
+
+test('cleanHtml does not treat an illustrated subscription wall as a photo caption', () => {
+  const wall = incompleteBridge.replace('<p>Details to follow.</p>',
+    '<img src="/promo.jpg"><p>Subscribe to continue reading.</p>');
+  assert.equal(cleanHtml(wall, bridgeUrl), null);
+});
+
+test('metadata and body bind to the same identified lead on a multi-story snapshot', async () => {
+  const orchardNode = {
+    '@type': 'NewsArticle',
+    headline: 'Orchard begins pear harvest',
+    url: '/news/orchard',
+    datePublished: '2026-08-01T01:00:00Z',
+    author: { name: 'Orchard desk' },
+    image: 'https://cdn.example.test/orchard.jpg',
+  };
+  const bridgeNode = {
+    '@type': 'NewsArticle',
+    headline: bridgeTitle,
+    url: '/news/bridge',
+    datePublished: '2026-08-02T02:00:00Z',
+    author: { name: 'Bridge desk' },
+    image: 'https://cdn.example.test/bridge.jpg',
+  };
+  const reverse = completeBridge.replace(
+    '<script type="application/ld+json">{"@type":"NewsArticle","headline":"Council approves bridge repairs","url":"/news/bridge"}</script>',
+    `<script type="application/ld+json">${JSON.stringify(orchardNode)}</script><script type="application/ld+json">${JSON.stringify(bridgeNode)}</script>`,
+  );
+  const meta = extractMetadata(reverse, bridgeUrl);
+  assert.equal(meta.title, bridgeTitle);
+  assert.equal(meta.author, 'Bridge desk');
+  assert.equal(meta.publishedAt, '2026-08-02T02:00:00Z');
+  assert.equal(meta.image, 'https://cdn.example.test/bridge.jpg');
+
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const res = await persistArticle(
+      db, config, 'example', 'news', { url: bridgeUrl },
+      { url: bridgeUrl, title: '', html: reverse },
+      backendsMock, noopLogger,
+    );
+    assert.equal(res.inserted, 1);
+    const { recentItems } = await import('../src/db.ts');
+    const [row] = recentItems(db, 'example', null, 10);
+    assert.equal(row.title, bridgeTitle);
+    assert.match(readFileSync(row.content_path, 'utf8'), /Engineers found corrosion/);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('scoped metadata rejects unbound non-article JSON-LD nodes', async () => {
+  const webpageOnly = completeBridge.replace(
+    /<script type="application\/ld\+json">[\s\S]*?<\/script>/,
+    `<script type="application/ld+json">${JSON.stringify({
+      '@type': 'WebPage',
+      name: 'Orchard begins pear harvest | Example News',
+      datePublished: '2026-08-01T01:00:00Z',
+      author: { name: 'Orchard desk' },
+      image: 'https://cdn.example.test/orchard.jpg',
+    })}</script>`,
+  );
+  const meta = extractMetadata(webpageOnly, bridgeUrl);
+  assert.equal(meta.title, bridgeTitle);
+  assert.equal(meta.publishedAt, undefined);
+  assert.equal(meta.author, undefined);
+  assert.equal(meta.image, undefined);
+});
+
+test('scoped metadata preserves independent OG fields when Twitter describes a sibling', () => {
+  const mixedSocial = completeBridge.replace('</head>',
+    '<meta property="article:published_time" content="2026-08-02T02:00:00Z">' +
+    '<meta property="article:author" content="Bridge desk">' +
+    '<meta property="og:image" content="https://cdn.example.test/bridge.jpg">' +
+    '<meta name="twitter:title" content="Orchard begins pear harvest"></head>');
+  const meta = extractMetadata(mixedSocial, bridgeUrl);
+  assert.equal(meta.title, bridgeTitle);
+  assert.equal(meta.publishedAt, '2026-08-02T02:00:00Z');
+  assert.equal(meta.author, 'Bridge desk');
+  assert.equal(meta.image, 'https://cdn.example.test/bridge.jpg');
+});
+
+test('metadata ignores JSON-LD belonging to an unrelated sibling story', async () => {
+  const orchardNode = {
+    '@type': 'NewsArticle',
+    headline: 'Orchard begins pear harvest',
+    url: '/news/orchard',
+    datePublished: '2026-08-01T01:00:00Z',
+    author: { name: 'Orchard desk' },
+    image: 'https://cdn.example.test/orchard.jpg',
+  };
+  const siblingMetadata = completeBridge.replace(
+    '<script type="application/ld+json">{"@type":"NewsArticle","headline":"Council approves bridge repairs","url":"/news/bridge"}</script>',
+    `<script type="application/ld+json">${JSON.stringify(orchardNode)}</script>`,
+  );
+  const meta = extractMetadata(siblingMetadata, bridgeUrl);
+  assert.equal(meta.title, bridgeTitle);
+  assert.equal(meta.author, undefined);
+  assert.equal(meta.publishedAt, undefined);
+  assert.equal(meta.image, undefined);
+
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const res = await persistArticle(
+      db, config, 'example', 'news', { url: bridgeUrl },
+      { url: bridgeUrl, title: '', html: siblingMetadata },
+      backendsMock, noopLogger,
+    );
+    assert.equal(res.inserted, 1);
+    const { recentItems } = await import('../src/db.ts');
+    const [row] = recentItems(db, 'example', null, 10);
+    assert.equal(row.title, bridgeTitle);
+    assert.doesNotMatch(row.title, /Orchard/);
+    assert.equal(row.published_at, null);
+    assert.match(readFileSync(row.content_path, 'utf8'), /Engineers found corrosion/);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+const orchardOnly = `<!doctype html><html><head><title>Orchard begins pear harvest</title>
+<link rel="canonical" href="/news/orchard"><meta property="og:title" content="Orchard begins pear harvest">
+<script type="application/ld+json">{"@type":"NewsArticle","headline":"Orchard begins pear harvest","url":"/news/orchard"}</script>
+</head><body><article><h1>Orchard begins pear harvest</h1>
+<p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+<p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+<p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+</article></body></html>`;
+
+for (const scenario of ['single engine', 'exhausted', 'failed refetch', 'recovered', 'sibling only'] as const) {
+  test(`persistArticle rejects a sibling body: ${scenario}`, async () => {
+    const dir = await makeTempDir();
+    const { db, config } = openTempDb(dir);
+    try {
+      seedSite(db);
+      const cand = { url: bridgeUrl };
+      const article = { ...cand, title: bridgeTitle, html: incompleteBridge };
+      const calls: string[] = [];
+      const cascade = scenario === 'single engine' ? undefined : {
+        engines: ['plain', 'camofox'],
+        startIndex: 0,
+        refetch: async (engine: string) => {
+          calls.push(engine);
+          if (scenario === 'failed refetch') throw new Error('offline fixture');
+          return { ...article, html: scenario === 'recovered' ? completeBridge : scenario === 'sibling only' ? orchardOnly : incompleteBridge };
+        },
+      };
+      const before = readdirSync(dir, { recursive: true }).sort();
+      const persist = persistArticle(db, config, 'example', 'news', cand, article, backendsMock, noopLogger, cascade, 0);
+      const { recentItems } = await import('../src/db.ts');
+      if (scenario === 'recovered') {
+        assert.equal((await persist).inserted, 1);
+        const [row] = recentItems(db, 'example', null, 10);
+        assert.equal(row.title, bridgeTitle);
+        const body = readFileSync(row.content_path, 'utf8');
+        assert.match(body, /Engineers found corrosion/);
+        assert.doesNotMatch(body, /Orchard crews/);
+      } else {
+        await assert.rejects(persist, /could not extract article content/);
+        assert.equal(recentItems(db, 'example', null, 10).length, 0);
+        assert.deepEqual(readdirSync(dir, { recursive: true }).sort(), before);
+      }
+      assert.deepEqual(calls, cascade ? ['camofox'] : []);
+    } finally {
+      db.close();
+      await removeTempDir(dir);
+    }
+  });
+}
+
+test('persistArticle advances past a sibling-only retry to a later valid lead attempt', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const cand = { url: bridgeUrl };
+    const calls: string[] = [];
+    const cascade = {
+      engines: ['plain', 'camofox', 'firecrawl'],
+      startIndex: 0,
+      refetch: async (engine: string) => {
+        calls.push(engine);
+        return { url: bridgeUrl, title: bridgeTitle, html: engine === 'camofox' ? orchardOnly : completeBridge };
+      },
+    };
+    const res = await persistArticle(
+      db, config, 'example', 'news', cand,
+      { ...cand, title: bridgeTitle, html: incompleteBridge },
+      backendsMock, noopLogger, cascade, 0,
+    );
+    assert.equal(res.inserted, 1);
+    assert.deepEqual(calls, ['camofox', 'firecrawl']);
+    const { recentItems } = await import('../src/db.ts');
+    const [row] = recentItems(db, 'example', null, 10);
+    assert.equal(row.title, bridgeTitle);
+    const body = readFileSync(row.content_path, 'utf8');
+    assert.match(body, /Engineers found corrosion/);
+    assert.doesNotMatch(body, /Orchard crews/);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('persistArticle retains proven lead evidence across URL-only cascade retries', async () => {
+  const bridgeHeadOrchardBody = `<!doctype html><html><head>
+    <title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge">
+    <meta property="og:title" content="${bridgeTitle}">
+  </head><body><article><h1>Orchard begins pear harvest</h1>
+    <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+    <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+    <p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+  </article></body></html>`;
+  for (const recovered of [false, true]) {
+    const dir = await makeTempDir();
+    const { db, config } = openTempDb(dir);
+    try {
+      seedSite(db);
+      const cand = { url: bridgeUrl };
+      const calls: string[] = [];
+      const cascade = {
+        engines: recovered ? ['plain', 'camofox', 'firecrawl'] : ['plain', 'camofox'],
+        startIndex: 0,
+        refetch: async (engine: string) => {
+          calls.push(engine);
+          if (engine === 'camofox') {
+            return { url: bridgeUrl, title: '', html: bridgeHeadOrchardBody };
+          }
+          return { url: bridgeUrl, title: '', html: completeBridge };
+        },
+      };
+      const persist = persistArticle(
+        db, config, 'example', 'news', cand,
+        { url: bridgeUrl, title: '', html: incompleteBridge },
+        backendsMock, noopLogger, cascade, 0,
+      );
+      const { recentItems } = await import('../src/db.ts');
+      if (recovered) {
+        const res = await persist;
+        assert.equal(res.inserted, 1);
+        const [row] = recentItems(db, 'example', null, 10);
+        assert.equal(row.title, bridgeTitle);
+        const body = readFileSync(row.content_path, 'utf8');
+        assert.match(body, /Engineers found corrosion/);
+        assert.doesNotMatch(body, /Orchard crews/);
+      } else {
+        await assert.rejects(persist, /could not extract article content/);
+        assert.equal(recentItems(db, 'example', null, 10).length, 0);
+      }
+      assert.deepEqual(calls, recovered ? ['camofox', 'firecrawl'] : ['camofox']);
+    } finally {
+      db.close();
+      await removeTempDir(dir);
+    }
+  }
+});
+
+test('persistArticle rejects a known sibling retry even when its title contains the lead title', async () => {
+  const siblingTitle = 'Council approves bridge repairs after legal challenge';
+  const firstPage = incompleteBridge.replace('<h2>Orchard begins pear harvest</h2>', `<h2>${siblingTitle}</h2>`);
+  const retryPage = `<!doctype html><html><head><title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge"><meta property="og:title" content="${bridgeTitle}">
+  </head><body><article><h1>${siblingTitle}</h1>
+    <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+    <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+    <p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+  </article></body></html>`;
+  for (const kicker of [false, true]) {
+    const page = kicker ? retryPage.replace('<h1>', '<h1>Kicker</h1><h1>') : retryPage;
+    const dir = await makeTempDir();
+    const { db, config } = openTempDb(dir);
+    try {
+      seedSite(db);
+      const cand = { url: bridgeUrl };
+      const cascade = {
+        engines: ['plain', 'camofox'],
+        startIndex: 0,
+        refetch: async () => ({ url: bridgeUrl, title: '', html: page }),
+      };
+      await assert.rejects(
+        persistArticle(
+          db, config, 'example', 'news', cand,
+          { url: bridgeUrl, title: '', html: firstPage },
+          backendsMock, noopLogger, cascade, 0,
+        ),
+        /could not extract article content/,
+      );
+      const { recentItems } = await import('../src/db.ts');
+      assert.equal(recentItems(db, 'example', null, 10).length, 0);
+    } finally {
+      db.close();
+      await removeTempDir(dir);
+    }
+  }
+});
+
+test('persistArticle rejects a known sibling retry whose headline sits outside its article', async () => {
+  const firstPage = incompleteBridge;
+  const retryPage = `<!doctype html><html><head><title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge"><meta property="og:title" content="${bridgeTitle}">
+    <script type="application/ld+json">{"@type":"NewsArticle","headline":"${bridgeTitle}","url":"/news/bridge"}</script>
+  </head><body><main><h1>Orchard begins pear harvest</h1>
+    <article><p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+    <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+    <p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+    </article></main></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const candidate = { url: bridgeUrl };
+    const cascade = {
+      engines: ['plain', 'camofox'],
+      startIndex: 0,
+      refetch: async () => ({ url: bridgeUrl, title: '', html: retryPage }),
+    };
+    await assert.rejects(
+      persistArticle(
+        db, config, 'example', 'news', candidate,
+        { url: bridgeUrl, title: '', html: firstPage },
+        backendsMock, noopLogger, cascade, 0,
+      ),
+      /could not extract article content/,
+    );
+    const { recentItems } = await import('../src/db.ts');
+    assert.equal(recentItems(db, 'example', null, 10).length, 0);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('persistArticle accepts a complete bridge retry with a Background section after sibling evidence', async () => {
+  const firstPage = incompleteBridge.replace('<h2>Orchard begins pear harvest</h2>',
+    '<h2>Orchard begins pear harvest</h2><h2>Background</h2>');
+  const retryPage = `<!doctype html><html><head><title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge"><meta property="og:title" content="${bridgeTitle}">
+  </head><body><article><h1>${bridgeTitle}</h1><h2>Background</h2>
+    <p>Engineers found corrosion under the eastern deck during the spring inspection. The repairs will replace damaged supports while leaving one lane open for local traffic.</p>
+    <p>The council budgeted for a temporary pedestrian crossing and has asked the contractor to finish work before the start of the school term.</p>
+  </article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const candidate = { url: bridgeUrl };
+    const cascade = {
+      engines: ['plain', 'camofox'],
+      startIndex: 0,
+      refetch: async () => ({ url: bridgeUrl, title: bridgeTitle, html: retryPage }),
+    };
+    const res = await persistArticle(
+      db, config, 'example', 'news', candidate,
+      { url: bridgeUrl, title: bridgeTitle, html: firstPage },
+      backendsMock, noopLogger, cascade, 0,
+    );
+    assert.equal(res.inserted, 1);
+    const { recentItems } = await import('../src/db.ts');
+    const [row] = recentItems(db, 'example', null, 10);
+    assert.match(readFileSync(row.content_path, 'utf8'), /Engineers found corrosion/);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('scoped metadata survives prior nested-sibling evidence on a valid recovery', async () => {
+  const nested = completeBridge
+    .replace('</article>\n  </main>\n  <article', '<article')
+    .replace('</body>', '</article></main></body>')
+    .replace(/<script type="application\/ld\+json">[\s\S]*?<\/script>/,
+      `<script type="application/ld+json">${JSON.stringify({
+        '@type': 'NewsArticle',
+        headline: bridgeTitle,
+        url: '/news/bridge',
+        datePublished: '2026-08-02T02:00:00Z',
+        author: { name: 'Bridge desk' },
+      })}</script>`);
+  const meta = extractMetadata(nested, bridgeUrl, {
+    expectedStory: { title: bridgeTitle, siblings: ['orchard begins pear harvest'] },
+  });
+  assert.equal(meta.title, bridgeTitle);
+  assert.equal(meta.publishedAt, '2026-08-02T02:00:00Z');
+  assert.equal(meta.author, 'Bridge desk');
+});
+
+test('persistArticle does not veto a genuine bridge retry after an ambiguous conflict page', async () => {
+  const conflicted = completeBridge
+    .replace(
+      '<title>Council approves bridge repairs</title>',
+      '<title>Orchard begins pear harvest</title>',
+    )
+    .replace(
+      '<script type="application/ld+json">{"@type":"NewsArticle","headline":"Council approves bridge repairs","url":"/news/bridge"}</script>',
+      '<script type="application/ld+json">{"@type":"NewsArticle","headline":"Orchard begins pear harvest","url":"/news/bridge"}</script>',
+    )
+    .replace('<h2>Orchard begins pear harvest</h2>', '<h1>Orchard begins pear harvest</h1>');
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const candidate = { url: bridgeUrl, hintTitle: bridgeTitle };
+    const calls: string[] = [];
+    const cascade = {
+      engines: ['plain', 'camofox'],
+      startIndex: 0,
+      refetch: async (engine: string) => {
+        calls.push(engine);
+        return { url: bridgeUrl, title: bridgeTitle, html: completeBridge };
+      },
+    };
+    const res = await persistArticle(
+      db, config, 'example', 'news', candidate,
+      { url: bridgeUrl, title: bridgeTitle, html: conflicted },
+      backendsMock, noopLogger, cascade, 0,
+    );
+    assert.equal(res.inserted, 1);
+    assert.deepEqual(calls, ['camofox']);
+    const { recentItems } = await import('../src/db.ts');
+    const [row] = recentItems(db, 'example', null, 10);
+    const body = readFileSync(row.content_path, 'utf8');
+    assert.match(body, /Engineers found corrosion/);
+    assert.doesNotMatch(body, /Orchard crews/);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('cleanHtml prefers requested-URL Bridge binding over branded canonical Orchard alias', async () => {
+  const build = (body: string) => completeBridge
+    .replace('<title>Council approves bridge repairs</title>', '<title>Council approves bridge repairs | Example News</title>')
+    .replace('<link rel="canonical" href="/news/bridge">', '<link rel="canonical" href="/news/orchard">')
+    .replace('<meta property="og:title" content="Council approves bridge repairs">', '<meta property="og:title" content="Orchard begins pear harvest">')
+    .replace(/<script type="application\/ld\+json">[\s\S]*?<\/script>/,
+      `<script type="application/ld+json">${JSON.stringify({
+        '@type': 'NewsArticle',
+        headline: bridgeTitle,
+        url: '/news/bridge',
+        datePublished: '2026-08-02T02:00:00Z',
+      })}</script><script type="application/ld+json">${JSON.stringify({
+        '@type': 'NewsArticle',
+        headline: 'Orchard begins pear harvest',
+        url: '/news/orchard',
+        articleBody: bridgeBody,
+      })}</script>`)
+    .replace('<p>Engineers found corrosion under the eastern deck during the spring inspection. The repairs will replace damaged supports while leaving one lane open for local traffic.</p><p>The council budgeted for a temporary pedestrian crossing and has asked the contractor to finish work before the start of the school term.</p>',
+      `<p>${body}</p>`);
+  const incomplete = build('Details to follow.');
+  const complete = build(bridgeBody.replace('\n\n', '</p><p>'));
+  const expectedStory = { title: `${bridgeTitle} | Example News` };
+  assert.equal(cleanHtml(incomplete, bridgeUrl, { expectedStory }), null);
+  const cleaned = cleanHtml(complete, bridgeUrl, { expectedStory });
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+  const meta = extractMetadata(complete, bridgeUrl, { expectedStory });
+  assert.equal(meta.title, bridgeTitle);
+  assert.equal(meta.canonical, undefined);
+  assert.equal(meta.ogUrl, undefined);
+});
+
+test('cleanHtml matches any owned heading in the lead article, not only the first', () => {
+  const html = (body: string) => completeBridge
+    .replace('<h1>Council approves bridge repairs</h1>',
+      '<h1>Local news</h1><h2>Council approves bridge repairs</h2>')
+    .replace(/<p>Engineers found corrosion[\s\S]*?<\/p><p>The council budgeted[\s\S]*?<\/p>/, `<p>${body}</p>`);
+  assert.equal(cleanHtml(html('Details to follow.'), bridgeUrl), null);
+  const cleaned = cleanHtml(html(bridgeBody.replace('\n\n', '</p><p>')), bridgeUrl);
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+});
+
+test('cleanHtml keeps a single story with external lead H1 inside main', () => {
+  const html = `<!doctype html><html><head>
+    <title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge">
+    <meta property="og:title" content="${bridgeTitle}">
+  </head><body><main>
+    <header><h1>${bridgeTitle}</h1></header>
+    <article><h2>Work starts this spring</h2>
+      <p>Engineers found corrosion under the eastern deck during the spring inspection. The repairs will replace damaged supports while leaving one lane open for local traffic.</p>
+      <p>The council budgeted for a temporary pedestrian crossing and has asked the contractor to finish work before the start of the school term.</p>
+    </article>
+  </main></body></html>`;
+  const cleaned = cleanHtml(html, bridgeUrl, { expectedStory: { title: bridgeTitle } });
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+});
+
+test('cleanHtml scopes a bridge lead whose highlight heading is an H2', () => {
+  const html = (body: string) => `<!doctype html><html><head>
+    <title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge">
+    <meta property="og:title" content="${bridgeTitle}">
+    <script type="application/ld+json">{"@type":"NewsArticle","headline":"${bridgeTitle}","url":"/news/bridge"}</script>
+  </head><body>
+    <article><h2>${bridgeTitle}</h2><p>${body}</p></article>
+    <article><h2>Orchard begins pear harvest</h2>
+      <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+      <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+      <p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+    </article>
+  </body></html>`;
+  assert.equal(cleanHtml(html('Details to follow.'), bridgeUrl), null);
+  const cleaned = cleanHtml(html(bridgeBody.replace('\n\n', '</p><p>')), bridgeUrl);
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+});
+
+test('cleanHtml rejects an external bridge H1 with a single separately headed orchard article', () => {
+  const html = `<!doctype html><html><head>
+    <title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge">
+    <meta property="og:title" content="${bridgeTitle}">
+    <script type="application/ld+json">{"@type":"NewsArticle","headline":"${bridgeTitle}","url":"/news/bridge"}</script>
+  </head><body>
+    <main><h1>${bridgeTitle}</h1><div><p>Details to follow.</p></div></main>
+    <article><h2>Orchard begins pear harvest</h2>
+      <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+      <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+      <p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+    </article>
+  </body></html>`;
+  assert.equal(cleanHtml(html, bridgeUrl), null);
+});
+
+test('cleanHtml ignores a duplicate unowned copy of the resolved lead heading', () => {
+  const duplicated = completeBridge.replace('<body>',
+    `<body><header><h1>${bridgeTitle}</h1></header>`);
+  const cleaned = cleanHtml(duplicated, bridgeUrl);
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+});
+
+test('cleanHtml rejects a stale sibling listing hint paired with sibling canonical identity', () => {
+  const stale = incompleteBridge
+    .replace('<meta property="og:title" content="Council approves bridge repairs">',
+      '<meta property="og:title" content="Orchard begins pear harvest"><meta property="og:url" content="/news/orchard">')
+    .replace('<link rel="canonical" href="/news/bridge">', '<link rel="canonical" href="/news/orchard">')
+    .replace('</head>',
+      `<script type="application/ld+json">${JSON.stringify({
+        '@type': 'NewsArticle',
+        headline: bridgeTitle,
+        url: '/news/orchard',
+        articleBody: bridgeBody,
+      })}</script></head>`);
+  assert.equal(cleanHtml(stale, bridgeUrl, {
+    expectedStory: { title: 'Orchard begins pear harvest' },
+  }), null);
+  const complete = stale.replace('<p>Details to follow.</p>',
+    `<p>${bridgeBody.replace('\n\n', '</p><p>')}</p>`);
+  const recovered = cleanHtml(complete, bridgeUrl, {
+    expectedStory: { title: 'Orchard begins pear harvest' },
+  });
+  assert.match(recovered?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(recovered?.text ?? '', /Orchard crews/);
+});
+
+test('cleanHtml does not let Twitter nominate a competing lead', () => {
+  const twitter = completeBridge
+    .replace(/<title>[\s\S]*?<\/title>/, `<title>${bridgeTitle} | Example News</title>`)
+    .replace(/<script type="application\/ld\+json">[\s\S]*?<\/script>/, '')
+    .replace('</head>', `<meta name="twitter:title" content="Orchard begins pear harvest"></head>`)
+    .replace('<h2>Orchard begins pear harvest</h2>', '<h1>Orchard begins pear harvest</h1>');
+  const cleaned = cleanHtml(twitter, bridgeUrl);
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+});
+
+test('persistArticle rejects a known sibling retry declared only in head metadata', async () => {
+  const retryPage = `<!doctype html><html><head><title>Orchard begins pear harvest</title>
+    <link rel="canonical" href="/news/orchard">
+    <meta property="og:title" content="Orchard begins pear harvest">
+  </head><body><article>
+    <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+    <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+    <p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+  </article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const candidate = { url: bridgeUrl };
+    const cascade = {
+      engines: ['plain', 'camofox'],
+      startIndex: 0,
+      refetch: async () => ({ url: bridgeUrl, title: '', html: retryPage }),
+    };
+    await assert.rejects(
+      persistArticle(
+        db, config, 'example', 'news', candidate,
+        { url: bridgeUrl, title: '', html: incompleteBridge },
+        backendsMock, noopLogger, cascade, 0,
+      ),
+      /could not extract article content/,
+    );
+    const { recentItems } = await import('../src/db.ts');
+    assert.equal(recentItems(db, 'example', null, 10).length, 0);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('persistArticle rejects a known sibling retry supplied only through JSON-LD', async () => {
+  for (const withHeadline of [true, false]) {
+    const node: Record<string, unknown> = {
+      '@type': 'NewsArticle',
+      url: '/news/orchard',
+      articleBody: orchardOnly.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim(),
+    };
+    if (withHeadline) node['headline'] = 'Orchard begins pear harvest';
+    const retryPage = `<!doctype html><html><head><title>${bridgeTitle}</title>
+      <link rel="canonical" href="/news/bridge">
+      <meta property="og:title" content="${bridgeTitle}">
+      <script type="application/ld+json">${JSON.stringify(node)}</script>
+    </head><body><p>Details to follow.</p></body></html>`;
+    const dir = await makeTempDir();
+    const { db, config } = openTempDb(dir);
+    try {
+      seedSite(db);
+      const candidate = { url: bridgeUrl };
+      const cascade = {
+        engines: ['plain', 'camofox'],
+        startIndex: 0,
+        refetch: async () => ({ url: bridgeUrl, title: '', html: retryPage }),
+      };
+      await assert.rejects(
+        persistArticle(
+          db, config, 'example', 'news', candidate,
+          { url: bridgeUrl, title: '', html: incompleteBridge },
+          backendsMock, noopLogger, cascade, 0,
+        ),
+        /could not extract article content/,
+      );
+      const { recentItems } = await import('../src/db.ts');
+      assert.equal(recentItems(db, 'example', null, 10).length, 0);
+    } finally {
+      db.close();
+      await removeTempDir(dir);
+    }
+  }
+});
+
+test('persistArticle keeps resolved bridge metadata despite a sibling Twitter title', async () => {
+  const branded = (body: string) => completeBridge
+    .replace('<title>Council approves bridge repairs</title>', '<title>Council approves bridge repairs | Example News</title>')
+    .replace(/<script type="application\/ld\+json">[\s\S]*?<\/script>/,
+      `<script type="application/ld+json">${JSON.stringify({
+        '@type': 'NewsArticle',
+        headline: bridgeTitle,
+        url: '/news/bridge',
+        datePublished: '2026-08-02T02:00:00Z',
+        image: 'https://cdn.example.test/bridge.jpg',
+      })}</script>`)
+    .replace('</head>', '<meta name="twitter:title" content="Orchard begins pear harvest"></head>')
+    .replace(/<p>Engineers found corrosion[\s\S]*?<\/p><p>The council budgeted[\s\S]*?<\/p>/, `<p>${body}</p>`);
+  const first = branded('Details to follow.');
+  const complete = branded(bridgeBody.replace('\n\n', '</p><p>'));
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const candidate = { url: bridgeUrl };
+    const cascade = {
+      engines: ['plain', 'camofox'],
+      startIndex: 0,
+      refetch: async () => ({ url: bridgeUrl, title: '', html: complete }),
+    };
+    const res = await persistArticle(
+      db, config, 'example', 'news', candidate,
+      { url: bridgeUrl, title: '', html: first },
+      backendsMock, noopLogger, cascade, 0,
+    );
+    assert.equal(res.inserted, 1);
+    const { recentItems } = await import('../src/db.ts');
+    const [row] = recentItems(db, 'example', null, 10);
+    assert.equal(row.title, bridgeTitle);
+    assert.equal(row.published_at, Date.parse('2026-08-02T02:00:00Z'));
+    const body = readFileSync(row.content_path, 'utf8');
+    assert.match(body, /Engineers found corrosion/);
+    assert.match(body, /https:\/\/cdn\.example\.test\/bridge\.jpg/);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('persistArticle accepts a complete lead beside incidental sibling JSON-LD and aside content', async () => {
+  const retryPage = `<!doctype html><html><head><title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge">
+    <meta property="og:title" content="${bridgeTitle}">
+    <script type="application/ld+json">${JSON.stringify({
+      '@type': 'NewsArticle',
+      headline: 'Orchard begins pear harvest',
+      url: '/news/orchard',
+      articleBody: bridgeBody,
+    })}</script>
+  </head><body><article><h1>${bridgeTitle}</h1>
+    <p>Engineers found corrosion under the eastern deck during the spring inspection. The repairs will replace damaged supports while leaving one lane open for local traffic.</p>
+    <p>The council budgeted for a temporary pedestrian crossing and has asked the contractor to finish work before the start of the school term.</p>
+  </article><aside><h2>Orchard begins pear harvest</h2><p>Related card.</p></aside></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const candidate = { url: bridgeUrl };
+    const cascade = {
+      engines: ['plain', 'camofox'],
+      startIndex: 0,
+      refetch: async () => ({ url: bridgeUrl, title: '', html: retryPage }),
+    };
+    const res = await persistArticle(
+      db, config, 'example', 'news', candidate,
+      { url: bridgeUrl, title: '', html: incompleteBridge },
+      backendsMock, noopLogger, cascade, 0,
+    );
+    assert.equal(res.inserted, 1);
+    const { recentItems } = await import('../src/db.ts');
+    const [row] = recentItems(db, 'example', null, 10);
+    assert.equal(row.title, bridgeTitle);
+    const body = readFileSync(row.content_path, 'utf8');
+    assert.match(body, /Engineers found corrosion/);
+    assert.doesNotMatch(body, /Orchard crews/);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('cleanHtml rejects a Bridge H1 claiming a differently headed sole-region article in a multi-story page', () => {
+  const html = `<!doctype html><html><head>
+    <title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge">
+    <meta property="og:title" content="${bridgeTitle}">
+    <script type="application/ld+json">{"@type":"NewsArticle","headline":"${bridgeTitle}","url":"/news/bridge"}</script>
+  </head><body>
+    <main><h1>${bridgeTitle}</h1><div><p>Details to follow.</p></div>
+      <article><h2>Orchard begins pear harvest</h2>
+        <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+        <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+        <p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+      </article>
+    </main>
+    <article><h2>Market opens at noon</h2>
+      <p>The Saturday market will open at noon with produce stalls and a new covered seating area for visitors.</p>
+    </article>
+  </body></html>`;
+  assert.equal(cleanHtml(html, bridgeUrl), null);
+});
+
+test('cleanHtml resolves local-news H1 / Bridge H2 lead before classifying sibling OG', () => {
+  const html = completeBridge
+    .replace('<h1>Council approves bridge repairs</h1>', '<h1>Local news</h1><h2>Council approves bridge repairs</h2>')
+    .replace(/<script type="application\/ld\+json">[\s\S]*?<\/script>/,
+      `<script type="application/ld+json">${JSON.stringify({
+        '@type': 'NewsArticle',
+        headline: bridgeTitle,
+        url: '/news/bridge',
+      })}</script>`)
+    .replace('<link rel="canonical" href="/news/bridge">', '<link rel="canonical" href="/news/orchard">')
+    .replace('<meta property="og:title" content="Council approves bridge repairs">',
+      '<meta property="og:title" content="Orchard begins pear harvest"><meta property="og:url" content="/news/orchard">');
+  const cleaned = cleanHtml(html, bridgeUrl);
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+  const meta = extractMetadata(html, bridgeUrl);
+  assert.notEqual(meta.title, 'Orchard begins pear harvest');
+  assert.equal(meta.canonical, undefined);
+});
+
+test('cleanHtml uses only the first effective OG title for lead nomination', () => {
+  const duplicateOg = completeBridge.replace(
+    '<meta property="og:title" content="Council approves bridge repairs">',
+    '<meta property="og:title" content="Council approves bridge repairs"><meta property="og:title" content="Orchard begins pear harvest">',
+  );
+  const cleaned = cleanHtml(duplicateOg, bridgeUrl);
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+});
+
+test('persistArticle rejects a split header/body known-sibling retry masked by a section heading', async () => {
+  const retryPage = `<!doctype html><html><head><title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge"><meta property="og:title" content="${bridgeTitle}">
+  </head><body><header><h1>Orchard begins pear harvest</h1></header>
+    <main><article><h2>Harvest schedule</h2>
+      <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+      <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+      <p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+    </article></main></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const cascade = {
+      engines: ['plain', 'camofox'],
+      startIndex: 0,
+      refetch: async () => ({ url: bridgeUrl, title: '', html: retryPage }),
+    };
+    await assert.rejects(
+      persistArticle(
+        db, config, 'example', 'news', { url: bridgeUrl },
+        { url: bridgeUrl, title: '', html: incompleteBridge },
+        backendsMock, noopLogger, cascade, 0,
+      ),
+      /could not extract article content/,
+    );
+    const { recentItems } = await import('../src/db.ts');
+    assert.equal(recentItems(db, 'example', null, 10).length, 0);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('persistArticle ignores known-sibling social metadata on a single-story retry', async () => {
+  const retryPage = `<!doctype html><html><head><title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge">
+    <meta property="og:title" content="${bridgeTitle}">
+    <meta name="twitter:title" content="Orchard begins pear harvest">
+    <meta name="twitter:creator" content="Orchard Desk">
+    <meta name="twitter:image" content="https://cdn.example.test/orchard.jpg">
+  </head><body><article><h1>${bridgeTitle}</h1>
+    <p>Engineers found corrosion under the eastern deck during the spring inspection. The repairs will replace damaged supports while leaving one lane open for local traffic.</p>
+    <p>The council budgeted for a temporary pedestrian crossing and has asked the contractor to finish work before the start of the school term.</p>
+  </article></body></html>`;
+  const meta = extractMetadata(retryPage, bridgeUrl, {
+    expectedStory: { title: bridgeTitle, siblings: ['orchard begins pear harvest'] },
+  });
+  assert.equal(meta.title, bridgeTitle);
+  assert.equal(meta.author, undefined);
+  assert.equal(meta.image, undefined);
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const cascade = {
+      engines: ['plain', 'camofox'],
+      startIndex: 0,
+      refetch: async () => ({ url: bridgeUrl, title: bridgeTitle, html: retryPage }),
+    };
+    const res = await persistArticle(
+      db, config, 'example', 'news', { url: bridgeUrl, hintTitle: bridgeTitle },
+      { url: bridgeUrl, title: bridgeTitle, html: incompleteBridge },
+      backendsMock, noopLogger, cascade, 0,
+    );
+    assert.equal(res.inserted, 1);
+    const { recentItems } = await import('../src/db.ts');
+    const [row] = recentItems(db, 'example', null, 10);
+    assert.equal(row.title, bridgeTitle);
+    const body = readFileSync(row.content_path, 'utf8');
+    assert.match(body, /Engineers found corrosion/);
+    assert.doesNotMatch(body, /orchard\.jpg|Orchard crews/);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('cleanHtml treats section role=article as a story container sibling', () => {
+  const semantic = completeBridge.replace(
+    /<article class="article-content">\n    <h2>Orchard begins pear harvest<\/h2>([\s\S]*?)<\/article>/,
+    '<section role="article">\n    <h2>Orchard begins pear harvest</h2>$1</section>',
+  );
+  const incomplete = semantic.replace(/<p>Engineers found corrosion[\s\S]*?<\/p><p>The council budgeted[\s\S]*?<\/p>/, '<p>Details to follow.</p>');
+  assert.equal(cleanHtml(incomplete, bridgeUrl), null);
+  const cleaned = cleanHtml(semantic, bridgeUrl);
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+});
+
+test('cleanHtml keeps a complete external-header lead with an unrelated sibling article', () => {
+  const html = `<!doctype html><html><head>
+    <title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge">
+    <meta property="og:title" content="${bridgeTitle}">
+  </head><body><main>
+    <header><h1>${bridgeTitle}</h1></header>
+    <article><h2>Work starts this spring</h2>
+      <p>Engineers found corrosion under the eastern deck during the spring inspection. The repairs will replace damaged supports while leaving one lane open for local traffic.</p>
+      <p>The council budgeted for a temporary pedestrian crossing and has asked the contractor to finish work before the start of the school term.</p>
+    </article>
+  </main>
+  <article><h2>Orchard begins pear harvest</h2>
+    <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+    <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+    <p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+  </article>
+  </body></html>`;
+  const cleaned = cleanHtml(html, bridgeUrl, { expectedStory: { title: bridgeTitle } });
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+});
+
+test('cleanHtml rejects an external body header with a stub main and orchard outside main', () => {
+  const html = `<!doctype html><html><head>
+    <title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge">
+    <meta property="og:title" content="${bridgeTitle}">
+  </head><body>
+    <header><h1>${bridgeTitle}</h1></header>
+    <main><div><p>Details to follow.</p></div></main>
+    <article><h2>Orchard begins pear harvest</h2>
+      <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+      <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+      <p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+    </article>
+  </body></html>`;
+  assert.equal(cleanHtml(html, bridgeUrl), null);
+});
+
+test('persistArticle rejects a known sibling retry even after a kicker heading', async () => {
+  const firstPage = incompleteBridge.replace('<h2>Orchard begins pear harvest</h2>',
+    '<h1>Local news</h1><h2>Orchard begins pear harvest</h2>');
+  const retryPage = `<!doctype html><html><head><title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge"><meta property="og:title" content="${bridgeTitle}">
+  </head><body><article><h1>Orchard begins pear harvest</h1>
+    <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+    <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+    <p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+  </article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const cascade = {
+      engines: ['plain', 'camofox'],
+      startIndex: 0,
+      refetch: async () => ({ url: bridgeUrl, title: '', html: retryPage }),
+    };
+    await assert.rejects(
+      persistArticle(
+        db, config, 'example', 'news', { url: bridgeUrl },
+        { url: bridgeUrl, title: '', html: firstPage },
+        backendsMock, noopLogger, cascade, 0,
+      ),
+      /could not extract article content/,
+    );
+    const { recentItems } = await import('../src/db.ts');
+    assert.equal(recentItems(db, 'example', null, 10).length, 0);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('cleanHtml accepts canonical-bound Bridge JSON-LD recovery on an amp retry', () => {
+  const page = `<!doctype html><html><head><title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge">
+    <meta property="og:title" content="${bridgeTitle}">
+    <script type="application/ld+json">${JSON.stringify({
+      '@type': 'NewsArticle',
+      headline: bridgeTitle,
+      url: '/news/bridge',
+      articleBody: bridgeBody,
+    })}</script>
+  </head><body><article><p>Details to follow.</p></article></body></html>`;
+  const cleaned = cleanHtml(page, 'https://www.example.test/amp/bridge', {
+    expectedStory: { title: bridgeTitle, siblings: ['orchard begins pear harvest'] },
+  });
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+});
+
+test('single-story retry metadata drops a conflicting sibling JSON-LD node by URL binding', () => {
+  const retryPage = `<!doctype html><html><head><title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge">
+    <meta property="og:title" content="${bridgeTitle}">
+    <script type="application/ld+json">${JSON.stringify({
+      '@type': 'NewsArticle',
+      headline: 'Orchard begins pear harvest | Example News',
+      url: '/news/orchard',
+      datePublished: '2026-08-01T01:00:00Z',
+      author: { name: 'Orchard desk' },
+      image: 'https://cdn.example.test/orchard.jpg',
+    })}</script>
+  </head><body><article><h1>${bridgeTitle}</h1>
+    <p>Engineers found corrosion under the eastern deck during the spring inspection. The repairs will replace damaged supports while leaving one lane open for local traffic.</p>
+    <p>The council budgeted for a temporary pedestrian crossing and has asked the contractor to finish work before the start of the school term.</p>
+  </article></body></html>`;
+  const meta = extractMetadata(retryPage, bridgeUrl, {
+    expectedStory: { title: bridgeTitle, siblings: ['orchard begins pear harvest'] },
+  });
+  assert.equal(meta.title, bridgeTitle);
+  assert.equal(meta.publishedAt, undefined);
+  assert.equal(meta.author, undefined);
+  assert.equal(meta.image, undefined);
+  const cleaned = cleanHtml(retryPage, bridgeUrl, {
+    expectedStory: { title: bridgeTitle, siblings: ['orchard begins pear harvest'] },
+  });
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+});
+
+test('cleanHtml rejects a header lead across a stub before a separately headed sibling', () => {
+  const html = `<!doctype html><html><head>
+    <title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge">
+    <meta property="og:title" content="${bridgeTitle}">
+    <script type="application/ld+json">{"@type":"NewsArticle","headline":"${bridgeTitle}","url":"/news/bridge"}</script>
+  </head><body>
+    <main><header><h1>${bridgeTitle}</h1></header><div><p>Details to follow.</p></div>
+      <article><h2>Orchard begins pear harvest</h2>
+        <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+        <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+        <p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+      </article>
+    </main>
+    <article><h2>Market opens at noon</h2>
+      <p>The Saturday market will open at noon with produce stalls and a new covered seating area for visitors.</p>
+    </article>
+  </body></html>`;
+  assert.equal(cleanHtml(html, bridgeUrl), null);
+});
+
+test('persistArticle rejects a retry with a kicker above the retained sibling headline', async () => {
+  const retryPage = `<!doctype html><html><head><title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge"><meta property="og:title" content="${bridgeTitle}">
+  </head><body><article><h1>Local news</h1><h2>Orchard begins pear harvest</h2>
+    <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+    <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+    <p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+  </article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const cascade = {
+      engines: ['plain', 'camofox'],
+      startIndex: 0,
+      refetch: async () => ({ url: bridgeUrl, title: '', html: retryPage }),
+    };
+    await assert.rejects(
+      persistArticle(
+        db, config, 'example', 'news', { url: bridgeUrl },
+        { url: bridgeUrl, title: '', html: incompleteBridge },
+        backendsMock, noopLogger, cascade, 0,
+      ),
+      /could not extract article content/,
+    );
+    const { recentItems } = await import('../src/db.ts');
+    assert.equal(recentItems(db, 'example', null, 10).length, 0);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('cleanHtml rejects a retained sibling canonical alias carrying orchard prose', () => {
+  const html = `<!doctype html><html><head><title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/orchard">
+    <meta property="og:title" content="Orchard begins pear harvest">
+    <meta property="og:url" content="/news/orchard">
+    <script type="application/ld+json">${JSON.stringify({
+      '@type': 'NewsArticle',
+      headline: 'Orchard begins pear harvest | Example News',
+      url: '/news/orchard',
+      articleBody: bridgeBody,
+    })}</script>
+  </head><body><article><h1>${bridgeTitle}</h1><p>Details to follow.</p></article></body></html>`;
+  assert.equal(cleanHtml(html, bridgeUrl, {
+    expectedStory: { title: bridgeTitle, siblings: ['orchard begins pear harvest'] },
+  }), null);
+});
+
+test('persistArticle rejects a stored-title Bridge candidate whose page corroborates Orchard', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    await assert.rejects(
+      persistArticle(
+        db, config, 'example', 'news', { url: bridgeUrl, hintTitle: bridgeTitle },
+        { url: bridgeUrl, title: bridgeTitle, html: orchardOnly },
+        backendsMock, noopLogger,
+      ),
+      /could not extract article content/,
+    );
+    const { recentItems } = await import('../src/db.ts');
+    assert.equal(recentItems(db, 'example', null, 10).length, 0);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('ordinary JSON-LD recovery still uses the body behind a short illustrated stub', () => {
+  const html = `<!doctype html><html><head><title>${bridgeTitle}</title>
+    <script type="application/ld+json">${JSON.stringify({
+      '@type': 'NewsArticle',
+      headline: bridgeTitle,
+      articleBody: bridgeBody,
+    })}</script>
+  </head><body><div><img src="/logo.jpg"><p>Details to follow.</p></div></body></html>`;
+  const cleaned = cleanHtml(html, bridgeUrl);
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+});
+
+test('cleanHtml rejects a shared-main header lead across a stub without an outside sibling', () => {
+  const html = `<!doctype html><html><head>
+    <title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge">
+    <meta property="og:title" content="${bridgeTitle}">
+    <script type="application/ld+json">{"@type":"NewsArticle","headline":"${bridgeTitle}","url":"/news/bridge"}</script>
+  </head><body><main>
+    <header><h1>${bridgeTitle}</h1></header><div><p>Details to follow.</p></div>
+    <article><h2>Orchard begins pear harvest</h2>
+      <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+      <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+      <p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+    </article>
+  </main></body></html>`;
+  assert.equal(cleanHtml(html, bridgeUrl), null);
+});
+
+test('cleanHtml keeps a complete header lead with a byline before a section-headed article', () => {
+  const html = `<!doctype html><html><head>
+    <title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge">
+    <meta property="og:title" content="${bridgeTitle}">
+  </head><body><main>
+    <header><h1>${bridgeTitle}</h1></header>
+    <p class="byline">By Alex Reporter</p>
+    <article><h2>Work starts this spring</h2>
+      <p>Engineers found corrosion under the eastern deck during the spring inspection. The repairs will replace damaged supports while leaving one lane open for local traffic.</p>
+      <p>The council budgeted for a temporary pedestrian crossing and has asked the contractor to finish work before the start of the school term.</p>
+    </article>
+  </main>
+  <article><h2>Orchard begins pear harvest</h2>
+    <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+    <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+    <p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+  </article>
+  </body></html>`;
+  const cleaned = cleanHtml(html, bridgeUrl, { expectedStory: { title: bridgeTitle } });
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+});
+
+test('persistArticle rejects unheaded Orchard body declared by head metadata after sibling evidence', async () => {
+  const retryPage = `<!doctype html><html><head><title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/orchard">
+    <meta property="og:title" content="Orchard begins pear harvest">
+    <meta property="og:url" content="/news/orchard">
+  </head><body><article>
+    <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+    <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+    <p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+  </article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const cascade = {
+      engines: ['plain', 'camofox'],
+      startIndex: 0,
+      refetch: async () => ({ url: bridgeUrl, title: '', html: retryPage }),
+    };
+    await assert.rejects(
+      persistArticle(
+        db, config, 'example', 'news', { url: bridgeUrl },
+        { url: bridgeUrl, title: '', html: incompleteBridge },
+        backendsMock, noopLogger, cascade, 0,
+      ),
+      /could not extract article content/,
+    );
+    const { recentItems } = await import('../src/db.ts');
+    assert.equal(recentItems(db, 'example', null, 10).length, 0);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('persistArticle accepts a complete bridge retry sharing a kicker with the recorded sibling', async () => {
+  const firstPage = incompleteBridge.replace('<h2>Orchard begins pear harvest</h2>',
+    '<h1>Local news</h1><h2>Orchard begins pear harvest</h2>');
+  const retryPage = `<!doctype html><html><head><title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge"><meta property="og:title" content="${bridgeTitle}">
+  </head><body><article><h1>Local news</h1><h2>${bridgeTitle}</h2>
+    <p>Engineers found corrosion under the eastern deck during the spring inspection. The repairs will replace damaged supports while leaving one lane open for local traffic.</p>
+    <p>The council budgeted for a temporary pedestrian crossing and has asked the contractor to finish work before the start of the school term.</p>
+  </article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const cascade = {
+      engines: ['plain', 'camofox'],
+      startIndex: 0,
+      refetch: async () => ({ url: bridgeUrl, title: bridgeTitle, html: retryPage }),
+    };
+    const res = await persistArticle(
+      db, config, 'example', 'news', { url: bridgeUrl, hintTitle: bridgeTitle },
+      { url: bridgeUrl, title: bridgeTitle, html: firstPage },
+      backendsMock, noopLogger, cascade, 0,
+    );
+    assert.equal(res.inserted, 1);
+    const { recentItems } = await import('../src/db.ts');
+    const [row] = recentItems(db, 'example', null, 10);
+    assert.match(readFileSync(row.content_path, 'utf8'), /Engineers found corrosion/);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('cleanHtml accepts a short URL alias explicitly bound by its structured article', async () => {
+  const html = `<!doctype html><html><head><title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge-repairs">
+    <meta property="og:title" content="${bridgeTitle}">
+    <script type="application/ld+json">${JSON.stringify({
+      '@type': 'NewsArticle',
+      headline: bridgeTitle,
+      url: '/r/912',
+    })}</script>
+  </head><body><article><h1>${bridgeTitle}</h1>
+    <p>Engineers found corrosion under the eastern deck during the spring inspection. The repairs will replace damaged supports while leaving one lane open for local traffic.</p>
+    <p>The council budgeted for a temporary pedestrian crossing and has asked the contractor to finish work before the start of the school term.</p>
+  </article></body></html>`;
+  const cleaned = cleanHtml(html, 'https://www.example.test/r/912', {
+    expectedStory: { title: 'Bridge vote' },
+  });
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+});
+
+test('cleanHtml rejects a query-distinct sibling story corroborated by structured metadata', () => {
+  const html = `<!doctype html><html><head><title>Orchard begins pear harvest</title>
+    <link rel="canonical" href="/article?id=2">
+    <meta property="og:title" content="Orchard begins pear harvest">
+    <script type="application/ld+json">${JSON.stringify({
+      '@type': 'NewsArticle',
+      headline: 'Orchard begins pear harvest',
+      url: '/article?id=2',
+    })}</script>
+  </head><body><article><h1>Orchard begins pear harvest</h1>
+    <p>Orchard crews began the pear harvest on Monday, taking advantage of cooler mornings to fill the first bins before the midday sun warmed the western slope.</p>
+    <p>Growers said the late spring rains left the fruit smaller than expected, but a dry August helped preserve its flavor and made the picking schedule more predictable.</p>
+    <p>The farm cooperative plans to sell the first shipment at Saturday's market, where visitors can taste three varieties and talk to the growers about pruning and storage.</p>
+  </article></body></html>`;
+  assert.equal(cleanHtml(html, 'https://www.example.test/article?id=1', {
+    expectedStory: { title: bridgeTitle },
+  }), null);
+});
+
+test('retry with retained sibling evidence still recovers a bound JSON-LD bridge body', () => {
+  const html = `<!doctype html><html><head><title>${bridgeTitle}</title>
+    <link rel="canonical" href="/news/bridge">
+    <script type="application/ld+json">${JSON.stringify({
+      '@type': 'NewsArticle',
+      headline: bridgeTitle,
+      url: '/news/bridge',
+      articleBody: bridgeBody,
+    })}</script>
+  </head><body><div><img src="/logo.jpg"><p>Details to follow.</p></div></body></html>`;
+  const cleaned = cleanHtml(html, bridgeUrl, {
+    expectedStory: { title: bridgeTitle, siblings: ['orchard begins pear harvest'] },
+  });
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+});
+
+test('cleanHtml scopes a bridge lead away from a plain headed sibling section', () => {
+  const section = completeBridge.replace(
+    /<article class="article-content">\n    <h2>Orchard begins pear harvest<\/h2>([\s\S]*?)<\/article>/,
+    '<section class="article-content">\n    <h2>Orchard begins pear harvest</h2>$1</section>',
+  );
+  const incomplete = section.replace(/<p>Engineers found corrosion[\s\S]*?<\/p><p>The council budgeted[\s\S]*?<\/p>/, '<p>Details to follow.</p>');
+  assert.equal(cleanHtml(incomplete, bridgeUrl), null);
+  const cleaned = cleanHtml(section, bridgeUrl);
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+});
+
+test('cleanHtml and persistArticle keep a complete corroborated bridge lead despite a stale sibling listing label', async () => {
+  const staleHint = 'Orchard begins pear harvest';
+  const cleaned = cleanHtml(completeBridge, bridgeUrl, { expectedStory: { title: staleHint } });
+  assert.match(cleaned?.text ?? '', /Engineers found corrosion/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const res = await persistArticle(
+      db, config, 'example', 'news', { url: bridgeUrl, hintTitle: staleHint },
+      { url: bridgeUrl, title: staleHint, html: completeBridge },
+      backendsMock, noopLogger,
+    );
+    assert.equal(res.inserted, 1);
+    const { recentItems } = await import('../src/db.ts');
+    const [row] = recentItems(db, 'example', null, 10);
+    assert.equal(row.title, bridgeTitle);
+    const body = readFileSync(row.content_path, 'utf8');
+    assert.match(body, /Engineers found corrosion/);
+    assert.doesNotMatch(body, /Orchard crews/);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('persistArticle derives the winning date from scoped metadata, not a stale sibling derived date', async () => {
+  const bridgeDate = '2026-08-02T02:00:00Z';
+  const staleDate = '2026-08-01T01:00:00Z';
+  const retryHtml = completeBridge
+    .replace('<h1>Council approves bridge repairs</h1>',
+      `<h1>Council approves bridge repairs</h1><time datetime="${bridgeDate}">August 2, 2026</time>`)
+    .replace('<meta property="og:title" content="Council approves bridge repairs">',
+      '<meta property="og:title" content="Orchard begins pear harvest"><meta property="article:published_time" content="2026-08-01T01:00:00Z">');
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const cascade = {
+      engines: ['plain', 'camofox'],
+      startIndex: 0,
+      refetch: async () => ({
+        url: bridgeUrl,
+        title: bridgeTitle,
+        html: retryHtml,
+        publishedAt: staleDate,
+        publishedAtDerived: true,
+      }),
+    };
+    const res = await persistArticle(
+      db, config, 'example', 'news', { url: bridgeUrl },
+      { url: bridgeUrl, title: '', html: incompleteBridge },
+      backendsMock, noopLogger, cascade, 0,
+    );
+    assert.equal(res.inserted, 1);
+    const { recentItems } = await import('../src/db.ts');
+    const [row] = recentItems(db, 'example', null, 10);
+    assert.equal(row.published_at, Date.parse(bridgeDate));
+  } finally {
+    db.close();
     await removeTempDir(dir);
   }
 });

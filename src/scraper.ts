@@ -27,7 +27,7 @@ import { firecrawlConfigured, hasFirecrawlApiKey, resolveBoilerplateMarkers, res
 import { buildBackends } from './backends/index.ts';
 import { fetchRawArticle } from './articleFetch.ts';
 export { buildBackends };
-import { absolutize, extractMetadata, stripAdBlocks, stripBoilerplateBlocks, textFromHtml, withHeroImage } from './clean.ts';
+import { absolutize, extractMetadata, inspectStory, storyTitleKey, stripAdBlocks, stripBoilerplateBlocks, textFromHtml, withHeroImage } from './clean.ts';
 import { cleanHtmlAsync } from './cleanRunner.ts';
 import { load } from 'cheerio';
 import { isEligiblePublishedDate, normalizeUrl, sha1, nowMs } from './util.ts';
@@ -704,6 +704,7 @@ export async function runSiteScrape(
                   title: cand.hintTitle || '',
                   html: raw,
                   publishedAt: choosePublishedDate(rawMeta.publishedAt, cand.hintDate),
+                  publishedAtDerived: true,
                 };
                 const res = await persistArticle(
                   db,
@@ -1020,6 +1021,9 @@ export async function persistArticle(
   let meta: ReturnType<typeof extractMetadata> = {};
   let attempt: Article = article;
   let engineIdx = usedEngineIndex ?? 0;
+  let expectedStory: { title?: string; siblings?: string[] } = {
+    title: cand.hintTitle || article.title || undefined,
+  };
 
   for (;;) {
     let aContent: string = '';
@@ -1045,11 +1049,22 @@ export async function persistArticle(
       // (worker-threaded cleaner: jsdom 29's per-window retention leak is
       // recycled away by cleanHtmlAsync instead of accumulating in this
       // process)
-      const cleaned = await cleanHtmlAsync(attempt.html, attempt.url, { adMarkers, boilerplateMarkers, log });
+      const cleaned = await cleanHtmlAsync(attempt.html, attempt.url, { adMarkers, boilerplateMarkers, expectedStory, log });
+      const evidence = inspectStory(attempt.html, attempt.url, expectedStory);
+      if (evidence) {
+        const evidenceSiblings = new Set(evidence.siblings);
+        const existingTitle = expectedStory.title && !evidenceSiblings.has(storyTitleKey(expectedStory.title))
+          ? expectedStory.title
+          : undefined;
+        expectedStory = {
+          title: existingTitle || evidence.title,
+          siblings: [...new Set([...(expectedStory.siblings ?? []), ...evidence.siblings])],
+        };
+      }
       if (cleaned) {
         aContent = cleaned.content;
         aText = cleaned.text;
-        aMeta = extractMetadata(attempt.html, attempt.url);
+        aMeta = extractMetadata(attempt.html, attempt.url, { expectedStory });
         ok = true;
       } else {
         extractionError = new Error('readability could not extract article content');
@@ -1101,12 +1116,14 @@ export async function persistArticle(
           throw new Error('readability could not extract article content (firecrawl fallback returned no html)');
         }
         log.info({ url: attempt.url }, 'bot-gated page — firecrawl fallback used');
-        const recoveredMeta = extractMetadata(raw, attempt.url);
-        const moduleDate = attempt.publishedAtDerived === true ? undefined : attempt.publishedAt;
+        const recoveredMeta = extractMetadata(raw, attempt.url, { expectedStory });
+        const hasModuleDate = attempt.publishedAtDerived !== true && attempt.publishedAt !== undefined;
+        const moduleDate = hasModuleDate ? attempt.publishedAt : undefined;
         attempt = {
           ...attempt,
           html: raw,
           publishedAt: moduleDate ?? choosePublishedDate(recoveredMeta.publishedAt, cand.hintDate),
+          publishedAtDerived: hasModuleDate ? attempt.publishedAtDerived : true,
         };
         sourceEngine = 'firecrawl';
         continue;
@@ -1167,10 +1184,12 @@ export async function persistArticle(
   }
 
   // --- field precedence: module explicit > structured metadata > hint ---
-  const title = article.title || meta.title || cand.hintTitle || 'Untitled';
+  const siblingTitles = new Set((expectedStory.siblings ?? []).map(storyTitleKey).filter(Boolean));
+  const usableTitle = (value: string | undefined): string | undefined =>
+    value && !siblingTitles.has(storyTitleKey(value)) ? value : undefined;
+  const title = usableTitle(article.title) || usableTitle(meta.title) || usableTitle(cand.hintTitle) || 'Untitled';
   const author = article.author ?? meta.author ?? undefined;
   const bylineImage = article.bylineImage ?? meta.image ?? undefined;
-
   // --- canonical URL → hash; re-check dedup (canonical may differ) ---
   // Only SAME-ORIGIN canonicals are trusted: a cross-domain canonical (e.g.
   // Industry Dive sister sites publishing the same story) would move items off
@@ -1242,9 +1261,12 @@ export async function persistArticle(
   const firstSeen = nowMs();
   const overrideMs = parseIso(cand.publishedAtOverride);
   const overrideEligible = isEligiblePublishedDate(overrideMs, firstSeen);
+  const winningPublished = article.publishedAtDerived === true
+    ? choosePublishedDate(meta.publishedAt, cand.hintDate)
+    : article.publishedAt;
   const dateCandidates = [
     overrideMs,
-    parseIso(article.publishedAt),
+    parseIso(winningPublished),
     ...(meta.explicitPublishedAtCandidates ?? []).map(parseIso),
     parseIso(meta.publishedAt),
     parseIso(cand.hintDate),

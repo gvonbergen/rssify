@@ -467,6 +467,11 @@ expanded audit) identified the failure classes these safeguards address:
   stored and flagged weak — content is never silently dropped. Detection is
   marker/structure only, never source-similarity (some aggregators rewrite or
   translate article text, so faithful captures can legitimately differ).
+* **Sibling-story protection** (`src/clean.ts`): on multi-story pages, a
+  longer unrelated article with its own headline is never published under the
+  expected story's title. A story conflict rejects that extraction and lets
+  the fetch cascade try the next configured engine; if none yields a matching
+  story, the mismatched item is not stored.
 * **Source-URL blacklist** (`defaults.url_blacklist`, default
   `[youtube.com, youtu.be]`): candidates whose URL — or canonical URL after a
   redirect — matches a host pattern are skipped BEFORE any fetch and never
