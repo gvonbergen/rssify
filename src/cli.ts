@@ -31,6 +31,9 @@ import { add, RESERVED } from './add.ts';
 import { refreshSiteSitemaps, type SitemapRefreshOutcome } from './sitemap-refresh.ts';
 import { runSiteScrape, withRateLimit, buildBackends, delayBandMs, makeContext, looksLikePictureItem, isPaywalledText, type StoredItemRefresher } from './scraper.ts';
 import { fetchRawArticle } from './articleFetch.ts';
+import { PlainBackend } from './backends/plain.ts';
+import { CamofoxBackend } from './backends/camofox.ts';
+import type { Backends } from './contract.ts';
 import { reprofileSite, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
 import { createApp } from './server.ts';
 import { Scheduler } from './scheduler.ts';
@@ -865,7 +868,7 @@ program
             if (existingCaptureFetch) {
               captureObservation = null;
               raw = await fetchRawArticle(captureBackends, engine as string, row.url);
-              observedCapture = captureObservation;
+              observedCapture = captureObservation as { status: number | null; finalUrl: string | null } | null;
               if (
                 observedCapture &&
                 observedCapture.status !== null &&
