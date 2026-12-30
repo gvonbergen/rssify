@@ -267,9 +267,10 @@ When updating this file, preserve this bar for all agents and keep entries conci
 ## Sitemap discovery: pacing + 429 backoff
 
 - Add-time dry runs wrap their backends with the SAME `withRateLimit` +
-  `delayBandMs` pacing the runtime applies (`src/add.ts`) — the wrapper is the
-  only pacer; never add a sleep inside the discovery path (no duplicate
-  sleeps). The robots gate and the Mode-A snapshot fetch stay unpaced.
+  `delayBandMs` pacing the runtime applies (`src/add.ts`); never add a sleep
+  inside discovery. Plain Add also uses that delay band for robots preflight
+  and the Mode-A snapshot. Generic Add checks the saved sitemap cooldown for
+  the submitted host before preflight.
 - Target-site sitemap HTTP 429 is throttling, not "unavailable": the internal
   `SitemapThrottledError` stops every remaining probe (index children
   included), persists a per-host cooldown (server `Retry-After` when usable,

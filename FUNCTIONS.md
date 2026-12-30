@@ -1130,9 +1130,11 @@ synchronously through the shared topic registry.
 Both modes' dry runs reuse the runtime page-fetch pacing: the dry-run
 backends are wrapped with the shared `withRateLimit` wrapper over the
 effective `scrape_delay` band (site override, else global default), so every
-sitemap probe and page fetch sleeps in the band first — the wrapper is the
-only pacer (no duplicate sleep in the discovery path). The add-time robots
-gate and the Mode-A snapshot fetch keep their own (unpaced) one-shot fetches.
+sitemap probe and page fetch sleeps in the band first, with no second sleep
+in discovery. Plain Add also applies that band before each robots preflight
+request and the Mode-A snapshot. Before preflight, generic Add checks the
+submitted hostname's saved sitemap cooldown and reports its retry time
+without sending any publisher requests if it is still active.
 
 | Export | Signature | Notes |
 |---|---|---|

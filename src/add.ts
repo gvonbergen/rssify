@@ -21,6 +21,7 @@ import {
   insertSite,
   listSitemapSources,
   replaceSitemapSources,
+  sitemapBackoffGet,
   sitemapBackoffStore,
   updateSiteConfig,
   type Db,
@@ -40,7 +41,7 @@ import {
 } from './extract/sitemap.ts';
 import { articleBackendsForCandidate, isArticleDeferredError, type PublisherRetryInfo } from './backends/article-retry.ts';
 import { matchSkipPatterns, matchUrlBlacklist, resolveSkipUrlPatterns, resolveUrlBlacklist } from './skip.ts';
-import { withRateLimit, delayBandMs } from './scraper.ts';
+import { withRateLimit, delayBandMs, requestPacer } from './scraper.ts';
 import { resolveLlmEndpoints, type LlmEndpointConfig } from './llm.ts';
 import {
   extractChannelHandle,
@@ -771,8 +772,8 @@ export async function add(
   const log: string[] = liveLog(opts.onLog);
   const emit = opts.onEvent;
 
-  const parsedAlertsUrl = URL.parse(url);
-  if (parsedAlertsUrl && isGoogleAlertsFeedPath(parsedAlertsUrl)) {
+  const parsedUrl = URL.parse(url);
+  if (parsedUrl && isGoogleAlertsFeedPath(parsedUrl)) {
     throw new AddValidationError(
       'private Google Alerts URLs must be registered with `rssify gnews add <topic> <feed-url>`, not the generic add command',
       'register Google Alerts feeds with `rssify gnews add`',
@@ -826,9 +827,26 @@ export async function add(
       : storedSiteConfig;
     savedArticlePolicy = articlePolicySnapshot(storedSiteConfig);
   }
+  // A prior sitemap 429 applies to the submitted host before any publisher
+  // request, even when --force overrides robots rules. Discovery and inventory
+  // retain their own checks in case the cooldown changes later in the Add.
+  const host = parsedUrl?.hostname;
+  const notBefore = host ? sitemapBackoffGet(db, host) : 0;
+  if (notBefore > nowMs()) {
+    const retryAt = new Date(notBefore).toISOString();
+    log.push(`host=${host} retryAt=${retryAt} sitemap: registration skipped — host cooldown active`);
+    emit?.({ stage: 'sitemap-cooldown' });
+    const message = `Publisher sitemap cooldown for ${host} is active; retry at or after ${retryAt}`;
+    throw new AddValidationError(message, message);
+  }
   const resolvedArticle = resolveArticleEngines(config, existingSite ? storedSiteConfig : {});
   if (resolvedArticle.error) throw new Error(resolvedArticle.error);
   const articleEngines = resolvedArticle.engines;
+  const engine = config.defaults.engine;
+  const band = delayBandMs(mergedSiteConfig, config.defaults.scrape_delay);
+  const pacingLog = rateLimitLogger(log);
+  const makePaced = (b: Backends): Backends =>
+    withRateLimit(b, band, existingSite?.site ?? deriveBaseIdent(url), pacingLog);
   // robots.txt gate (ADD-TIME ONLY) — runs before ANY discovery or
   // registration side effect (no index fetch, no module writes, no DB rows):
   // a robots.txt that disallows the requested URL refuses the add unless
@@ -836,7 +854,11 @@ export async function add(
   // is exempt (it consumes the channel's official Atom feed, not scraped
   // pages); runtime scraping/discovery never consult robots.txt.
   emit?.({ stage: 'robots-check' });
-  const robots = await checkAddRobots({ url, userAgent: crawlerUserAgent(config) });
+  const robots = await checkAddRobots({
+    url,
+    userAgent: crawlerUserAgent(config),
+    ...(engine === 'plain' ? { beforeRequest: requestPacer(band, pacingLog) } : {}),
+  });
   try {
     enforceAddRobots(robots, { url, force: opts.force, log });
   } catch (e) {
@@ -854,7 +876,7 @@ export async function add(
     );
   }
   const backends = buildBackends(config, providerRetryLogger(emit));
-  const engine = config.defaults.engine;
+  const pacedBackends = makePaced(backends);
 
   if (existingSite) {
     emit?.({ stage: 'registration-check' });
@@ -873,25 +895,8 @@ export async function add(
     const indexUrl = optionalIndexUrl(url, section);
     const title = prettify(section);
     const sectionRef: SectionRef = { section, indexUrl };
-    // Add-time discovery reuses the SAME page-fetch pacing the runtime scrape
-    // applies: the shared withRateLimit wrapper over the effective delay band
-    // (the site's `scrape_delay` override, else `defaults.scrape_delay`).
-    // Every sitemap request (and the dry run's other backend fetches) sleeps
-    // in the band first; the wrapper is the only pacer — no second sleep
-    // anywhere in the discovery path.
     const sitemapBackoff = sitemapBackoffStore(db);
     const articleCooldown = articleCooldownStore(db);
-    const band = delayBandMs(configInputs, config.defaults.scrape_delay);
-    const makePaced = (b: Backends): Backends =>
-      withRateLimit(
-        b,
-        band,
-        existingSite.site,
-        // The wrapper logs through the pino-shaped Logger; the add path logs
-        // into a string buffer, so the adapter above stands in for it.
-        rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
-      );
-    const pacedBackends = makePaced(backends);
     const sectionArticlePolicy = savedArticlePolicy!;
     const articleBackendsFor = (targetUrl: string): Backends =>
       articleBackendsForCandidate(
@@ -1023,7 +1028,7 @@ export async function add(
   //      There is no escalation path: when auto-discovery cannot cover the
   //      site the add fails with an actionable error and nothing is registered.
   const siteName = name as string;
-  const snapshot = await buildAddSnapshot(backends, engine, url, log, emit);
+  const snapshot = await buildAddSnapshot(engine === 'plain' ? pacedBackends : backends, engine, url, log, emit);
   const auto = await tryGenericAdd(
     db,
     config,
@@ -1034,6 +1039,7 @@ export async function add(
     advertisedSitemaps,
     log,
     articleEngines,
+    { backends, pacedBackends, makePaced },
     emit,
   );
   if (auto.ok) return auto.result;
@@ -1061,10 +1067,14 @@ async function tryGenericAdd(
   advertisedSitemaps: string[],
   log: string[],
   articleEngines: EngineName[],
+  { backends, pacedBackends, makePaced }: {
+    backends: Backends;
+    pacedBackends: Backends;
+    makePaced: (backends: Backends) => Backends;
+  },
   onEvent?: (event: AddEvent) => void,
 ): Promise<GenericAddOutcome> {
   onEvent?.({ stage: 'feed-profile' });
-  const backends = buildBackends(config, providerRetryLogger(onEvent));
   const section = deriveSectionId(url);
   const indexUrl = optionalIndexUrl(url, section);
   let base = deriveBaseIdent(url);
@@ -1097,20 +1107,8 @@ async function tryGenericAdd(
   // the dry-run inputs and the stored config_json here.
   const configJson = withAdvertisedSitemaps(sidecar, advertisedSitemaps);
 
-  // Same pacing rule as Mode B: the shared rate-limit wrapper over the
-  // effective delay band (a new site has no stored override yet, so the
-  // global `defaults.scrape_delay` applies). The wrapper is the only pacer.
   const sitemapBackoff = sitemapBackoffStore(db);
   const articleCooldown = articleCooldownStore(db);
-  const band = delayBandMs(configJson, config.defaults.scrape_delay);
-  const makePaced = (b: Backends): Backends =>
-    withRateLimit(
-      b,
-      band,
-      ident,
-      rateLimitLogger(log) as Parameters<typeof withRateLimit>[3],
-    );
-  const pacedBackends = makePaced(backends);
   const articleBackendsFor = (targetUrl: string): Backends =>
     articleBackendsForCandidate(
       backends,
@@ -1257,9 +1255,7 @@ function formatLogArg(arg: unknown): string {
   return String(arg);
 }
 
-/** Logger adapter so the shared rate-limit wrapper's pacing lines land in
- *  the add log. The wrapper is the ONLY pacer on the add path — the
- *  discovery code itself adds no sleep of its own (no duplicate sleeps). */
+/** Send shared request-pacing diagnostics to the Add log. */
 function rateLimitLogger(log: string[]): Logger {
   return {
     info: (...a) => log.push(a.map(formatLogArg).join(' ')),

@@ -7,8 +7,9 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.ts';
 import { ROOT } from '../src/logger.ts';
-import { getSite, insertSection, insertSite, listSections, listSitemapSources, openDb, sitemapBackoffGet, updateSiteConfig, updateSitemapSourceSelections, upsertSitemapSources } from '../src/db.ts';
+import { getSite, insertSection, insertSite, listSections, listSitemapSources, openDb, sitemapBackoffGet, sitemapBackoffSet, updateSiteConfig, updateSitemapSourceSelections, upsertSitemapSources } from '../src/db.ts';
 import { runSiteScrape } from '../src/scraper.ts';
+import { getAddJob, startAdd } from '../src/admin/addJobs.ts';
 import { makeTempDir, openTempDb, removeTempDir, sectionRow, siteRow } from './helpers.ts';
 
 /**
@@ -412,10 +413,13 @@ test('add attributes an empty advertised sitemap to its advertised URL', async (
   }
 });
 
-test('add classifies a throttled sitemap probe instead of reporting no verdict', async () => {
+test('add reports sitemap throttling and blocks preflight until the host cooldown expires', async (t) => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine: 'plain' });
   const stub = stubFetch((url) => {
+    if (url === 'https://other.test/robots.txt') {
+      return new Response('User-agent: *\nDisallow: /news', { status: 200 });
+    }
     if (url === 'https://throttled.test/robots.txt') return new Response('', { status: 404 });
     if (url === 'https://throttled.test/news') {
       return new Response(HOMEPAGE_NO_ARTICLES, {
@@ -424,7 +428,7 @@ test('add classifies a throttled sitemap probe instead of reporting no verdict',
       });
     }
     if (url === 'https://throttled.test/sitemap.xml') {
-      return new Response('Too Many Requests', { status: 429 });
+      return new Response('Too Many Requests', { status: 429, headers: { 'Retry-After': '60' } });
     }
     throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
   });
@@ -438,6 +442,25 @@ test('add classifies a throttled sitemap probe instead of reporting no verdict',
         return true;
       },
     );
+    const until = sitemapBackoffGet(db, 'throttled.test');
+    assert.ok(until > Date.now());
+    const retryAt = new Date(until).toISOString();
+    const requestsBeforeRetry = stub.fetched.length;
+    const url = 'https://throttled.test/news';
+    assert.deepEqual(startAdd(db, config, url, 'Throttled', true), { status: 'started' });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const job = getAddJob(url);
+    assert.equal(job?.state, 'failed');
+    assert.ok(job.error?.includes(`retry at or after ${retryAt}`));
+    assert.ok(job.log.some((line) => line.includes(`retryAt=${retryAt}`)));
+    assert.deepEqual(stub.fetched.slice(requestsBeforeRetry), []);
+
+    await assert.rejects(add(db, config, 'https://other.test/news', 'Other'), /robots\.txt/);
+    assert.deepEqual(stub.fetched.slice(requestsBeforeRetry), ['https://other.test/robots.txt']);
+
+    t.mock.timers.enable({ apis: ['Date'], now: until });
+    await assert.rejects(add(db, config, url, 'Throttled'), /answered HTTP 429/);
+    assert.equal(stub.fetched[requestsBeforeRetry + 1], 'https://throttled.test/robots.txt');
     assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
   } finally {
     stub.restore();
@@ -1194,6 +1217,7 @@ export default { site, discover, parse };
     let updated = false;
     const stub = stubFetch(async (url) => {
       if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+      if (url === `${origin}/extra`) return new Response('');
       if (url === candidateUrl) {
         if (!updated) {
           updated = true;
@@ -1222,7 +1246,10 @@ export default { site, discover, parse };
       insertSite(db, {
         ...siteRow(ident),
         url: origin,
-        config_json: JSON.stringify({ template: 'generic', extract: { mode: 'auto' } }),
+        config_json: JSON.stringify({
+          template: 'generic', extract: { mode: 'auto' },
+          scrape_delay: { lower_sec: 0.002, upper_sec: 0.002 },
+        }),
         module_path: modulePath,
       });
       insertSection(db, sectionRow(ident, 'news'));
@@ -1243,7 +1270,19 @@ export default { site, discover, parse };
           lastSeenAt: 1,
         },
       ]);
+      const until = Date.now() + 60_000;
+      sitemapBackoffSet(db, host, until);
+      await assert.rejects(add(db, config, `${origin}/extra`), /sitemap cooldown/);
+      assert.deepEqual(stub.fetched, []);
+      db.prepare('DELETE FROM sitemap_backoff WHERE host=?').run(host);
+
       const result = await add(db, config, `${origin}/extra`);
+      assert.equal(result.newDomain, false);
+      assert.equal(result.section, 'extra');
+      assert.deepEqual(stub.fetched.slice(0, 3), [`${origin}/robots.txt`, `${origin}/extra`, candidateUrl]);
+      const pacing = result.log.filter((line) => line.includes('rate-limit: sleeping before request'));
+      assert.equal(pacing.length, stub.fetched.length);
+      assert.ok(pacing.every((line) => line.includes('delayMs=2 ')));
       assert.equal(
         result.sitemapSources?.find((s) => s.url === newSitemapUrl)?.selected,
         entry.expectedNewSelected,
@@ -2222,10 +2261,26 @@ const PACED_INDEX_HTML =
 const pacedArticleHtml = (name: string) =>
   `<html><head><title>${name}</title></head><body><article><p>${name} body text for the parse validation run.</p></article></body></html>`;
 
-function pacedStub(host: string) {
+function pacedStub(host: string, { indexed = false, onFetch }: { indexed?: boolean; onFetch?: () => void } = {}) {
+  const origin = `https://${host}`;
+  const children = ['alpha', 'beta', 'gamma'];
   return stubFetch((url) => {
-    if (url === `https://${host}/robots.txt`) {
-      return new Response('User-agent: *\nDisallow:\n', { status: 200 });
+    onFetch?.();
+    if (url === `${origin}/robots.txt`) {
+      return new Response(`User-agent: *\nDisallow:\n${indexed ? `Sitemap: ${origin}/advertised.xml\n` : ''}`);
+    }
+    if (indexed && url === `${origin}/advertised.xml`) {
+      return new Response(`<sitemapindex>${children.map((name) =>
+        `<sitemap><loc>${origin}/${name}.xml</loc></sitemap>`).join('')}</sitemapindex>`, {
+        headers: { 'content-type': 'application/xml' },
+      });
+    }
+    const child = children.find((name) => url === `${origin}/${name}.xml`);
+    if (indexed && child) {
+      const day = children.indexOf(child) + 1;
+      return new Response(`<urlset><url><loc>${origin}/news/2026-08-0${day}/${child}</loc><lastmod>2026-08-0${day}</lastmod></url></urlset>`, {
+        headers: { 'content-type': 'application/xml' },
+      });
     }
     if (url === `https://${host}/news`) {
       return new Response(PACED_INDEX_HTML, { status: 200, headers: { 'content-type': 'text/html' } });
@@ -2248,7 +2303,7 @@ function pacedStub(host: string) {
   });
 }
 
-test('add-time discovery paces its sitemap requests with the effective page delay', async () => {
+test('plain Add sleeps once per dispatch from robots through sitemap inventory', async () => {
   const dir = await makeTempDir();
   // A 1 ms band keeps the test fast while still exercising the wrapper:
   // delayBandMs rounds 0.001 s up to a 1 ms sleep per request.
@@ -2256,20 +2311,37 @@ test('add-time discovery paces its sitemap requests with the effective page dela
     engine: 'plain',
     scrape_delay: { lower_sec: 0.001, upper_sec: 0.001 },
   });
-  const stub = pacedStub('pacedadd.test');
+  const sleeps: string[] = [];
+  const sleepCountsAtDispatch: number[] = [];
+  const stub = pacedStub('pacedadd.test', {
+    indexed: true,
+    onFetch: () => sleepCountsAtDispatch.push(sleeps.length),
+  });
   let siteId = '';
   try {
-    const result = await add(db, config, 'https://pacedadd.test/news', 'Paced');
+    const result = await add(db, config, 'https://pacedadd.test/news', 'Paced', {
+      onLog: (line) => {
+        if (line.includes('rate-limit: sleeping before request')) sleeps.push(line);
+      },
+    });
     siteId = result.site;
-    // The shared rate-limit wrapper logged a pacing sleep before each
-    // sitemap probe — the wrapper is the only pacer on the add path.
-    const pacing = result.log.filter((l) => l.includes('rate-limit: sleeping before request'));
-    for (const path of ['sitemap.xml', 'sitemap_index.xml', 'wp-sitemap.xml']) {
-      assert.ok(
-        pacing.some((l) => l.includes(`url=https://pacedadd.test/${path}`)),
-        `expected a pacing sleep before ${path}; log: ${result.log.join('\n')}`,
-      );
+    assert.deepEqual(stub.fetched.slice(0, 7), [
+      'https://pacedadd.test/robots.txt',
+      'https://pacedadd.test/news', // robots redirect probe
+      'https://pacedadd.test/news', // Mode A snapshot
+      'https://pacedadd.test/advertised.xml',
+      'https://pacedadd.test/alpha.xml',
+      'https://pacedadd.test/beta.xml',
+      'https://pacedadd.test/gamma.xml',
+    ]);
+    for (const name of ['alpha', 'beta', 'gamma']) {
+      const url = `https://pacedadd.test/${name}.xml`;
+      assert.equal(stub.fetched.filter((fetched) => fetched === url).length, 1, url);
+      assert.equal(result.sitemapSources?.find((source) => source.url === url)?.selected, true, url);
     }
+    assert.deepEqual(sleepCountsAtDispatch, stub.fetched.map((_, i) => i + 1));
+    assert.equal(sleeps.length, stub.fetched.length);
+    assert.ok(stub.fetched.includes('https://pacedadd.test/wp-sitemap.xml'));
   } finally {
     stub.restore();
     if (siteId) {
