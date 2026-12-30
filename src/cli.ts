@@ -2,7 +2,7 @@
 // Register the .js→.ts relative-import loader hook before anything loads.
 import './loader.ts';
 import { readFileSync, existsSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Command } from 'commander';
 import { load as cheerioLoad } from 'cheerio';
@@ -40,10 +40,10 @@ import { cleanHtmlAsync } from './cleanRunner.ts';
 import { sha1, slugify, isEligiblePublishedDate, isValidIdentifier, normalizeUrl, nowMs } from './util.ts';
 import { parseGoogleAlertsFeed } from '../sites/googlenews.ts';
 import { validateCron, nextCronRun } from './cron.ts';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
 import type { ItemRow } from './db.ts';
 import { deleteStoredArticle } from './delete-article.ts';
+import { looksLikeJunkBody } from './quality.ts';
+import { commitItemFilesAndMetadata, type ItemFileWrite } from './itemCommit.ts';
 
 function withDb<T>(fn: (db: Db, config: ReturnType<typeof loadConfig>) => Promise<T> | T): Promise<T> {
   ensureConfig();
@@ -799,25 +799,10 @@ program
       let failed = 0;
       for (const row of rows) {
         let raw: string;
+        const engine = opts.refetch ? config.defaults.engine : null;
         if (opts.refetch) {
-          const engine = config.defaults.engine;
           try {
-            raw = await fetchRawArticle(backends, engine, row.url);
-            // Persist the freshly fetched raw HTML for raw-page engines so later
-            // reprocess runs are local (sites scraped before defaults.store_raw
-            // was enabled have raw_path NULL). Firecrawl keeps its existing
-            // no-backfill behavior.
-            if (!row.raw_path && engine !== 'firecrawl') {
-              const dataDir = resolve(ROOT, config.storage.data_dir, site);
-              mkdirSync(dataDir, { recursive: true });
-              const rawFileName = `${row.hash}.raw.html`;
-              writeFileSync(join(dataDir, rawFileName), raw, 'utf8');
-              db.prepare('UPDATE items SET raw_path=? WHERE site=? AND hash=?').run(
-                join(config.storage.data_dir, site, rawFileName),
-                site,
-                row.hash,
-              );
-            }
+            raw = await fetchRawArticle(backends, engine as string, row.url);
           } catch (e) {
             const msg = e instanceof Error ? e.message : String(e);
             const targetError = e instanceof Error &&
@@ -848,31 +833,42 @@ program
           // whole-backlog reprocess runs. cleanHtmlAsync recycles the worker on
           // a byte/item budget so the leak dies with the worker, not the process.
           const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, log });
-          const existingRawPath = opts.refetch ? row.raw_path : null;
-          if (existingRawPath && !cleaned) {
+          if (
+            opts.refetch &&
+            (!cleaned || looksLikeJunkBody(cleaned.text, cleaned.content).junk)
+          ) {
             failed++;
             console.log(`FAIL refetched HTML could not be cleaned ${row.url}`);
             continue;
           }
           const meta = extractMetadata(raw, row.url);
           const updates: Record<string, unknown> = {};
+          const files: ItemFileWrite[] = [];
           if (cleaned) {
             // Mirror the scrape-time og:image hero recovery so reprocessed
             // articles gain the same hero image the scrape path would store.
             const newContent = withHeroImage(cleaned.content, meta.image, row.url);
             const newHash = sha1(newContent);
-            // Keep the input to local reprocess in sync even when the cleaned
-            // body is unchanged. A failed fetch or clean never reaches here.
-            if (existingRawPath) {
-              const absRaw = resolve(ROOT, existingRawPath);
-              mkdirSync(dirname(absRaw), { recursive: true });
-              writeFileSync(absRaw, raw, 'utf8');
-            }
             if (newHash !== row.content_hash) {
-              const absContent = resolve(ROOT, row.content_path);
-              mkdirSync(dirname(absContent), { recursive: true });
-              writeFileSync(absContent, newContent, 'utf8');
               updates.content_hash = newHash;
+              files.push({
+                path: resolve(ROOT, row.content_path),
+                content: newContent,
+                ensureDir: true,
+              });
+            }
+          }
+          if (opts.refetch) {
+            if (row.raw_path) {
+              files.push({
+                path: resolve(ROOT, row.raw_path),
+                content: raw,
+                ensureDir: false,
+              });
+            } else if (engine !== 'firecrawl') {
+              const rawPath = join(config.storage.data_dir, site, `${row.hash}.raw.html`);
+              updates.raw_path = rawPath;
+              files.push({ path: resolve(ROOT, rawPath), content: raw, ensureDir: true });
             }
           }
           // Use the original first_seen, not the time of reprocessing: a
@@ -916,49 +912,31 @@ program
           if ((!row.title || row.title === 'Untitled') && meta.title) {
             updates.title = meta.title;
           }
+          if (dateUpdate !== undefined && dateWriteMode !== undefined) {
+            updates.published_at = dateUpdate;
+            if (dateWriteMode === 'invalid') updates.published_at_explicit = 0;
+          }
           const keys = Object.keys(updates);
-          if (keys.length === 0 && dateUpdate === undefined) {
+          if (keys.length === 0) {
             same++;
             continue;
           }
-          let applied = false;
-          let dateApplied = false;
-          const applyRowUpdate = db.transaction(() => {
-            if (keys.length > 0) {
-              const setSql = keys.map((k) => `${k}=@${k}`).join(', ');
-              db.prepare(
-                `UPDATE items SET ${setSql} WHERE site=@site AND hash=@hash`,
-              ).run({ site, hash: row.hash, ...updates });
-              applied = true;
-            }
-            if (dateUpdate !== undefined && dateWriteMode !== undefined) {
-              let res;
-              if (dateWriteMode === 'replace') {
-                res = db.prepare(
-                  'UPDATE items SET published_at=? WHERE site=? AND hash=? AND published_at IS ? AND first_seen=? AND published_at_explicit=0',
-                ).run(dateUpdate, site, row.hash, row.published_at, row.first_seen);
-              } else if (dateWriteMode === 'null') {
-                res = db.prepare(
-                  'UPDATE items SET published_at=? WHERE site=? AND hash=? AND published_at IS NULL AND first_seen=?',
-                ).run(dateUpdate, site, row.hash, row.first_seen);
-              } else {
-                res = db.prepare(
-                  'UPDATE items SET published_at=?, published_at_explicit=0 WHERE site=? AND hash=? AND published_at IS ? AND first_seen=?',
-                ).run(dateUpdate, site, row.hash, row.published_at, row.first_seen);
-              }
-              dateApplied = res.changes > 0;
-              if (dateApplied) applied = true;
-            }
-          });
-          applyRowUpdate();
-          if (!applied) {
+          const outcome = commitItemFilesAndMetadata(db, row, updates, files);
+          if (outcome === 'stale') {
+            failed++;
+            console.log(`FAIL item changed or was removed during reprocess ${row.url}`);
+            continue;
+          }
+          if (keys.every((key) => key === 'raw_path')) {
             same++;
             continue;
           }
           changed++;
           const bits = [
             updates.content_hash ? 'content' : '',
-            dateApplied ? `date=${new Date(dateUpdate as number).toISOString()}` : '',
+            updates.published_at
+              ? `date=${new Date(updates.published_at as number).toISOString()}`
+              : '',
             updates.title ? 'title' : '',
           ].filter(Boolean);
           console.log(`updated [${bits.join(', ')}] ${row.url}`);
