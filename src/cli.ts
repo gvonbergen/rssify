@@ -34,7 +34,7 @@ import { reprofileSite, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
 import { createApp } from './server.ts';
 import { Scheduler } from './scheduler.ts';
 import { logger, siteLogger, type Logger, ROOT } from './logger.ts';
-import { extractMetadata, hasConflictingJsonLdStory, textFromHtml, withHeroImage } from './clean.ts';
+import { extractDocumentIdentityUrls, extractMetadata, hasConflictingJsonLdStory, textFromHtml, withHeroImage } from './clean.ts';
 import { cleanHtmlAsync } from './cleanRunner.ts';
 import { sha1, slugify, isEligiblePublishedDate, isValidIdentifier, normalizeUrl, nowMs } from './util.ts';
 import { GOOGLE_ALERTS_SITE, GoogleAlertsRegistrationError, registerGoogleAlerts } from './googleAlerts.ts';
@@ -885,8 +885,9 @@ program
               continue;
             }
           }
-          const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, log });
-          const meta = extractMetadata(raw, row.url);
+          const expectedStory = { title: row.title || undefined };
+          const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, expectedStory, log });
+          const meta = extractMetadata(raw, row.url, { expectedStory });
           const newContent = cleaned ? withHeroImage(cleaned.content, meta.image, row.url) : null;
           if (guarded) {
             const identityUrl = new URL(observedDestination as string);
@@ -931,7 +932,8 @@ program
               if (aliasOrigin(candidate) && equivalentCanonical(candidate)) return candidate;
               return null;
             };
-            const selectedHint = selectHint(meta.canonical) ?? selectHint(meta.ogUrl);
+            const rawIdentity = extractDocumentIdentityUrls(raw, row.url);
+            const selectedHint = selectHint(rawIdentity.canonical) ?? selectHint(rawIdentity.ogUrl);
             const trustedCanonical = selectedHint ?? observedDestination;
             if (!trustedCanonical || !equivalentCanonical(trustedCanonical)) {
               failed++;

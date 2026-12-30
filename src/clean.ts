@@ -222,12 +222,21 @@ const MIN_ARTICLE_BODY_CHARS = 200;
  *  multi-MB block is skipped rather than re-scanned). */
 const MAX_JSON_LD_REPAIR_CHARS = 2 * 1024 * 1024;
 
+export interface ExpectedStory {
+  title?: string;
+  siblings?: string[];
+  unresolved?: string[];
+}
+
 export interface CleanOpts {
   /** Per-site opt-in: whole-block ad markers (see `stripAdBlocks`). */
   adMarkers?: string[];
   /** Recurring boilerplate block markers (see `stripBoilerplateBlocks`);
    *  callers default to `defaults.boilerplate_markers`. */
   boilerplateMarkers?: string[];
+  /** Requested/stored story identity; a page positively identifying a
+   *  different story is rejected instead of extracted. */
+  expectedStory?: ExpectedStory;
   /** Warning sink for jsdom CSS parse warnings (defaults to the root logger). */
   log?: JsdomWarningSink;
 }
@@ -294,9 +303,880 @@ function finalizeClean(
   return { content: absolutize(content, baseUrl), text };
 }
 
+
+export const storyTitleKey = (value: unknown): string => typeof value === 'string'
+  ? value.normalize('NFC').replace(/\s+/g, ' ').trim().toLowerCase()
+  : '';
+
+const STORY_CONTAINER_SELECTOR = 'article, [role="article"]';
+
+function isStandaloneStorySection($: ReturnType<typeof load>, section: any): boolean {
+  if (!section || String((section as any).tagName ?? '').toLowerCase() !== 'section') return false;
+  if ($(section).closest(STORY_CONTAINER_SELECTOR).length) return false;
+  if ($(section).find(STORY_CONTAINER_SELECTOR).length) return false;
+  return $(section).find('h1, h2, h3, h4, h5, h6').toArray().some(heading =>
+    $(heading).closest('section')[0] === section
+    && storyTitleKey($(heading).text()));
+}
+
+function isStoryContainerNode($: ReturnType<typeof load>, node: any): boolean {
+  return $(node).is(STORY_CONTAINER_SELECTOR) || isStandaloneStorySection($, node);
+}
+
+function closestStoryContainer($: ReturnType<typeof load>, el: any): any {
+  const base = $(el).closest(STORY_CONTAINER_SELECTOR)[0];
+  if (base) return base;
+  let section = $(el).closest('section')[0];
+  while (section) {
+    if (isStandaloneStorySection($, section)) return section;
+    section = $(section).parent().closest('section')[0];
+  }
+  return undefined;
+}
+
+function storyContainers($: ReturnType<typeof load>): any[] {
+  const out = $(STORY_CONTAINER_SELECTOR).toArray();
+  $('section').each((_i, el) => {
+    if (isStandaloneStorySection($, el) && !out.includes(el)) out.push(el);
+  });
+  return out;
+}
+
+function nextStoryContainerAfter($: ReturnType<typeof load>, node: any): any {
+  const candidates: any[] = [];
+  $(node).nextAll().each((_i, el) => {
+    candidates.push(el);
+    candidates.push(...$(el).find('article, [role="article"], section').toArray());
+  });
+  return candidates.find(candidate => isStoryContainerNode($, candidate)
+    && !$(candidate).closest('aside, nav, footer').length);
+}
+
+function sameOriginStoryUrl(value: unknown, baseUrl: string): string | undefined {
+  if (typeof value !== 'string' || !value.trim()) return undefined;
+  try {
+    const resolved = new URL(normalizeUrl(resolveHref(value, baseUrl)));
+    if (resolved.origin !== new URL(baseUrl).origin) return undefined;
+    // A trailing slash is optional on the path, not inside query data.
+    return resolved.origin + resolved.pathname.replace(/\/+$/, '') + resolved.search;
+  } catch {
+    return undefined;
+  }
+}
+
+function storyNodeUrls(node: Record<string, unknown>): string[] {
+  const page = node['mainEntityOfPage'];
+  return [node['url'], typeof page === 'object' && page ? (page as Record<string, unknown>)['@id'] : page]
+    .filter((value): value is string => typeof value === 'string' && !!value.trim());
+}
+
+function storyNodeHeadline(node: Record<string, unknown>): string {
+  return storyTitleKey(first(node['headline'], node['name'], node['title']));
+}
+
+function effectiveOgTitle($: ReturnType<typeof load>): string | undefined {
+  return $('head meta[property="og:title"]').first().attr('content')
+    ?? $('head meta[name="og:title"]').first().attr('content');
+}
+
+function ownArticleHeadline($: ReturnType<typeof load>, article: any): { key: string; text: string } | null {
+  let best: { level: number; key: string; text: string } | null = null;
+  $(article).find('h1, h2, h3, h4, h5, h6').each((_i, el) => {
+    if (closestStoryContainer($, el) !== article) return;
+    const text = $(el).text().replace(/\s+/g, ' ').trim();
+    const key = storyTitleKey(text);
+    if (!key) return;
+    const level = Number(String((el as any).tagName ?? '').slice(1)) || 6;
+    if (!best || level < best.level) best = { level, key, text };
+  });
+  return best;
+}
+
+function isBylineLike($: ReturnType<typeof load>, node: any): boolean {
+  const el = $(node);
+  const tag = String((node as any)?.tagName ?? '').toLowerCase();
+  if (tag === 'time') return true;
+  let current = el;
+  while (current.length && !current.is('body')) {
+    if (current.is('[rel="author"], [itemprop="author"], [itemprop="datePublished"]')) return true;
+    const hint = [current.attr('class'), current.attr('id'), current.attr('rel'), current.attr('itemprop'), current.attr('aria-label')]
+      .filter(Boolean).join(' ').toLowerCase();
+    if (/(^|[^a-z])(byline|author|dateline|timestamp|date|datepublished)([^a-z]|$)/.test(hint)) return true;
+    current = current.parent();
+  }
+  return false;
+}
+
+function domNodesInOrder(root: any): any[] {
+  const out: any[] = [];
+  const walk = (node: any) => {
+    const children = node?.children;
+    if (!Array.isArray(children)) return;
+    for (const child of children) {
+      out.push(child);
+      walk(child);
+    }
+  };
+  walk(root);
+  return out;
+}
+
+function hasAncestor(node: any, ancestor: any): boolean {
+  for (let current = node; current; current = current.parent) {
+    if (current === ancestor) return true;
+  }
+  return false;
+}
+
+function isInformationalSection($: ReturnType<typeof load>, section: any): boolean {
+  const heading = $(section).find('h1, h2, h3, h4, h5, h6').first();
+  const title = storyTitleKey(heading.text());
+  return /^(about\b|editorial\b|privacy\b|terms\b|contact\b|accessibility\b|cookies?\b|help\b)/.test(title);
+}
+
+function isIgnoredGapNode($: ReturnType<typeof load>, node: any): boolean {
+  return $(node).closest('aside, nav, footer, script, style').length > 0;
+}
+
+function headingLevelOf(node: any): number {
+  const tag = String((node as any)?.tagName ?? '').toLowerCase();
+  return /^h[1-6]$/.test(tag) ? Number(tag.slice(1)) : 0;
+}
+
+function proseTextNode($: ReturnType<typeof load>, node: any): boolean {
+  const text = String(node?.data ?? node?.nodeValue ?? '').trim();
+  if (!text) return false;
+  const parent = node.parent;
+  if (!parent) return false;
+  if (isIgnoredGapNode($, parent)) return false;
+  if ($(parent).closest('h1, h2, h3, h4, h5, h6').length) return false;
+  if (isBylineLike($, parent)) return false;
+  return true;
+}
+
+// Preserve the main heading and any pre-body headings (which may include
+// a headline beneath a kicker). A later subheading must never replace them.
+function competingHeadlines($: ReturnType<typeof load>, container: any, primary: string): string[] {
+  const titles = new Set([primary]);
+  $(container).find('h1, h2, h3, h4, h5, h6, p, blockquote, li').each((_i, el) => {
+    if (headingArticleOwner($, el) !== container) return;
+    if ($(el).is('p, blockquote, li') && !isBylineLike($, el) && $(el).text().trim()) return false;
+    const key = storyTitleKey($(el).text());
+    if ($(el).is('h1, h2, h3, h4, h5, h6') && key) titles.add(key);
+  });
+  return [...titles];
+}
+
+/** Check document-order content between a heading and a following container. */
+function interveningBefore($: ReturnType<typeof load>, start: any, container: any): boolean {
+  const startEl = $(start)[0];
+  const containerEl = $(container)[0];
+  if (!startEl || !containerEl) return false;
+  const nodes = domNodesInOrder($.root()[0]);
+  const startIndex = nodes.indexOf(startEl);
+  const endIndex = nodes.indexOf(containerEl);
+  if (startIndex < 0 || endIndex <= startIndex) return false;
+  const headingKey = storyTitleKey($(startEl).text());
+  const startLevel = headingLevelOf(startEl);
+  const startParent = startEl.parent;
+  for (let i = startIndex + 1; i < endIndex; i++) {
+    const node = nodes[i]!;
+    if (node === containerEl) break;
+    if (node !== startEl && hasAncestor(node, startEl)) continue;
+    if (node.type === 'text') {
+      if (proseTextNode($, node)) return true;
+      continue;
+    }
+    if (!node.tagName) continue;
+    if (isIgnoredGapNode($, node)) continue;
+    const level = headingLevelOf(node);
+    if (!level) continue;
+    const key = storyTitleKey($(node).text());
+    if (!key || key === headingKey) continue;
+    const isDeck = !!startParent && node.parent === startParent && level > startLevel;
+    if (!isDeck) return true;
+  }
+  return false;
+}
+
+function nextNestedStoryContainer($: ReturnType<typeof load>, el: any, root: any): any {
+  let node = $(el);
+  while (node.length && node[0] !== root && !node.is('body')) {
+    const next = nextStoryContainerAfter($, node[0]);
+    if (next) {
+      if (next === root || $(root).find('*').toArray().includes(next)) return next;
+      return undefined;
+    }
+    node = node.parent();
+  }
+  return undefined;
+}
+
+function proseAfterWithin($: ReturnType<typeof load>, container: any, root: any): boolean {
+  const containerEl = $(container)[0];
+  const rootEl = $(root)[0];
+  if (!containerEl || !rootEl) return false;
+  const nodes = domNodesInOrder(rootEl);
+  const startIndex = nodes.indexOf(containerEl);
+  if (startIndex < 0) return false;
+  for (let i = startIndex + 1; i < nodes.length; i++) {
+    const node = nodes[i]!;
+    if (node !== containerEl && hasAncestor(node, containerEl)) continue;
+    if (node.type === 'text') {
+      const parent = node.parent;
+      if (!parent) continue;
+      const owner = closestStoryContainer($, parent);
+      if (owner && owner !== rootEl) continue;
+      if (proseTextNode($, node)) return true;
+    }
+  }
+  return false;
+}
+
+function hasProseBeforeHeading($: ReturnType<typeof load>, owner: any, headingEl: any): boolean {
+  const ownerEl = $(owner)[0];
+  if (!ownerEl) return false;
+  if (!hasAncestor(headingEl, ownerEl) || headingEl === ownerEl) return false;
+  const nodes = domNodesInOrder(ownerEl);
+  const index = nodes.indexOf(headingEl);
+  if (index < 0) return false;
+  for (let i = 0; i < index; i++) {
+    const node = nodes[i]!;
+    if (hasAncestor(node, headingEl)) continue;
+    if (node.type !== 'text') continue;
+    const parent = node.parent;
+    if (!parent) continue;
+    const ownerOfNode = closestStoryContainer($, parent);
+    if (ownerOfNode && ownerOfNode !== ownerEl) continue;
+    if (proseTextNode($, node)) return true;
+  }
+  return false;
+}
+
+function headingArticleOwner($: ReturnType<typeof load>, el: any): any {
+  if ($(el).closest('aside, nav, footer').length) return undefined;
+  const inside = closestStoryContainer($, el);
+  if (inside) {
+    // A heading introducing an unheaded nested article belongs to that
+    // article, but only when no other prose or competing heading separates
+    // them and the outer story has no body after the nested container.
+    const nested = nextNestedStoryContainer($, el, inside);
+    if (nested && !ownArticleHeadline($, nested)
+      && !interveningBefore($, el, nested)
+      && !proseAfterWithin($, nested, inside)) return nested;
+    return inside;
+  }
+  const headingKey = storyTitleKey($(el).text());
+  const header = $(el).closest('header')[0];
+  const mainRegion = $(el).closest('main, [role="main"]')[0];
+  const regionRoot = mainRegion
+    ?? (header ? $(el).closest('body')[0] : $(el).parent()[0]);
+  let node = $(el);
+  while (node.length && !node.is('body')) {
+    if (regionRoot && node[0] === regionRoot) break;
+    const next = nextStoryContainerAfter($, node[0]);
+    if (next) {
+      const own = ownArticleHeadline($, next);
+      if (own && own.key !== headingKey) {
+        if (header) {
+          const headerRegion = mainRegion
+            ?? $(header).nextAll('main, [role="main"]').first()[0]
+            ?? $(header).parent()[0];
+          const regionContainers = headerRegion
+            ? domNodesInOrder($(headerRegion)[0]).filter(candidate => {
+              if (!isStoryContainerNode($, candidate)) return false;
+              if ($(candidate).closest('aside, nav, footer').length) return false;
+              if ($(candidate).is('section') && !$(candidate).is(STORY_CONTAINER_SELECTOR)
+                && isInformationalSection($, candidate)) {
+                return false;
+              }
+              return true;
+            })
+            : [];
+          if ($(next).is(STORY_CONTAINER_SELECTOR)
+            && regionContainers.length === 1 && regionContainers[0] === next
+            && !interveningBefore($, el, next)) return next;
+        }
+        return undefined;
+      }
+      if (interveningBefore($, el, next)) return undefined;
+      return next;
+    }
+    node = node.parent();
+  }
+  return undefined;
+}
+
+interface ArticleHeadlines {
+  key: string;
+  text: string;
+  all: Array<{ level: number; key: string; text: string; preBody: boolean }>;
+}
+
+function collectArticleHeadlines($: ReturnType<typeof load>): Map<any, ArticleHeadlines> {
+  const grouped = new Map<any, Array<{ level: number; key: string; text: string; preBody: boolean }>>();
+  $('h1, h2, h3, h4, h5, h6').each((_i, el) => {
+    const owner = headingArticleOwner($, el);
+    if (!owner) return;
+    const text = $(el).text().replace(/\s+/g, ' ').trim();
+    const key = storyTitleKey(text);
+    if (!key) return;
+    const level = Number(String((el as any).tagName ?? '').slice(1)) || 6;
+    const list = grouped.get(owner) ?? [];
+    list.push({ level, key, text, preBody: !hasProseBeforeHeading($, owner, el) });
+    grouped.set(owner, list);
+  });
+  const out = new Map<any, ArticleHeadlines>();
+  for (const [owner, headings] of grouped) {
+    let best = headings[0]!;
+    for (const heading of headings) if (heading.level < best.level) best = heading;
+    out.set(owner, { key: best.key, text: best.text, all: headings });
+  }
+  return out;
+}
+
+interface PageStoryIdentity {
+  documentTitleKey: string;
+  ogTitleKey: string;
+  expectedTitleKey: string;
+  effectiveUrl: string | undefined;
+  ogBelongsToSibling: boolean;
+  twitterBelongsToSibling: boolean;
+  siblingUrl: string | undefined;
+  boundNodes: Record<string, unknown>[];
+  requestedUrlKey: string | undefined;
+  requestedBoundNodes: Record<string, unknown>[];
+  independentTitles: Set<string>;
+  exactTitles: Set<string>;
+}
+
+function resolvePageStoryIdentity(
+  $: ReturnType<typeof load>,
+  baseUrl: string,
+  expected: ExpectedStory | undefined,
+  articleHeadlines: Map<any, ArticleHeadlines>,
+): PageStoryIdentity {
+  const documentTitleKey = storyTitleKey($('head title').first().text());
+  const rawExpectedTitle = storyTitleKey(expected?.title);
+  const expectedTitleKey = rawExpectedTitle && rawExpectedTitle !== 'untitled' ? rawExpectedTitle : '';
+  const articleHeadlineKeys = new Set([...articleHeadlines.values()]
+    .flatMap(headline => headline.all.map(entry => entry.key)));
+  const ogTitleKey = storyTitleKey(effectiveOgTitle($));
+  const twitterTitleKey = storyTitleKey($('head meta[name="twitter:title"]').first().attr('content'));
+  const requestedUrlKey = sameOriginStoryUrl(baseUrl, baseUrl);
+  const nodes = collectJsonLdNodes($).filter(isArticleNode);
+  const requestedBoundNodes = nodes.filter(node => nodeBoundToStory(node, requestedUrlKey, baseUrl));
+  const trustedTitles = new Set([
+    documentTitleKey,
+    ...requestedBoundNodes.map(storyNodeHeadline),
+  ].filter(Boolean));
+  const trustedMatchesArticle = [...trustedTitles].some(title => articleHeadlineKeys.has(title));
+  const knownSiblingTitles = new Set((expected?.siblings ?? []).map(storyTitleKey).filter(Boolean));
+  const titleBelongsToSibling = (title: string): boolean => !!title && (
+    knownSiblingTitles.has(title)
+    || (articleHeadlineKeys.has(title) && trustedMatchesArticle && !trustedTitles.has(title))
+  );
+  const ogBelongsToSibling = titleBelongsToSibling(ogTitleKey);
+  const twitterBelongsToSibling = titleBelongsToSibling(twitterTitleKey);
+  const canonicalUrl = sameOriginStoryUrl($('head link[rel="canonical"]').first().attr('href'), baseUrl);
+  const ogUrl = sameOriginStoryUrl($('head meta[property="og:url"]').first().attr('content'), baseUrl);
+  const siblingUrl = ogBelongsToSibling ? ogUrl : undefined;
+  const usableCanonical = canonicalUrl && canonicalUrl !== siblingUrl ? canonicalUrl : undefined;
+  const usableOgUrl = !ogBelongsToSibling && !!ogTitleKey && ogUrl && ogUrl !== siblingUrl
+    ? ogUrl
+    : undefined;
+  const hasRequestedBinding = requestedBoundNodes.length > 0;
+  const effectiveUrl = hasRequestedBinding
+    ? requestedUrlKey
+    : (usableCanonical ?? usableOgUrl ?? requestedUrlKey);
+  const boundNodes = hasRequestedBinding
+    ? requestedBoundNodes
+    : nodes.filter(node => nodeBoundToStory(node, effectiveUrl, baseUrl));
+  const independentTitles = new Set<string>();
+  const addIndependent = (value: unknown) => {
+    const title = storyTitleKey(value);
+    if (title && title !== 'untitled') independentTitles.add(title);
+  };
+  addIndependent(documentTitleKey);
+  boundNodes.forEach(node => addIndependent(storyNodeHeadline(node)));
+  if (!ogBelongsToSibling) addIndependent(ogTitleKey);
+  const exactTitles = new Set<string>();
+  const addTitle = (value: unknown) => {
+    const title = storyTitleKey(value);
+    if (title && title !== 'untitled') exactTitles.add(title);
+  };
+  const expectedIsSiblingClaim = !!expectedTitleKey && (
+    (ogBelongsToSibling && !!ogUrl && ogUrl !== requestedUrlKey && expectedTitleKey === ogTitleKey)
+    || (twitterBelongsToSibling && expectedTitleKey === twitterTitleKey)
+  );
+  const expectedUncorroborated = !!expectedTitleKey && trustedMatchesArticle
+    && !trustedTitles.has(expectedTitleKey) && ogTitleKey !== expectedTitleKey;
+  const expectedOwnsHeadline = !!expectedTitleKey && !expectedIsSiblingClaim
+    && [...articleHeadlines.values()].some(headline => headline.key === expectedTitleKey);
+  if (!expectedOwnsHeadline || documentTitleKey === expectedTitleKey
+    || requestedBoundNodes.some(node => storyNodeHeadline(node) === documentTitleKey)
+    || ogTitleKey === documentTitleKey) addTitle(documentTitleKey);
+  if (!expectedIsSiblingClaim && (!expectedUncorroborated || !exactTitles.size)) addTitle(expectedTitleKey);
+  boundNodes.forEach(node => addTitle(storyNodeHeadline(node)));
+  if (!ogBelongsToSibling) addTitle(ogTitleKey);
+  return {
+    documentTitleKey,
+    ogTitleKey,
+    expectedTitleKey,
+    effectiveUrl,
+    ogBelongsToSibling,
+    twitterBelongsToSibling,
+    siblingUrl,
+    boundNodes,
+    requestedUrlKey,
+    requestedBoundNodes,
+    independentTitles,
+    exactTitles,
+  };
+}
+
+function nodeBoundToStory(
+  node: Record<string, unknown>,
+  effectiveUrl: string | undefined,
+  baseUrl: string,
+): boolean {
+  const urls = storyNodeUrls(node);
+  if (!urls.length || !effectiveUrl) return false;
+  return urls.every(value => sameOriginStoryUrl(value, baseUrl) === effectiveUrl);
+}
+
+interface LeadArticleInfo {
+  lead: any;
+  headline: string;
+  headlineText: string;
+  siblings: string[];
+  siblingContainers: any[];
+  structuredBody: string | null;
+  effectiveUrl: string | undefined;
+  ogBelongsToSibling: boolean;
+  twitterBelongsToSibling: boolean;
+  siblingUrl: string | undefined;
+  structuredOnly?: boolean;
+}
+
+type LeadDecision =
+  | { kind: 'resolved'; info: LeadArticleInfo }
+  | { kind: 'conflict'; evidence?: { title?: string; siblings: string[]; unresolved?: string[] } }
+  | { kind: 'none' };
+
+function resolveStoryDecision(
+  $: ReturnType<typeof load>,
+  baseUrl: string,
+  expected?: ExpectedStory,
+): LeadDecision {
+  const articleHeadlines = collectArticleHeadlines($);
+  const identity = resolvePageStoryIdentity($, baseUrl, expected, articleHeadlines);
+  const expectedTitleKey = identity.expectedTitleKey;
+  const requestedUrl = sameOriginStoryUrl(baseUrl, baseUrl);
+  const canonicalUrl = sameOriginStoryUrl(
+    $('head link[rel="canonical"]').first().attr('href'),
+    baseUrl,
+  );
+  const canonicalConflict = (() => {
+    if (!expectedTitleKey) return false;
+    const docTitleKey = identity.documentTitleKey;
+    const visibleTopHeadlines = [...articleHeadlines.values()].flatMap(headline => {
+      const minLevel = Math.min(...headline.all.map(entry => entry.level));
+      return headline.all.filter(entry => entry.level === minLevel).map(entry => entry.key);
+    });
+    const pageAgrees = !!docTitleKey && visibleTopHeadlines.includes(docTitleKey)
+      && docTitleKey !== expectedTitleKey;
+    if (!pageAgrees || !canonicalUrl || !requestedUrl || canonicalUrl === requestedUrl) return false;
+    if (identity.siblingUrl && canonicalUrl === identity.siblingUrl) return false;
+    try {
+      const canonical = new URL(canonicalUrl);
+      const requested = new URL(requestedUrl);
+      const basename = (pathname: string) => pathname.split('/').at(-1);
+      const isAmpPath = (pathname: string) => /(^|\/)amp(\/|$)/i.test(pathname);
+      const ampTail = requested.pathname.replace(/^\/amp\//i, '');
+      const ampCanonicalAlias = canonical.origin === requested.origin
+        && canonical.search === requested.search
+        && /^\/amp\//i.test(requested.pathname)
+        && !isAmpPath(canonical.pathname)
+        && ampTail.length > 0
+        && canonical.pathname === `/news/${ampTail}`;
+      if (ampCanonicalAlias) return false;
+    } catch {
+      return false;
+    }
+    const nodes = collectJsonLdNodes($).filter(isArticleNode);
+    return !nodes.some(node => nodeBoundToStory(node, requestedUrl, baseUrl))
+      && nodes.some(node => nodeBoundToStory(node, canonicalUrl, baseUrl)
+        && storyNodeHeadline(node) === docTitleKey);
+  })();
+  const verifiedAmpUrl = (() => {
+    if (!requestedUrl) return undefined;
+    try {
+      const requested = new URL(requestedUrl);
+      if (!/^\/amp\//i.test(requested.pathname)) return undefined;
+      const tail = requested.pathname.replace(/^\/amp\//i, '');
+      return tail ? sameOriginStoryUrl(`${requested.origin}/news/${tail}${requested.search}`, baseUrl) : undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+  const corroboratedNodes = (() => {
+    const nodes = [...identity.requestedBoundNodes];
+    if (verifiedAmpUrl) {
+      const seen = new Set(nodes);
+      for (const node of collectJsonLdNodes($).filter(isArticleNode)) {
+        if (!seen.has(node) && nodeBoundToStory(node, verifiedAmpUrl, baseUrl)) {
+          nodes.push(node);
+          seen.add(node);
+        }
+      }
+    }
+    return nodes;
+  })();
+  const corroboratedLeadTitles = new Set<string>();
+  corroboratedNodes.forEach(node => {
+    const title = storyNodeHeadline(node);
+    if (title) corroboratedLeadTitles.add(title);
+  });
+  if (canonicalUrl && requestedUrl && identity.documentTitleKey
+    && (canonicalUrl === requestedUrl || (!!verifiedAmpUrl && canonicalUrl === verifiedAmpUrl))) {
+    corroboratedLeadTitles.add(identity.documentTitleKey);
+  }
+  const matched = new Map<any, { key: string; text: string }>();
+  for (const [owner, headline] of articleHeadlines) {
+    const exact = headline.all
+      .filter(entry => identity.exactTitles.has(entry.key))
+      .filter(entry => entry.key === headline.key
+        || (entry.preBody && identity.independentTitles.has(entry.key)))
+      .sort((a, b) => a.level - b.level)[0];
+    if (exact) matched.set(owner, { key: exact.key, text: exact.text });
+  }
+  const matchedKeys = new Set([...matched.values()].map(entry => entry.key));
+  const containers = storyContainers($);
+  const hasInterveningBodyBeforeContainer = (el: any): boolean => {
+    let foundBody = false;
+    for (let node = $(el); node.length && !node.is('body'); node = node.parent()) {
+      const next = nextStoryContainerAfter($, node[0]);
+      foundBody ||= interveningBefore($, el, next);
+      if (next) return foundBody;
+    }
+    return false;
+  };
+  const unownedClaims: Array<{ key: string; text: string }> = [];
+  $('h1, h2, h3, h4, h5, h6').each((_i, el) => {
+    const key = storyTitleKey($(el).text());
+    if (!key || !identity.exactTitles.has(key) || matchedKeys.has(key)) return;
+    if (!$(el).closest('main, [role="main"], header').length) return;
+    if (headingArticleOwner($, el)) return;
+    unownedClaims.push({ key, text: $(el).text().replace(/\s+/g, ' ').trim() });
+  });
+  const unownedConflict = unownedClaims.length > 0 && (
+    containers.length > 1
+    || (containers.length === 1 && $('h1, h2, h3, h4, h5, h6').toArray().some(el =>
+      storyTitleKey($(el).text()) === unownedClaims[0]!.key && hasInterveningBodyBeforeContainer(el)))
+  );
+  const headlineTextFor = (key: string): string | undefined => {
+    for (const headline of articleHeadlines.values()) {
+      const entry = headline.all.find(candidate => candidate.key === key);
+      if (entry) return entry.text;
+    }
+    const claim = unownedClaims.find(candidate => candidate.key === key);
+    if (claim) return claim.text;
+    if (key === identity.documentTitleKey) {
+      return $('head title').first().text().replace(/\s+/g, ' ').trim();
+    }
+    return undefined;
+  };
+  const conflictEvidenceFor = (primaryKey?: string) => {
+    const siblings = new Set<string>();
+    for (const [owner, headline] of articleHeadlines) {
+      if (primaryKey && (matched.get(owner)?.key === primaryKey || headline.key === primaryKey)) continue;
+      for (const title of competingHeadlines($, owner, headline.key)) {
+        if (title !== primaryKey) siblings.add(title);
+      }
+    }
+    for (const claim of unownedClaims) {
+      if (claim.key !== primaryKey) siblings.add(claim.key);
+    }
+    return { title: primaryKey ? headlineTextFor(primaryKey) : undefined, siblings: [...siblings] } as {
+      title?: string;
+      siblings: string[];
+      unresolved?: string[];
+    };
+  };
+  const independentConflict = [...articleHeadlines.values()].some(headline =>
+    identity.independentTitles.has(headline.key)
+    && headline.all.some(entry => entry.key !== headline.key && identity.independentTitles.has(entry.key)));
+  const bodySubheadingClaims = [...articleHeadlines.values()].some(headline =>
+    headline.all.some(entry => entry.key !== headline.key
+      && !entry.preBody
+      && identity.independentTitles.has(entry.key)
+      && !matchedKeys.has(entry.key)));
+  let decision: LeadDecision;
+  if (canonicalConflict) {
+    decision = { kind: 'conflict', evidence: conflictEvidenceFor(expectedTitleKey) };
+  } else if (matched.size > 1 || unownedConflict || independentConflict || bodySubheadingClaims) {
+    const claimedByPage = (key: string) => matchedKeys.has(key)
+      || unownedClaims.some(claim => claim.key === key)
+      || [...articleHeadlines.values()].some(headline =>
+        headline.key === key || headline.all.some(entry => entry.key === key));
+    const agreedPageTitle = identity.documentTitleKey && identity.ogTitleKey
+      && identity.documentTitleKey === identity.ogTitleKey
+      && claimedByPage(identity.documentTitleKey)
+      ? identity.documentTitleKey
+      : undefined;
+    const pagePrimary = agreedPageTitle && corroboratedLeadTitles.has(agreedPageTitle)
+      ? agreedPageTitle
+      : undefined;
+    const otherIndependentOwner = [...matched].some(([_owner, entry]) =>
+      entry.key !== identity.expectedTitleKey && identity.independentTitles.has(entry.key));
+    let primaryKey: string | undefined;
+    if (pagePrimary) {
+      primaryKey = identity.expectedTitleKey && claimedByPage(identity.expectedTitleKey)
+        && identity.expectedTitleKey !== pagePrimary
+        ? undefined
+        : pagePrimary;
+    } else if (identity.expectedTitleKey && claimedByPage(identity.expectedTitleKey)
+      && identity.independentTitles.has(identity.expectedTitleKey) && !otherIndependentOwner) {
+      primaryKey = identity.expectedTitleKey;
+    }
+    if (primaryKey) {
+      decision = { kind: 'conflict', evidence: conflictEvidenceFor(primaryKey) };
+    } else {
+      const unresolved = [...new Set([
+        ...matchedKeys,
+        ...unownedClaims.map(claim => claim.key),
+        ...[...articleHeadlines.values()].flatMap(headline =>
+          headline.all.filter(entry => identity.exactTitles.has(entry.key)).map(entry => entry.key)),
+      ])];
+      decision = { kind: 'conflict', evidence: { siblings: [], unresolved } };
+    }
+  } else if (matched.size === 1 && containers.length >= 2) {
+    const [leadOwner, leadHeading] = [...matched.entries()][0];
+    const lead = $(leadOwner);
+    const leadAncestors: any[] = lead.parents().toArray();
+    const siblingContainers: any[] = [];
+    const siblingTitles = new Set<string>();
+    for (const candidate of containers) {
+      if (candidate === leadOwner) continue;
+      const headline = articleHeadlines.get(candidate);
+      if (!headline || headline.key === leadHeading.key) continue;
+      if (!leadAncestors.includes(candidate)) siblingContainers.push(candidate);
+      for (const title of competingHeadlines($, candidate, headline.key)) {
+        if (title !== leadHeading.key) siblingTitles.add(title);
+      }
+    }
+    if (!siblingContainers.length && !siblingTitles.size) {
+      decision = { kind: 'none' };
+    } else {
+      const matchingNodes = identity.boundNodes
+        .filter(node => storyNodeHeadline(node) === leadHeading.key);
+      const bodies = new Set(matchingNodes
+        .map(node => typeof node['articleBody'] === 'string' ? node['articleBody'].trim() : '')
+        .filter(body => body.length >= MIN_ARTICLE_BODY_CHARS));
+      const body = bodies.size === 1 ? [...bodies][0] : undefined;
+      decision = {
+        kind: 'resolved',
+        info: {
+          lead,
+          headline: leadHeading.key,
+          headlineText: leadHeading.text,
+          siblings: [...siblingTitles],
+          siblingContainers,
+          structuredBody: body ?? null,
+          effectiveUrl: identity.effectiveUrl,
+          ogBelongsToSibling: identity.ogBelongsToSibling,
+          twitterBelongsToSibling: identity.twitterBelongsToSibling,
+          siblingUrl: identity.siblingUrl,
+        },
+      };
+    }
+  } else {
+    decision = { kind: 'none' };
+  }
+
+  const expectedLowerOwner = expectedTitleKey && !identity.independentTitles.has(expectedTitleKey)
+    && ![...articleHeadlines.values()].some(headline => headline.key === expectedTitleKey)
+    ? [...articleHeadlines].find(([_owner, headline]) =>
+      headline.all.some(entry => entry.key === expectedTitleKey))?.[0]
+    : undefined;
+  const expectedLowerOnly = !!expectedLowerOwner
+    && (decision.kind !== 'resolved'
+      || ((decision.info.lead as any)?.[0] ?? decision.info.lead) === expectedLowerOwner);
+  if (expectedLowerOnly && decision.kind !== 'conflict') {
+    decision = { kind: 'conflict', evidence: conflictEvidenceFor(expectedTitleKey) };
+  }
+  const expectedUnresolved = new Set((expected?.unresolved ?? []).map(storyTitleKey).filter(Boolean));
+  if (expectedUnresolved.size && decision.kind !== 'conflict') {
+    const independentResolved = [...expectedUnresolved].filter(key => corroboratedLeadTitles.has(key));
+    if (decision.kind === 'resolved') {
+      if (!(expectedUnresolved.has(decision.info.headline)
+        && corroboratedLeadTitles.has(decision.info.headline))) {
+        decision = { kind: 'conflict', evidence: { siblings: [], unresolved: [...expectedUnresolved] } };
+      }
+    } else {
+      const topKeys = new Set([...articleHeadlines.values()].map(headline => headline.key));
+      const conflictingOwner = [...expectedUnresolved].some(key =>
+        topKeys.has(key) && !independentResolved.includes(key));
+      const resolvedKey = independentResolved.length === 1 ? independentResolved[0] : undefined;
+      const resolvedOwner = resolvedKey
+        ? [...articleHeadlines].find(([owner, headline]) =>
+          matched.get(owner)?.key === resolvedKey || headline.key === resolvedKey)
+        : undefined;
+      if (resolvedKey && !conflictingOwner && resolvedOwner) {
+        const [owner, headline] = resolvedOwner;
+        const entry = headline.all.find(candidate => candidate.key === resolvedKey) ?? headline;
+        const matchingNodes = corroboratedNodes
+          .filter(node => storyNodeHeadline(node) === resolvedKey);
+        const bodies = new Set(matchingNodes
+          .map(node => typeof node['articleBody'] === 'string' ? node['articleBody'].trim() : '')
+          .filter(body => body.length >= MIN_ARTICLE_BODY_CHARS));
+        const body = bodies.size === 1 ? [...bodies][0] : undefined;
+        decision = {
+          kind: 'resolved',
+          info: {
+            lead: $(owner),
+            headline: resolvedKey,
+            headlineText: entry.text,
+            siblings: [],
+            siblingContainers: [],
+            structuredBody: body ?? null,
+            effectiveUrl: identity.effectiveUrl,
+            ogBelongsToSibling: identity.ogBelongsToSibling,
+            twitterBelongsToSibling: identity.twitterBelongsToSibling,
+            siblingUrl: identity.siblingUrl,
+          },
+        };
+      } else {
+        decision = { kind: 'conflict', evidence: { siblings: [], unresolved: [...expectedUnresolved] } };
+      }
+    }
+  }
+
+  const expectedSiblings = new Set((expected?.siblings ?? []).map(storyTitleKey).filter(Boolean));
+  if (expectedSiblings.size) {
+    if (decision.kind === 'resolved') {
+      return expectedSiblings.has(decision.info.headline) ? { kind: 'conflict' } : decision;
+    }
+    if (decision.kind === 'conflict') return decision;
+    const positivelyIdentified = matched.size > 0;
+    const matchesExpectedSibling = (entry: { key: string }) => expectedSiblings.has(entry.key);
+    let siblingOnPage = positivelyIdentified
+      ? [...matched.values()].some(matchesExpectedSibling)
+      : [...articleHeadlines.values()].some(headline => headline.all.some(matchesExpectedSibling));
+    if (!siblingOnPage && !positivelyIdentified) {
+      const declaredTitles = [
+        $('head title').first().text(),
+        effectiveOgTitle($),
+        $('head meta[name="twitter:title"]').first().attr('content'),
+      ].map(storyTitleKey).filter(Boolean);
+      if (declaredTitles.some(title => expectedSiblings.has(title))) siblingOnPage = true;
+      if (!siblingOnPage) {
+        $('h1, h2, h3, h4, h5, h6').each((_i, el) => {
+          if (expectedSiblings.has(storyTitleKey($(el).text()))) siblingOnPage = true;
+        });
+      }
+    }
+    if (siblingOnPage) {
+      decision = { kind: 'conflict' };
+    } else if (decision.kind === 'none') {
+      const visibleLead = positivelyIdentified
+        && [...matched.values()].some(entry => !expectedSiblings.has(entry.key));
+      const structuredLead = corroboratedNodes.find(node => {
+        const body = typeof node['articleBody'] === 'string' ? node['articleBody'].trim() : '';
+        const key = storyNodeHeadline(node);
+        return body.length >= MIN_ARTICLE_BODY_CHARS
+          && !!key
+          && !expectedSiblings.has(key)
+          && (!expectedTitleKey || key === expectedTitleKey
+            || key === identity.documentTitleKey || key === identity.ogTitleKey);
+      });
+      if (!visibleLead && !structuredLead) {
+        decision = { kind: 'conflict' };
+      } else if (!visibleLead && structuredLead) {
+        const body = (structuredLead['articleBody'] as string).trim();
+        const key = storyNodeHeadline(structuredLead);
+        const rawTitle = first(structuredLead['headline'], structuredLead['name'], structuredLead['title']);
+        decision = {
+          kind: 'resolved',
+          info: {
+            lead: null,
+            headline: key,
+            headlineText: typeof rawTitle === 'string' ? rawTitle : key,
+            siblings: [],
+            siblingContainers: [],
+            structuredBody: body,
+            effectiveUrl: identity.effectiveUrl,
+            ogBelongsToSibling: identity.ogBelongsToSibling,
+            twitterBelongsToSibling: identity.twitterBelongsToSibling,
+            siblingUrl: identity.siblingUrl,
+            structuredOnly: true,
+          },
+        };
+      }
+    }
+  }
+  return decision;
+}
+
+function removeSiblingStories($: ReturnType<typeof load>, lead: LeadArticleInfo): void {
+  const headings = $('h1, h2, h3, h4, h5, h6').toArray().filter(el =>
+    lead.siblingContainers.includes(headingArticleOwner($, el)));
+  for (const heading of headings) $(heading).remove();
+  for (const container of lead.siblingContainers) $(container).remove();
+}
+
+function selectMetadataJsonLdNode(
+  $: ReturnType<typeof load>,
+  url: string,
+  lead: LeadArticleInfo | null,
+  siblingTitles?: Set<string>,
+  effectiveUrl?: string,
+): Record<string, unknown> | null {
+  const candidates = collectJsonLdNodes($);
+  const articles = candidates.filter(isArticleNode);
+  if (lead) {
+    const matchingLead = articles.find(node =>
+      nodeBoundToStory(node, lead.effectiveUrl, url)
+      && storyNodeHeadline(node) === lead.headline);
+    return matchingLead ?? null;
+  }
+  if (siblingTitles?.size) {
+    const safe = (node: Record<string, unknown>) => {
+      const urls = storyNodeUrls(node);
+      if (urls.length > 0 && !nodeBoundToStory(node, effectiveUrl, url)) return false;
+      return !siblingTitles.has(storyNodeHeadline(node));
+    };
+    const safeArticles = articles.filter(safe);
+    if (safeArticles.length) return safeArticles[0]!;
+    const safeCandidates = candidates.filter(safe);
+    return safeCandidates[0] ?? null;
+  }
+  return articles[0] ?? candidates[0] ?? null;
+}
+
+export function inspectStory(
+  rawHtml: string,
+  baseUrl: string,
+  expected?: ExpectedStory,
+): { title?: string; siblings: string[]; unresolved?: string[] } | null {
+  let $: ReturnType<typeof load>;
+  try {
+    $ = load(rawHtml);
+  } catch {
+    return null;
+  }
+  const decision = resolveStoryDecision($, baseUrl, expected);
+  if (decision.kind === 'conflict') return decision.evidence ?? null;
+  if (decision.kind !== 'resolved') return null;
+  return { title: decision.info.headlineText, siblings: decision.info.siblings };
+}
+
 /**
  * Clean a raw page HTML with @mozilla/readability. Returns cleaned article HTML +
- * extracted plain text, or null if readability found no article content.
+ * extracted plain text, or null if no acceptable article could be extracted.
+ * On clearly labeled multi-story pages, scope to the identified lead before
+ * running Readability; unrelated stories are not eligible for recovery.
  * Relative src/href in the result are absolutized against `baseUrl`.
  *
  * Robustness: jsdom's CSS cascade parses every `<style>` block with css-tree and
@@ -326,6 +1206,39 @@ export function cleanHtml(
   opts: CleanOpts = {},
 ): CleanResult | null {
   const html = revealInlineHiddenContent(rawHtml);
+  const $ = load(html);
+  const decision = resolveStoryDecision($, baseUrl, opts.expectedStory);
+  if (decision.kind === 'conflict') return null;
+  if (decision.kind === 'resolved') {
+    const info = decision.info;
+    if (info.structuredOnly) return finalizeJsonLdBody(info.structuredBody, baseUrl, opts);
+    removeSiblingStories($, info);
+    $(info.lead).find('h1').filter((_i, el) => storyTitleKey($(el).text()) === info.headline).remove();
+    const rootHtml = $.html(info.lead) ?? '';
+    const baseHref = $('head base[href]').first().attr('href');
+    let baseTag = '';
+    if (baseHref) {
+      try {
+        const resolvedBase = resolveHref(baseHref, baseUrl);
+        baseTag = `<base href="${resolvedBase.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}">`;
+      } catch {
+        baseTag = '';
+      }
+    }
+    const html = `<!doctype html><html><head>${baseTag}</head><body>${rootHtml}</body></html>`;
+    const parsed = extractArticle(html, baseUrl, opts.log)
+      ?? extractArticle(stripStylesheets(html), baseUrl, opts.log);
+    const staged = parsed ? finalizeClean(parsed.content, parsed.textContent, baseUrl, opts) : null;
+    const primary = staged && { ...staged, text: textFromHtml(staged.content).trim() };
+    const verdict = primary && looksLikeJunkBody(primary.text, primary.content);
+    const captionOnly = !!primary && !!verdict?.junk && verdict.reason?.startsWith('structure-thin')
+      && !looksLikeJunkBody(primary.text, primary.content, { ignoreStructureThin: true }).junk;
+    if (primary && verdict && /<img\b/i.test(primary.content)
+      && (!verdict.junk || captionOnly)) return primary;
+    const usable = primary && verdict && !verdict.junk ? primary : null;
+    if (usable && usable.text.length >= NEAR_EMPTY_BODY_CHARS) return usable;
+    return finalizeJsonLdBody(info.structuredBody, baseUrl, opts) ?? usable;
+  }
   let parsed = extractArticle(html, baseUrl, opts.log);
   if (!parsed) parsed = extractArticle(stripStylesheets(html), baseUrl, opts.log);
   const primary = parsed ? finalizeClean(parsed.content, parsed.textContent, baseUrl, opts) : null;
@@ -337,7 +1250,8 @@ export function cleanHtml(
   const fromArticle = extractFromArticleElement(html, baseUrl, opts, primary, primaryJunk);
   if (fromArticle) return fromArticle;
   const fromJsonLd = extractFromJsonLdArticleBody(rawHtml, baseUrl, opts, primary, primaryJunk);
-  if (fromJsonLd) return fromJsonLd;
+  if (fromJsonLd.rejected) return null;
+  if (fromJsonLd.result) return fromJsonLd.result;
   return primary;
 }
 
@@ -402,9 +1316,35 @@ function extractFromJsonLdArticleBody(
   opts: CleanOpts,
   primary: CleanResult | null,
   primaryJunk: boolean,
-): CleanResult | null {
-  if (primary && !primaryJunk && /<img\b/i.test(primary.content)) return null;
-  const body = articleBodyFromJsonLd(rawHtml);
+): { result: CleanResult | null; rejected: boolean } {
+  if (primary && !primaryJunk && /<img\b/i.test(primary.content)) {
+    return { result: null, rejected: false };
+  }
+  let $: ReturnType<typeof load>;
+  try {
+    $ = load(rawHtml);
+  } catch {
+    return { result: null, rejected: false };
+  }
+  const node = collectJsonLdNodes($).find(isArticleNode);
+  if (!node) return { result: null, rejected: false };
+  const body = node['articleBody'];
+  if (typeof body !== 'string') return { result: null, rejected: false };
+  const trimmed = body.trim();
+  if (trimmed.length < MIN_ARTICLE_BODY_CHARS) return { result: null, rejected: false };
+  const siblingTitles = new Set((opts.expectedStory?.siblings ?? []).map(storyTitleKey).filter(Boolean));
+  if (siblingTitles.size) {
+    const identity = resolvePageStoryIdentity($, baseUrl, opts.expectedStory, collectArticleHeadlines($));
+    const urls = storyNodeUrls(node);
+    const bound = urls.length === 0 || nodeBoundToStory(node, identity.effectiveUrl, baseUrl);
+    if (!bound || siblingTitles.has(storyNodeHeadline(node))) {
+      return { result: null, rejected: true };
+    }
+  }
+  return { result: finalizeJsonLdBody(trimmed, baseUrl, opts), rejected: false };
+}
+
+function finalizeJsonLdBody(body: string | null, baseUrl: string, opts: CleanOpts): CleanResult | null {
   if (!body) return null;
   const built = articleBodyToHtml(body);
   const staged = finalizeClean(built.content, '', baseUrl, opts);
@@ -412,7 +1352,6 @@ function extractFromJsonLdArticleBody(
   // Text must be derived from the FINAL content (after the boilerplate/ad
   // strippers may have removed blocks), so text and content never diverge.
   const cand: CleanResult = { ...staged, text: textFromHtml(staged.content).trim() };
-  if (!cand) return null;
   if (looksLikeJunkBody(cand.text, cand.content).junk) return null;
   return cand;
 }
@@ -570,20 +1509,6 @@ function collectJsonLdNodes($: ReturnType<typeof load>): Record<string, unknown>
  * "Substantial" = at least MIN_ARTICLE_BODY_CHARS — a flash-brief-length stub
  * never replaces a cleaned body.
  */
-function articleBodyFromJsonLd(rawHtml: string): string | null {
-  let $: ReturnType<typeof load>;
-  try {
-    $ = load(rawHtml);
-  } catch {
-    return null;
-  }
-  const articleNode = collectJsonLdNodes($).find(isArticleNode);
-  const body = articleNode?.['articleBody'];
-  if (typeof body !== 'string') return null;
-  const trimmed = body.trim();
-  return trimmed.length >= MIN_ARTICLE_BODY_CHARS ? trimmed : null;
-}
-
 function escapeHtmlText(s: string): string {
   return s
     .replace(/&/g, '&amp;')
@@ -740,12 +1665,41 @@ export function textFromHtml(html: string): string {
   return before || $('*').first().text().replace(/\s+/g, ' ').trim();
 }
 
+export function extractDocumentIdentityUrls(
+  rawHtml: string,
+  url: string,
+): { canonical?: string; ogUrl?: string } {
+  let $: ReturnType<typeof load>;
+  try {
+    $ = load(rawHtml);
+  } catch {
+    return {};
+  }
+  const resolveMetaUrl = (value: string): string | undefined => {
+    try {
+      return normalizeUrl(resolveHref(value, url));
+    } catch {
+      return undefined;
+    }
+  };
+  const out: { canonical?: string; ogUrl?: string } = {};
+  const canonical = $('link[rel="canonical"]').first().attr('href');
+  if (canonical) out.canonical = resolveMetaUrl(canonical);
+  const ogUrl = $('meta[property="og:url"]').first().attr('content');
+  if (ogUrl) out.ogUrl = resolveMetaUrl(ogUrl);
+  return out;
+}
+
 /**
  * Extract structured metadata from raw HTML (camofox path): JSON-LD →
  * Open Graph/Twitter meta → <time>/microdata, plus canonical URL.
  * Fields the module set explicitly win over this (handled by the caller).
  */
-export function extractMetadata(rawHtml: string, url: string): ParsedMetadata {
+export function extractMetadata(
+  rawHtml: string,
+  url: string,
+  opts: { expectedStory?: ExpectedStory } = {},
+): ParsedMetadata {
   const out: ParsedMetadata = {};
   let $: ReturnType<typeof load>;
   try {
@@ -753,6 +1707,13 @@ export function extractMetadata(rawHtml: string, url: string): ParsedMetadata {
   } catch {
     return out;
   }
+  let decision = resolveStoryDecision($, url, opts.expectedStory);
+  if (decision.kind === 'conflict' && opts.expectedStory === undefined) {
+    decision = { kind: 'none' };
+  }
+  if (decision.kind === 'conflict') return out;
+  const lead = decision.kind === 'resolved' ? decision.info : null;
+  if (lead) removeSiblingStories($, lead);
 
   // Canonical metadata is commonly relative. Resolve it against the fetched
   // page before normalization, and ignore malformed values without losing the
@@ -764,13 +1725,43 @@ export function extractMetadata(rawHtml: string, url: string): ParsedMetadata {
       return undefined;
     }
   };
+  const og = (prop: string) => $(`meta[property="${prop}"], meta[name="${prop}"]`).first().attr('content');
+  const twitter = (name: string) => $(`meta[name="${name}"]`).first().attr('content');
+  const knownSiblingTitles = new Set([
+    ...(opts.expectedStory?.siblings ?? []),
+    ...(lead?.siblings ?? []),
+  ].map(storyTitleKey).filter(Boolean));
+  const ogTitleText = effectiveOgTitle($);
+  const ogTitle = storyTitleKey(ogTitleText);
+  const twitterTitle = storyTitleKey(twitter('twitter:title'));
+  const ogGroupSibling = lead
+    ? lead.ogBelongsToSibling
+    : (!!ogTitle && knownSiblingTitles.has(ogTitle));
+  const twitterGroupSibling = lead
+    ? lead.twitterBelongsToSibling
+    : (!!twitterTitle && knownSiblingTitles.has(twitterTitle));
+  const ogUrlRaw = $('meta[property="og:url"]').first().attr('content');
+  const ogUrlKey = sameOriginStoryUrl(ogUrlRaw, url);
+  const ogAttributable = !ogGroupSibling && (!lead || (
+    (ogTitle ? ogTitle === lead.headline : !!ogUrlKey && ogUrlKey === lead.effectiveUrl)
+    && (!ogUrlRaw || ogUrlKey === lead.effectiveUrl)
+  ));
+  const twitterAttributable = !twitterGroupSibling && (!lead || !twitterTitle || twitterTitle === lead.headline);
+  const siblingUrl = lead?.siblingUrl ?? (ogGroupSibling ? ogUrlKey : undefined);
+
   const canonical = $('link[rel="canonical"]').first().attr('href');
-  if (canonical) out.canonical = resolveMetaUrl(canonical);
+  if (canonical) {
+    const canonicalKey = sameOriginStoryUrl(canonical, url);
+    if ((!siblingUrl || canonicalKey !== siblingUrl)
+      && (!lead || canonicalKey === lead.effectiveUrl)) out.canonical = resolveMetaUrl(canonical);
+  }
 
   // og:url — the page's own canonical identity; used as fallback when the
   // <link rel=canonical> points at a different domain (cross-published content).
-  const ogUrl = $('meta[property="og:url"]').first().attr('content');
-  if (ogUrl) out.ogUrl = resolveMetaUrl(ogUrl);
+  if (ogUrlRaw && ogAttributable) {
+    if ((!siblingUrl || ogUrlKey !== siblingUrl)
+      && (!lead || ogUrlKey === lead.effectiveUrl)) out.ogUrl = resolveMetaUrl(ogUrlRaw);
+  }
 
   // JSON-LD (Article / NewsArticle / BlogPosting). Collect every block, then
   // prefer an article-typed node over the first block: sites (e.g. The
@@ -779,13 +1770,16 @@ export function extractMetadata(rawHtml: string, url: string): ParsedMetadata {
   // lenient (see parseJsonLdLenient): raw control characters inside string
   // literals — e.g. Moneycontrol's multi-line `articleBody` — no longer
   // discard the whole block (which also cost the page its date and author).
+  const expectedSiblings = new Set((opts.expectedStory?.siblings ?? []).map(storyTitleKey).filter(Boolean));
+  const metadataIdentity = expectedSiblings.size
+    ? resolvePageStoryIdentity($, url, opts.expectedStory, collectArticleHeadlines($))
+    : null;
   const isDateLike = (value: string): boolean => {
     const trimmed = value.trim();
     if (trimmed === '' || /^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) return false;
     return !Number.isNaN(Date.parse(trimmed));
   };
-  const candidates = collectJsonLdNodes($);
-  const jsld = candidates.find(isArticleNode) ?? candidates[0] ?? null;
+  const jsld = selectMetadataJsonLdNode($, url, lead, expectedSiblings, metadataIdentity?.effectiveUrl);
   let pageIdentityUrls: string[] = [];
   try {
     const page = new URL(url);
@@ -831,35 +1825,36 @@ export function extractMetadata(rawHtml: string, url: string): ParsedMetadata {
     if (image) out.image = image;
   }
 
-  const og = (prop: string) => $(`meta[property="${prop}"], meta[name="${prop}"]`).first().attr('content');
-  const twitter = (name: string) => $(`meta[name="${name}"]`).first().attr('content');
-
-  if (!out.title) out.title = og('og:title') ?? twitter('twitter:title') ?? undefined;
-  for (const prop of ['article:published_time', 'og:article:published_time']) {
-    for (const el of $(`head meta[property="${prop}"], head meta[name="${prop}"]`).toArray()) {
-      const content = $(el).attr('content');
-      if (typeof content === 'string' && isDateLike(content)) explicitCandidates.push(content);
+  if (!out.title && ogAttributable) out.title = ogTitleText ?? undefined;
+  if (!out.title && twitterAttributable) out.title = twitter('twitter:title') ?? undefined;
+  if (lead) out.title = lead.headlineText;
+  if (ogAttributable) {
+    for (const prop of ['article:published_time', 'og:article:published_time']) {
+      for (const el of $(`head meta[property="${prop}"], head meta[name="${prop}"]`).toArray()) {
+        const content = $(el).attr('content');
+        if (typeof content === 'string' && isDateLike(content)) explicitCandidates.push(content);
+      }
     }
+    if (!out.publishedAt)
+      out.publishedAt =
+        og('article:published_time') ??
+        // Moneycontrol (and other sites) emit the OG article namespace WITH the
+        // `og:` prefix — `property="og:article:published_time"`.
+        og('og:article:published_time') ??
+        undefined;
+    if (!out.author) out.author = og('article:author') ?? undefined;
+    if (!out.image) out.image = og('og:image:secure_url') ?? og('og:image') ?? undefined;
   }
-  if (!out.publishedAt)
-    out.publishedAt =
-      og('article:published_time') ??
-      // Moneycontrol (and other sites) emit the OG article namespace WITH the
-      // `og:` prefix — `property="og:article:published_time"`.
-      og('og:article:published_time') ??
-      undefined;
-  if (!out.author) out.author = og('article:author') ?? twitter('twitter:creator') ?? undefined;
-  if (!out.image) {
-    out.image =
-      og('og:image:secure_url') ??
-      og('og:image') ??
-      twitter('twitter:image') ??
-      undefined;
+  if (twitterAttributable) {
+    if (!out.author) out.author = twitter('twitter:creator') ?? undefined;
+    if (!out.image) out.image = twitter('twitter:image') ?? undefined;
   }
+
+  const scopeRoot: any = lead ? (lead.lead ? $(lead.lead) : $.root().find('__structured_only_scope__')) : $.root();
 
   // <time datetime> fallback for publishedAt
   if (!out.publishedAt) {
-    const t = $('time[datetime]').first().attr('datetime');
+    const t = scopeRoot.find('time[datetime]').first().attr('datetime');
     if (t) out.publishedAt = t;
   }
 
@@ -868,7 +1863,7 @@ export function extractMetadata(rawHtml: string, url: string): ParsedMetadata {
   // Last resort — first full-date match in document order (bylines come
   // before footers/sidebars), US or EU ordering.
   if (!out.publishedAt) {
-    const bodyText = $('body').text().replace(/\s+/g, ' ');
+    const bodyText = (lead ? scopeRoot.text() : $('body').text()).replace(/\s+/g, ' ');
     const m =
       bodyText.match(
         /\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},\s+\d{4}\b/,

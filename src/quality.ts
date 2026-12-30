@@ -213,7 +213,11 @@ export function looksLikeAccessWall(text: string): boolean {
  * structure signals). Never uses similarity to the live source — marker and
  * structure signals only.
  */
-export function looksLikeJunkBody(text: string, content?: string): JunkVerdict {
+export function looksLikeJunkBody(
+  text: string,
+  content?: string,
+  opts: { ignoreStructureThin?: boolean } = {},
+): JunkVerdict {
   const trimmed = text.trim();
   if (!trimmed) return { junk: true, reason: 'empty-body' };
 
@@ -226,7 +230,7 @@ export function looksLikeJunkBody(text: string, content?: string): JunkVerdict {
   // Structure-thin: a handful of nav/ticker fragments (DNA India stored 17
   // words of topic-page nav) with no substantial paragraph. Real short posts
   // (a complete 85-word brief) have substantial paragraphs and never fire.
-  if (words < THIN_BODY_WORDS && !hasSubstantialParagraph(trimmed, content)) {
+  if (!opts.ignoreStructureThin && words < THIN_BODY_WORDS && !hasSubstantialParagraph(trimmed, content)) {
     return { junk: true, reason: `structure-thin (${words} words, no substantial paragraph)` };
   }
 
