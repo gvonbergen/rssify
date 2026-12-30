@@ -522,14 +522,14 @@ program
             if (publishedAt > existing.first_seen + oneDayMs) continue;
             if (byUrl) {
               if (existing.published_at !== publishedAt || existing.published_at_explicit !== 1) {
-                changed += updateItemPublishedAtByUrl(db, GNEWS_SITE, url, publishedAt);
+                changed += updateItemPublishedAtByUrl(db, GNEWS_SITE, url, publishedAt, oneDayMs);
               }
             } else if (existing.published_at_explicit !== 1 && existing.published_at !== publishedAt) {
               changed += updateItemPublishedAtByHash(db, GNEWS_SITE, existing.hash, publishedAt);
             }
           }
         }
-        console.log(`Google News date repair: ${feedEntries} feed entries, ${matched} stored matches, ${changed} dates corrected`);
+        console.log(`Google News date repair: ${feedEntries} feed entries, ${matched} stored matches, ${changed} stored matches updated`);
         return;
       }
       if (action === 'rm') {

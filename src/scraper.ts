@@ -1160,9 +1160,8 @@ export async function persistArticle(
     if (overrideMs <= firstSeenMs + oneDayMs) {
       publishedMs = overrideMs;
       explicitDate = true;
-    } else if (publishedMs === overrideMs) {
-      const metaMs = parseIso(meta.publishedAt);
-      publishedMs = metaMs !== null && metaMs !== overrideMs ? metaMs : firstSeenMs;
+    } else {
+      publishedMs = publishedMs !== null && publishedMs <= firstSeenMs + oneDayMs ? publishedMs : firstSeenMs;
     }
   }
 

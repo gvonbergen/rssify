@@ -54,7 +54,6 @@ export function parseGoogleAlertsFeed(xml: string): DiscoveredItem[] {
     out.push({
       url,
       hintTitle: title || undefined,
-      hintDate: published || undefined,
       // The Atom date describes when the result entered the alert feed, not
       // when the publisher's page says it was published.
       publishedAtOverride: Number.isFinite(Date.parse(published)) ? published : undefined,
@@ -79,8 +78,8 @@ export async function discover(
   const items = parseGoogleAlertsFeed(xml);
   // Newest first (the feed is usually ordered that way already).
   items.sort((a, b) => {
-    const ta = a.hintDate ? Date.parse(a.hintDate) : 0;
-    const tb = b.hintDate ? Date.parse(b.hintDate) : 0;
+    const ta = a.publishedAtOverride ? Date.parse(a.publishedAtOverride) : 0;
+    const tb = b.publishedAtOverride ? Date.parse(b.publishedAtOverride) : 0;
     return (tb || 0) - (ta || 0);
   });
   return items.filter((item) => !ctx.isExhaustedUrl?.(item.url)).slice(0, max);
