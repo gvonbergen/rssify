@@ -192,6 +192,7 @@ test('article save bounds dates from every engine and local reprocess preserves 
       { title: 'Unrelated primary JSON-LD ignored', engines: ['plain'], date: '2027-01-15T10:00:00Z', ogDate: '2026-12-28T10:00:00Z', jsonLd: [JSON.stringify({ '@type': 'NewsArticle', url: '/other-story', datePublished: '2026-12-20T10:00:00Z' })], expected: Date.parse('2026-12-28T10:00:00Z') },
       { title: 'Canonical alias JSON-LD kept', engines: ['plain'], date: '2027-01-15T10:00:00Z', ogDate: '2026-12-28T10:00:00Z', canonical: 'https://example.test/news/full-story', jsonLd: [JSON.stringify({ '@type': 'NewsArticle', url: 'https://example.test/news/full-story', datePublished: '2026-12-27T10:00:00Z' })], expected: Date.parse('2026-12-27T10:00:00Z') },
       { title: 'Trailing slash twin JSON-LD kept', engines: ['plain'], date: '2027-01-15T10:00:00Z', ogDate: '2026-12-28T10:00:00Z', canonical: 'https://example.test/news/full-story?id=43', jsonLd: [JSON.stringify({ '@type': 'NewsArticle', url: 'https://example.test/news/full-story/?id=43', datePublished: '2026-12-27T10:00:00Z' })], expected: Date.parse('2026-12-27T10:00:00Z') },
+      { title: 'VideoObject ordinary inference kept', engines: ['plain'], noSidebar: true, jsonLd: [JSON.stringify({ '@type': 'VideoObject', url: 'https://example.test/video/1', datePublished: '2026-12-28T10:00:00Z' })], expected: Date.parse('2026-12-28T10:00:00Z') },
     ];
     const scraper = createGenericScraper('example');
     const log = { info() {}, warn() {} } as unknown as Logger;

@@ -773,7 +773,8 @@ export function extractMetadata(rawHtml: string, url: string): ParsedMetadata {
   } catch {
     pageIdentityUrls = [];
   }
-  const jsldUnrelated = jsld ? jsonLdDeclaresOtherStory(jsld, pageIdentityUrls) : false;
+  const jsldUnrelated =
+    jsld && isArticleNode(jsld) ? jsonLdDeclaresOtherStory(jsld, pageIdentityUrls) : false;
   const explicitCandidates: string[] = [];
   if (jsld) {
     const title = first(jsld['headline'], jsld['name'], jsld['title']);
