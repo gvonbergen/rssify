@@ -3,6 +3,9 @@ import { randomUUID } from 'node:crypto';
 import {
   closeSync,
   existsSync,
+  fchmodSync,
+  fchownSync,
+  fstatSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -20,12 +23,16 @@ import { sha1 } from './util.ts';
 export interface ItemFileWrite {
   path: string;
   content: string;
-  ensureDir?: boolean;
 }
 
 export interface RawSnapshot {
   path: string;
   version: string | null;
+}
+
+export interface ExistingRawSnapshot {
+  path: string;
+  version: string;
 }
 
 export type ItemCommitResult = 'updated' | 'stale';
@@ -89,8 +96,23 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function assertBasicAccessOnly(path: string): void {
+  let listing: string;
+  try {
+    listing = execFileSync('ls', ['-ld', path], {
+      encoding: 'utf8',
+      env: { ...process.env, LC_ALL: 'C' },
+    });
+  } catch (error) {
+    throw new Error(`could not verify effective access for capture ${path}: ${errorMessage(error)}`);
+  }
+  const modeToken = listing.trim().split(/\s+/)[0] ?? '';
+  if (!/^-[rwxXsStT-]{9}$/.test(modeToken)) {
+    throw new Error(`refusing to replace capture with unverifiable effective access: ${path}`);
+  }
+}
+
 function stageFile(file: ItemFileWrite, staged: StagedWrite[]): void {
-  if (file.ensureDir) mkdirSync(dirname(file.path), { recursive: true });
   let info: ReturnType<typeof lstatSync> | null = null;
   try {
     info = lstatSync(file.path);
@@ -119,8 +141,8 @@ function stageFile(file: ItemFileWrite, staged: StagedWrite[]): void {
   if (!info.isFile()) throw new Error(`refusing to replace non-regular capture: ${file.path}`);
   if (info.nlink !== 1) throw new Error(`refusing to replace multiply-linked capture: ${file.path}`);
   if ((info.mode & 0o6000) !== 0) throw new Error(`refusing to replace capture with special mode bits: ${file.path}`);
+  assertBasicAccessOnly(file.path);
   const fd = openSync(temp, 'wx', 0o600);
-  closeSync(fd);
   staged.push({
     path: file.path,
     kind: 'existing',
@@ -136,17 +158,22 @@ function stageFile(file: ItemFileWrite, staged: StagedWrite[]): void {
     },
     installed: false,
   });
-  execFileSync('cp', ['-p', file.path, temp], { stdio: 'ignore' });
-  const tempInfo = lstatSync(temp);
-  if (
-    !tempInfo.isFile() ||
-    tempInfo.uid !== info.uid ||
-    tempInfo.gid !== info.gid ||
-    tempInfo.mode !== info.mode
-  ) {
-    throw new Error(`could not preserve capture access for replacement: ${file.path}`);
+  try {
+    fchownSync(fd, info.uid, info.gid);
+    fchmodSync(fd, info.mode & 0o7777);
+    const tempInfo = fstatSync(fd);
+    if (
+      tempInfo.uid !== info.uid ||
+      tempInfo.gid !== info.gid ||
+      (tempInfo.mode & 0o7777) !== (info.mode & 0o7777)
+    ) {
+      throw new Error(`could not preserve capture access for replacement: ${file.path}`);
+    }
+    assertBasicAccessOnly(temp);
+    writeFileSync(fd, file.content, 'utf8');
+  } finally {
+    closeSync(fd);
   }
-  writeFileSync(temp, file.content, 'utf8');
 }
 
 function cleanupBackups(staged: StagedWrite[]): Array<string> {
@@ -167,7 +194,7 @@ export function commitItemFilesAndMetadata(
   expected: ItemRow,
   updates: Record<string, unknown>,
   files: ItemFileWrite[],
-  expectedRaw?: RawSnapshot,
+  expectedRaw: ExistingRawSnapshot,
   warn: (message: string) => void = (message) => console.warn(message),
 ): ItemCommitResult {
   const staged: StagedWrite[] = [];
@@ -175,21 +202,19 @@ export function commitItemFilesAndMetadata(
   db.exec('BEGIN IMMEDIATE');
   try {
     const current = getItem(db, expected.site, expected.hash);
-    const currentRawVersion = expectedRaw ? rawFileVersion(expectedRaw.path) : null;
+    const currentRawVersion = rawFileVersion(expectedRaw.path);
     if (
       current &&
       sameItemState(current, expected) &&
-      (!expectedRaw || currentRawVersion === expectedRaw.version)
+      currentRawVersion === expectedRaw.version
     ) {
-      if (expectedRaw) {
-        let parentExists = false;
-        try {
-          parentExists = statSync(dirname(expectedRaw.path)).isDirectory();
-        } catch {
-          parentExists = false;
-        }
-        if (!parentExists) throw new Error(`raw capture directory is missing: ${dirname(expectedRaw.path)}`);
+      let parentExists = false;
+      try {
+        parentExists = statSync(dirname(expectedRaw.path)).isDirectory();
+      } catch {
+        parentExists = false;
       }
+      if (!parentExists) throw new Error(`raw capture directory is missing: ${dirname(expectedRaw.path)}`);
       for (const file of files) stageFile(file, staged);
       for (const item of staged) {
         if (item.kind === 'existing') {
@@ -206,6 +231,7 @@ export function commitItemFilesAndMetadata(
           ) {
             throw new Error(`capture access changed before replacement: ${item.path}`);
           }
+          assertBasicAccessOnly(item.path);
           const backup = join(dirname(item.path), `.${basename(item.path)}.${randomUUID()}.bak`);
           linkSync(item.path, backup);
           item.backup = backup;
@@ -241,4 +267,46 @@ export function commitItemFilesAndMetadata(
   if (result === 'stale') return result;
   for (const warning of cleanupBackups(staged)) warn(warning);
   return result;
+}
+
+export function commitLocalItemUpdate(
+  db: Db,
+  expected: ItemRow,
+  expectedRaw: ExistingRawSnapshot,
+  updates: Record<string, unknown>,
+  contentFile?: { path: string; content: string },
+): ItemCommitResult {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const current = getItem(db, expected.site, expected.hash);
+    if (
+      !current ||
+      !sameItemState(current, expected) ||
+      rawFileVersion(expectedRaw.path) !== expectedRaw.version
+    ) {
+      db.exec('ROLLBACK');
+      return 'stale';
+    }
+    if (contentFile) {
+      mkdirSync(dirname(contentFile.path), { recursive: true });
+      writeFileSync(contentFile.path, contentFile.content, 'utf8');
+    }
+    const keys = Object.keys(updates);
+    if (keys.length > 0) {
+      const setSql = keys.map((k) => `${k}=@${k}`).join(', ');
+      const updateResult = db
+        .prepare(`UPDATE items SET ${setSql} WHERE site=@site AND hash=@hash`)
+        .run({ site: expected.site, hash: expected.hash, ...updates });
+      if (updateResult.changes !== 1) throw new Error('item changed during commit');
+    }
+    db.exec('COMMIT');
+    return 'updated';
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      /* transaction may already be closed */
+    }
+    throw error;
+  }
 }

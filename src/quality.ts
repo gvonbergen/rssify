@@ -171,6 +171,21 @@ function consentOnlyReason(norm: string, words: number): string | null {
   return null;
 }
 
+function footerOnlyReason(norm: string, words: number): string | null {
+  if (words >= FOOTER_MAX_WORDS) return null;
+  const footerHit = FOOTER_MARKERS.find((m) => {
+    const idx = norm.indexOf(m);
+    return idx >= 0 && idx <= 120;
+  });
+  return footerHit ? `footer-only (${footerHit} in a ${words}-word body)` : null;
+}
+
+export function looksLikeFooterPlate(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return footerOnlyReason(normText(trimmed), wordCount(trimmed)) !== null;
+}
+
 export function looksLikeAccessWall(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
@@ -213,19 +228,8 @@ export function looksLikeJunkBody(text: string, content?: string): JunkVerdict {
   const consentReason = consentOnlyReason(norm, words);
   if (consentReason) return { junk: true, reason: consentReason };
 
-  // Copyright/footer-only plates: a short body that LEADS with the ©/rights
-  // marker (TradingView's FactSet/ICE plate and CoinDesk's ©+disclosure plate
-  // both open with it; a real article only ever mentions such text later, in
-  // a closing disclosure line — that stays).
-  if (words < FOOTER_MAX_WORDS) {
-    const footerHit = FOOTER_MARKERS.find((m) => {
-      const idx = norm.indexOf(m);
-      return idx >= 0 && idx <= 120;
-    });
-    if (footerHit) {
-      return { junk: true, reason: `footer-only (${footerHit} in a ${words}-word body)` };
-    }
-  }
+  const footerReason = footerOnlyReason(norm, words);
+  if (footerReason) return { junk: true, reason: footerReason };
 
   return { junk: false, reason: null };
 }

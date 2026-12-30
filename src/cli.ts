@@ -42,8 +42,15 @@ import { parseGoogleAlertsFeed } from '../sites/googlenews.ts';
 import { validateCron, nextCronRun } from './cron.ts';
 import type { ItemRow } from './db.ts';
 import { deleteStoredArticle } from './delete-article.ts';
-import { looksLikeJunkBody, looksLikeAccessWall } from './quality.ts';
-import { commitItemFilesAndMetadata, rawFileVersion, type ItemFileWrite, type RawSnapshot } from './itemCommit.ts';
+import { looksLikeJunkBody, looksLikeAccessWall, looksLikeFooterPlate } from './quality.ts';
+import {
+  commitItemFilesAndMetadata,
+  commitLocalItemUpdate,
+  rawFileVersion,
+  type ExistingRawSnapshot,
+  type ItemFileWrite,
+  type RawSnapshot,
+} from './itemCommit.ts';
 
 function withDb<T>(fn: (db: Db, config: ReturnType<typeof loadConfig>) => Promise<T> | T): Promise<T> {
   ensureConfig();
@@ -800,6 +807,7 @@ program
       for (const row of rows) {
         let raw: string;
         let expectedRaw: RawSnapshot | undefined;
+        let localRawSnapshot: ExistingRawSnapshot | undefined;
         const recordedRawPath = row.raw_path;
         const engine = opts.refetch ? config.defaults.engine : null;
         if (opts.refetch) {
@@ -843,13 +851,8 @@ program
             console.log(`missing raw: ${row.url}`);
             continue;
           }
-          try {
-            raw = readFileSync(rawPath, 'utf8');
-          } catch (e) {
-            failed++;
-            console.log(`FAIL ${String(e).slice(0, 160)} ${row.url}`);
-            continue;
-          }
+          raw = readFileSync(rawPath, 'utf8');
+          localRawSnapshot = { path: rawPath, version: sha1(raw) };
         }
         try {
           const ext = (siteCfg['extract'] ?? {}) as Record<string, unknown>;
@@ -857,7 +860,10 @@ program
             ? (ext['ad_markers'] as unknown[]).map(String)
             : [];
           const boilerplateMarkers = resolveBoilerplateMarkers(config, siteCfg);
-          const hadExistingRawFile = Boolean(recordedRawPath && expectedRaw?.version !== null);
+          const existingRaw: ExistingRawSnapshot | null =
+            recordedRawPath && expectedRaw && expectedRaw.version !== null
+              ? { path: expectedRaw.path, version: expectedRaw.version }
+              : null;
           // Worker-threaded cleaner: jsdom 29 retains one window per parse
           // (~35–40x doc size) even after close()+GC, which is what OOM-crashed
           // whole-backlog reprocess runs. cleanHtmlAsync recycles the worker on
@@ -865,17 +871,21 @@ program
           const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, log });
           const meta = extractMetadata(raw, row.url);
           const newContent = cleaned ? withHeroImage(cleaned.content, meta.image, row.url) : null;
-          const guarded = opts.refetch && hadExistingRawFile;
+          const guarded = opts.refetch && existingRaw !== null;
           if (guarded) {
             const verdict = cleaned ? looksLikeJunkBody(cleaned.text, cleaned.content) : null;
+            const inBodyPicture = cleaned ? looksLikePictureItem(cleaned.content, cleaned.text) : false;
             const picture = cleaned && newContent ? looksLikePictureItem(newContent, cleaned.text) : false;
             const accessWall = cleaned ? looksLikeAccessWall(cleaned.text) : false;
-            const footerPlate = verdict?.reason?.startsWith('footer-only') ?? false;
+            const footerPlate = cleaned ? looksLikeFooterPlate(cleaned.text) : false;
             const paywalled = cleaned ? isPaywalledText(cleaned.text, siteCfg) : false;
+            const heroPromotesPicture = picture && !inBodyPicture;
             if (
               !cleaned ||
               paywalled ||
-              (verdict?.junk === true && (!picture || accessWall || footerPlate))
+              accessWall ||
+              (verdict?.junk === true && !picture) ||
+              (footerPlate && heroPromotesPicture)
             ) {
               failed++;
               console.log(`FAIL refetched HTML could not be cleaned ${row.url}`);
@@ -884,29 +894,24 @@ program
           }
           const updates: Record<string, unknown> = {};
           const files: ItemFileWrite[] = [];
+          let localContentFile: { path: string; content: string } | undefined;
           if (cleaned && newContent) {
             const newHash = sha1(newContent);
             if (newHash !== row.content_hash) {
               updates.content_hash = newHash;
               if (guarded) {
-                files.push({
-                  path: resolve(ROOT, row.content_path),
-                  content: newContent,
-                  ensureDir: false,
-                });
-              } else {
+                files.push({ path: resolve(ROOT, row.content_path), content: newContent });
+              } else if (opts.refetch) {
                 const absContent = resolve(ROOT, row.content_path);
                 mkdirSync(dirname(absContent), { recursive: true });
                 writeFileSync(absContent, newContent, 'utf8');
+              } else {
+                localContentFile = { path: resolve(ROOT, row.content_path), content: newContent };
               }
             }
           }
-          if (guarded && sha1(raw) !== expectedRaw?.version) {
-            files.push({
-              path: resolve(ROOT, recordedRawPath as string),
-              content: raw,
-              ensureDir: false,
-            });
+          if (guarded && existingRaw && sha1(raw) !== existingRaw.version) {
+            files.push({ path: resolve(ROOT, recordedRawPath as string), content: raw });
           }
           // Use the original first_seen, not the time of reprocessing: a
           // future event in the raw page must not become a publication date.
@@ -960,8 +965,13 @@ program
               continue;
             }
             const warnings: Array<string> = [];
-            const outcome = commitItemFilesAndMetadata(db, row, updates, files, expectedRaw, (message) =>
-              warnings.push(message),
+            const outcome = commitItemFilesAndMetadata(
+              db,
+              row,
+              updates,
+              files,
+              existingRaw as ExistingRawSnapshot,
+              (message) => warnings.push(message),
             );
             if (outcome === 'stale') {
               failed++;
@@ -971,6 +981,24 @@ program
             for (const warning of warnings) console.warn(`WARN ${warning} ${row.url}`);
             if (keys.length === 0) {
               same++;
+              continue;
+            }
+            changed++;
+          } else if (!opts.refetch) {
+            if (keys.length === 0) {
+              same++;
+              continue;
+            }
+            const outcome = commitLocalItemUpdate(
+              db,
+              row,
+              localRawSnapshot as ExistingRawSnapshot,
+              updates,
+              localContentFile,
+            );
+            if (outcome === 'stale') {
+              failed++;
+              console.log(`FAIL item changed or was removed during reprocess ${row.url}`);
               continue;
             }
             changed++;
