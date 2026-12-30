@@ -294,7 +294,7 @@ test('reprocess --refetch restores existing captures when the item update is rej
       item.content_hash = 'old-content-hash';
       item.raw_path = rawPath;
       insertItem(db, item);
-      db.exec("CREATE TRIGGER reject_item_update BEFORE UPDATE ON items BEGIN SELECT RAISE(ABORT, 'rejected'); END");
+      db.exec("CREATE TRIGGER reject_item_update BEFORE UPDATE ON items BEGIN SELECT RAISE(ABORT, 'distinctive_update_trigger_rejection'); END");
     } finally {
       db.close();
     }
@@ -304,6 +304,7 @@ test('reprocess --refetch restores existing captures when the item update is rej
       RSSIFY_TEST: '1',
     });
     assert.equal(res.status, 0, `${res.stderr} ${res.stdout}`);
+    assert.match(res.stdout + res.stderr, /distinctive_update_trigger_rejection/);
     assert.match(res.stdout, /done: changed=0 same=0 missing\/failed=1/);
     assert.equal(await readFile(rawPath, 'utf8'), rawA);
     assert.equal(await readFile(contentPath, 'utf8'), oldContent);

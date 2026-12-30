@@ -209,11 +209,11 @@ test('deleteStoredArticle restores artifacts when the item delete is rejected', 
     addItemSection(db, 'example', 'news', TARGET_HASH);
     await writeFile(content, '<article>keep cleaned</article>');
     await writeFile(raw, '<html>keep raw</html>');
-    db.exec("CREATE TRIGGER reject_item_delete BEFORE DELETE ON items BEGIN SELECT RAISE(ABORT, 'rejected'); END");
+    db.exec("CREATE TRIGGER reject_item_delete BEFORE DELETE ON items BEGIN SELECT RAISE(ABORT, 'distinctive_delete_trigger_rejection'); END");
 
     assert.throws(
       () => deleteStoredArticle(db, config, 'example', TARGET_HASH),
-      (error: unknown) => error instanceof DeleteArticleError && /database deletion failed; artifacts restored/.test(error.message),
+      (error: unknown) => error instanceof DeleteArticleError && /database deletion failed; artifacts restored:.*distinctive_delete_trigger_rejection/.test(error.message),
     );
     assert.ok(getItem(db, 'example', TARGET_HASH));
     assert.equal(await readFile(content, 'utf8'), '<article>keep cleaned</article>');

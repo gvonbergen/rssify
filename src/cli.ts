@@ -800,10 +800,11 @@ program
       for (const row of rows) {
         let raw: string;
         let expectedRaw: RawSnapshot | undefined;
+        const recordedRawPath = row.raw_path;
         const engine = opts.refetch ? config.defaults.engine : null;
         if (opts.refetch) {
-          if (row.raw_path) {
-            const rawPath = resolve(ROOT, row.raw_path);
+          if (recordedRawPath) {
+            const rawPath = resolve(ROOT, recordedRawPath);
             try {
               expectedRaw = { path: rawPath, version: rawFileVersion(rawPath) };
             } catch (e) {
@@ -823,6 +824,29 @@ program
             failed++;
             console.log(`FAIL ${String(e).slice(0, 160)} ${row.url}`);
             continue;
+          }
+          if (!recordedRawPath && engine !== 'firecrawl') {
+            const rawPath = join(config.storage.data_dir, site, `${row.hash}.raw.html`);
+            let outcome: 'updated' | 'stale' = 'stale';
+            try {
+              outcome = commitItemFilesAndMetadata(
+                db,
+                row,
+                { raw_path: rawPath },
+                [{ path: resolve(ROOT, rawPath), content: raw, ensureDir: true }],
+              );
+            } catch (e) {
+              failed++;
+              console.log(`FAIL ${String(e).slice(0, 160)} ${row.url}`);
+              continue;
+            }
+            if (outcome === 'stale') {
+              failed++;
+              console.log(`FAIL item changed or was removed during reprocess ${row.url}`);
+              continue;
+            }
+            row.raw_path = rawPath;
+            expectedRaw = { path: resolve(ROOT, rawPath), version: sha1(raw) };
           }
         } else {
           const rawPath = resolve(ROOT, row.raw_path as string);
@@ -845,56 +869,54 @@ program
           const adMarkers = Array.isArray(ext['ad_markers'])
             ? (ext['ad_markers'] as unknown[]).map(String)
             : [];
+          const paywallMarkers = Array.isArray(ext['paywall_markers'])
+            ? (ext['paywall_markers'] as unknown[]).map(String)
+            : [];
           const boilerplateMarkers = resolveBoilerplateMarkers(config, siteCfg);
+          const hadExistingRawFile = Boolean(recordedRawPath && expectedRaw?.version !== null);
           // Worker-threaded cleaner: jsdom 29 retains one window per parse
           // (~35–40x doc size) even after close()+GC, which is what OOM-crashed
           // whole-backlog reprocess runs. cleanHtmlAsync recycles the worker on
           // a byte/item budget so the leak dies with the worker, not the process.
           const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, log });
-          if (opts.refetch && row.raw_path) {
-            const verdict = cleaned ? looksLikeJunkBody(cleaned.text, cleaned.content) : null;
-            const picture = cleaned ? looksLikePictureItem(cleaned.content, cleaned.text) : false;
+          const meta = extractMetadata(raw, row.url);
+          const newContent = cleaned ? withHeroImage(cleaned.content, meta.image, row.url) : null;
+          if (opts.refetch && hadExistingRawFile) {
+            const verdict = cleaned && newContent ? looksLikeJunkBody(cleaned.text, newContent) : null;
+            const picture = cleaned && newContent ? looksLikePictureItem(newContent, cleaned.text) : false;
             const reason = verdict?.reason ?? '';
             const accessWall =
               reason.startsWith('gate-marker:') ||
               reason.startsWith('subscription-offer') ||
               reason.startsWith('consent-only');
-            if (!cleaned || (verdict?.junk === true && (!picture || accessWall))) {
+            const textLower = cleaned ? cleaned.text.toLowerCase() : '';
+            const paywalled = paywallMarkers.some((m) => m && textLower.includes(m.toLowerCase()));
+            if (!cleaned || paywalled || (verdict?.junk === true && (!picture || accessWall))) {
               failed++;
               console.log(`FAIL refetched HTML could not be cleaned ${row.url}`);
               continue;
             }
           }
-          const meta = extractMetadata(raw, row.url);
           const updates: Record<string, unknown> = {};
           const files: ItemFileWrite[] = [];
-          if (cleaned) {
-            // Mirror the scrape-time og:image hero recovery so reprocessed
-            // articles gain the same hero image the scrape path would store.
-            const newContent = withHeroImage(cleaned.content, meta.image, row.url);
+          if (cleaned && newContent) {
             const newHash = sha1(newContent);
             if (newHash !== row.content_hash) {
               updates.content_hash = newHash;
               files.push({
                 path: resolve(ROOT, row.content_path),
                 content: newContent,
-                ensureDir: !row.raw_path,
+                ensureDir: !recordedRawPath,
               });
             }
           }
-          if (opts.refetch) {
-            if (row.raw_path) {
-              if (sha1(raw) !== expectedRaw?.version) {
-                files.push({
-                  path: resolve(ROOT, row.raw_path),
-                  content: raw,
-                  ensureDir: false,
-                });
-              }
-            } else if (engine !== 'firecrawl') {
-              const rawPath = join(config.storage.data_dir, site, `${row.hash}.raw.html`);
-              updates.raw_path = rawPath;
-              files.push({ path: resolve(ROOT, rawPath), content: raw, ensureDir: true });
+          if (opts.refetch && hadExistingRawFile) {
+            if (sha1(raw) !== expectedRaw?.version) {
+              files.push({
+                path: resolve(ROOT, recordedRawPath as string),
+                content: raw,
+                ensureDir: false,
+              });
             }
           }
           // Use the original first_seen, not the time of reprocessing: a
@@ -947,16 +969,12 @@ program
             same++;
             continue;
           }
-          const warnings: Array<string> = [];
-          const outcome = commitItemFilesAndMetadata(db, row, updates, files, expectedRaw, (message) =>
-            warnings.push(message),
-          );
+          const outcome = commitItemFilesAndMetadata(db, row, updates, files, expectedRaw);
           if (outcome === 'stale') {
             failed++;
             console.log(`FAIL item changed or was removed during reprocess ${row.url}`);
             continue;
           }
-          for (const warning of warnings) console.warn(`WARN ${warning} ${row.url}`);
           if (keys.every((key) => key === 'raw_path')) {
             same++;
             continue;
