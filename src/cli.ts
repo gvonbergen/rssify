@@ -879,6 +879,22 @@ program
           const newContent = cleaned ? withHeroImage(cleaned.content, meta.image, row.url) : null;
           const guarded = opts.refetch && existingRaw !== null;
           if (guarded) {
+            const explicitCanonicals = [meta.canonical, meta.ogUrl].filter(
+              (value): value is string => typeof value === 'string' && value.length > 0,
+            );
+            const equivalentCanonical = (candidate: string): boolean => {
+              try {
+                const normalize = (value: string) => normalizeUrl(value).replace(/\/+$/, '');
+                return normalize(candidate) === normalize(row.url);
+              } catch {
+                return false;
+              }
+            };
+            if (explicitCanonicals.some((value) => !equivalentCanonical(value))) {
+              failed++;
+              console.log(`FAIL refetched HTML canonical mismatch ${row.url}`);
+              continue;
+            }
             const finalText = cleaned ? textFromHtml(cleaned.content) : '';
             const verdict = cleaned ? looksLikeJunkBody(finalText, cleaned.content) : null;
             const picture = cleaned && newContent ? looksLikePictureItem(newContent, finalText) : false;

@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   closeSync,
+  existsSync,
   fchmodSync,
   fchownSync,
   fstatSync,
@@ -54,6 +55,7 @@ interface StagedWrite {
   backup: string | null;
   content: string;
   expected: { dev: number; ino: number; uid: number; gid: number; mode: number } | null;
+  label: string | null;
   installed: boolean;
 }
 
@@ -99,6 +101,32 @@ function restoreStagedFiles(staged: StagedWrite[]): void {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function securityLabel(path: string): string | null {
+  if (!existsSync('/sys/fs/selinux')) return null;
+  let label: string;
+  try {
+    label = execFileSync('stat', ['-c', '%C', path], {
+      encoding: 'utf8',
+      env: { ...process.env, LC_ALL: 'C' },
+    }).trim();
+  } catch (error) {
+    throw new Error(`could not verify security label for capture ${path}: ${errorMessage(error)}`);
+  }
+  if (!label || label === '?') {
+    throw new Error(`could not verify security label for capture ${path}`);
+  }
+  return label;
+}
+
+function sameSecurityLabel(path: string, expected: string, otherPath?: string): void {
+  if (securityLabel(path) !== expected) {
+    throw new Error(`refusing to replace capture with a different security label: ${path}`);
+  }
+  if (otherPath !== undefined && securityLabel(otherPath) !== expected) {
+    throw new Error(`refusing to replace capture with a different security label: ${otherPath}`);
+  }
 }
 
 function assertBasicAccessOnly(path: string): void {
@@ -149,6 +177,7 @@ function stageFile(file: ItemFileWrite, staged: StagedWrite[]): void {
       backup: null,
       content: file.content,
       expected: null,
+      label: null,
       installed: false,
     });
     try {
@@ -162,6 +191,7 @@ function stageFile(file: ItemFileWrite, staged: StagedWrite[]): void {
   if (info.nlink !== 1) throw new Error(`refusing to replace multiply-linked capture: ${file.path}`);
   if ((info.mode & 0o6000) !== 0) throw new Error(`refusing to replace capture with special mode bits: ${file.path}`);
   assertBasicAccessOnly(file.path);
+  const label = securityLabel(file.path);
   const fd = openSync(temp, 'wx', 0o600);
   staged.push({
     path: file.path,
@@ -176,6 +206,7 @@ function stageFile(file: ItemFileWrite, staged: StagedWrite[]): void {
       gid: info.gid,
       mode: info.mode,
     },
+    label,
     installed: false,
   });
   try {
@@ -190,6 +221,7 @@ function stageFile(file: ItemFileWrite, staged: StagedWrite[]): void {
       throw new Error(`could not preserve capture access for replacement: ${file.path}`);
     }
     assertBasicAccessOnly(temp);
+    if (label !== null) sameSecurityLabel(file.path, label, temp);
     writeFileSync(fd, file.content, 'utf8');
   } finally {
     closeSync(fd);
@@ -252,6 +284,7 @@ export function commitItemFilesAndMetadata(
             throw new Error(`capture access changed before replacement: ${item.path}`);
           }
           assertBasicAccessOnly(item.path);
+          if (item.label !== null) sameSecurityLabel(item.path, item.label, item.temp);
           const backup = join(dirname(item.path), `.${basename(item.path)}.${randomUUID()}.bak`);
           linkSync(item.path, backup);
           item.backup = backup;
