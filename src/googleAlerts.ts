@@ -1,5 +1,5 @@
 import { getSection, getSite, insertSection, insertSite, type Db } from './db.ts';
-import { isValidIdentifier, nowMs, slugify } from './util.ts';
+import { nowMs, slugify } from './util.ts';
 
 export const GOOGLE_ALERTS_SITE = 'googlenews';
 export const GOOGLE_ALERTS_HOME = 'https://www.google.com/alerts';
@@ -36,8 +36,11 @@ export class GoogleAlertsRegistrationError extends Error {
 export function registerGoogleAlerts(db: Db, schedule: string, topic: string, feedUrl: string) {
   const title = topic.trim();
   const section = slugify(title);
-  if (!isValidIdentifier(section)) {
+  if (!section) {
     throw new GoogleAlertsRegistrationError('name', 'Enter a topic name containing letters or numbers.');
+  }
+  if (section.length > 40) {
+    throw new GoogleAlertsRegistrationError('name', 'Enter a topic name with 40 characters or fewer.');
   }
   // Retain the CLI's existing support for HTTP(S) Atom feed URLs. Admin
   // additionally checks for the Google Alerts URL shape before calling us.
