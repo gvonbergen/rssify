@@ -247,7 +247,7 @@ test('shared generic add rejects private Alerts feed URLs but not the public Ale
     assert.ok(!privateErr.message.includes(ALERT_URL));
     assert.ok(!privateErr.message.includes('synthetic-account'));
     assert.ok(!privateErr.message.includes('synthetic-private-token'));
-    assert.deepEqual(stub.fetched, []);
+    assert.equal(stub.fetched.length, 0);
     assert.equal((fx.db.prepare('SELECT COUNT(*) AS n FROM sites').get() as { n: number }).n, 0);
 
     const landingErr = await add(fx.db, fx.config, 'https://www.google.com/alerts', 'Public Alerts', { force: true }).then(
