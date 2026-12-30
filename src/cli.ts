@@ -849,7 +849,8 @@ program
               const rawStoredPath = join(config.storage.data_dir, site, rawFileName);
               const outcome = commitBackfillRawCapture(db, row, rawFilePath, rawStoredPath, raw);
               if (outcome === 'stale') {
-                same++;
+                failed++;
+                console.log(`FAIL stale item ${row.url}`);
                 continue;
               }
               row.raw_path = rawStoredPath;
@@ -913,8 +914,28 @@ program
           const newContent = cleaned ? withHeroImage(cleaned.content, meta.image, row.url) : null;
           if (guarded) {
             const identityUrl = new URL(observedDestination as string);
+            const resolutionBase = (value: string): string => {
+              try {
+                return new URL('.', new URL(value)).href;
+              } catch {
+                return value;
+              }
+            };
+            if (resolutionBase(observedDestination as string) !== resolutionBase(row.url)) {
+              failed++;
+              console.log(`FAIL refetched redirect changes document base ${row.url}`);
+              continue;
+            }
             const canonicalHost = (value: URL): string => value.host.replace(/^www\./i, '');
-            const sameOrigin = (candidate: string | undefined): candidate is string => {
+            const exactOrigin = (candidate: string | undefined): boolean => {
+              if (!candidate) return false;
+              try {
+                return new URL(candidate).origin === identityUrl.origin;
+              } catch {
+                return false;
+              }
+            };
+            const aliasOrigin = (candidate: string | undefined): boolean => {
               if (!candidate) return false;
               try {
                 const parsed = new URL(candidate);
@@ -927,11 +948,6 @@ program
                 return false;
               }
             };
-            const trustedCanonical = sameOrigin(meta.canonical)
-              ? meta.canonical
-              : sameOrigin(meta.ogUrl)
-                ? meta.ogUrl
-                : observedDestination;
             const equivalentCanonical = (candidate: string): boolean => {
               try {
                 const normalize = (value: string) => {
@@ -945,6 +961,14 @@ program
                 return false;
               }
             };
+            const selectHint = (candidate: string | undefined): string | null => {
+              if (!candidate) return null;
+              if (exactOrigin(candidate)) return candidate;
+              if (aliasOrigin(candidate) && equivalentCanonical(candidate)) return candidate;
+              return null;
+            };
+            const trustedCanonical =
+              selectHint(meta.canonical) ?? selectHint(meta.ogUrl) ?? observedDestination;
             if (!trustedCanonical || !equivalentCanonical(trustedCanonical)) {
               failed++;
               console.log(`FAIL refetched HTML canonical mismatch ${row.url}`);
@@ -1046,7 +1070,8 @@ program
               (message) => warnings.push(message),
             );
             if (outcome === 'stale') {
-              same++;
+              failed++;
+              console.log(`FAIL stale item ${row.url}`);
               continue;
             }
             for (const warning of warnings) console.warn(`WARN ${warning} ${row.url}`);
@@ -1067,7 +1092,8 @@ program
             else snapshot = backfilledRaw ? (expectedRaw as ExistingRawSnapshot) : null;
             const outcome = commitLocalItemUpdate(db, row, snapshot, updates, localContentFile);
             if (outcome === 'stale') {
-              same++;
+              failed++;
+              console.log(`FAIL stale item ${row.url}`);
               continue;
             }
             changed++;

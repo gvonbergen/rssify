@@ -38,15 +38,14 @@ export async function fetchRawArticleWithObservation(
     };
   }
   if (engine === 'camofox') {
-    const waitMs = opts?.waitMs ?? 0;
-    if (typeof backends.camofox.fetchDocument === 'function') {
-      return backends.camofox.fetchDocument(url, { waitMs });
+    if (typeof backends.camofox.fetchDocument !== 'function') {
+      throw new Error('camofox backend does not expose an observed article fetch');
     }
-    return { html: await backends.camofox.fetch(url, { waitMs }), status: null, finalUrl: null };
+    return backends.camofox.fetchDocument(url, { waitMs: opts?.waitMs ?? 0 });
   }
-  if (typeof backends.plain.fetchDocument === 'function') {
-    const r = await backends.plain.fetchDocument(url, {});
-    return { html: r.html, status: r.status, finalUrl: r.finalUrl };
+  if (typeof backends.plain.fetchDocument !== 'function') {
+    throw new Error('plain backend does not expose an observed article fetch');
   }
-  return { html: await backends.plain.fetch(url, {}), status: null, finalUrl: null };
+  const r = await backends.plain.fetchDocument(url, {});
+  return { html: r.html, status: r.status, finalUrl: r.finalUrl };
 }
