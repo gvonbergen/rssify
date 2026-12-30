@@ -844,7 +844,8 @@ program
             const msg = e instanceof Error ? e.message : String(e);
             const targetError = e instanceof Error &&
               typeof (e as Error & { status?: unknown }).status === 'number' &&
-              /^firecrawl (?:target returned|returned no HTML for)/.test(msg);
+              (/^firecrawl (?:target returned|returned no HTML for)/.test(msg) ||
+                /^camofox fetch .* -> \d{3}$/.test(msg));
             if (!targetError) throw e;
             failed++;
             console.log(`FAIL ${String(e).slice(0, 160)} ${row.url}`);
@@ -879,9 +880,19 @@ program
           const newContent = cleaned ? withHeroImage(cleaned.content, meta.image, row.url) : null;
           const guarded = opts.refetch && existingRaw !== null;
           if (guarded) {
-            const explicitCanonicals = [meta.canonical, meta.ogUrl].filter(
-              (value): value is string => typeof value === 'string' && value.length > 0,
-            );
+            const sameOrigin = (candidate: string | undefined): candidate is string => {
+              if (!candidate) return false;
+              try {
+                return new URL(candidate).origin === new URL(row.url).origin;
+              } catch {
+                return false;
+              }
+            };
+            const trustedCanonical = sameOrigin(meta.canonical)
+              ? meta.canonical
+              : sameOrigin(meta.ogUrl)
+                ? meta.ogUrl
+                : row.url;
             const equivalentCanonical = (candidate: string): boolean => {
               try {
                 const normalize = (value: string) => normalizeUrl(value).replace(/\/+$/, '');
@@ -890,7 +901,7 @@ program
                 return false;
               }
             };
-            if (explicitCanonicals.some((value) => !equivalentCanonical(value))) {
+            if (!equivalentCanonical(trustedCanonical)) {
               failed++;
               console.log(`FAIL refetched HTML canonical mismatch ${row.url}`);
               continue;

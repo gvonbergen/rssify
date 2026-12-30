@@ -160,6 +160,18 @@ export function withArticleCooldown(
       });
     },
   };
+  if (typeof backends.camofox.fetchWithStatus === 'function') {
+    camofox.fetchWithStatus = async (url, fetchOpts) => {
+      if (!sameDestination(url, targetUrl)) {
+        return backends.camofox.fetchWithStatus!(url, fetchOpts);
+      }
+      return backends.camofox.fetchWithStatus!(url, {
+        ...(fetchOpts ?? {}),
+        dispatchGate: gateFor(url),
+        onPublisherThrottle: publishThrottle,
+      });
+    };
+  }
   return {
     ...backends,
     camofox,
@@ -261,6 +273,17 @@ export function withArticleRetry(
       fetch(url, fetchOpts) {
         return retry(url, () => backends.camofox.fetch(url, fetchOpts), 'camofox');
       },
+      ...(typeof backends.camofox.fetchWithStatus === 'function'
+        ? {
+            fetchWithStatus(url: string, fetchOpts?: Parameters<NonNullable<Backends['camofox']['fetchWithStatus']>>[1]) {
+              return retry(
+                url,
+                () => backends.camofox.fetchWithStatus!(url, fetchOpts),
+                'camofox',
+              );
+            },
+          }
+        : {}),
     },
     firecrawl: {
       ...backends.firecrawl,

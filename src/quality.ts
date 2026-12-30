@@ -183,7 +183,15 @@ function footerOnlyReason(norm: string, words: number): string | null {
 export function looksLikeFooterPlate(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
-  return footerOnlyReason(normText(trimmed), wordCount(trimmed)) !== null;
+  const words = wordCount(trimmed);
+  if (words >= FOOTER_MAX_WORDS) return false;
+  const norm = normText(trimmed);
+  const hit = (marker: string): boolean => {
+    const idx = norm.indexOf(marker);
+    return idx >= 0 && idx <= 120;
+  };
+  if (FOOTER_MARKERS.some((marker) => marker !== '©' && hit(marker))) return true;
+  return hit('©') && norm.startsWith('©');
 }
 
 export function looksLikeAccessWall(text: string): boolean {

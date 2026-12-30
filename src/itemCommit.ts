@@ -2,7 +2,6 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   closeSync,
-  existsSync,
   fchmodSync,
   fchownSync,
   fstatSync,
@@ -104,7 +103,6 @@ function errorMessage(error: unknown): string {
 }
 
 function securityLabel(path: string): string | null {
-  if (!existsSync('/sys/fs/selinux')) return null;
   let label: string;
   try {
     label = execFileSync('stat', ['-c', '%C', path], {
@@ -112,6 +110,11 @@ function securityLabel(path: string): string | null {
       env: { ...process.env, LC_ALL: 'C' },
     }).trim();
   } catch (error) {
+    const failure = error as NodeJS.ErrnoException & { stderr?: unknown; status?: number };
+    const stderr = typeof failure.stderr === 'string' ? failure.stderr : '';
+    if (failure.code !== 'ENOENT' && /No data available|Operation not supported/i.test(stderr)) {
+      return null;
+    }
     throw new Error(`could not verify security label for capture ${path}: ${errorMessage(error)}`);
   }
   if (!label || label === '?') {
@@ -120,16 +123,39 @@ function securityLabel(path: string): string | null {
   return label;
 }
 
-function sameSecurityLabel(path: string, expected: string, otherPath?: string): void {
+function assertSameSecurityLabel(path: string, expected: string | null): void {
   if (securityLabel(path) !== expected) {
     throw new Error(`refusing to replace capture with a different security label: ${path}`);
   }
-  if (otherPath !== undefined && securityLabel(otherPath) !== expected) {
-    throw new Error(`refusing to replace capture with a different security label: ${otherPath}`);
+}
+
+const SUPPORTED_LOCAL_FILESYSTEMS = new Set([
+  'ext2/ext3',
+  'ext4',
+  'xfs',
+  'btrfs',
+  'tmpfs',
+  'overlayfs',
+  'overlay',
+]);
+
+function assertSupportedLocalFilesystem(path: string): void {
+  let fsType: string;
+  try {
+    fsType = execFileSync('stat', ['-f', '-c', '%T', path], {
+      encoding: 'utf8',
+      env: { ...process.env, LC_ALL: 'C' },
+    }).trim();
+  } catch (error) {
+    throw new Error(`could not verify capture filesystem for ${path}: ${errorMessage(error)}`);
+  }
+  if (!SUPPORTED_LOCAL_FILESYSTEMS.has(fsType)) {
+    throw new Error(`refusing capture replacement on unsupported filesystem '${fsType}': ${path}`);
   }
 }
 
 function assertBasicAccessOnly(path: string): void {
+  assertSupportedLocalFilesystem(path);
   let listing: string;
   try {
     listing = execFileSync('getfacl', ['-cp', path], {
@@ -221,7 +247,8 @@ function stageFile(file: ItemFileWrite, staged: StagedWrite[]): void {
       throw new Error(`could not preserve capture access for replacement: ${file.path}`);
     }
     assertBasicAccessOnly(temp);
-    if (label !== null) sameSecurityLabel(file.path, label, temp);
+    assertSameSecurityLabel(file.path, label);
+    assertSameSecurityLabel(temp, label);
     writeFileSync(fd, file.content, 'utf8');
   } finally {
     closeSync(fd);
@@ -284,7 +311,8 @@ export function commitItemFilesAndMetadata(
             throw new Error(`capture access changed before replacement: ${item.path}`);
           }
           assertBasicAccessOnly(item.path);
-          if (item.label !== null) sameSecurityLabel(item.path, item.label, item.temp);
+          assertSameSecurityLabel(item.path, item.label);
+          assertSameSecurityLabel(item.temp, item.label);
           const backup = join(dirname(item.path), `.${basename(item.path)}.${randomUUID()}.bak`);
           linkSync(item.path, backup);
           item.backup = backup;

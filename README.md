@@ -244,10 +244,11 @@ file at the same path and restores the previous files on handled failures;
 readers can briefly observe new files with the old database row between the
 rename and metadata commit, and process termination during a refresh is not
 crash-recovered. Replacement is refused when effective file access cannot be
-verified and preserved, including POSIX ACLs and active SELinux security
-labels; this verification requires Linux with `getfacl` (provided by the `acl`
-package in the Docker image), and replacement is refused when equivalence
-cannot be established (including on native macOS).
+verified and preserved, including POSIX ACLs and direct SELinux/security
+labels, on supported local Linux filesystems; this verification requires Linux
+with `getfacl` (provided by the `acl` package in the Docker image), and
+replacement is refused for unsupported/indeterminate storage or when
+equivalence cannot be established (including on native macOS).
 
 ## robots.txt at add time (`rssify add --force`)
 

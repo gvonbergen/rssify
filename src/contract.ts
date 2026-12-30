@@ -325,7 +325,7 @@ export interface Backends {
     /** Like fetch() but also reports the target page's HTTP status (404 for
      *  not-found pages); used by the "follow until 404" discovery mode.
      *  Returns status null when the engine cannot determine it. */
-    fetchWithStatus?(url: string): Promise<{ html: string; status: number | null }>;
+    fetchWithStatus?(url: string, opts?: CamofoxFetchOpts): Promise<{ html: string; status: number | null }>;
   };
   firecrawl: {
     /** Returns HTML (raw when requested) plus the scrape metadata object. */
