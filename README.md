@@ -244,8 +244,9 @@ file at the same path and restores the previous files on handled failures;
 readers can briefly observe new files with the old database row between the
 rename and metadata commit, and process termination during a refresh is not
 crash-recovered. Replacement is refused when effective file access cannot be
-verified and preserved; this verification requires `getfacl` (provided by the
-`acl` package in the Docker image).
+verified and preserved; this verification requires Linux with `getfacl`
+(provided by the `acl` package in the Docker image), and native macOS
+replacement is refused rather than committed without it.
 
 ## robots.txt at add time (`rssify add --force`)
 

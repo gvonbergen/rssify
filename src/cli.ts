@@ -877,22 +877,20 @@ program
           const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, log });
           const meta = extractMetadata(raw, row.url);
           const newContent = cleaned ? withHeroImage(cleaned.content, meta.image, row.url) : null;
-          const finalText = cleaned ? textFromHtml(cleaned.content) : '';
           const guarded = opts.refetch && existingRaw !== null;
           if (guarded) {
+            const finalText = cleaned ? textFromHtml(cleaned.content) : '';
             const verdict = cleaned ? looksLikeJunkBody(finalText, cleaned.content) : null;
-            const inBodyPicture = cleaned ? looksLikePictureItem(cleaned.content, finalText) : false;
             const picture = cleaned && newContent ? looksLikePictureItem(newContent, finalText) : false;
             const accessWall = cleaned ? looksLikeAccessWall(finalText) : false;
             const footerPlate = cleaned ? looksLikeFooterPlate(finalText) : false;
             const paywalled = cleaned ? isPaywalledText(cleaned.text, siteCfg) : false;
-            const heroPromotesPicture = picture && !inBodyPicture;
             if (
               !cleaned ||
               paywalled ||
               accessWall ||
-              (verdict?.junk === true && !picture) ||
-              (footerPlate && heroPromotesPicture)
+              footerPlate ||
+              (verdict?.junk === true && !picture)
             ) {
               failed++;
               console.log(`FAIL refetched HTML could not be cleaned ${row.url}`);
