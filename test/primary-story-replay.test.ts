@@ -187,7 +187,7 @@ test('explicit byline class keeps header lead while narrative prose rejects it',
 });
 
 test('shared kicker retry is accepted when requested-JSON-LD identifies the lead without a title tag', async () => {
-  const firstPage = incompleteBridge.replace(`<h2>${sibling}</h2>`, `<h1>Local news</h1><h2>${sibling}</h2>`);
+  const firstPage = fixture.replace(`<h2>${sibling}</h2>`, `<h1>Local news</h1><h2>${sibling}</h2>`);
   const retryPage = `<!doctype html><html><head><title>Example News</title>
     <link rel="canonical" href="/news/bridge">
     <script type="application/ld+json">{"@type":"NewsArticle","headline":"${lead}","url":"/news/bridge"}</script>
@@ -240,4 +240,67 @@ test('untitled OG group cannot establish the resolved lead identity or qualify i
   assert.equal(meta.explicitPublishedAtCandidates, undefined);
   assert.equal(meta.author, undefined);
   assert.equal(meta.image, undefined);
+});
+
+test('unmatched discovery paraphrase does not blacklist a complete retry lead', async () => {
+  const evidence = inspectStory(ambiguous, bridge, { title: 'Council repair vote' });
+  assert.ok(evidence?.siblings.includes(sibling.toLowerCase()));
+  assert.ok(!evidence?.siblings.includes(lead.toLowerCase()));
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const cascade: FetchCascade = {
+      engines: ['plain', 'camofox'],
+      startIndex: 0,
+      refetch: async () => ({ url: bridge, title: '', html: complete }),
+    };
+    const res = await persistArticle(
+      db, config, 'example', 'news', { url: bridge, hintTitle: 'Council repair vote' },
+      { url: bridge, title: '', html: ambiguous }, backends, logger, cascade, 0,
+    );
+    assert.equal(res.inserted, 1);
+    const [row] = recentItems(db, 'example', null, 10);
+    assert.equal(row?.title, lead);
+    assert.match(readFileSync(row!.content_path, 'utf8'), /Engineers assessed/);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('unresolved competing claims are kept distinct and reject an unowned retry', async () => {
+  const twoClaimsHead = `<head><script type="application/ld+json">{"@type":"NewsArticle","headline":"${lead}","url":"/news/bridge"}</script><script type="application/ld+json">{"@type":"NewsArticle","headline":"${sibling}","url":"/news/bridge"}</script></head>`;
+  const twoClaims = page(`<article><h1>${lead}</h1><p>${body}</p></article><article><h1>${sibling}</h1><p>${'Orchard crews picked pears across the western slope. '.repeat(4)}</p></article>`, twoClaimsHead);
+  const evidence = inspectStory(twoClaims, bridge);
+  assert.equal(evidence?.title, undefined);
+  assert.deepEqual(evidence?.siblings, []);
+  assert.deepEqual(evidence?.unresolved?.sort(), [lead.toLowerCase(), sibling.toLowerCase()].sort());
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const cascade: FetchCascade = {
+      engines: ['plain', 'camofox'],
+      startIndex: 0,
+      refetch: async () => ({ url: bridge, title: '', html: page(`<article><h1>${lead}</h1><p>${body}</p></article>`, '<head></head>') }),
+    };
+    await assert.rejects(
+      persistArticle(db, config, 'example', 'news', { url: bridge }, { url: bridge, title: '', html: twoClaims }, backends, logger, cascade, 0),
+      /could not extract article content/,
+    );
+    assert.equal(recentItems(db, 'example', null, 10).length, 0);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('interior amp segment and resolved Orchard branch do not bypass canonical contradiction', () => {
+  const orchardStory = `<article class="article-content"><h1>${sibling}</h1><p>${'Orchard crews picked pears across the western slope. '.repeat(4)}</p></article>`;
+  const third = `<article><h1>Market opens at noon</h1><p>Stalls open beside the square.</p></article>`;
+  const southHead = `<head><title>${sibling}</title><link rel="canonical" href="/south/council-update"><script type="application/ld+json">{"@type":"NewsArticle","headline":"${sibling}","url":"/south/council-update"}</script></head>`;
+  assert.equal(cleanHtml(page(`${orchardStory}${third}`, southHead), base + '/north/amp/council-update', { expectedStory: { title: lead } }), null);
+  const orchardHead = `<head><title>${sibling}</title><link rel="canonical" href="/news/orchard"><script type="application/ld+json">{"@type":"NewsArticle","headline":"${sibling}","url":"/news/orchard"}</script></head>`;
+  assert.equal(cleanHtml(page(`${orchardStory}${third}`, orchardHead), bridge, { expectedStory: { title: lead } }), null);
 });

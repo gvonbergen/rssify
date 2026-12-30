@@ -225,6 +225,7 @@ const MAX_JSON_LD_REPAIR_CHARS = 2 * 1024 * 1024;
 export interface ExpectedStory {
   title?: string;
   siblings?: string[];
+  unresolved?: string[];
 }
 
 export interface CleanOpts {
@@ -626,8 +627,8 @@ function resolvePageStoryIdentity(
   );
   const expectedUncorroborated = !!expectedTitleKey && trustedMatchesArticle
     && !trustedTitles.has(expectedTitleKey) && ogTitleKey !== expectedTitleKey;
-  const expectedOwnsHeadline = !!expectedTitleKey && [...articleHeadlines.values()]
-    .some(headline => headline.key === expectedTitleKey);
+  const expectedOwnsHeadline = !!expectedTitleKey && !expectedIsSiblingClaim
+    && [...articleHeadlines.values()].some(headline => headline.key === expectedTitleKey);
   if (!expectedOwnsHeadline || documentTitleKey === expectedTitleKey
     || requestedBoundNodes.some(node => storyNodeHeadline(node) === documentTitleKey)
     || ogTitleKey === documentTitleKey) addTitle(documentTitleKey);
@@ -673,7 +674,7 @@ interface LeadArticleInfo {
 
 type LeadDecision =
   | { kind: 'resolved'; info: LeadArticleInfo }
-  | { kind: 'conflict'; evidence?: { title?: string; siblings: string[] } }
+  | { kind: 'conflict'; evidence?: { title?: string; siblings: string[]; unresolved?: string[] } }
   | { kind: 'none' };
 
 function resolveStoryDecision(
@@ -683,6 +684,42 @@ function resolveStoryDecision(
 ): LeadDecision {
   const articleHeadlines = collectArticleHeadlines($);
   const identity = resolvePageStoryIdentity($, baseUrl, expected, articleHeadlines);
+  const expectedTitleKey = identity.expectedTitleKey;
+  const requestedUrl = sameOriginStoryUrl(baseUrl, baseUrl);
+  const canonicalUrl = sameOriginStoryUrl(
+    $('head link[rel="canonical"]').first().attr('href'),
+    baseUrl,
+  );
+  const canonicalConflict = (() => {
+    if (!expectedTitleKey) return false;
+    const docTitleKey = identity.documentTitleKey;
+    const visibleTopHeadlines = [...articleHeadlines.values()].flatMap(headline => {
+      const minLevel = Math.min(...headline.all.map(entry => entry.level));
+      return headline.all.filter(entry => entry.level === minLevel).map(entry => entry.key);
+    });
+    const pageAgrees = !!docTitleKey && visibleTopHeadlines.includes(docTitleKey)
+      && docTitleKey !== expectedTitleKey;
+    if (!pageAgrees || !canonicalUrl || !requestedUrl || canonicalUrl === requestedUrl) return false;
+    if (identity.siblingUrl && canonicalUrl === identity.siblingUrl) return false;
+    try {
+      const canonical = new URL(canonicalUrl);
+      const requested = new URL(requestedUrl);
+      const basename = (pathname: string) => pathname.split('/').at(-1);
+      const isAmpPath = (pathname: string) => /(^|\/)amp(\/|$)/i.test(pathname);
+      const ampCanonicalAlias = canonical.origin === requested.origin
+        && canonical.search === requested.search
+        && basename(canonical.pathname) === basename(requested.pathname)
+        && /^\/amp\//i.test(requested.pathname)
+        && !isAmpPath(canonical.pathname);
+      if (ampCanonicalAlias) return false;
+    } catch {
+      return false;
+    }
+    const nodes = collectJsonLdNodes($).filter(isArticleNode);
+    return !nodes.some(node => nodeBoundToStory(node, requestedUrl, baseUrl))
+      && nodes.some(node => nodeBoundToStory(node, canonicalUrl, baseUrl)
+        && storyNodeHeadline(node) === docTitleKey);
+  })();
   const matched = new Map<any, { key: string; text: string }>();
   for (const [owner, headline] of articleHeadlines) {
     const exact = headline.all
@@ -738,23 +775,41 @@ function resolveStoryDecision(
     for (const claim of unownedClaims) {
       if (claim.key !== primaryKey) siblings.add(claim.key);
     }
-    return { title: primaryKey ? headlineTextFor(primaryKey) : undefined, siblings: [...siblings] };
+    return { title: primaryKey ? headlineTextFor(primaryKey) : undefined, siblings: [...siblings] } as {
+      title?: string;
+      siblings: string[];
+      unresolved?: string[];
+    };
   };
   const independentConflict = [...articleHeadlines.values()].some(headline =>
     identity.independentTitles.has(headline.key)
     && headline.all.some(entry => entry.key !== headline.key && identity.independentTitles.has(entry.key)));
   let decision: LeadDecision;
-  if (matched.size > 1 || unownedConflict || independentConflict) {
-    // Even an ambiguous capture can establish which heading a retry must
-    // not substitute for the requested story.
+  if (canonicalConflict) {
+    decision = { kind: 'conflict', evidence: conflictEvidenceFor(expectedTitleKey) };
+  } else if (matched.size > 1 || unownedConflict || independentConflict) {
     const claimedByPage = (key: string) => matchedKeys.has(key)
-      || unownedClaims.some(claim => claim.key === key);
-    const primaryKey = identity.expectedTitleKey || (identity.documentTitleKey && claimedByPage(identity.documentTitleKey)
-      ? identity.documentTitleKey
-      : (identity.ogTitleKey && claimedByPage(identity.ogTitleKey)
-        ? identity.ogTitleKey
-        : ([...matchedKeys][0] ?? unownedClaims[0]?.key)));
-    decision = { kind: 'conflict', evidence: conflictEvidenceFor(primaryKey) };
+      || unownedClaims.some(claim => claim.key === key)
+      || [...articleHeadlines.values()].some(headline =>
+        headline.key === key || headline.all.some(entry => entry.key === key));
+    const primaryKey = identity.expectedTitleKey && claimedByPage(identity.expectedTitleKey)
+      ? identity.expectedTitleKey
+      : (identity.documentTitleKey && claimedByPage(identity.documentTitleKey)
+        ? identity.documentTitleKey
+        : (identity.ogTitleKey && claimedByPage(identity.ogTitleKey)
+          ? identity.ogTitleKey
+          : undefined));
+    if (primaryKey) {
+      decision = { kind: 'conflict', evidence: conflictEvidenceFor(primaryKey) };
+    } else {
+      const unresolved = [...new Set([
+        ...matchedKeys,
+        ...unownedClaims.map(claim => claim.key),
+        ...[...articleHeadlines.values()].flatMap(headline =>
+          headline.all.filter(entry => identity.exactTitles.has(entry.key)).map(entry => entry.key)),
+      ])];
+      decision = { kind: 'conflict', evidence: { siblings: [], unresolved } };
+    }
   } else if (matched.size === 1 && containers.length >= 2) {
     const [leadOwner, leadHeading] = [...matched.entries()][0];
     const lead = $(leadOwner);
@@ -799,7 +854,6 @@ function resolveStoryDecision(
     decision = { kind: 'none' };
   }
 
-  const expectedTitleKey = identity.expectedTitleKey;
   const expectedLowerOnly = !!expectedTitleKey
     && !identity.independentTitles.has(expectedTitleKey)
     && ![...articleHeadlines.values()].some(headline => headline.key === expectedTitleKey)
@@ -808,39 +862,25 @@ function resolveStoryDecision(
   if (expectedLowerOnly && decision.kind !== 'conflict') {
     decision = { kind: 'conflict', evidence: conflictEvidenceFor(expectedTitleKey) };
   }
-  if (decision.kind === 'none' && expectedTitleKey) {
-    const docTitleKey = identity.documentTitleKey;
-    const visibleTopHeadlines = [...articleHeadlines.values()].flatMap(headline => {
-      const minLevel = Math.min(...headline.all.map(entry => entry.level));
-      return headline.all.filter(entry => entry.level === minLevel).map(entry => entry.key);
-    });
-    const pageAgrees = !!docTitleKey && visibleTopHeadlines.includes(docTitleKey)
-      && docTitleKey !== expectedTitleKey;
-    const canonicalUrl = sameOriginStoryUrl(
-      $('head link[rel="canonical"]').first().attr('href'),
-      baseUrl,
-    );
-    const requestedUrl = sameOriginStoryUrl(baseUrl, baseUrl);
-    const nodes = collectJsonLdNodes($).filter(isArticleNode);
-    const ampCanonicalAlias = (() => {
-      if (!canonicalUrl || !requestedUrl) return false;
-      try {
-        const canonical = new URL(canonicalUrl);
-        const requested = new URL(requestedUrl);
-        if (canonical.origin !== requested.origin || canonical.search !== requested.search) return false;
-        const basename = (pathname: string) => pathname.split('/').at(-1);
-        if (basename(canonical.pathname) !== basename(requested.pathname)) return false;
-        const isAmpPath = (pathname: string) => /(^|\/)amp(\/|$)/i.test(pathname);
-        return isAmpPath(canonical.pathname) || isAmpPath(requested.pathname);
-      } catch {
-        return false;
+  const expectedUnresolved = new Set((expected?.unresolved ?? []).map(storyTitleKey).filter(Boolean));
+  if (expectedUnresolved.size && decision.kind !== 'conflict') {
+    const independentResolved = [...expectedUnresolved].filter(key => identity.independentTitles.has(key));
+    if (decision.kind === 'resolved') {
+      if (!(expectedUnresolved.has(decision.info.headline)
+        && identity.independentTitles.has(decision.info.headline))) {
+        decision = { kind: 'conflict', evidence: { siblings: [], unresolved: [...expectedUnresolved] } };
       }
-    })();
-    if (pageAgrees && canonicalUrl && canonicalUrl !== requestedUrl && !ampCanonicalAlias
-      && !nodes.some(node => nodeBoundToStory(node, requestedUrl, baseUrl))
-      && nodes.some(node => nodeBoundToStory(node, canonicalUrl, baseUrl)
-        && storyNodeHeadline(node) === docTitleKey)) {
-      decision = { kind: 'conflict' };
+    } else {
+      const topKeys = new Set([...articleHeadlines.values()].map(headline => headline.key));
+      const conflictingOwner = [...expectedUnresolved].some(key =>
+        topKeys.has(key) && !independentResolved.includes(key));
+      const independentlyOwned = independentResolved.length === 1
+        && topKeys.has(independentResolved[0]!);
+      const resolves = independentResolved.length === 1 && !conflictingOwner
+        && (independentlyOwned || topKeys.size === 0);
+      if (!resolves) {
+        decision = { kind: 'conflict', evidence: { siblings: [], unresolved: [...expectedUnresolved] } };
+      }
     }
   }
 
@@ -925,7 +965,7 @@ export function inspectStory(
   rawHtml: string,
   baseUrl: string,
   expected?: ExpectedStory,
-): { title?: string; siblings: string[] } | null {
+): { title?: string; siblings: string[]; unresolved?: string[] } | null {
   let $: ReturnType<typeof load>;
   try {
     $ = load(rawHtml);

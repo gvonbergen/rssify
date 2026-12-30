@@ -1022,7 +1022,7 @@ export async function persistArticle(
   let ownedTitle: string | undefined;
   let attempt: Article = article;
   let engineIdx = usedEngineIndex ?? 0;
-  let expectedStory: { title?: string; siblings?: string[] } = {
+  let expectedStory: { title?: string; siblings?: string[]; unresolved?: string[] } = {
     title: cand.hintTitle || article.title || undefined,
   };
 
@@ -1058,6 +1058,9 @@ export async function persistArticle(
         expectedStory = {
           title: evidence.title ?? expectedStory.title,
           siblings: [...new Set([...(expectedStory.siblings ?? []), ...evidence.siblings])],
+          unresolved: evidence.unresolved?.length
+            ? [...new Set([...(expectedStory.unresolved ?? []), ...evidence.unresolved])]
+            : expectedStory.unresolved,
         };
       }
       if (cleaned) {
