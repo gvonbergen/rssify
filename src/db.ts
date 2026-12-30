@@ -189,6 +189,9 @@ export function openDb(config: AppConfig): Db {
   if (!itemCols.some((c) => c.name === 'published_at_explicit')) {
     db.exec('ALTER TABLE items ADD COLUMN published_at_explicit INTEGER NOT NULL DEFAULT 0');
   }
+  db.prepare(
+    "UPDATE sites SET title = 'Google Alerts' WHERE site = 'googlenews' AND title = 'Google News' AND description = 'Google News topics (indexed via Google Alerts feeds)'",
+  ).run();
   // Remove the legacy AI-summary column once no scrape is in flight (a run
   // started under old code may still INSERT with a summary value).
   if (itemCols.some((c) => c.name === 'summary')) {

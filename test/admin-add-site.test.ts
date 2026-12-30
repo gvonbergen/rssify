@@ -279,6 +279,8 @@ test('unsupported feed inputs produce guidance without fetching or echoing the U
       ['website', 'https://www.google.com./alerts/feeds/synthetic-account/synthetic-private-token', 'Alerts', /Google Alerts/],
       ['website', 'https://www.google.com/%61lerts/feeds/synthetic-account/synthetic-private-token', 'Alerts', /Google Alerts/],
       ['website', 'https://www.google.com/%61lerts/feeds/synthetic-account/synthetic-private-%', 'Alerts', /Google Alerts/],
+      ['website', 'https://www.google.com/alerts%2Ffeeds/synthetic-account/synthetic-private-token', 'Alerts', /Google Alerts/],
+      ['website', 'https://www.google.com/%61lerts%2Ffeeds/synthetic-account/synthetic-private-%', 'Alerts', /Google Alerts/],
       ['google-alerts', 'https://example.test/feed.xml', 'Alerts', /RSS feed delivery/],
       ['google-alerts', 'http://www.google.com/alerts/feeds/synthetic-account/synthetic-private-token', 'Alerts', /HTTPS/],
       ['google-alerts', 'https://google.com/alerts/feeds/synthetic-account/synthetic-private-token', 'Alerts', /HTTPS/],

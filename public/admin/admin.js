@@ -811,15 +811,16 @@
     };
     let pollTimer = null;
     const feedType = () => qs('input[name="type"]:checked', addForm)?.value || 'website';
+    const decodeValidEscapes = (value) => value.replace(/%([0-9a-f]{2})/gi, (match, hex) => {
+      const code = parseInt(hex, 16);
+      return code >= 0x20 && code <= 0x7e ? String.fromCharCode(code) : match;
+    });
     const looksLikeGoogleAlertsUrl = (value) => {
       try {
         const u = new URL(value);
         const hostname = u.hostname.replace(/\.+$/, '').toLowerCase();
         if (hostname !== 'google.com' && hostname !== 'www.google.com') return false;
-        const segment = u.pathname.split('/')[1] ?? '';
-        let decoded = segment;
-        try { decoded = decodeURIComponent(segment); } catch { /* keep raw segment */ }
-        return decoded.toLowerCase() === 'alerts';
+        return /^\/alerts(?:\/|$)/i.test(decodeValidEscapes(u.pathname));
       } catch {
         return false;
       }
@@ -989,11 +990,12 @@
       if (submitBtn) submitBtn.setAttribute('aria-disabled', 'true');
       setStatus('Submitting…');
       const selectedType = feedType();
+      const submittedName = nameInput && nameInput.value ? nameInput.value.trim() : '';
       let res;
       try {
         res = await postJson(addForm.getAttribute('action') || '/admin/add', {
           url: url,
-          name: nameInput && nameInput.value ? nameInput.value.trim() : '',
+          name: submittedName,
           force: selectedType === 'website' && !!(forceInput && forceInput.checked),
           ...(selectedType === 'website' ? {} : { type: selectedType }),
         });
@@ -1048,12 +1050,18 @@
       if (isJson(res)) {
         const data = (await res.json().catch(() => null)) || {};
         const fields = data.fields || {};
-        showErrors(typeof data.error === 'string' ? data.error : 'Add failed (HTTP ' + res.status + ').', fields);
-        if (feedType() === selectedType) {
-          const names = Object.keys(fields);
-          for (const name of names) addFieldError(name, String(fields[name]));
-          if (names.length) qs('[name="' + escAttr(names[0]) + '"]', addForm)?.focus();
+        const message = typeof data.error === 'string' ? data.error : 'Add failed (HTTP ' + res.status + ').';
+        const sameSubmission = feedType() === selectedType &&
+          (urlInput?.value.trim() ?? '') === url &&
+          (nameInput?.value.trim() ?? '') === submittedName;
+        if (!sameSubmission) {
+          showAlert(message);
+          return;
         }
+        showErrors(message, fields);
+        const names = Object.keys(fields);
+        for (const name of names) addFieldError(name, String(fields[name]));
+        if (names.length) qs('[name="' + escAttr(names[0]) + '"]', addForm)?.focus();
         return;
       }
       if (await swapLoginPage(res)) return;

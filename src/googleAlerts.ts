@@ -5,22 +5,17 @@ export const GOOGLE_ALERTS_SITE = 'googlenews';
 export const GOOGLE_ALERTS_HOME = 'https://www.google.com/alerts';
 export const GOOGLE_ALERTS_TITLE = 'Google Alerts';
 
+function decodeValidEscapes(value: string): string {
+  return value.replace(/%([0-9a-f]{2})/gi, (match, hex: string) => {
+    const code = parseInt(hex, 16);
+    return code >= 0x20 && code <= 0x7e ? String.fromCharCode(code) : match;
+  });
+}
+
 export function isGoogleAlertsPage(url: URL): boolean {
   const hostname = url.hostname.replace(/\.+$/, '').toLowerCase();
   if (hostname !== 'google.com' && hostname !== 'www.google.com') return false;
-  const segment = url.pathname.split('/')[1] ?? '';
-  let decoded = segment;
-  try {
-    decoded = decodeURIComponent(segment);
-  } catch {
-    decoded = segment;
-  }
-  return decoded.toLowerCase() === 'alerts';
-}
-
-export function displaySiteTitle(site: string, title: string | null | undefined): string {
-  if (site === GOOGLE_ALERTS_SITE && title === 'Google News') return GOOGLE_ALERTS_TITLE;
-  return title || site;
+  return /^\/alerts(?:\/|$)/i.test(decodeValidEscapes(url.pathname));
 }
 
 export function isCanonicalGoogleAlertsFeedUrl(value: string): boolean {
@@ -50,7 +45,7 @@ export function registerGoogleAlerts(db: Db, schedule: string, topic: string, fe
     throw new GoogleAlertsRegistrationError('url', 'Enter a full http(s) Google Alerts Atom feed URL.');
   }
   const site = GOOGLE_ALERTS_SITE;
-  return db.transaction(() => {
+  const register = db.transaction(() => {
     if (getSection(db, site, section)) {
       throw new GoogleAlertsRegistrationError('name', 'This topic name is already registered. Choose another name.');
     }
@@ -70,5 +65,6 @@ export function registerGoogleAlerts(db: Db, schedule: string, topic: string, fe
     }
     insertSection(db, { site, section, index_url: feedUrl.trim(), title, description: '', created_at: nowMs() });
     return { site, section, title, createdSite };
-  })();
+  });
+  return register.immediate();
 }

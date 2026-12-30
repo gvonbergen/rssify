@@ -1534,6 +1534,8 @@ test('add feed: Alerts URL variants under Website never enter polling or session
     'https://www.google.com./alerts/feeds/synthetic-account/synthetic-private-token',
     'https://www.google.com/%61lerts/feeds/synthetic-account/synthetic-private-token',
     'https://www.google.com/%61lerts/feeds/synthetic-account/synthetic-private-%',
+    'https://www.google.com/alerts%2Ffeeds/synthetic-account/synthetic-private-token',
+    'https://www.google.com/%61lerts%2Ffeeds/synthetic-account/synthetic-private-%',
   ]) {
     const { win, calls } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
       fetch: async (requestUrl) => requestUrl === '/admin/add'
