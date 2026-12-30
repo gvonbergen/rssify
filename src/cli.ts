@@ -910,32 +910,35 @@ program
             continue;
           }
           let applied = false;
-          if (keys.length > 0) {
-            const setSql = keys.map((k) => `${k}=@${k}`).join(', ');
-            db.prepare(
-              `UPDATE items SET ${setSql} WHERE site=@site AND hash=@hash`,
-            ).run({ site, hash: row.hash, ...updates });
-            applied = true;
-          }
           let dateApplied = false;
-          if (dateUpdate !== undefined && dateWriteMode !== undefined) {
-            let res;
-            if (dateWriteMode === 'replace') {
-              res = db.prepare(
-                'UPDATE items SET published_at=? WHERE site=? AND hash=? AND published_at IS ? AND first_seen=? AND published_at_explicit=0',
-              ).run(dateUpdate, site, row.hash, row.published_at, row.first_seen);
-            } else if (dateWriteMode === 'null') {
-              res = db.prepare(
-                'UPDATE items SET published_at=? WHERE site=? AND hash=? AND published_at IS NULL AND first_seen=?',
-              ).run(dateUpdate, site, row.hash, row.first_seen);
-            } else {
-              res = db.prepare(
-                'UPDATE items SET published_at=?, published_at_explicit=0 WHERE site=? AND hash=? AND published_at IS ? AND first_seen=?',
-              ).run(dateUpdate, site, row.hash, row.published_at, row.first_seen);
+          const applyRowUpdate = db.transaction(() => {
+            if (keys.length > 0) {
+              const setSql = keys.map((k) => `${k}=@${k}`).join(', ');
+              db.prepare(
+                `UPDATE items SET ${setSql} WHERE site=@site AND hash=@hash`,
+              ).run({ site, hash: row.hash, ...updates });
+              applied = true;
             }
-            dateApplied = res.changes > 0;
-            if (dateApplied) applied = true;
-          }
+            if (dateUpdate !== undefined && dateWriteMode !== undefined) {
+              let res;
+              if (dateWriteMode === 'replace') {
+                res = db.prepare(
+                  'UPDATE items SET published_at=? WHERE site=? AND hash=? AND published_at IS ? AND first_seen=? AND published_at_explicit=0',
+                ).run(dateUpdate, site, row.hash, row.published_at, row.first_seen);
+              } else if (dateWriteMode === 'null') {
+                res = db.prepare(
+                  'UPDATE items SET published_at=? WHERE site=? AND hash=? AND published_at IS NULL AND first_seen=?',
+                ).run(dateUpdate, site, row.hash, row.first_seen);
+              } else {
+                res = db.prepare(
+                  'UPDATE items SET published_at=?, published_at_explicit=0 WHERE site=? AND hash=? AND published_at IS ? AND first_seen=?',
+                ).run(dateUpdate, site, row.hash, row.published_at, row.first_seen);
+              }
+              dateApplied = res.changes > 0;
+              if (dateApplied) applied = true;
+            }
+          });
+          applyRowUpdate();
           if (!applied) {
             same++;
             continue;

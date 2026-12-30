@@ -752,19 +752,19 @@ export function extractMetadata(rawHtml: string, url: string): ParsedMetadata {
   const twitter = (name: string) => $(`meta[name="${name}"]`).first().attr('content');
 
   if (!out.title) out.title = og('og:title') ?? twitter('twitter:title') ?? undefined;
-  const ogPublishedAt =
-    og('article:published_time') ??
-    // Moneycontrol (and other sites) emit the OG article namespace WITH the
-    // `og:` prefix — `property="og:article:published_time"`.
-    og('og:article:published_time') ??
-    undefined;
   for (const prop of ['article:published_time', 'og:article:published_time']) {
     for (const el of $(`head meta[property="${prop}"], head meta[name="${prop}"]`).toArray()) {
       const content = $(el).attr('content');
       if (typeof content === 'string' && isDateLike(content)) explicitCandidates.push(content);
     }
   }
-  if (!out.publishedAt) out.publishedAt = ogPublishedAt;
+  if (!out.publishedAt)
+    out.publishedAt =
+      og('article:published_time') ??
+      // Moneycontrol (and other sites) emit the OG article namespace WITH the
+      // `og:` prefix — `property="og:article:published_time"`.
+      og('og:article:published_time') ??
+      undefined;
   if (!out.author) out.author = og('article:author') ?? twitter('twitter:creator') ?? undefined;
   if (!out.image) {
     out.image =

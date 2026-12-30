@@ -624,7 +624,8 @@ re-deriving a generic-parsed date).
    `{ inserted: 0, paywalled: true }` (never stored, not counted as failure).
 4. Field precedence: module explicit > `extractMetadata` > hint > `Untitled`.
    The stored date is the first eligible candidate (≤ `first_seen + 1 day`) among
-   module explicit, explicit metadata candidates, ordinary metadata and the
+   the Atom `publishedAtOverride`, `article.publishedAt` (module explicit or
+   generic-derived), explicit metadata candidates, ordinary metadata and the
    discovery hint; when finite candidates exist but none is eligible it stores
    `first_seen`, otherwise `NULL`.
 5. Canonical URL (same-origin only, fallback `og:url` → fetched URL) → sha1 hash;
@@ -684,7 +685,7 @@ Tables (all created idempotently by `openDb`):
 | `deleteOrphanItems` | `(db, site)` | Deletes items no longer in any section |
 | `getItem` | `(db, site, hash) → ItemRow?` | |
 | `deleteItem` | `(db, site, hash) → number` | Deletes one exact item; `item_sections` rows cascade |
-| `updateItemPublishedAtByUrl` / `updateItemPublishedAtByHash` | `(db, site, url\|hash, publishedAt) → number` | Update `published_at` only when it stays within the one-day tolerance of `first_seen` |
+| `updateItemPublishedAtByHash` | `(db, site, hash, publishedAt) → number` | Update `published_at` only for non-explicit (`published_at_explicit=0`) rows and when it stays within the one-day tolerance of `first_seen` |
 | `itemSectionHashes` | `(db, site, section) → Set<string>` | |
 | `itemBelongsToSite` | `(db, site, hash) → boolean` | |
 | `insertItem` / `addItemSection` | | Item + membership (INSERT OR IGNORE) |
