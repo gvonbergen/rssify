@@ -3,7 +3,6 @@ import { lstatSync, renameSync, unlinkSync } from 'node:fs';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import type { AppConfig } from './config.ts';
 import { deleteItem, getItem, getSite, type Db, type ItemRow } from './db.ts';
-import { withImmediateWrite } from './itemCommit.ts';
 import { ROOT } from './logger.ts';
 import { isValidIdentifier } from './util.ts';
 
@@ -62,58 +61,37 @@ export function deleteStoredArticle(
   if (item.raw_path !== null) validateStoredPath(item, 'raw_path', expected[1]);
 
   const staged: Array<{ original: string; tombstone: string }> = [];
-  let failedPhase: 'stage' | 'database' | null = null;
-  let failure: unknown;
+  db.exec('BEGIN IMMEDIATE');
   try {
-    withImmediateWrite(db, () => {
+    for (const original of expected) {
       try {
-        for (const original of expected) {
-          try {
-            lstatSync(original);
-          } catch (error) {
-            const code = (error as NodeJS.ErrnoException).code;
-            if (code === 'ENOENT') continue;
-            throw error;
-          }
-          const tombstone = join(
-            resolve(ROOT, config.storage.data_dir, site),
-            `.delete-${hash}-${randomUUID()}-${basename(original)}`,
-          );
-          renameSync(original, tombstone);
-          staged.push({ original, tombstone });
-        }
+        lstatSync(original);
       } catch (error) {
-        failedPhase = 'stage';
-        failure = error;
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') continue;
         throw error;
       }
-      try {
-        if (deleteItem(db, site, hash) !== 1) {
-          throw new Error('article changed before it could be deleted');
-        }
-      } catch (error) {
-        failedPhase = 'database';
-        failure = error;
-        throw error;
-      }
-    });
-  } catch (error) {
-    const phase = failedPhase ?? 'database';
-    const cause = failedPhase ? failure : error;
-    try {
-      restoreStaged(staged);
-    } catch (restoreError) {
-      throw new DeleteArticleError(
-        phase === 'stage'
-          ? `could not stage article artifacts and rollback failed: ${message(cause)}; ${message(restoreError)}`
-          : `database deletion failed and artifact rollback failed: ${message(cause)}; ${message(restoreError)}`,
+      const tombstone = join(
+        resolve(ROOT, config.storage.data_dir, site),
+        `.delete-${hash}-${randomUUID()}-${basename(original)}`,
       );
+      renameSync(original, tombstone);
+      staged.push({ original, tombstone });
     }
-    throw new DeleteArticleError(
-      phase === 'stage'
-        ? `could not stage article artifacts: ${message(cause)}`
-        : `database deletion failed; artifacts restored: ${message(cause)}`,
-    );
+  } catch (error) {
+    rollbackAndThrow(db, staged, 'stage', error);
+  }
+  try {
+    if (deleteItem(db, site, hash) !== 1) {
+      throw new Error('article changed before it could be deleted');
+    }
+  } catch (error) {
+    rollbackAndThrow(db, staged, 'database', error);
+  }
+  try {
+    db.exec('COMMIT');
+  } catch (error) {
+    rollbackAndThrow(db, staged, 'database', error);
   }
 
   try {
@@ -125,6 +103,37 @@ export function deleteStoredArticle(
   }
 
   return { site, hash, title: item.title, url: item.url };
+}
+
+function rollbackAndThrow(
+  db: Db,
+  staged: Array<{ original: string; tombstone: string }>,
+  phase: 'stage' | 'database',
+  cause: unknown,
+): never {
+  let error: DeleteArticleError;
+  try {
+    restoreStaged(staged);
+    error =
+      phase === 'stage'
+        ? new DeleteArticleError(`could not stage article artifacts: ${message(cause)}`)
+        : new DeleteArticleError(`database deletion failed; artifacts restored: ${message(cause)}`);
+  } catch (restoreError) {
+    error =
+      phase === 'stage'
+        ? new DeleteArticleError(
+            `could not stage article artifacts and rollback failed: ${message(cause)}; ${message(restoreError)}`,
+          )
+        : new DeleteArticleError(
+            `database deletion failed and artifact rollback failed: ${message(cause)}; ${message(restoreError)}`,
+          );
+  }
+  try {
+    db.exec('ROLLBACK');
+  } catch (rollbackError) {
+    error = new DeleteArticleError(`${error.message}; database rollback failed: ${message(rollbackError)}`);
+  }
+  throw error;
 }
 
 function validateStoredPath(item: ItemRow, field: 'content_path' | 'raw_path', expected: string): void {

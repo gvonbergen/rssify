@@ -29,7 +29,7 @@ import {
 } from './db.ts';
 import { add, RESERVED } from './add.ts';
 import { refreshSiteSitemaps, type SitemapRefreshOutcome } from './sitemap-refresh.ts';
-import { runSiteScrape, withRateLimit, buildBackends, delayBandMs, makeContext, type StoredItemRefresher } from './scraper.ts';
+import { runSiteScrape, withRateLimit, buildBackends, delayBandMs, makeContext, looksLikePictureItem, type StoredItemRefresher } from './scraper.ts';
 import { fetchRawArticle } from './articleFetch.ts';
 import { reprofileSite, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
 import { createApp } from './server.ts';
@@ -43,7 +43,7 @@ import { validateCron, nextCronRun } from './cron.ts';
 import type { ItemRow } from './db.ts';
 import { deleteStoredArticle } from './delete-article.ts';
 import { looksLikeJunkBody } from './quality.ts';
-import { commitItemFilesAndMetadata, type ItemFileWrite } from './itemCommit.ts';
+import { commitItemFilesAndMetadata, rawFileVersion, type ItemFileWrite, type RawSnapshot } from './itemCommit.ts';
 
 function withDb<T>(fn: (db: Db, config: ReturnType<typeof loadConfig>) => Promise<T> | T): Promise<T> {
   ensureConfig();
@@ -799,8 +799,13 @@ program
       let failed = 0;
       for (const row of rows) {
         let raw: string;
+        let expectedRaw: RawSnapshot | undefined;
         const engine = opts.refetch ? config.defaults.engine : null;
         if (opts.refetch) {
+          if (row.raw_path) {
+            const rawPath = resolve(ROOT, row.raw_path);
+            expectedRaw = { path: rawPath, version: rawFileVersion(rawPath) };
+          }
           try {
             raw = await fetchRawArticle(backends, engine as string, row.url);
           } catch (e) {
@@ -821,6 +826,7 @@ program
             continue;
           }
           raw = readFileSync(rawPath, 'utf8');
+          expectedRaw = { path: rawPath, version: sha1(raw) };
         }
         try {
           const ext = (siteCfg['extract'] ?? {}) as Record<string, unknown>;
@@ -833,13 +839,15 @@ program
           // whole-backlog reprocess runs. cleanHtmlAsync recycles the worker on
           // a byte/item budget so the leak dies with the worker, not the process.
           const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, log });
-          if (
-            opts.refetch &&
-            (!cleaned || looksLikeJunkBody(cleaned.text, cleaned.content).junk)
-          ) {
-            failed++;
-            console.log(`FAIL refetched HTML could not be cleaned ${row.url}`);
-            continue;
+          if (opts.refetch && row.raw_path) {
+            const verdict = cleaned ? looksLikeJunkBody(cleaned.text, cleaned.content) : null;
+            const picture = cleaned ? looksLikePictureItem(cleaned.content, cleaned.text) : false;
+            const gate = verdict?.junk === true && (verdict.reason?.startsWith('gate-marker:') ?? false);
+            if (!cleaned || (verdict?.junk === true && (!picture || gate))) {
+              failed++;
+              console.log(`FAIL refetched HTML could not be cleaned ${row.url}`);
+              continue;
+            }
           }
           const meta = extractMetadata(raw, row.url);
           const updates: Record<string, unknown> = {};
@@ -917,11 +925,7 @@ program
             if (dateWriteMode === 'invalid') updates.published_at_explicit = 0;
           }
           const keys = Object.keys(updates);
-          if (keys.length === 0) {
-            same++;
-            continue;
-          }
-          const outcome = commitItemFilesAndMetadata(db, row, updates, files);
+          const outcome = commitItemFilesAndMetadata(db, row, updates, files, expectedRaw);
           if (outcome === 'stale') {
             failed++;
             console.log(`FAIL item changed or was removed during reprocess ${row.url}`);

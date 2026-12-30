@@ -231,6 +231,16 @@ for (const engine of ['plain', 'firecrawl'] as const) {
       assert.match(updated.stdout, /changed=1 same=0 missing\/failed=0/);
       assert.match(await runLocal(), /changed=0 same=1 missing\/failed=0/);
       await checkStored(rawB, dateB, 'B');
+
+      const contentBefore = await readFile(contentPath, 'utf8');
+      const rawWithComment = rawB.replace('</html>', '<!-- raw-only refresh --></html>');
+      response = { status: 200, raw: rawWithComment };
+      const rawOnly = await reprocess('--refetch');
+      assert.equal(rawOnly.status, 0, rawOnly.stderr);
+      assert.match(rawOnly.stdout, /changed=0 same=1 missing\/failed=0/);
+      assert.equal(await readFile(rawPath, 'utf8'), rawWithComment);
+      assert.equal(await readFile(contentPath, 'utf8'), contentBefore);
+      await checkStored(rawWithComment, dateB, 'B');
     } finally {
       await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
       await removeTempDir(dir);

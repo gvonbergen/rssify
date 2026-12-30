@@ -1,7 +1,20 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  fchmodSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { getItem, type Db, type ItemRow } from './db.ts';
+import { sha1 } from './util.ts';
 
 export interface ItemFileWrite {
   path: string;
@@ -9,22 +22,16 @@ export interface ItemFileWrite {
   ensureDir?: boolean;
 }
 
+export interface RawSnapshot {
+  path: string;
+  version: string | null;
+}
+
 export type ItemCommitResult = 'updated' | 'stale';
 
-export function withImmediateWrite<T>(db: Db, fn: () => T): T {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const result = fn();
-    db.exec('COMMIT');
-    return result;
-  } catch (error) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      /* transaction may already be closed */
-    }
-    throw error;
-  }
+export function rawFileVersion(path: string): string | null {
+  if (!existsSync(path)) return null;
+  return sha1(readFileSync(path, 'utf8'));
 }
 
 interface StagedWrite {
@@ -56,18 +63,17 @@ function restoreStagedFiles(staged: StagedWrite[]): void {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') firstError ??= error;
     }
-    if (item.installed) {
-      try {
-        unlinkSync(item.path);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') firstError ??= error;
-      }
-    }
     if (item.backup) {
       try {
         renameSync(item.backup, item.path);
       } catch (error) {
         firstError ??= error;
+      }
+    } else if (item.installed) {
+      try {
+        unlinkSync(item.path);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') firstError ??= error;
       }
     }
   }
@@ -78,27 +84,61 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function stageFile(file: ItemFileWrite, staged: StagedWrite[]): void {
+  if (file.ensureDir) mkdirSync(dirname(file.path), { recursive: true });
+  const temp = join(dirname(file.path), `.${basename(file.path)}.${randomUUID()}.tmp`);
+  let existingMode: number | null = null;
+  try {
+    existingMode = statSync(file.path).mode & 0o7777;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  const fd = openSync(temp, 'wx', existingMode ?? 0o666);
+  staged.push({ path: file.path, temp, backup: null, installed: false });
+  try {
+    if (existingMode !== null) fchmodSync(fd, existingMode);
+    writeFileSync(fd, file.content, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function cleanupBackups(staged: StagedWrite[]): void {
+  let firstError: unknown = null;
+  for (const item of staged) {
+    if (!item.backup) continue;
+    try {
+      unlinkSync(item.backup);
+    } catch (error) {
+      firstError ??= error;
+    }
+  }
+  if (firstError) throw new Error(`artifact backup cleanup failed: ${errorMessage(firstError)}`);
+}
+
 export function commitItemFilesAndMetadata(
   db: Db,
   expected: ItemRow,
   updates: Record<string, unknown>,
   files: ItemFileWrite[],
+  expectedRaw?: RawSnapshot,
 ): ItemCommitResult {
   const staged: StagedWrite[] = [];
+  let result: ItemCommitResult = 'stale';
+  db.exec('BEGIN IMMEDIATE');
   try {
-    const result = withImmediateWrite(db, (): ItemCommitResult => {
-      const current = getItem(db, expected.site, expected.hash);
-      if (!current || !sameItemState(current, expected)) return 'stale';
-      for (const file of files) {
-        if (file.ensureDir) mkdirSync(dirname(file.path), { recursive: true });
-        const temp = join(dirname(file.path), `.${basename(file.path)}.${randomUUID()}.tmp`);
-        writeFileSync(temp, file.content, 'utf8');
-        staged.push({ path: file.path, temp, backup: null, installed: false });
-      }
+    const current = getItem(db, expected.site, expected.hash);
+    const currentRawVersion = expectedRaw ? rawFileVersion(expectedRaw.path) : null;
+    if (
+      current &&
+      sameItemState(current, expected) &&
+      (!expectedRaw || currentRawVersion === expectedRaw.version)
+    ) {
+      for (const file of files) stageFile(file, staged);
       for (const item of staged) {
         if (existsSync(item.path)) {
           const backup = join(dirname(item.path), `.${basename(item.path)}.${randomUUID()}.bak`);
-          renameSync(item.path, backup);
+          linkSync(item.path, backup);
           item.backup = backup;
         }
         renameSync(item.temp, item.path);
@@ -112,26 +152,24 @@ export function commitItemFilesAndMetadata(
           .run({ site: expected.site, hash: expected.hash, ...updates });
         if (updateResult.changes !== 1) throw new Error('item changed during commit');
       }
-      return 'updated';
-    });
-    if (result === 'updated') {
-      for (const item of staged) {
-        if (item.backup) {
-          try {
-            unlinkSync(item.backup);
-          } catch {
-            /* best-effort backup cleanup after commit */
-          }
-        }
-      }
+      result = 'updated';
     }
-    return result;
+    db.exec('COMMIT');
   } catch (error) {
+    let failure: unknown = error;
     try {
       restoreStagedFiles(staged);
     } catch (restoreError) {
-      throw new Error(`${errorMessage(error)}; artifact rollback failed: ${errorMessage(restoreError)}`);
+      failure = new Error(`${errorMessage(error)}; artifact rollback failed: ${errorMessage(restoreError)}`);
     }
-    throw error;
+    try {
+      db.exec('ROLLBACK');
+    } catch (rollbackError) {
+      failure = new Error(`${errorMessage(failure)}; database rollback failed: ${errorMessage(rollbackError)}`);
+    }
+    throw failure;
   }
+  if (result === 'stale') return result;
+  cleanupBackups(staged);
+  return result;
 }
