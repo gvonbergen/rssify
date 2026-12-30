@@ -1529,6 +1529,50 @@ test('add feed: malformed success replies never poll or store the submitted URL'
   win.close();
 });
 
+test('add feed: Alerts URL variants under Website never enter polling or session storage', async () => {
+  const { win, calls } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
+    fetch: async (url) => url === '/admin/add'
+      ? fakeRes(200, { json: { ok: true, status: 'started' } })
+      : fakeRes(200, { json: { ok: true, job: { state: 'running', log: [] } } }),
+  });
+  const form = addFeedFormEl(win);
+  const url = 'https://www.google.com./alerts/feeds/synthetic-account/synthetic-private-token';
+  form.querySelector('input[name="url"]').value = url;
+  form.querySelector('input[name="name"]').value = 'Alerts';
+  submit(win, form);
+  await tick();
+  assert.deepEqual(calls.map((c: Call) => c.url), ['/admin/add']);
+  assert.equal(win.sessionStorage.getItem('rssify-admin-add-url'), null);
+  assert.equal(win.sessionStorage.getItem('rssify-admin-add-result'), null);
+  win.close();
+});
+
+test('add feed: the submitted type is snapshotted for the background-job decision', async () => {
+  let release: (res: unknown) => void = () => {};
+  const pending = new Promise((resolve) => { release = resolve; });
+  const { win, calls } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
+    fetch: async (url) => {
+      if (url === '/admin/add') return pending;
+      return fakeRes(200, { json: { ok: true, job: { state: 'running', log: [] } } });
+    },
+  });
+  const form = addFeedFormEl(win);
+  form.querySelector('input[name="url"]').value = ADD_URL;
+  form.querySelector('input[name="name"]').value = 'Example Site';
+  submit(win, form);
+  await tick();
+  const alerts = form.querySelector('input[value="google-alerts"]');
+  alerts.checked = true;
+  alerts.dispatchEvent(new win.Event('change', { bubbles: true }));
+  release(fakeRes(200, { json: { ok: true, status: 'started' } }));
+  await tick();
+  assert.deepEqual(calls.map((c: Call) => c.url), [
+    '/admin/add',
+    '/admin/add/status?url=' + encodeURIComponent(ADD_URL),
+  ]);
+  win.close();
+});
+
 test('add feed: a JSON success without a recognized job status is not polled', async () => {
   const { win, calls } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
     fetch: async () => fakeRes(200, { json: { ok: true } }),

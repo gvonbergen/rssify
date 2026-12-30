@@ -17,7 +17,7 @@ import {
   type Db,
   type ItemRow,
 } from './db.ts';
-import { GOOGLE_ALERTS_HOME, GOOGLE_ALERTS_SITE, GOOGLE_ALERTS_TITLE } from './googleAlerts.ts';
+import { displaySiteTitle, GOOGLE_ALERTS_HOME, GOOGLE_ALERTS_SITE } from './googleAlerts.ts';
 import { buildRss, ttlFromSchedule, type FeedItem, type FeedMeta } from './rss.ts';
 import { stripImages, textFromHtml } from './clean.ts';
 
@@ -460,7 +460,7 @@ export function createApp(
       // Subcategory feeds read as "<Site> - <Section>" (e.g. "Payments Dive -
       // Technology") so they're distinguishable in a reader. When the site
       // title already ends with the section name, don't repeat it.
-      const siteTitle = site === GOOGLE_ALERTS_SITE ? GOOGLE_ALERTS_TITLE : (s?.title ?? site);
+      const siteTitle = displaySiteTitle(site, s?.title);
       const secTitle = sec?.title ?? section;
       meta.title = siteTitle.toLowerCase().endsWith(secTitle.toLowerCase())
         ? siteTitle
@@ -469,7 +469,7 @@ export function createApp(
       meta.link = site === GOOGLE_ALERTS_SITE ? GOOGLE_ALERTS_HOME : sec?.index_url ?? '';
     } else {
       const s = getSite(db, site);
-      meta.title = site === GOOGLE_ALERTS_SITE ? GOOGLE_ALERTS_TITLE : (s?.title ?? site);
+      meta.title = displaySiteTitle(site, s?.title);
       meta.description = s?.description ?? '';
       meta.link = s?.url ?? '';
       const sched = getSite(db, site);
@@ -540,7 +540,7 @@ export function createApp(
       const sectionLinks = sections
         .map((sec) => {
           const count = recentItems(db, s.site, sec.section, 100000).length;
-          const siteTitle = s.site === GOOGLE_ALERTS_SITE ? GOOGLE_ALERTS_TITLE : (s.title || s.site);
+          const siteTitle = displaySiteTitle(s.site, s.title);
           const secTitle = sec.title || sec.section;
           const name = siteTitle.toLowerCase().endsWith(secTitle.toLowerCase())
             ? siteTitle
@@ -560,7 +560,7 @@ export function createApp(
         moreLink = `<p class="show-more"><a href="${esc(href)}">Show more articles</a></p>`;
       }
       return `<section class="site">
-        <h2><a href="${esc(s.url || '')}" target="_blank" rel="noopener">${esc(s.site === GOOGLE_ALERTS_SITE ? GOOGLE_ALERTS_TITLE : (s.title || s.site))}</a>
+        <h2><a href="${esc(s.url || '')}" target="_blank" rel="noopener">${esc(displaySiteTitle(s.site, s.title))}</a>
           <span class="muted">(${esc(s.site)})</span></h2>
         <p class="meta muted">
           feed: <a href="/${esc(s.site)}">/${esc(s.site)}</a> · schedule <code>${esc(s.schedule || '')}</code>
@@ -613,7 +613,7 @@ ${blocks}
     const page = recentItems(db, site, null, pageLimit + 1, pageOffset);
     const items = page.slice(0, pageLimit);
     const hasMore = page.length > pageLimit;
-    const siteTitle = site === GOOGLE_ALERTS_SITE ? GOOGLE_ALERTS_TITLE : (s.title || site);
+    const siteTitle = displaySiteTitle(site, s.title);
 
     const itemRows = items
       .map((it) => articleItemHtml(site, it))

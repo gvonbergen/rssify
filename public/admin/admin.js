@@ -814,7 +814,8 @@
     const looksLikeGoogleAlertsUrl = (value) => {
       try {
         const u = new URL(value);
-        return (u.hostname === 'google.com' || u.hostname === 'www.google.com') && /^\/alerts(?:\/|$)/i.test(u.pathname);
+        const hostname = u.hostname.replace(/\.+$/, '').toLowerCase();
+        return (hostname === 'google.com' || hostname === 'www.google.com') && /^\/alerts(?:\/|$)/i.test(u.pathname);
       } catch {
         return false;
       }
@@ -914,6 +915,11 @@
 
     function pollAddStatus(url) {
       stopPolling();
+      if (looksLikeGoogleAlertsUrl(url)) {
+        store.remove(URL_KEY);
+        if (submitBtn) submitBtn.removeAttribute('aria-disabled');
+        return;
+      }
       const tick = async () => {
         let res;
         try {
@@ -978,13 +984,14 @@
       }
       if (submitBtn) submitBtn.setAttribute('aria-disabled', 'true');
       setStatus('Submitting…');
+      const selectedType = feedType();
       let res;
       try {
         res = await postJson(addForm.getAttribute('action') || '/admin/add', {
           url: url,
           name: nameInput && nameInput.value ? nameInput.value.trim() : '',
-          force: feedType() === 'website' && !!(forceInput && forceInput.checked),
-          ...(feedType() === 'website' ? {} : { type: feedType() }),
+          force: selectedType === 'website' && !!(forceInput && forceInput.checked),
+          ...(selectedType === 'website' ? {} : { type: selectedType }),
         });
       } catch (err) {
         if (submitBtn) submitBtn.removeAttribute('aria-disabled');
@@ -992,7 +999,7 @@
         showAlert('Network error: ' + (err && err.message ? err.message : String(err)));
         return;
       }
-      const alertsSubmission = feedType() === 'google-alerts' || looksLikeGoogleAlertsUrl(url);
+      const alertsSubmission = selectedType === 'google-alerts' || looksLikeGoogleAlertsUrl(url);
       if (res.ok && isJson(res)) {
         const data = await res.json().catch(() => null);
         if (data && data.status === 'registered') {

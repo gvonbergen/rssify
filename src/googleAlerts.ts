@@ -6,8 +6,14 @@ export const GOOGLE_ALERTS_HOME = 'https://www.google.com/alerts';
 export const GOOGLE_ALERTS_TITLE = 'Google Alerts';
 
 export function isGoogleAlertsPage(url: URL): boolean {
-  return (url.hostname === 'google.com' || url.hostname === 'www.google.com') &&
+  const hostname = url.hostname.replace(/\.+$/, '').toLowerCase();
+  return (hostname === 'google.com' || hostname === 'www.google.com') &&
     /^\/alerts(?:\/|$)/i.test(url.pathname);
+}
+
+export function displaySiteTitle(site: string, title: string | null | undefined): string {
+  if (site === GOOGLE_ALERTS_SITE && title === 'Google News') return GOOGLE_ALERTS_TITLE;
+  return title || site;
 }
 
 export function isGoogleAlertsFeed(url: URL): boolean {

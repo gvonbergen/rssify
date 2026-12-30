@@ -132,6 +132,12 @@ async function postAdd(fx: Fixture, cookie: string, body: Record<string, unknown
 test('Google Alerts registers like gnews add and keeps the source URL private', async (t) => {
   const fx = await addFixture();
   const cli = await addFixture();
+  const cron = '*/7 * * * *';
+  assert.notEqual(cron, DEFAULT_CONFIG.defaults.schedule);
+  for (const fixture of [fx, cli]) {
+    fixture.config.defaults.schedule = cron;
+    await writeFile(fixture.paths.configPath, YAML.stringify(fixture.config), 'utf8');
+  }
   const previousLevel = logger.level;
   logger.level = 'info';
   t.after(() => { logger.level = previousLevel; });
@@ -158,7 +164,7 @@ test('Google Alerts registers like gnews add and keeps the source URL private', 
     assert.equal(site.title, 'Google Alerts');
     assert.equal(site.url, 'https://www.google.com/alerts');
     assert.equal(site.module_path, 'sites/googlenews.ts');
-    assert.equal(site.schedule, fx.config.defaults.schedule);
+    assert.equal(site.schedule, cron);
     const sections = listSections(fx.db, 'googlenews');
     assert.equal(sections.length, 1);
     assert.deepEqual(
@@ -215,10 +221,12 @@ test('explicit YouTube registration shares the existing channel flow for handle 
   const handle = 'https://www.youtube.com/@test-channel';
   const ids = ['UCaaaaaaaaaaaaaaaaaaaaaa', 'UCbbbbbbbbbbbbbbbbbbbbbb'];
   const channelUrl = (id: string) => `https://www.youtube.com/channel/${id}`;
+  const feedUrl = (id: string) => `https://www.youtube.com/feeds/videos.xml?channel_id=${id}`;
+  const atom = (id: string) => `<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015"><title>Test channel ${id}</title><author><name>Channel author</name></author><entry><yt:videoId>faketest000</yt:videoId><title>Test video</title><published>2023-08-01T00:00:00Z</published><link href="https://www.youtube.com/watch?v=faketest000"/></entry></feed>`;
   const stub = stubFetch((url) => {
     if (url === handle) return new Response(`<link rel="canonical" href="${channelUrl(ids[0])}">`);
-    if (url.startsWith('https://www.youtube.com/feeds/videos.xml?channel_id=')) {
-      return new Response(`<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015"><title>Test channel</title><author><name>Channel author</name></author><entry><yt:videoId>faketest000</yt:videoId><title>Test video</title><published>2023-08-01T00:00:00Z</published><link href="https://www.youtube.com/watch?v=faketest000"/></entry></feed>`);
+    for (const id of ids) {
+      if (url === feedUrl(id)) return new Response(atom(id));
     }
     if (url.startsWith('https://www.youtube.com/watch?')) return new Response('<html>Test</html>');
     throw new Error(`Unexpected fetch: ${url}`);
@@ -234,8 +242,16 @@ test('explicit YouTube registration shares the existing channel flow for handle 
       assert.equal(site?.module_path, 'sites/youtube-channel.ts');
       assert.equal(site?.url, channelUrl(ids[index]));
       assert.equal(site?.title, `Channel ${index}`);
+      const sections = listSections(fx.db, site!.site);
+      assert.equal(sections.length, 1);
+      assert.equal(sections[0].section, 'videos');
+      assert.equal(sections[0].index_url, feedUrl(ids[index]));
     }
     assert.equal(stub.fetched.filter((url) => url === handle).length, 1);
+    assert.deepEqual(
+      stub.fetched.filter((url) => url.includes('/feeds/videos.xml?channel_id=')),
+      [feedUrl(ids[0]), feedUrl(ids[1])],
+    );
     assert.ok(!stub.fetched.some((url) => /robots\.txt|sitemap/.test(url)));
   } finally {
     stub.restore();
@@ -253,6 +269,7 @@ test('unsupported feed inputs produce guidance without fetching or echoing the U
       ['website', 'https://news.google.com/rss/search?q=topic', 'Alerts', /RSS feed delivery/],
       ['website', 'https://www.google.com/alerts', 'Alerts', /RSS feed delivery/],
       ['website', ALERT_URL, 'Alerts', /Google Alerts/],
+      ['website', 'https://www.google.com./alerts/feeds/synthetic-account/synthetic-private-token', 'Alerts', /Google Alerts/],
       ['google-alerts', 'https://example.test/feed.xml', 'Alerts', /RSS feed delivery/],
       ['google-alerts', 'http://www.google.com/alerts/feeds/synthetic-account/synthetic-private-token', 'Alerts', /HTTPS/],
       ['google-alerts', 'https://google.com/alerts/feeds/synthetic-account/synthetic-private-token', 'Alerts', /HTTPS/],
