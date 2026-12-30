@@ -306,9 +306,9 @@ async function loadOriginRobots(
   fetchFn: typeof globalThis.fetch,
 ): Promise<OriginRobots> {
   const robotsUrl = `${origin}/robots.txt`;
+  if (opts.beforeRequest) await opts.beforeRequest(robotsUrl);
   let res: Response;
   try {
-    if (opts.beforeRequest) await opts.beforeRequest(robotsUrl);
     res = await fetchFn(robotsUrl, {
       headers: {
         'user-agent': opts.userAgent,
@@ -441,9 +441,9 @@ export async function checkAddRobots(
       });
     }
 
+    if (opts.beforeRequest) await opts.beforeRequest(current.href);
     let probe: Response;
     try {
-      if (opts.beforeRequest) await opts.beforeRequest(current.href);
       probe = await fetchFn(current.href, {
         headers: {
           'user-agent': opts.userAgent,

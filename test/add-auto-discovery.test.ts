@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -58,6 +58,42 @@ function stubFetch(routes: (url: string, target?: string) => Response | Promise<
     return await routes(url, target);
   }) as typeof fetch;
   return { fetched, restore: () => void (globalThis.fetch = original) };
+}
+
+async function runOneDelayPerFetch<T>(
+  t: TestContext,
+  promise: Promise<T>,
+  fetched: string[],
+  delayMs: number,
+): Promise<T> {
+  const flush = async (): Promise<void> => {
+    for (let i = 0; i < 10; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  let settled = false;
+  let result!: T;
+  let failure: unknown;
+  promise.then(
+    (value) => { result = value; settled = true; },
+    (error) => { failure = error; settled = true; },
+  );
+  await flush();
+  assert.equal(settled, false, 'add completed before its first pacing delay');
+  assert.equal(fetched.length, 0, 'first request dispatched before its pacing delay');
+  let dispatches = 0;
+  while (!settled) {
+    const before: number = fetched.length;
+    t.mock.timers.tick(delayMs);
+    await flush();
+    assert.equal(
+      fetched.length,
+      before + 1,
+      `expected exactly one request after one ${delayMs}ms pacing delay`,
+    );
+    dispatches++;
+    assert.ok(dispatches < 100, 'pacing loop did not converge');
+  }
+  if (failure) throw failure;
+  return result;
 }
 
 const HOMEPAGE_NO_ARTICLES =
@@ -1186,7 +1222,7 @@ export default { site, discover, parse };
   }
 });
 
-test('section add applies the live sitemap selection to newly qualified sources', async () => {
+test('section add applies the live sitemap selection to newly qualified sources', async (t) => {
   for (const entry of [
     { label: 'unchecked during add', initialSelected: true, liveSelected: false, expectedNewSelected: false },
     { label: 'checked during add', initialSelected: false, liveSelected: true, expectedNewSelected: true },
@@ -1276,7 +1312,8 @@ export default { site, discover, parse };
       assert.deepEqual(stub.fetched, []);
       db.prepare('DELETE FROM sitemap_backoff WHERE host=?').run(host);
 
-      const result = await add(db, config, `${origin}/extra`);
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      const result = await runOneDelayPerFetch(t, add(db, config, `${origin}/extra`), stub.fetched, 2);
       assert.equal(result.newDomain, false);
       assert.equal(result.section, 'extra');
       assert.deepEqual(stub.fetched.slice(0, 3), [`${origin}/robots.txt`, `${origin}/extra`, candidateUrl]);
@@ -1298,6 +1335,7 @@ export default { site, discover, parse };
         entry.label,
       );
     } finally {
+      t.mock.timers.reset();
       stub.restore();
       db.close();
       await removeTempDir(dir);
@@ -2303,7 +2341,7 @@ function pacedStub(host: string, { indexed = false, onFetch }: { indexed?: boole
   });
 }
 
-test('plain Add sleeps once per dispatch from robots through sitemap inventory', async () => {
+test('plain Add sleeps once per dispatch from robots through sitemap inventory', async (t) => {
   const dir = await makeTempDir();
   // A 1 ms band keeps the test fast while still exercising the wrapper:
   // delayBandMs rounds 0.001 s up to a 1 ms sleep per request.
@@ -2318,12 +2356,18 @@ test('plain Add sleeps once per dispatch from robots through sitemap inventory',
     onFetch: () => sleepCountsAtDispatch.push(sleeps.length),
   });
   let siteId = '';
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   try {
-    const result = await add(db, config, 'https://pacedadd.test/news', 'Paced', {
-      onLog: (line) => {
-        if (line.includes('rate-limit: sleeping before request')) sleeps.push(line);
-      },
-    });
+    const result = await runOneDelayPerFetch(
+      t,
+      add(db, config, 'https://pacedadd.test/news', 'Paced', {
+        onLog: (line) => {
+          if (line.includes('rate-limit: sleeping before request')) sleeps.push(line);
+        },
+      }),
+      stub.fetched,
+      1,
+    );
     siteId = result.site;
     assert.deepEqual(stub.fetched.slice(0, 7), [
       'https://pacedadd.test/robots.txt',
@@ -2343,6 +2387,7 @@ test('plain Add sleeps once per dispatch from robots through sitemap inventory',
     assert.equal(sleeps.length, stub.fetched.length);
     assert.ok(stub.fetched.includes('https://pacedadd.test/wp-sitemap.xml'));
   } finally {
+    t.mock.timers.reset();
     stub.restore();
     if (siteId) {
       rmSync(join(ROOT, 'sites', `${siteId}.ts`), { force: true });

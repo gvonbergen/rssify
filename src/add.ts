@@ -827,26 +827,49 @@ export async function add(
       : storedSiteConfig;
     savedArticlePolicy = articlePolicySnapshot(storedSiteConfig);
   }
+  const cooldownFailure = (hostname: string, until: number): AddValidationError => {
+    const retryAt = new Date(until).toISOString();
+    const message = `Publisher sitemap cooldown for ${hostname} is active; retry at or after ${retryAt}`;
+    return new AddValidationError(message, 'publisher sitemap cooldown active');
+  };
   // A prior sitemap 429 applies to the submitted host before any publisher
   // request, even when --force overrides robots rules. Discovery and inventory
   // retain their own checks in case the cooldown changes later in the Add.
   const host = parsedUrl?.hostname;
   const notBefore = host ? sitemapBackoffGet(db, host) : 0;
-  if (notBefore > nowMs()) {
+  if (host && notBefore > nowMs()) {
     const retryAt = new Date(notBefore).toISOString();
     log.push(`host=${host} retryAt=${retryAt} sitemap: registration skipped — host cooldown active`);
     emit?.({ stage: 'sitemap-cooldown' });
-    const message = `Publisher sitemap cooldown for ${host} is active; retry at or after ${retryAt}`;
-    throw new AddValidationError(message, message);
+    throw cooldownFailure(host, notBefore);
   }
+  const assertRequestCooldown = (requestUrl: string): void => {
+    let requestHost: string;
+    try {
+      requestHost = new URL(requestUrl).hostname;
+    } catch {
+      return;
+    }
+    const until = sitemapBackoffGet(db, requestHost);
+    if (until > nowMs()) {
+      const retryAt = new Date(until).toISOString();
+      log.push(`host=${requestHost} retryAt=${retryAt} sitemap: request skipped — host cooldown active`);
+      throw cooldownFailure(requestHost, until);
+    }
+  };
   const resolvedArticle = resolveArticleEngines(config, existingSite ? storedSiteConfig : {});
   if (resolvedArticle.error) throw new Error(resolvedArticle.error);
   const articleEngines = resolvedArticle.engines;
   const engine = config.defaults.engine;
   const band = delayBandMs(mergedSiteConfig, config.defaults.scrape_delay);
   const pacingLog = rateLimitLogger(log);
+  const pace = requestPacer(band, pacingLog);
+  const beforeRequest = async (requestUrl: string): Promise<void> => {
+    await pace(requestUrl);
+    assertRequestCooldown(requestUrl);
+  };
   const makePaced = (b: Backends): Backends =>
-    withRateLimit(b, band, existingSite?.site ?? deriveBaseIdent(url), pacingLog);
+    withRateLimit(b, band, existingSite?.site ?? '', pacingLog, undefined, assertRequestCooldown);
   // robots.txt gate (ADD-TIME ONLY) — runs before ANY discovery or
   // registration side effect (no index fetch, no module writes, no DB rows):
   // a robots.txt that disallows the requested URL refuses the add unless
@@ -857,7 +880,7 @@ export async function add(
   const robots = await checkAddRobots({
     url,
     userAgent: crawlerUserAgent(config),
-    ...(engine === 'plain' ? { beforeRequest: requestPacer(band, pacingLog) } : {}),
+    ...(engine === 'plain' ? { beforeRequest } : {}),
   });
   try {
     enforceAddRobots(robots, { url, force: opts.force, log });
