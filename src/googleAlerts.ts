@@ -12,11 +12,21 @@ function decodeValidEscapes(value: string): string {
   });
 }
 
-export function isGoogleAlertsPage(url: URL): boolean {
+function googleAlertsHost(url: URL): boolean {
   const hostname = url.hostname.replace(/\.+$/, '').toLowerCase();
-  if (hostname !== 'google.com' && hostname !== 'www.google.com') return false;
-  const normalized = decodeValidEscapes(url.pathname).replace(/\/{2,}/g, '/');
-  return /^\/alerts(?:\/|$)/i.test(normalized);
+  return hostname === 'google.com' || hostname === 'www.google.com';
+}
+
+function normalizedAlertsPath(url: URL): string {
+  return decodeValidEscapes(url.pathname).replace(/\/{2,}/g, '/');
+}
+
+export function isGoogleAlertsPage(url: URL): boolean {
+  return googleAlertsHost(url) && /^\/alerts(?:\/|$)/i.test(normalizedAlertsPath(url));
+}
+
+export function isGoogleAlertsFeedPath(url: URL): boolean {
+  return googleAlertsHost(url) && /^\/alerts\/feeds(?:\/|$)/i.test(normalizedAlertsPath(url));
 }
 
 export function isCanonicalGoogleAlertsFeedUrl(value: string): boolean {
@@ -40,7 +50,7 @@ export function registerGoogleAlerts(db: Db, schedule: string, topic: string, fe
     throw new GoogleAlertsRegistrationError('name', 'Enter a topic name containing letters or numbers.');
   }
   if (section.length > 40) {
-    throw new GoogleAlertsRegistrationError('name', 'Enter a topic name with 40 characters or fewer.');
+    throw new GoogleAlertsRegistrationError('name', 'That topic name generates an ID longer than 40 characters. Choose a shorter topic name.');
   }
   // Retain the CLI's existing support for HTTP(S) Atom feed URLs. Admin
   // additionally checks for the Google Alerts URL shape before calling us.

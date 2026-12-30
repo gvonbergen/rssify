@@ -61,7 +61,7 @@ import type {
   SitemapSourceRecord,
   SitemapStore,
 } from './contract.ts';
-import { isGoogleAlertsPage } from './googleAlerts.ts';
+import { isGoogleAlertsFeedPath } from './googleAlerts.ts';
 
 /** Shared module implementing the `youtube-channel` source type: every
  * `rssify add <channel-url>` creates its own site row (config_json carries
@@ -772,7 +772,7 @@ export async function add(
   const emit = opts.onEvent;
 
   const parsedAlertsUrl = URL.parse(url);
-  if (parsedAlertsUrl && isGoogleAlertsPage(parsedAlertsUrl)) {
+  if (parsedAlertsUrl && isGoogleAlertsFeedPath(parsedAlertsUrl)) {
     throw new AddValidationError(
       'private Google Alerts URLs must be registered with `rssify gnews add <topic> <feed-url>`, not the generic add command',
       'register Google Alerts feeds with `rssify gnews add`',

@@ -26,6 +26,7 @@ import { join } from 'node:path';
 import YAML from 'yaml';
 import { createApp } from '../src/server.ts';
 import { DEFAULT_CONFIG, loadConfig, type AppConfig } from '../src/config.ts';
+import { add } from '../src/add.ts';
 import { runSiteScrape } from '../src/scraper.ts';
 import { logger, ROOT } from '../src/logger.ts';
 import { getSite, insertSection, insertSite, listSections, openDb, type Db } from '../src/db.ts';
@@ -227,6 +228,39 @@ test('Google Alerts registers like gnews add and keeps the source URL private', 
     cli.db.close();
     await removeTempDir(fx.dir);
     await removeTempDir(cli.dir);
+  }
+});
+
+test('shared generic add rejects private Alerts feed URLs but not the public Alerts landing page', async () => {
+  const fx = await addFixture();
+  const stub = stubFetch((url) => {
+    if (url === 'https://www.google.com/robots.txt') return new Response('', { status: 404 });
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  try {
+    const privateErr = await add(fx.db, fx.config, ALERT_URL, 'Private Add', { force: true }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    assert.ok(privateErr instanceof Error);
+    assert.match(privateErr.message, /rssify gnews add/);
+    assert.ok(!privateErr.message.includes(ALERT_URL));
+    assert.ok(!privateErr.message.includes('synthetic-account'));
+    assert.ok(!privateErr.message.includes('synthetic-private-token'));
+    assert.deepEqual(stub.fetched, []);
+    assert.equal((fx.db.prepare('SELECT COUNT(*) AS n FROM sites').get() as { n: number }).n, 0);
+
+    const landingErr = await add(fx.db, fx.config, 'https://www.google.com/alerts', 'Public Alerts', { force: true }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    assert.ok(landingErr instanceof Error);
+    assert.doesNotMatch(landingErr.message, /rssify gnews add/);
+    assert.ok(stub.fetched.includes('https://www.google.com/robots.txt'));
+  } finally {
+    stub.restore();
+    fx.db.close();
+    await removeTempDir(fx.dir);
   }
 });
 
