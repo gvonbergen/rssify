@@ -7,8 +7,9 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.ts';
 import { ROOT } from '../src/logger.ts';
-import { getSite, insertSection, insertSite, listSections, listSitemapSources, openDb, sitemapBackoffGet, updateSiteConfig, updateSitemapSourceSelections, upsertSitemapSources } from '../src/db.ts';
+import { getSite, insertSection, insertSite, listSections, listSitemapSources, openDb, sitemapBackoffGet, sitemapBackoffSet, updateSiteConfig, updateSitemapSourceSelections, upsertSitemapSources } from '../src/db.ts';
 import { runSiteScrape } from '../src/scraper.ts';
+import { getAddJob, startAdd } from '../src/admin/addJobs.ts';
 import { makeTempDir, openTempDb, removeTempDir, sectionRow, siteRow } from './helpers.ts';
 
 /**
@@ -57,6 +58,86 @@ function stubFetch(routes: (url: string, target?: string) => Response | Promise<
     return await routes(url, target);
   }) as typeof fetch;
   return { fetched, restore: () => void (globalThis.fetch = original) };
+}
+
+async function runOneDelayPerFetch<T>(
+  start: () => Promise<T>,
+  fetched: string[],
+  delayMs: number,
+): Promise<T> {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map<number, { due: number; fn: () => void }>();
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    const id = nextId++;
+    timers.set(id, { due: now + Number(ms ?? 0), fn: () => fn(...args) });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  }) as unknown as typeof setTimeout;
+  globalThis.clearTimeout = ((id: unknown) => {
+    timers.delete(Number(id));
+  }) as typeof clearTimeout;
+
+  const flush = async (): Promise<void> => {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  const waitFor = async (condition: () => boolean): Promise<void> => {
+    for (let i = 0; i < 10000 && !condition(); i++) await flush();
+    assert.ok(condition(), 'timed out waiting for the next pacing timer');
+  };
+  const earliestTimer = (): [number, { due: number; fn: () => void }] | undefined => {
+    let earliest: [number, { due: number; fn: () => void }] | undefined;
+    for (const entry of timers) {
+      if (!earliest || entry[1].due < earliest[1].due) earliest = entry;
+    }
+    return earliest;
+  };
+
+  let settled = false;
+  let result!: T;
+  let failure: unknown;
+  const promise = start();
+  promise.then(
+    (value) => { result = value; settled = true; },
+    (error) => { failure = error; settled = true; },
+  );
+  try {
+    let completed = 0;
+    await waitFor(() => timers.size > 0 || settled);
+    assert.equal(settled, false, 'add completed before its first pacing delay');
+    assert.equal(fetched.length, 0, 'first request dispatched before its pacing delay');
+    let dispatches = 0;
+    while (!settled) {
+      await waitFor(() => timers.size > 0 || settled);
+      assert.equal(fetched.length, completed, 'request dispatched between pacing boundaries');
+      if (settled) break;
+      const timer = earliestTimer();
+      assert.ok(timer, 'expected a pending pacing timer');
+      const [id, entry] = timer;
+      assert.equal(entry.due - now, delayMs, `expected a ${delayMs}ms pacing delay`);
+      now = entry.due - 1;
+      assert.equal(fetched.length, completed, `request dispatched before ${delayMs}ms pacing delay`);
+      now = entry.due;
+      timers.delete(id);
+      entry.fn();
+      await flush();
+      completed++;
+      assert.equal(
+        fetched.length,
+        completed,
+        `expected exactly one request at the ${delayMs}ms pacing boundary`,
+      );
+      dispatches++;
+      assert.ok(dispatches < 100, 'pacing loop did not converge');
+    }
+    assert.equal(fetched.length, completed, 'request dispatched without pacing');
+    if (failure) throw failure;
+    return result;
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+  }
 }
 
 const HOMEPAGE_NO_ARTICLES =
@@ -412,10 +493,13 @@ test('add attributes an empty advertised sitemap to its advertised URL', async (
   }
 });
 
-test('add classifies a throttled sitemap probe instead of reporting no verdict', async () => {
+test('add reports sitemap throttling and blocks preflight until the host cooldown expires', async (t) => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine: 'plain' });
   const stub = stubFetch((url) => {
+    if (url === 'https://other.test/robots.txt') {
+      return new Response('User-agent: *\nDisallow: /news', { status: 200 });
+    }
     if (url === 'https://throttled.test/robots.txt') return new Response('', { status: 404 });
     if (url === 'https://throttled.test/news') {
       return new Response(HOMEPAGE_NO_ARTICLES, {
@@ -424,7 +508,7 @@ test('add classifies a throttled sitemap probe instead of reporting no verdict',
       });
     }
     if (url === 'https://throttled.test/sitemap.xml') {
-      return new Response('Too Many Requests', { status: 429 });
+      return new Response('Too Many Requests', { status: 429, headers: { 'Retry-After': '60' } });
     }
     throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
   });
@@ -438,6 +522,25 @@ test('add classifies a throttled sitemap probe instead of reporting no verdict',
         return true;
       },
     );
+    const until = sitemapBackoffGet(db, 'throttled.test');
+    assert.ok(until > Date.now());
+    const retryAt = new Date(until).toISOString();
+    const requestsBeforeRetry = stub.fetched.length;
+    const url = 'https://throttled.test/news';
+    assert.deepEqual(startAdd(db, config, url, 'Throttled', true), { status: 'started' });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const job = getAddJob(url);
+    assert.equal(job?.state, 'failed');
+    assert.ok(job.error?.includes(`retry at or after ${retryAt}`));
+    assert.ok(job.log.some((line) => line.includes(`retryAt=${retryAt}`)));
+    assert.deepEqual(stub.fetched.slice(requestsBeforeRetry), []);
+
+    await assert.rejects(add(db, config, 'https://other.test/news', 'Other'), /robots\.txt/);
+    assert.deepEqual(stub.fetched.slice(requestsBeforeRetry), ['https://other.test/robots.txt']);
+
+    t.mock.timers.enable({ apis: ['Date'], now: until });
+    await assert.rejects(add(db, config, url, 'Throttled'), /answered HTTP 429/);
+    assert.equal(stub.fetched[requestsBeforeRetry + 1], 'https://throttled.test/robots.txt');
     assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
   } finally {
     stub.restore();
@@ -1194,6 +1297,7 @@ export default { site, discover, parse };
     let updated = false;
     const stub = stubFetch(async (url) => {
       if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+      if (url === `${origin}/extra`) return new Response('');
       if (url === candidateUrl) {
         if (!updated) {
           updated = true;
@@ -1222,7 +1326,10 @@ export default { site, discover, parse };
       insertSite(db, {
         ...siteRow(ident),
         url: origin,
-        config_json: JSON.stringify({ template: 'generic', extract: { mode: 'auto' } }),
+        config_json: JSON.stringify({
+          template: 'generic', extract: { mode: 'auto' },
+          scrape_delay: { lower_sec: 0.002, upper_sec: 0.002 },
+        }),
         module_path: modulePath,
       });
       insertSection(db, sectionRow(ident, 'news'));
@@ -1243,7 +1350,19 @@ export default { site, discover, parse };
           lastSeenAt: 1,
         },
       ]);
-      const result = await add(db, config, `${origin}/extra`);
+      const until = Date.now() + 60_000;
+      sitemapBackoffSet(db, host, until);
+      await assert.rejects(add(db, config, `${origin}/extra`), /sitemap cooldown/);
+      assert.deepEqual(stub.fetched, []);
+      db.prepare('DELETE FROM sitemap_backoff WHERE host=?').run(host);
+
+      const result = await runOneDelayPerFetch(() => add(db, config, `${origin}/extra`), stub.fetched, 2);
+      assert.equal(result.newDomain, false);
+      assert.equal(result.section, 'extra');
+      assert.deepEqual(stub.fetched.slice(0, 3), [`${origin}/robots.txt`, `${origin}/extra`, candidateUrl]);
+      const pacing = result.log.filter((line) => line.includes('rate-limit: sleeping before request'));
+      assert.equal(pacing.length, stub.fetched.length);
+      assert.ok(pacing.every((line) => line.includes('delayMs=2 ')));
       assert.equal(
         result.sitemapSources?.find((s) => s.url === newSitemapUrl)?.selected,
         entry.expectedNewSelected,
@@ -2222,10 +2341,26 @@ const PACED_INDEX_HTML =
 const pacedArticleHtml = (name: string) =>
   `<html><head><title>${name}</title></head><body><article><p>${name} body text for the parse validation run.</p></article></body></html>`;
 
-function pacedStub(host: string) {
+function pacedStub(host: string, { indexed = false, onFetch }: { indexed?: boolean; onFetch?: () => void } = {}) {
+  const origin = `https://${host}`;
+  const children = ['alpha', 'beta', 'gamma'];
   return stubFetch((url) => {
-    if (url === `https://${host}/robots.txt`) {
-      return new Response('User-agent: *\nDisallow:\n', { status: 200 });
+    onFetch?.();
+    if (url === `${origin}/robots.txt`) {
+      return new Response(`User-agent: *\nDisallow:\n${indexed ? `Sitemap: ${origin}/advertised.xml\n` : ''}`);
+    }
+    if (indexed && url === `${origin}/advertised.xml`) {
+      return new Response(`<sitemapindex>${children.map((name) =>
+        `<sitemap><loc>${origin}/${name}.xml</loc></sitemap>`).join('')}</sitemapindex>`, {
+        headers: { 'content-type': 'application/xml' },
+      });
+    }
+    const child = children.find((name) => url === `${origin}/${name}.xml`);
+    if (indexed && child) {
+      const day = children.indexOf(child) + 1;
+      return new Response(`<urlset><url><loc>${origin}/news/2026-08-0${day}/${child}</loc><lastmod>2026-08-0${day}</lastmod></url></urlset>`, {
+        headers: { 'content-type': 'application/xml' },
+      });
     }
     if (url === `https://${host}/news`) {
       return new Response(PACED_INDEX_HTML, { status: 200, headers: { 'content-type': 'text/html' } });
@@ -2248,7 +2383,7 @@ function pacedStub(host: string) {
   });
 }
 
-test('add-time discovery paces its sitemap requests with the effective page delay', async () => {
+test('plain Add sleeps once per dispatch from robots through sitemap inventory', async () => {
   const dir = await makeTempDir();
   // A 1 ms band keeps the test fast while still exercising the wrapper:
   // delayBandMs rounds 0.001 s up to a 1 ms sleep per request.
@@ -2256,26 +2391,448 @@ test('add-time discovery paces its sitemap requests with the effective page dela
     engine: 'plain',
     scrape_delay: { lower_sec: 0.001, upper_sec: 0.001 },
   });
-  const stub = pacedStub('pacedadd.test');
+  const sleeps: string[] = [];
+  const sleepCountsAtDispatch: number[] = [];
+  const stub = pacedStub('pacedadd.test', {
+    indexed: true,
+    onFetch: () => sleepCountsAtDispatch.push(sleeps.length),
+  });
   let siteId = '';
   try {
-    const result = await add(db, config, 'https://pacedadd.test/news', 'Paced');
+    const result = await runOneDelayPerFetch(
+      () => add(db, config, 'https://pacedadd.test/news', 'Paced', {
+        onLog: (line) => {
+          if (line.includes('rate-limit: sleeping before request')) sleeps.push(line);
+        },
+      }),
+      stub.fetched,
+      1,
+    );
     siteId = result.site;
-    // The shared rate-limit wrapper logged a pacing sleep before each
-    // sitemap probe — the wrapper is the only pacer on the add path.
-    const pacing = result.log.filter((l) => l.includes('rate-limit: sleeping before request'));
-    for (const path of ['sitemap.xml', 'sitemap_index.xml', 'wp-sitemap.xml']) {
-      assert.ok(
-        pacing.some((l) => l.includes(`url=https://pacedadd.test/${path}`)),
-        `expected a pacing sleep before ${path}; log: ${result.log.join('\n')}`,
-      );
+    assert.deepEqual(stub.fetched.slice(0, 7), [
+      'https://pacedadd.test/robots.txt',
+      'https://pacedadd.test/news', // robots redirect probe
+      'https://pacedadd.test/news', // Mode A snapshot
+      'https://pacedadd.test/advertised.xml',
+      'https://pacedadd.test/alpha.xml',
+      'https://pacedadd.test/beta.xml',
+      'https://pacedadd.test/gamma.xml',
+    ]);
+    for (const name of ['alpha', 'beta', 'gamma']) {
+      const url = `https://pacedadd.test/${name}.xml`;
+      assert.equal(stub.fetched.filter((fetched) => fetched === url).length, 1, url);
+      assert.equal(result.sitemapSources?.find((source) => source.url === url)?.selected, true, url);
     }
+    assert.deepEqual(sleepCountsAtDispatch, stub.fetched.map((_, i) => i + 1));
+    assert.equal(sleeps.length, stub.fetched.length);
+    assert.ok(stub.fetched.includes('https://pacedadd.test/wp-sitemap.xml'));
   } finally {
     stub.restore();
     if (siteId) {
       rmSync(join(ROOT, 'sites', `${siteId}.ts`), { force: true });
       rmSync(join(ROOT, 'sites', `${siteId}.config.json`), { force: true });
     }
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('plain Add rechecks sitemap cooldown after the preflight pacing wait', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, {
+    engine: 'plain',
+    scrape_delay: { lower_sec: 0.001, upper_sec: 0.001 },
+  });
+  const host = 'cooldown-during-wait.test';
+  const origin = `https://${host}`;
+  const stub = stubFetch((url) => {
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map<number, { due: number; fn: () => void }>();
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    const id = nextId++;
+    timers.set(id, { due: now + Number(ms ?? 0), fn: () => fn(...args) });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  }) as unknown as typeof setTimeout;
+  globalThis.clearTimeout = ((id: unknown) => {
+    timers.delete(Number(id));
+  }) as typeof clearTimeout;
+  const flush = async (): Promise<void> => {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  let failure: unknown;
+  try {
+    const promise = add(db, config, `${origin}/news`, 'Cooldown').catch((e: unknown) => {
+      failure = e;
+    });
+    for (let i = 0; i < 10000 && timers.size === 0 && failure === undefined; i++) await flush();
+    assert.ok(timers.size > 0, 'expected a pending preflight pacing timer');
+    sitemapBackoffSet(db, host, Date.now() + 60_000);
+    const entry = [...timers.values()].sort((a, b) => a.due - b.due)[0];
+    now = entry.due;
+    timers.clear();
+    entry.fn();
+    await promise;
+    assert.match(String((failure as Error)?.message ?? ''), /sitemap cooldown/);
+    assert.deepEqual(stub.fetched, []);
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('plain Add snapshot pacing omits the submitted URL', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, {
+    engine: 'plain',
+    scrape_delay: { lower_sec: 0.001, upper_sec: 0.001 },
+  });
+  const host = 'redacted-add.test';
+  const origin = `https://${host}`;
+  const submittedUrl = `${origin}/news?token=secret-token`;
+  const stub = stubFetch((url) => {
+    if (url === `${origin}/robots.txt`) return new Response('User-agent: *\nDisallow:\n');
+    if (url === submittedUrl || url === `${origin}/news`) {
+      return new Response(PACED_INDEX_HTML, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (
+      url === `${origin}/sitemap.xml` ||
+      url === `${origin}/sitemap_index.xml` ||
+      url === `${origin}/wp-sitemap.xml`
+    ) {
+      return new Response('', { status: 404 });
+    }
+    const articleMatch = url.match(new RegExp(`^https://${host}/news/2026-08-0[1-3]/([a-z]+)$`));
+    if (articleMatch) {
+      return new Response(pacedArticleHtml(articleMatch[1]), {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  let siteId = '';
+  try {
+    const result = await runOneDelayPerFetch(
+      () => add(db, config, submittedUrl, 'Redacted'),
+      stub.fetched,
+      1,
+    );
+    siteId = result.site;
+    assert.ok(stub.fetched.includes(submittedUrl));
+    assert.ok(result.log.some((line) => line.includes('rate-limit: sleeping before request')));
+    assert.ok(!result.log.some((line) => line.includes('rate-limit') && line.includes('secret-token')));
+    assert.ok(result.log.some((line) => line.includes('[private feed URL]')));
+  } finally {
+    stub.restore();
+    if (siteId) {
+      rmSync(join(ROOT, 'sites', `${siteId}.ts`), { force: true });
+      rmSync(join(ROOT, 'sites', `${siteId}.config.json`), { force: true });
+    }
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('non-plain Add does not apply the plain sitemap cooldown guard', async () => {
+  const id = randomUUID().slice(0, 8);
+  const host = `firecrawl-cooldown-${id}.test`;
+  const origin = `https://${host}`;
+  const candidateUrl = `${origin}/news/2026-08-12/alpha-story`;
+  const ident = `fm-firecrawl-cooldown-${id}`;
+  const modulePath = `sites/${ident}.ts`;
+  const articleHtml = `<html><head><title>Story</title><meta property="article:published_time" content="2026-08-12T00:00:00Z"></head><body><article><p>${'A substantial report about payment technology and markets today. '.repeat(12)}</p></article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'firecrawl' });
+  config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+  config.backends.firecrawl.api_key = '';
+  const source = `import { fetchHtml } from '../src/extract/generic.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = '${ident}';
+export async function discover(_ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  return [{ url: '${candidateUrl}', hintTitle: 'Story' }];
+}
+export async function parse(_ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: item.hintTitle || '', html: await fetchHtml(backends, 'plain', item.url) };
+}
+export default { site, discover, parse };
+`;
+  const stub = stubFetch((url) => {
+    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    if (url === `${origin}/extra`) return new Response('', { status: 404 });
+    if (url === candidateUrl) {
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (url === 'http://firecrawl.test:3002/v2/scrape') {
+      return Response.json({ data: { html: '', metadata: { statusCode: 404 } } });
+    }
+    if (
+      url === `${origin}/sitemap.xml` ||
+      url === `${origin}/sitemap_index.xml` ||
+      url === `${origin}/wp-sitemap.xml`
+    ) {
+      return new Response('', { status: 404 });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  let created = false;
+  try {
+    await writeFile(modulePath, source, { encoding: 'utf8', flag: 'wx' });
+    created = true;
+    insertSite(db, {
+      ...siteRow(ident),
+      url: origin,
+      config_json: JSON.stringify({ template: 'generic', extract: { mode: 'auto' } }),
+      module_path: modulePath,
+    });
+    insertSection(db, sectionRow(ident, 'news'));
+    sitemapBackoffSet(db, host, Date.now() + 60_000);
+    const result = await add(db, config, `${origin}/extra`);
+    assert.equal(result.section, 'extra');
+    assert.ok(stub.fetched.includes(candidateUrl));
+  } finally {
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+    if (created) rmSync(join(ROOT, modulePath), { force: true });
+  }
+});
+
+test('plain Add stops sampling on a cooldown refusal without provider fallback', async () => {
+  const id = randomUUID().slice(0, 8);
+  const host = `sample-cooldown-${id}.test`;
+  const origin = `https://${host}`;
+  const candidateUrl = `${origin}/news/2026-08-12/alpha-story`;
+  const ident = `fm-sample-cooldown-${id}`;
+  const modulePath = `sites/${ident}.ts`;
+  const articleHtml = `<html><head><title>Story</title><meta property="article:published_time" content="2026-08-12T00:00:00Z"></head><body><article><p>${'A substantial report about payment technology and markets today. '.repeat(12)}</p></article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, {
+    engine: 'plain',
+    engine_priority: ['plain', 'firecrawl'],
+    scrape_delay: { lower_sec: 0.001, upper_sec: 0.001 },
+  });
+  config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+  config.backends.firecrawl.api_key = '';
+  const source = `import { fetchHtml } from '../src/extract/generic.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = '${ident}';
+export async function discover(_ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  return [{ url: '${candidateUrl}', hintTitle: 'Story' }];
+}
+export async function parse(ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: item.hintTitle || '', html: await fetchHtml(backends, ctx.engine ?? 'plain', item.url) };
+}
+export default { site, discover, parse };
+`;
+  const firecrawlTargets: string[] = [];
+  const stub = stubFetch((url, target) => {
+    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    if (url === `${origin}/extra`) return new Response('', { status: 404 });
+    if (url === candidateUrl) {
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (url === 'http://firecrawl.test:3002/v2/scrape') {
+      firecrawlTargets.push(String(target));
+      return Response.json({ data: { html: articleHtml, metadata: {} } });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map<number, { due: number; fn: () => void }>();
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    const id = nextId++;
+    timers.set(id, { due: now + Number(ms ?? 0), fn: () => fn(...args) });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  }) as unknown as typeof setTimeout;
+  globalThis.clearTimeout = ((id: unknown) => {
+    timers.delete(Number(id));
+  }) as typeof clearTimeout;
+  const flush = async (): Promise<void> => {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  const waitFor = async (condition: () => boolean): Promise<void> => {
+    for (let i = 0; i < 10000 && !condition(); i++) await flush();
+    assert.ok(condition(), 'timed out waiting for the next pacing timer');
+  };
+  const fireEarliest = async (): Promise<void> => {
+    let earliest: [number, { due: number; fn: () => void }] | undefined;
+    for (const entry of timers) {
+      if (!earliest || entry[1].due < earliest[1].due) earliest = entry;
+    }
+    assert.ok(earliest, 'expected a pending pacing timer');
+    const [id, entry] = earliest;
+    now = entry.due;
+    timers.delete(id);
+    entry.fn();
+    await flush();
+  };
+  let created = false;
+  let failure: unknown;
+  let settled = false;
+  try {
+    await writeFile(modulePath, source, { encoding: 'utf8', flag: 'wx' });
+    created = true;
+    insertSite(db, {
+      ...siteRow(ident),
+      url: origin,
+      config_json: JSON.stringify({ template: 'generic', extract: { mode: 'auto' } }),
+      module_path: modulePath,
+    });
+    insertSection(db, sectionRow(ident, 'news'));
+    const promise = add(db, config, `${origin}/extra`).then(
+      () => { settled = true; },
+      (e: unknown) => { failure = e; settled = true; },
+    );
+    for (let i = 0; i < 2; i++) {
+      await waitFor(() => timers.size > 0 || settled);
+      assert.equal(settled, false);
+      await fireEarliest();
+    }
+    await waitFor(() => timers.size > 0 || settled);
+    assert.equal(settled, false);
+    sitemapBackoffSet(db, host, Date.now() + 60_000);
+    await fireEarliest();
+    for (let i = 0; i < 100 && !settled; i++) {
+      if (timers.size > 0) assert.fail('unexpected pacing timer after cooldown refusal');
+      await flush();
+    }
+    assert.ok(settled, 'Add did not settle after cooldown refusal');
+    await promise;
+    assert.match(String((failure as unknown as Error)?.message ?? ''), /sitemap cooldown/);
+    assert.ok(!stub.fetched.includes(candidateUrl));
+    assert.deepEqual(firecrawlTargets, []);
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+    if (created) rmSync(join(ROOT, modulePath), { force: true });
+  }
+});
+
+test('plain Add propagates a cooldown refusal from generic pagination without sampling', async () => {
+  const id = randomUUID().slice(0, 8);
+  const host = `pagination-cooldown-${id}.test`;
+  const origin = `https://${host}`;
+  const ident = `pagination-cooldown-${id}`;
+  const listingUrl = `${origin}/news`;
+  const followUrl = `${origin}/news/page/2`;
+  const articles = ['alpha', 'beta', 'gamma'].map((name) => `${origin}/news/2026-08-0${['alpha', 'beta', 'gamma'].indexOf(name) + 1}/${name}`);
+  const listingHtml = `<html><head><title>Listings</title></head><body>
+${articles.map((url, i) => `<a href="${url}">A substantial headline about payment technology ${i}</a>`).join('\n')}
+<a href="/news/page/2">Next page</a>
+</body></html>`;
+  const articleHtml = `<html><head><title>Story</title><meta property="article:published_time" content="2026-08-12T00:00:00Z"></head><body><article><p>${'A substantial report about payment technology and markets today. '.repeat(12)}</p></article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, {
+    engine: 'plain',
+    engine_priority: ['plain', 'firecrawl'],
+    scrape_delay: { lower_sec: 0.001, upper_sec: 0.001 },
+  });
+  config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+  config.backends.firecrawl.api_key = '';
+  let listingFetches = 0;
+  let followFetches = 0;
+  const articleRequests: string[] = [];
+  const firecrawlTargets: string[] = [];
+  const stub = stubFetch((url, target) => {
+    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    if (url === listingUrl) {
+      listingFetches++;
+      if (listingFetches === 3) sitemapBackoffSet(db, host, Date.now() + 60_000);
+      return new Response(listingHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (url === followUrl) {
+      followFetches++;
+      return new Response(listingHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (url === 'http://firecrawl.test:3002/v2/scrape') {
+      firecrawlTargets.push(String(target));
+      return Response.json({ data: { html: articleHtml, metadata: {} } });
+    }
+    if (articles.includes(url)) {
+      articleRequests.push(url);
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (
+      url === `${origin}/sitemap.xml` ||
+      url === `${origin}/sitemap_index.xml` ||
+      url === `${origin}/wp-sitemap.xml`
+    ) {
+      return new Response('', { status: 404 });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map<number, { due: number; fn: () => void }>();
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    const timerId = nextId++;
+    timers.set(timerId, { due: now + Number(ms ?? 0), fn: () => fn(...args) });
+    return timerId as unknown as ReturnType<typeof setTimeout>;
+  }) as unknown as typeof setTimeout;
+  globalThis.clearTimeout = ((timerId: unknown) => {
+    timers.delete(Number(timerId));
+  }) as typeof clearTimeout;
+  const flush = async (): Promise<void> => {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  const waitFor = async (condition: () => boolean): Promise<void> => {
+    for (let i = 0; i < 10000 && !condition(); i++) await flush();
+    assert.ok(condition(), 'timed out waiting for the next pacing timer');
+  };
+  const fireEarliest = async (): Promise<void> => {
+    let earliest: [number, { due: number; fn: () => void }] | undefined;
+    for (const entry of timers) {
+      if (!earliest || entry[1].due < earliest[1].due) earliest = entry;
+    }
+    assert.ok(earliest, 'expected a pending pacing timer');
+    const [timerId, entry] = earliest;
+    now = entry.due;
+    timers.delete(timerId);
+    entry.fn();
+    await flush();
+  };
+  let failure: unknown;
+  let settled = false;
+  try {
+    const promise = add(db, config, listingUrl, 'Pagination Cooldown').then(
+      () => { settled = true; },
+      (e: unknown) => { failure = e; settled = true; },
+    );
+    let steps = 0;
+    while (!settled) {
+      await waitFor(() => timers.size > 0 || settled);
+      if (settled) break;
+      await fireEarliest();
+      steps++;
+      assert.ok(steps < 100, 'pacing loop did not converge');
+    }
+    await promise;
+    assert.match(String((failure as unknown as Error)?.message ?? ''), /sitemap cooldown/);
+    assert.equal(followFetches, 0);
+    assert.deepEqual(articleRequests, []);
+    assert.deepEqual(firecrawlTargets, []);
+    assert.deepEqual(db.prepare('SELECT site FROM sites').all(), []);
+    assert.equal(readdirSync(join(ROOT, 'sites')).some((f) => f.startsWith(ident)), false);
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    stub.restore();
     db.close();
     await removeTempDir(dir);
   }

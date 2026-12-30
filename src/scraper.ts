@@ -32,6 +32,7 @@ import { cleanHtmlAsync } from './cleanRunner.ts';
 import { load } from 'cheerio';
 import { isEligiblePublishedDate, normalizeUrl, sha1, nowMs } from './util.ts';
 import { GOOGLE_ALERTS_SITE } from './googleAlerts.ts';
+import { LocalDispatchCooldownError } from './contract.ts';
 import { ROOT, siteLogger, type Logger } from './logger.ts';
 import { choosePublishedDate } from './extract/generic.ts';
 import { reprofileSite, GENERIC_TEMPLATE, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
@@ -197,21 +198,9 @@ function extractStatus(msg: string): string | undefined {
   return (msg.match(/\b[45]\d\d\b/g) || []).at(-1);
 }
 
-/**
- * Wrap the backends handed to a module so every request is preceded by a random
- * sleep in the site's band and each outcome is logged (delay, latency, bytes,
- * status). Throttling responses surface as warnings so you can tune the band.
- */
-export function withRateLimit(
-  backends: Backends,
-  band: DelayBand,
-  site: string,
-  log: Logger,
-  privateUrls?: ReadonlySet<string>,
-): Backends {
-  if (band.lowerMs <= 0 && band.upperMs <= 0) return backends;
-
-  const before = async (url: string) => {
+/** Shared pre-request delay for backend calls and plain Add preflight. */
+export function requestPacer(band: DelayBand, log: Pick<Logger, 'info'>, privateUrls?: ReadonlySet<string>) {
+  return async (url: string): Promise<number> => {
     const ms = randomMs(band.lowerMs, band.upperMs);
     if (ms > 0) {
       log.info(
@@ -222,14 +211,33 @@ export function withRateLimit(
     }
     return ms;
   };
-  const after = (url: string, ms: number, ok: boolean, extra: Record<string, unknown>) => {
+}
+
+/**
+ * Wrap the backends handed to a module so every request is preceded by a random
+ * sleep in the site's band and each outcome is logged (delay, latency, bytes,
+ * status). Throttling responses surface as warnings so you can tune the band.
+ */
+export function withRateLimit(
+  backends: Backends,
+  band: DelayBand,
+  site: string,
+  log: Pick<Logger, 'info' | 'warn'>,
+  privateUrls?: ReadonlySet<string>,
+): Backends {
+  if (band.lowerMs <= 0 && band.upperMs <= 0) return backends;
+
+  const before = requestPacer(band, log, privateUrls);
+  const after = (url: string, ms: number, ok: boolean, extra: Record<string, unknown>, err?: unknown) => {
     const msg = String(extra.err ?? '');
     const status = extractStatus(msg);
     if (privateUrls?.has(url)) {
       url = '[private feed URL]';
       if (!ok) extra = { ...extra, err: 'Private feed request failed' };
     }
-    if (extra.deferred === true) {
+    if (!ok && err instanceof LocalDispatchCooldownError) {
+      log.info({ url, delayMs: ms, ...extra }, 'rate-limit: request skipped — host cooldown active');
+    } else if (extra.deferred === true) {
       const { deferred: _deferred, deferredReason, ...rest } = extra;
       log.info(
         { url, delayMs: ms, ...rest },
@@ -263,7 +271,7 @@ export function withRateLimit(
           ...(isArticleDeferredError(e)
             ? { deferred: true, ...(e.reason === 'exhausted' ? { deferredReason: 'exhausted' } : {}) }
             : {}),
-        });
+        }, e);
         throw e;
       }
     };
@@ -284,7 +292,7 @@ export function withRateLimit(
           ...(isArticleDeferredError(e)
             ? { deferred: true, ...(e.reason === 'exhausted' ? { deferredReason: 'exhausted' } : {}) }
             : {}),
-        });
+        }, e);
         throw e;
       }
     };
@@ -303,7 +311,7 @@ export function withRateLimit(
         after(url, ms, true, { latencyMs: Date.now() - t0, bytes: res.body?.length ?? 0 });
         return res;
       } catch (e) {
-        after(url, ms, false, { latencyMs: Date.now() - t0, err: String((e as Error)?.message ?? e) });
+        after(url, ms, false, { latencyMs: Date.now() - t0, err: String((e as Error)?.message ?? e) }, e);
         throw e;
       }
     };

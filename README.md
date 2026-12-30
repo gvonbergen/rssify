@@ -168,9 +168,11 @@ host throttling: further probes stop, a short per-host cooldown (the server's
 `Retry-After` when usable) is persisted across runs, and the listing fallback
 is skipped while the cooldown is active. During add-time inventory, sitemap XML
 already downloaded (for example sampled index children) is still processed and
-used for source selection after such a 429, without making additional requests. Add-time discovery reuses the same
-page-fetch pacing (the `scrape_delay` band via the shared rate-limit wrapper)
-as runtime scrapes.
+used for source selection after such a 429, without making additional requests.
+Plain Add applies the same page-fetch pacing (the `scrape_delay` band via the
+shared rate-limit wrapper) throughout registration, including robots.txt
+preflight, the snapshot, discovery and inventory, and checks the submitted
+host's saved sitemap cooldown before sending any publisher request.
 
 ```sh
 # Add a site (new domain) — the app auto-discovers its layout:

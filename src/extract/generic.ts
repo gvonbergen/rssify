@@ -1,3 +1,4 @@
+import { LocalDispatchCooldownError } from '../contract.ts';
 import type {
   Article,
   Backends,
@@ -102,8 +103,9 @@ export function createGenericScraper(site: string): SiteScraper {
       // /wp-sitemap.xml locations. Falls through (null) only when every
       // source is exhausted — the listing crawl below is then the unchanged
       // legacy discovery. An EMPTY (non-null) result means the host is in a
-      // throttle backoff (HTTP 429): the listing crawl must be skipped too.
-      // Never throws.
+      // throttle backoff (HTTP 429) or active cooldown: the listing crawl
+      // must be skipped too. LocalDispatchCooldownError from an Add-time
+      // dispatch refusal propagates.
       const fromSitemap = await discoverFromSitemap(ctx, backends, section, max);
       if (fromSitemap) return fromSitemap;
 
@@ -144,6 +146,7 @@ export function createGenericScraper(site: string): SiteScraper {
             pageStatus = 200;
           }
         } catch (e) {
+          if (e instanceof LocalDispatchCooldownError) throw e;
           if (isIndex) throw e;
           // The plain engine reports the status in the error message
           // ("plain fetch <url> -> 404").
