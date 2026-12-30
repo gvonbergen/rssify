@@ -1399,7 +1399,10 @@ export interface SitemapInventoryOptions {
  * index's document order), and records EVERY child of a probed index as an
  * inventory row — unprobed children stay honest unverified candidates. It
  * classifies language/content and persists verification state. It never
- * crawls article pages. Automatic selection (new rows only, `autoSelect`
+ * crawls article pages. After a 429 stops live probing, previously downloaded
+ * XML (the probe cache) is still processed without any new fetch, so cached
+ * children can be classified and selected while the throttle is still
+ * persisted and rethrown. Automatic selection (new rows only, `autoSelect`
  * runs) requires credible article-date evidence: a date in the entry URLs
  * themselves — never `<lastmod>` (alone or in aggregate), a filename hint,
  * an unknown type, or an unknown language. Existing selections are

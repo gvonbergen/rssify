@@ -166,7 +166,9 @@ any saved selection scrapes its listing page until sources are explicitly
 selected in Admin. A target-site HTTP 429 on a sitemap source is treated as
 host throttling: further probes stop, a short per-host cooldown (the server's
 `Retry-After` when usable) is persisted across runs, and the listing fallback
-is skipped while the cooldown is active. Add-time discovery reuses the same
+is skipped while the cooldown is active. During add-time inventory, sitemap XML
+already downloaded (for example sampled index children) is still processed and
+used for source selection after such a 429, without making additional requests. Add-time discovery reuses the same
 page-fetch pacing (the `scrape_delay` band via the shared rate-limit wrapper)
 as runtime scrapes.
 
