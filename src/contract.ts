@@ -326,6 +326,10 @@ export interface Backends {
      *  not-found pages); used by the "follow until 404" discovery mode.
      *  Returns status null when the engine cannot determine it. */
     fetchWithStatus?(url: string): Promise<{ html: string; status: number | null }>;
+    fetchDocument?(
+      url: string,
+      opts?: CamofoxFetchOpts,
+    ): Promise<{ html: string; status: number | null; finalUrl: string | null }>;
   };
   firecrawl: {
     /** Returns HTML (raw when requested) plus the scrape metadata object. */
@@ -341,6 +345,10 @@ export interface Backends {
      * refresh scheduling instead of a silent backend switch.
      */
     fetchConditional?(url: string, opts?: PlainFetchConditionalOpts): Promise<PlainConditionalResult>;
+    fetchDocument?(
+      url: string,
+      opts?: PlainFetchOpts,
+    ): Promise<{ html: string; status: number; finalUrl: string | null }>;
   };
 }
 

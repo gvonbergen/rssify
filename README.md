@@ -239,6 +239,21 @@ cleaned, raw, and metadata files. It does not alter the site, sections,
 schedule, or configuration. `rssify remove` retains its existing whole-site or
 section meaning.
 
+`rssify reprocess <site> --refetch` atomically replaces each existing capture
+file at the same path and restores the previous files on handled failures;
+readers can briefly observe new files with the old database row between the
+rename and metadata commit, and process termination during a refresh is not
+crash-recovered. For an existing capture, replacement is also refused when the
+fetched target fails, its document base or declared story no longer matches the
+stored article, or the cleaned result is a paywall/access-wall/footer stub.
+Replacement is limited to supported local Linux filesystems and basic mode-only
+access (no extended POSIX ACLs), preserves owner/group/mode, and requires direct
+`security.*` attributes to remain unchanged. The check requires Linux with
+`getfacl`/`getfattr` (provided by the `acl` and `attr` packages in the Docker
+image); replacement is refused for unsupported/indeterminate storage, unreadable
+or changed security attributes, or when equivalence cannot be established
+(including on native macOS).
+
 ## robots.txt at add time (`rssify add --force`)
 
 `rssify add` checks the target's `robots.txt` **before** it discovers or

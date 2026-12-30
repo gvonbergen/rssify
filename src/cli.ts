@@ -2,7 +2,7 @@
 // Register the .js→.ts relative-import loader hook before anything loads.
 import './loader.ts';
 import { readFileSync, existsSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Command } from 'commander';
 import { load as cheerioLoad } from 'cheerio';
@@ -27,22 +27,31 @@ import {
 } from './db.ts';
 import { add, RESERVED } from './add.ts';
 import { refreshSiteSitemaps, type SitemapRefreshOutcome } from './sitemap-refresh.ts';
-import { runSiteScrape, withRateLimit, buildBackends, delayBandMs, makeContext, type StoredItemRefresher } from './scraper.ts';
-import { fetchRawArticle } from './articleFetch.ts';
+import { runSiteScrape, withRateLimit, buildBackends, delayBandMs, makeContext, looksLikePictureItem, isPaywalledText, type StoredItemRefresher } from './scraper.ts';
+import { fetchRawArticle, fetchRawArticleWithObservation } from './articleFetch.ts';
+import type { Backends } from './contract.ts';
 import { reprofileSite, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
 import { createApp } from './server.ts';
 import { Scheduler } from './scheduler.ts';
 import { logger, siteLogger, type Logger, ROOT } from './logger.ts';
-import { extractMetadata, withHeroImage } from './clean.ts';
+import { extractMetadata, hasConflictingJsonLdStory, textFromHtml, withHeroImage } from './clean.ts';
 import { cleanHtmlAsync } from './cleanRunner.ts';
 import { sha1, slugify, isEligiblePublishedDate, isValidIdentifier, normalizeUrl, nowMs } from './util.ts';
 import { GOOGLE_ALERTS_SITE, GoogleAlertsRegistrationError, registerGoogleAlerts } from './googleAlerts.ts';
 import { parseGoogleAlertsFeed } from '../sites/googlenews.ts';
 import { validateCron, nextCronRun } from './cron.ts';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
 import type { ItemRow } from './db.ts';
 import { deleteStoredArticle } from './delete-article.ts';
+import { looksLikeJunkBody, looksLikeAccessWall, looksLikeFooterPlate } from './quality.ts';
+import {
+  commitBackfillRawCapture,
+  commitItemFilesAndMetadata,
+  commitLocalItemUpdate,
+  rawFileVersion,
+  type ExistingRawSnapshot,
+  type ItemFileWrite,
+  type RawSnapshot,
+} from './itemCommit.ts';
 
 function withDb<T>(fn: (db: Db, config: ReturnType<typeof loadConfig>) => Promise<T> | T): Promise<T> {
   ensureConfig();
@@ -693,7 +702,7 @@ program
   .command('reprocess')
   .description('Re-clean stored items from saved raw HTML — no re-scrape. Re-runs readability + metadata extraction on data/<site>/<hash>.raw.html and updates content, publish date, and title where they improved.')
   .argument('<site>', 'site identifier')
-  .option('--refetch', 're-fetches each item through the engine (for sites scraped without saved raw)')
+  .option('--refetch', 're-fetches each item through the engine and refreshes existing raw captures')
   .action(async (site: string, opts: { refetch?: boolean }) => {
     await withDb(async (db, config) => {
       const siteRow = getSite(db, site);
@@ -735,9 +744,8 @@ program
         return;
       }
       // Without --refetch, only items saved with raw HTML can be reprocessed
-      // locally. With --refetch, saved raw is irrelevant — every stored item
-      // is re-fetched through the engine (this is the path for sites scraped
-      // before defaults.store_raw was enabled, where raw_path is NULL).
+      // locally. With --refetch, every stored item is re-fetched through the
+      // engine, whether or not it already has a raw capture.
       const rows = (
         opts.refetch
           ? db.prepare('SELECT * FROM items WHERE site=?').all(site)
@@ -759,24 +767,54 @@ program
       let failed = 0;
       for (const row of rows) {
         let raw: string;
+        let expectedRaw: RawSnapshot | undefined;
+        let localRawSnapshot: ExistingRawSnapshot | undefined;
+        let observedCapture: { status: number | null; finalUrl: string | null } | null = null;
+        let backfilledRaw = false;
+        const recordedRawPath = row.raw_path;
+        const engine = opts.refetch ? config.defaults.engine : null;
         if (opts.refetch) {
-          const engine = config.defaults.engine;
+          if (recordedRawPath) {
+            const rawPath = resolve(ROOT, recordedRawPath);
+            try {
+              expectedRaw = { path: rawPath, version: rawFileVersion(rawPath) };
+            } catch (e) {
+              failed++;
+              console.log(`FAIL ${String(e).slice(0, 160)} ${row.url}`);
+              continue;
+            }
+          }
+          const existingCaptureFetch = Boolean(recordedRawPath && expectedRaw && expectedRaw.version !== null);
           try {
-            raw = await fetchRawArticle(backends, engine, row.url);
-            // Persist the freshly fetched raw HTML for raw-page engines so later
-            // reprocess runs are local (sites scraped before defaults.store_raw
-            // was enabled have raw_path NULL). Firecrawl keeps its existing
-            // no-backfill behavior.
-            if (!row.raw_path && engine !== 'firecrawl') {
+            if (existingCaptureFetch) {
+              const fetched = await fetchRawArticleWithObservation(backends, engine as string, row.url);
+              raw = fetched.html;
+              observedCapture = { status: fetched.status, finalUrl: fetched.finalUrl };
+              if (
+                observedCapture.status !== null &&
+                (observedCapture.status < 200 || observedCapture.status >= 300)
+              ) {
+                failed++;
+                console.log(`FAIL refetched target status ${observedCapture.status} ${row.url}`);
+                continue;
+              }
+            } else {
+              raw = await fetchRawArticle(backends, engine as string, row.url);
+            }
+            if (!recordedRawPath && engine !== 'firecrawl') {
               const dataDir = resolve(ROOT, config.storage.data_dir, site);
-              mkdirSync(dataDir, { recursive: true });
               const rawFileName = `${row.hash}.raw.html`;
-              writeFileSync(join(dataDir, rawFileName), raw, 'utf8');
-              db.prepare('UPDATE items SET raw_path=? WHERE site=? AND hash=?').run(
-                join(config.storage.data_dir, site, rawFileName),
-                site,
-                row.hash,
-              );
+              const rawFilePath = join(dataDir, rawFileName);
+              const rawStoredPath = join(config.storage.data_dir, site, rawFileName);
+              const outcome = commitBackfillRawCapture(db, row, rawFilePath, rawStoredPath, raw);
+              if (outcome === 'stale') {
+                failed++;
+                console.log(`FAIL stale item ${row.url}`);
+                continue;
+              }
+              row.raw_path = rawStoredPath;
+              expectedRaw = { path: rawFilePath, version: sha1(raw) };
+              backfilledRaw = true;
             }
           } catch (e) {
             const msg = e instanceof Error ? e.message : String(e);
@@ -796,6 +834,7 @@ program
             continue;
           }
           raw = readFileSync(rawPath, 'utf8');
+          localRawSnapshot = { path: rawPath, version: sha1(raw) };
         }
         try {
           const ext = (siteCfg['extract'] ?? {}) as Record<string, unknown>;
@@ -803,24 +842,152 @@ program
             ? (ext['ad_markers'] as unknown[]).map(String)
             : [];
           const boilerplateMarkers = resolveBoilerplateMarkers(config, siteCfg);
+          const existingRaw: ExistingRawSnapshot | null =
+            recordedRawPath && expectedRaw && expectedRaw.version !== null
+              ? { path: expectedRaw.path, version: expectedRaw.version }
+              : null;
           // Worker-threaded cleaner: jsdom 29 retains one window per parse
           // (~35–40x doc size) even after close()+GC, which is what OOM-crashed
           // whole-backlog reprocess runs. cleanHtmlAsync recycles the worker on
           // a byte/item budget so the leak dies with the worker, not the process.
+          const observedDestination = (() => {
+            const rawUrl = observedCapture?.finalUrl;
+            if (!rawUrl) return null;
+            try {
+              const parsed = new URL(rawUrl);
+              if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+              parsed.hash = '';
+              return parsed.toString();
+            } catch {
+              return null;
+            }
+          })();
+          const guarded = opts.refetch && existingRaw !== null;
+          if (guarded && !observedDestination) {
+            failed++;
+            console.log(`FAIL refetched HTML destination unknown ${row.url}`);
+            continue;
+          }
+          if (guarded) {
+            const documentKey = (value: string): string | null => {
+              try {
+                const parsed = new URL(value);
+                parsed.hash = '';
+                return parsed.toString();
+              } catch {
+                return null;
+              }
+            };
+            const observedKey = documentKey(observedDestination as string);
+            if (!observedKey || observedKey !== documentKey(row.url)) {
+              failed++;
+              console.log(`FAIL refetched redirect changes document base ${row.url}`);
+              continue;
+            }
+          }
           const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, log });
           const meta = extractMetadata(raw, row.url);
+          const newContent = cleaned ? withHeroImage(cleaned.content, meta.image, row.url) : null;
+          if (guarded) {
+            const identityUrl = new URL(observedDestination as string);
+            const canonicalHost = (value: URL): string => value.host.replace(/^www\./i, '');
+            const exactOrigin = (candidate: string | undefined): boolean => {
+              if (!candidate) return false;
+              try {
+                return new URL(candidate).origin === identityUrl.origin;
+              } catch {
+                return false;
+              }
+            };
+            const aliasOrigin = (candidate: string | undefined): boolean => {
+              if (!candidate) return false;
+              try {
+                const parsed = new URL(candidate);
+                return (
+                  parsed.protocol === identityUrl.protocol &&
+                  parsed.port === identityUrl.port &&
+                  canonicalHost(parsed) === canonicalHost(identityUrl)
+                );
+              } catch {
+                return false;
+              }
+            };
+            const equivalentCanonical = (candidate: string): boolean => {
+              try {
+                const normalize = (value: string) => {
+                  const parsed = new URL(normalizeUrl(value));
+                  parsed.pathname = parsed.pathname.replace(/\/+$/, '');
+                  parsed.hostname = parsed.hostname.replace(/^www\./i, '');
+                  return parsed.toString();
+                };
+                return normalize(candidate) === normalize(row.url);
+              } catch {
+                return false;
+              }
+            };
+            const selectHint = (candidate: string | undefined): string | null => {
+              if (!candidate) return null;
+              if (exactOrigin(candidate)) return candidate;
+              if (aliasOrigin(candidate) && equivalentCanonical(candidate)) return candidate;
+              return null;
+            };
+            const selectedHint = selectHint(meta.canonical) ?? selectHint(meta.ogUrl);
+            const trustedCanonical = selectedHint ?? observedDestination;
+            if (!trustedCanonical || !equivalentCanonical(trustedCanonical)) {
+              failed++;
+              console.log(`FAIL refetched HTML canonical mismatch ${row.url}`);
+              continue;
+            }
+            const identityUrls = new Set<string>();
+            const addIdentityUrl = (value: string): void => {
+              try {
+                identityUrls.add(new URL(normalizeUrl(value)).toString());
+              } catch {
+                /* ignore malformed candidate */
+              }
+            };
+            addIdentityUrl(observedDestination as string);
+            addIdentityUrl(row.url);
+            if (selectedHint) addIdentityUrl(selectedHint);
+            if (hasConflictingJsonLdStory(raw, [...identityUrls])) {
+              failed++;
+              console.log(`FAIL refetched HTML conflicting JSON-LD story ${row.url}`);
+              continue;
+            }
+            const finalText = cleaned ? textFromHtml(cleaned.content) : '';
+            const verdict = cleaned ? looksLikeJunkBody(finalText, cleaned.content) : null;
+            const picture = cleaned ? looksLikePictureItem(cleaned.content, finalText) : false;
+            const accessWall = cleaned ? looksLikeAccessWall(finalText) : false;
+            const footerPlate = cleaned ? looksLikeFooterPlate(finalText) : false;
+            const paywalled = cleaned ? isPaywalledText(cleaned.text, siteCfg) : false;
+            if (
+              !cleaned ||
+              paywalled ||
+              accessWall ||
+              footerPlate ||
+              (verdict?.junk === true && !picture)
+            ) {
+              failed++;
+              console.log(`FAIL refetched HTML could not be cleaned ${row.url}`);
+              continue;
+            }
+          }
           const updates: Record<string, unknown> = {};
-          if (cleaned) {
-            // Mirror the scrape-time og:image hero recovery so reprocessed
-            // articles gain the same hero image the scrape path would store.
-            const newContent = withHeroImage(cleaned.content, meta.image, row.url);
+          const files: ItemFileWrite[] = [];
+          let localContentFile: { path: string; content: string } | undefined;
+          if (cleaned && newContent) {
             const newHash = sha1(newContent);
             if (newHash !== row.content_hash) {
-              const absContent = resolve(ROOT, row.content_path);
-              mkdirSync(dirname(absContent), { recursive: true });
-              writeFileSync(absContent, newContent, 'utf8');
               updates.content_hash = newHash;
+              if (guarded) {
+                files.push({ path: resolve(ROOT, row.content_path), content: newContent });
+              } else {
+                localContentFile = { path: resolve(ROOT, row.content_path), content: newContent };
+              }
             }
+          }
+          if (guarded && existingRaw && sha1(raw) !== existingRaw.version) {
+            files.push({ path: resolve(ROOT, recordedRawPath as string), content: raw });
           }
           // Use the original first_seen, not the time of reprocessing: a
           // future event in the raw page must not become a publication date.
@@ -831,24 +998,21 @@ program
           const storedEligible = isEligiblePublishedDate(row.published_at, row.first_seen);
           const eligiblePageDate = isEligiblePublishedDate(pageDate, row.first_seen);
           let dateUpdate: number | undefined;
-          let dateWriteMode: 'invalid' | 'null' | 'replace' | undefined;
+          let clearExplicitDate = false;
           if (row.published_at !== null && !storedEligible) {
             // An implausible future date is healed: to the first eligible
             // explicit publisher date on --refetch, otherwise first_seen. Any
             // stale explicit provenance is cleared because the date changed.
             dateUpdate =
               opts.refetch && explicitPageDate !== undefined ? explicitPageDate : row.first_seen;
-            dateWriteMode = 'invalid';
+            clearExplicitDate = true;
           } else if (row.published_at === null) {
             const fill = opts.refetch && explicitPageDate !== undefined
               ? explicitPageDate
               : eligiblePageDate && pageDate !== null
                 ? pageDate
                 : undefined;
-            if (fill !== undefined) {
-              dateUpdate = fill;
-              dateWriteMode = 'null';
-            }
+            if (fill !== undefined) dateUpdate = fill;
           } else if (
             opts.refetch &&
             row.published_at_explicit !== 1 &&
@@ -858,54 +1022,63 @@ program
             // A verified source-selected (Atom) date is never replaced by a
             // page-date refetch; only generic stored dates may be upgraded.
             dateUpdate = explicitPageDate;
-            dateWriteMode = 'replace';
           }
           if ((!row.title || row.title === 'Untitled') && meta.title) {
             updates.title = meta.title;
           }
+          if (dateUpdate !== undefined) {
+            updates.published_at = dateUpdate;
+            if (clearExplicitDate) updates.published_at_explicit = 0;
+          }
           const keys = Object.keys(updates);
-          if (keys.length === 0 && dateUpdate === undefined) {
-            same++;
-            continue;
-          }
-          let applied = false;
-          let dateApplied = false;
-          const applyRowUpdate = db.transaction(() => {
-            if (keys.length > 0) {
-              const setSql = keys.map((k) => `${k}=@${k}`).join(', ');
-              db.prepare(
-                `UPDATE items SET ${setSql} WHERE site=@site AND hash=@hash`,
-              ).run({ site, hash: row.hash, ...updates });
-              applied = true;
+          if (guarded) {
+            if (keys.length === 0 && files.length === 0) {
+              same++;
+              continue;
             }
-            if (dateUpdate !== undefined && dateWriteMode !== undefined) {
-              let res;
-              if (dateWriteMode === 'replace') {
-                res = db.prepare(
-                  'UPDATE items SET published_at=? WHERE site=? AND hash=? AND published_at IS ? AND first_seen=? AND published_at_explicit=0',
-                ).run(dateUpdate, site, row.hash, row.published_at, row.first_seen);
-              } else if (dateWriteMode === 'null') {
-                res = db.prepare(
-                  'UPDATE items SET published_at=? WHERE site=? AND hash=? AND published_at IS NULL AND first_seen=?',
-                ).run(dateUpdate, site, row.hash, row.first_seen);
-              } else {
-                res = db.prepare(
-                  'UPDATE items SET published_at=?, published_at_explicit=0 WHERE site=? AND hash=? AND published_at IS ? AND first_seen=?',
-                ).run(dateUpdate, site, row.hash, row.published_at, row.first_seen);
-              }
-              dateApplied = res.changes > 0;
-              if (dateApplied) applied = true;
+            const warnings: Array<string> = [];
+            const outcome = commitItemFilesAndMetadata(
+              db,
+              row,
+              updates,
+              files,
+              existingRaw as ExistingRawSnapshot,
+              (message) => warnings.push(message),
+            );
+            if (outcome === 'stale') {
+              failed++;
+              console.log(`FAIL stale item ${row.url}`);
+              continue;
             }
-          });
-          applyRowUpdate();
-          if (!applied) {
-            same++;
-            continue;
+            for (const warning of warnings) console.warn(`WARN ${warning} ${row.url}`);
+            if (keys.length === 0) {
+              changed++;
+              console.log(`updated [raw] ${row.url}`);
+              continue;
+            }
+            changed++;
+          } else {
+            if (keys.length === 0) {
+              same++;
+              continue;
+            }
+            let snapshot: RawSnapshot | null;
+            if (!opts.refetch) snapshot = localRawSnapshot as ExistingRawSnapshot;
+            else if (recordedRawPath) snapshot = { path: resolve(ROOT, recordedRawPath), version: null };
+            else snapshot = backfilledRaw ? (expectedRaw as ExistingRawSnapshot) : null;
+            const outcome = commitLocalItemUpdate(db, row, snapshot, updates, localContentFile);
+            if (outcome === 'stale') {
+              failed++;
+              console.log(`FAIL stale item ${row.url}`);
+              continue;
+            }
+            changed++;
           }
-          changed++;
           const bits = [
             updates.content_hash ? 'content' : '',
-            dateApplied ? `date=${new Date(dateUpdate as number).toISOString()}` : '',
+            updates.published_at
+              ? `date=${new Date(updates.published_at as number).toISOString()}`
+              : '',
             updates.title ? 'title' : '',
           ].filter(Boolean);
           console.log(`updated [${bits.join(', ')}] ${row.url}`);

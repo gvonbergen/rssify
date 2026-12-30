@@ -46,8 +46,9 @@ without re-reading the whole codebase. Written from the source (verified against
 | `src/robots.ts` | Add-time robots.txt gate for `rssify add` (parse + decide + `--force` override + `Sitemap:` directive harvest) ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) |
 | `src/sitemap-refresh.ts` | `rssify sitemap refresh` — explicit per-feed robots.txt read + `discovery.sitemaps` save and unselected inventory sync for feeds that already exist ([§20c](#20c-srcsitemap-refreshts--explicit-sitemap-hint-refresh)) |
 | `src/delete-article.ts` | `rssify delete-article` — deletes one item row + its own artifacts (tombstone staging, DB-commit rollback) |
+| `src/itemCommit.ts` | Guarded capture commit for `reprocess --refetch`, local reprocess and raw backfill: transactional item-state/raw-version checks, staged temp/backup replacement, access-preservation checks ([§2 capture replacement](#capture-replacement-srcitemcommitts)) |
 | `src/scraper.ts` | Scrape engine: discovery loop, parse phase, persist, paywall/ad filters, quality tracking, rate limiting |
-| `src/articleFetch.ts` | Shared raw article fetch boundary (`fetchRawArticle`): Firecrawl requests `rawHtml`, camofox uses `fetch`, else plain |
+| `src/articleFetch.ts` | Shared raw article fetch boundary: `fetchRawArticle` (Firecrawl requests `rawHtml`, camofox uses `fetch`, else plain) and `fetchRawArticleWithObservation` (adds target status + final URL for guarded refetch) |
 | `src/clean.ts` | Readability cleaning, ad-block stripping, metadata extraction, image stripping |
 | `src/extract/generic.ts` | Generic scraper used by the generic `sites/<site>.ts` modules |
 | `src/extract/discover.ts` | Layout-agnostic candidate discovery + follow-link crawling |
@@ -87,7 +88,7 @@ All commands open the DB via `withDb()` (creates config if missing). Invoke:
 | `images <site> [action]` | View/set picture stripping: `on \| off \| none`. Applied at serve time. | |
 | `reprofile <site>` | Re-fetch index, re-detect extraction mode, update saved profile. Skips explicit `youtube-channel` sources (never rewrites their channel config) and Google Alerts (`googlenews`, private Atom feeds). | |
 | `sitemap refresh <site>` | Read the site's robots.txt ONCE on demand and save its advertised `Sitemap:` URLs to the existing feed (`discovery.sitemaps`) — the explicit opt-in for feeds registered before the add-time capture ([§20c](#20c-srcsitemap-refreshts--explicit-sitemap-hint-refresh)). Discovery modules that cannot use hints (`youtube-channel`, googlenews) are refused before any fetch/write; failed/empty reads never erase valid persisted hints. | `--sitemap-url <url>` (repeatable; saves explicit URLs instead of reading robots.txt); `--dry-run` |
-| `reprocess <site>` | Re-clean **stored items from saved raw HTML** (no re-scrape). Updates content hash and title. Dates are checked against the stored `first_seen` with the one-day tolerance: an implausible future `published_at` is reset to `first_seen` (or, on `--refetch`, to the first eligible explicit publisher date) with its explicit provenance cleared, an undated row may be filled from eligible page metadata, and `--refetch` may replace a valid generic date with an eligible explicit publisher date; local reprocess preserves valid stored dates. An eligible verified Google Alerts Atom date is marked explicit only by ingest and is never replaced by reprocess (an out-of-window date is still repaired with its provenance cleared); `gnews repair-dates` only updates unverified legacy dates without granting provenance, because current topic membership and URL cannot prove the original Alert occurrence (legacy rows associated with multiple topics or with conflicting eligible matches in their section are left untouched; other topics' matches are ignored), already-verified dates are preserved, and older rows lacking verified Atom evidence stay unprotected (provenance is never guessed or bulk-marked). For an explicit `youtube-channel` source it never re-cleans stored summaries but instead runs that module's in-place premature-item refresh (`refreshStoredItems` with `explicit: true`, §18c). | `--refetch` (re-fetch pages instead of using raw) |
+| `reprocess <site>` | Re-clean **stored items from saved raw HTML** (no re-scrape). Updates content hash and title. Dates are checked against the stored `first_seen` with the one-day tolerance: an implausible future `published_at` is reset to `first_seen` (or, on `--refetch`, to the first eligible explicit publisher date) with its explicit provenance cleared, an undated row may be filled from eligible page metadata, and `--refetch` may replace a valid generic date with an eligible explicit publisher date; local reprocess preserves valid stored dates. An eligible verified Google Alerts Atom date is marked explicit only by ingest and is never replaced by reprocess (an out-of-window date is still repaired with its provenance cleared); `gnews repair-dates` only updates unverified legacy dates without granting provenance, because current topic membership and URL cannot prove the original Alert occurrence (legacy rows associated with multiple topics or with conflicting eligible matches in their section are left untouched; other topics' matches are ignored), already-verified dates are preserved, and older rows lacking verified Atom evidence stay unprotected (provenance is never guessed or bulk-marked). For an explicit `youtube-channel` source it never re-cleans stored summaries but instead runs that module's in-place premature-item refresh (`refreshStoredItems` with `explicit: true`, §18c). | `--refetch` (re-fetch pages instead of using raw and guarded-replace existing raw/cleaned captures) |
 | `scrape <site> [section]` | Manual scrape; `<site>` may be `<site>/<section>`. | `--force` |
 | `serve` | Start HTTP server + scheduler. | `--port`, `--host`, `--all`, `--limit <n>` |
 | `remove <site> [section]` | Unregister site (deletes `sites/<site>.ts` + `.config.json` only when the site owns that module path; keeps `data/` unless `--purge`) or one section. | `--purge` |
@@ -95,6 +96,34 @@ All commands open the DB via `withDb()` (creates config if missing). Invoke:
 | `logs <site>` | Recent scrape runs + tail of `logs/rssify.log` for the site. | `--tail <n>` (default 50) |
 | `config show` | Print merged config (secrets masked). | |
 | `config set <key> <value>` | Set dotted config path; `*api_key*`/`*KEY*`/`admin.password` values go to `.env` (writing `admin.password` is refused while process `ADMIN_PASSWORD` is defined). | |
+
+### Capture replacement (`src/itemCommit.ts`)
+
+`commitItemFilesAndMetadata` (guarded refetch of an existing capture),
+`commitBackfillRawCapture` (first raw backfill), and `commitLocalItemUpdate`
+(local reprocess) run inside `BEGIN IMMEDIATE`: they verify the stored item
+state still matches the row read by the reprocess loop (and, where relevant,
+the raw file still has the expected hash), then commit file + metadata changes
+and return `stale` when another writer or deletion won the race.
+
+Existing-capture replacement stages every new file beside its target, verifies
+its filesystem is a supported local Linux filesystem and its access is basic
+mode-only (no extended POSIX ACLs), preserves uid/gid/mode, and requires
+direct `security.*` xattrs to match the original before and after replacement;
+it refuses multiply-linked files, special mode bits, non-regular files,
+unreadable security attributes (including `getfattr` stderr), or any access
+change before rename. Handled failures roll back both renamed files and the
+database transaction. Process termination between renames and the metadata
+commit is not crash-recovered.
+
+Guarded refetch (only when the item has an existing raw capture) also refuses
+replacement when the fetched target status is non-2xx, the observed destination
+is missing/invalid or its document base (fragment ignored) differs from the
+stored item URL, the selected canonical/og:url hint is not equivalent to the
+stored URL, the first article JSON-LD node declares a different `url` or
+`mainEntityOfPage` story, or the cleaned result is not cleanable or is
+paywalled/access-wall/footer-plate junk (picture items exempt from the general
+junk verdict).
 
 ---
 
@@ -441,6 +470,7 @@ isolation and the video-only guard), `test/firecrawl-backend.test.ts` (the
 | `withHeroImage` | `(content, imageUrl, baseUrl) → string` | Restores the source-declared hero (og:image/JSON-LD) as a `<figure>` right after `<body>` when the cleaned article has no in-body image; http(s) URLs only, relative URLs absolutized; fragments get the figure prepended |
 | `textFromHtml` | `(html) → string` | Plain-text extraction from cleaned HTML |
 | `extractMetadata` | `(rawHtml, url) → ParsedMetadata` | JSON-LD (prefers Article/NewsArticle/BlogPosting over BreadcrumbList; parsed leniently — raw control characters inside string literals are repaired in one bounded pass instead of discarding the block) → OG/Twitter (incl. `og:article:published_time`) → `<time>` → visible-text date fallback; canonical + og:url. Also records `explicitPublishedAtCandidates` from the primary article JSON-LD `datePublished` string and page-head Open Graph publication tags, rejecting non-date placeholders; ordinary inference otherwise unchanged, except dates from a primary article-typed JSON-LD node that declares a different story (matching fetched URL or effective canonical, with trailing-slash twin equivalence) are skipped |
+| `hasConflictingJsonLdStory` | `(rawHtml, identityUrls) → boolean` | Checks only the first article-typed JSON-LD node against the verified identity URLs (exact or trailing-slash twin), reading both `url` and `mainEntityOfPage` (string or `@id`); unused and site-level JSON-LD nodes never trigger a conflict |
 | `parseJsonLdLenient` | `(txt) → unknown \| undefined` | Strict `JSON.parse` first; on failure, ONE bounded repair pass escaping raw control characters inside JSON string literals (string-boundary aware; short escapes for `\n\r\t\b\f`, `\uXXXX` otherwise), then re-parse; any other malformation stays discarded (undefined) |
 
 Internal: `first`, `unwrapJsonLd`, `authorFromJsonLd`, `imageFromJsonLd`, plus the second-chance recovery helpers (`finalizeClean`, `extractFromArticleElement`, `extractFromJsonLdArticleBody`, `articleBodyFromJsonLd`, `articleBodyToHtml`, `collectJsonLdNodes`, `isArticleNode`, `repairJsonLdControlChars`).
@@ -471,6 +501,12 @@ Detection is marker/structure only — source-similarity is deliberately NOT a
 signal (aggregators rewrite/translate article text; faithful captures can
 legitimately fail containment). The verdict only steers the fetch cascade
 (see `persistArticle`); content is never silently dropped.
+
+`looksLikeAccessWall(text)` reuses the gate/subscription-offer/consent rules
+without the structure-thin/footer rules; `looksLikeFooterPlate(text)` detects
+short footer plates but treats a non-leading `©` as a credit rather than a
+whole-body rights notice. Both are used by guarded `reprocess --refetch` to
+refuse replacing an existing capture with a wall or footer stub.
 
 ---
 
@@ -660,7 +696,7 @@ Tables (all created idempotently by `openDb`):
 |---|---|---|
 | `sites` | `site PK, url, title, description, schedule, config_json, module_path, private, created_at, last_scrape_at, last_scrape_status, last_error` | `config_json` = all per-site knobs |
 | `sections` | `site FK→sites, section, index_url, title, description, created_at` | PK `(site, section)`; cascade delete |
-| `items` | `site FK→sites, hash, url, title, published_at, published_at_explicit, first_seen, content_path, content_hash, raw_path` | PK `(site, hash)`; index on `(site, first_seen DESC)` |
+| `items` | `site FK→sites, hash, url, title, published_at, published_at_explicit, first_seen, content_path, content_hash, raw_path` | PK `(site, hash)`; index on `(site, first_seen DESC)`; `published_at_explicit` records a source/module date authority (legacy migrated rows default 0) |
 | `item_sections` | `site, section, hash` | PK `(site, section, hash)`; FKs → items + sections, cascade |
 | `scrape_runs` | `id PK AUTOINCREMENT, site, started_at, finished_at, status, discovered, new_items, error, log_excerpt, quality_json, attempts, succeeded` | quality_json, attempts and succeeded added by migrations |
 | `scratch_kv` | `site, key, value` | PK `(site, key)`; per-site module persistence |
@@ -857,9 +893,9 @@ Internal: `esc`, `cdata` (safe `]]>` splitting).
 
 | Class | Key methods | Notes |
 |---|---|---|
-| `CamofoxBackend` (`camofox.ts`) | `fetch(url, opts?: CamofoxFetchOpts) → html`; `fetchWithStatus(url, opts?) → { html, status \| null }`; internals `base`, `authHeaders`, `request`, `fetchOnce` | Stealth Firefox REST API: POST `/tabs` → POST `/tabs/:id/evaluate` (`document.documentElement.outerHTML`; status via `performance.getEntriesByType('navigation')[0].responseStatus`) → DELETE tab. Throws when `backends.camofox.base_url` is not a valid HTTP(S) URL. One retry on 5xx. Provider errors include bounded diagnostic fields. For article calls (`dispatchGate` set), a target 429 becomes a structured error with `status: 429` (and `cooldownPublished` when the throttle callback persisted a cooldown); non-article calls keep their existing response behavior. |
+| `CamofoxBackend` (`camofox.ts`) | `fetch(url, opts?: CamofoxFetchOpts) → html`; `fetchWithStatus(url, opts?) → { html, status \| null }`; `fetchDocument(url, opts?) → { html, status \| null, finalUrl \| null }`; internals `base`, `authHeaders`, `request`, `fetchOnce` | Stealth Firefox REST API: POST `/tabs` → POST `/tabs/:id/evaluate` (`document.documentElement.outerHTML`; status via `performance.getEntriesByType('navigation')[0].responseStatus`) → DELETE tab. `fetchDocument` reports `finalUrl` only when the navigation entry URL and `location.href` are the same document (fragment ignored), else `null`. Throws when `backends.camofox.base_url` is not a valid HTTP(S) URL. One retry on 5xx. Provider errors include bounded diagnostic fields. For article calls (`dispatchGate` set), a target 429 becomes a structured error with `status: 429` (and `cooldownPublished` when the throttle callback persisted a cooldown); non-article calls keep their existing response behavior. |
 | `FirecrawlBackend` (`firecrawl.ts`) | `scrape(url, opts?) → { html, metadata }` | Shared `postJson` resolves the target via `firecrawlEndpoint` (appends `/v2/scrape`, rejects an unusable base URL before fetch) and sends the auth header only with a non-empty API key, timeout, dispatch gate, one Retry-After retry on provider 429 (defaults to `html` with `onlyMainContent: true`; `rawHtml: true` forces `formats: ['rawHtml']` and `onlyMainContent: false`; dispatch options never enter the body). A still-429 response throws a transport error (`firecrawl /v2/scrape -> 429: <body>`) with no target status — provider-level throttling, not a target-site sitemap throttle (§8b). An empty HTML body preserves `metadata.statusCode` as a structured `status` on the thrown error (target 404/410/429 classification); for article calls (`dispatchGate` set) a non-empty HTML response with `metadata.statusCode === 429` also throws a structured `status: 429`. Raw responses reject known non-2xx target statuses even when HTML is present; blank raw HTML on a 2xx target has no target status. Provider failures include bounded diagnostics; optional retry callbacks report provider retry progress. Cloud or self-hosted |
-| `PlainBackend` (`plain.ts`) | `fetch(url, {headers?}) → html`; `fetchConditional(url, {etag?, lastModified?}) → { status, body, etag?, lastModified? }` (304 resolves, never throws); `DEFAULT_PLAIN_USER_AGENT` const | Plain `fetch` with browser-like headers, redirect follow, timeout. The built-in UA is shared with the add-time robots gate ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) so the politeness check evaluates the identity the crawler actually sends. A 429 error carries `status` + `retryAfterMs` (used by both sitemap backoff and article retry) and cancels the unused body. Failures include bounded provider/status/reason diagnostics. Conditional fetching is the incremental-sitemap revalidation seam (§8b); backends without it force bounded refresh scheduling instead of a silent backend switch. |
+| `PlainBackend` (`plain.ts`) | `fetch(url, {headers?}) → html`; `fetchDocument(url, {headers?}) → { html, status, finalUrl \| null }`; `fetchConditional(url, {etag?, lastModified?}) → { status, body, etag?, lastModified? }` (304 resolves, never throws); `DEFAULT_PLAIN_USER_AGENT` const | Plain `fetch` with browser-like headers, redirect follow, timeout. The built-in UA is shared with the add-time robots gate ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) so the politeness check evaluates the identity the crawler actually sends. A 429 error carries `status` + `retryAfterMs` (used by both sitemap backoff and article retry) and cancels the unused body. Failures include bounded provider/status/reason diagnostics. Conditional fetching is the incremental-sitemap revalidation seam (§8b); backends without it force bounded refresh scheduling instead of a silent backend switch. |
 
 `src/backends/retry-after.ts`: `parseRetryAfterMs(header) → number | null` —
 `Retry-After` parsing (delta-seconds or validated HTTP-date: IMF-fixdate,

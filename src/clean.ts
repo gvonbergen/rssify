@@ -495,21 +495,55 @@ function normalizedWithoutTrailingSlash(u: string): string {
   return parsed.toString();
 }
 
-function jsonLdDeclaresOtherStory(node: Record<string, unknown>, pageUrls: string[]): boolean {
-  const raw = node['url'];
-  if (typeof raw !== 'string' || raw.trim() === '') return false;
-  try {
-    const declared = normalizeUrl(resolveHref(raw.trim(), pageUrls[0]));
-    for (const pageUrl of pageUrls) {
-      if (declared === pageUrl) return false;
-      if (normalizedWithoutTrailingSlash(declared) === normalizedWithoutTrailingSlash(pageUrl)) {
-        return false;
-      }
+function jsonLdDeclaresOtherStory(
+  node: Record<string, unknown>,
+  pageUrls: string[],
+  includeMainEntityOfPage = false,
+): boolean {
+  const rawUrls: string[] = [];
+  const rawUrl = node['url'];
+  if (typeof rawUrl === 'string' && rawUrl.trim() !== '') rawUrls.push(rawUrl.trim());
+  if (includeMainEntityOfPage) {
+    const mainEntity = node['mainEntityOfPage'];
+    if (typeof mainEntity === 'string' && mainEntity.trim() !== '') {
+      rawUrls.push(mainEntity.trim());
+    } else if (mainEntity && typeof mainEntity === 'object') {
+      const id = (mainEntity as Record<string, unknown>)['@id'];
+      if (typeof id === 'string' && id.trim() !== '') rawUrls.push(id.trim());
     }
-    return true;
+  }
+  if (rawUrls.length === 0) return false;
+  try {
+    return rawUrls.some((raw) => {
+      const declared = normalizeUrl(resolveHref(raw, pageUrls[0]));
+      for (const pageUrl of pageUrls) {
+        if (declared === pageUrl) return false;
+        if (normalizedWithoutTrailingSlash(declared) === normalizedWithoutTrailingSlash(pageUrl)) {
+          return false;
+        }
+      }
+      return true;
+    });
   } catch {
     return false;
   }
+}
+
+/**
+ * True when the first article-typed JSON-LD node declares a different story
+ * via `url` or `mainEntityOfPage`; unused and site-level nodes are ignored.
+ */
+export function hasConflictingJsonLdStory(rawHtml: string, identityUrls: string[]): boolean {
+  let $: ReturnType<typeof load>;
+  try {
+    $ = load(rawHtml);
+  } catch {
+    return false;
+  }
+  const pageUrls = identityUrls.map((u) => normalizeUrl(u));
+  if (pageUrls.length === 0) return false;
+  const selected = collectJsonLdNodes($).find(isArticleNode);
+  return selected ? jsonLdDeclaresOtherStory(selected, pageUrls, true) : false;
 }
 
 /**

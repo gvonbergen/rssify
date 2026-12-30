@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import YAML from 'yaml';
@@ -49,12 +49,12 @@ test('reprocess --refetch isolates a Firecrawl target 404 and updates later rows
         res.end(JSON.stringify({
           data: {
             rawHtml: '<!doctype html><html><body><h1>Not found</h1></body></html>',
-            metadata: { statusCode: 404 },
+            metadata: { statusCode: 404, url: payload['url'] },
           },
         }));
       } else {
         res.end(JSON.stringify({
-          data: { rawHtml: goodRawPage, metadata: { statusCode: 200 } },
+          data: { rawHtml: goodRawPage, metadata: { statusCode: 200, url: payload['url'] } },
         }));
       }
     });
@@ -128,6 +128,296 @@ test('reprocess --refetch isolates a Firecrawl target 404 and updates later rows
     await removeTempDir(dir);
   }
 });
+
+for (const engine of ['plain', 'firecrawl'] as const) {
+  test(`reprocess --refetch keeps the existing ${engine} raw capture in sync`, async () => {
+    const dir = await makeTempDir();
+    const configPath = join(dir, 'config.yaml');
+    const envPath = join(dir, '.env');
+    const contentPath = join(dir, 'article.html');
+    const rawPath = join(dir, 'existing-capture.raw.html');
+    const dateA = '2025-01-01T10:00:00Z';
+    const dateB = '2025-01-02T10:00:00Z';
+    const page = (version: string, date: string) =>
+      `<!doctype html><html><head><title>Test headline</title>` +
+      `<meta property="article:published_time" content="${date}"></head><body>` +
+      `<article><p>${`Article version ${version} includes a substantive paragraph. `.repeat(20)}</p></article></body></html>`;
+    const rawA = page('A', dateA);
+    const rawB = page('B', dateB);
+    let response = { status: 404, raw: rawB };
+    let requests = 0;
+    let articleUrl = '';
+    const server = createServer((req, res) => {
+      requests++;
+      req.resume();
+      req.on('end', () => {
+        if (engine === 'firecrawl') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            data: {
+              rawHtml: response.raw,
+              metadata: { statusCode: response.status, url: articleUrl },
+            },
+          }));
+        } else {
+          res.writeHead(response.status, { 'content-type': 'text/html' });
+          res.end(response.raw);
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('test server has no port');
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+      articleUrl = `${baseUrl}/news/article`;
+      await writeFile(configPath, YAML.stringify({
+        storage: { data_dir: join(dir, 'data'), db_path: join(dir, 'state.sqlite') },
+        defaults: { engine, store_raw: false, scrape_delay: { lower_sec: 0, upper_sec: 0 } },
+        backends: { firecrawl: { mode: 'cloud', base_url: baseUrl, api_key: 'test-key' } },
+      }));
+      await writeFile(envPath, '');
+      await writeFile(rawPath, rawA);
+      const { db } = openTempDb(dir);
+      try {
+        insertSite(db, siteRow('example'));
+        insertSection(db, sectionRow('example', 'news'));
+        const item = itemRow('example', 'article-hash', contentPath);
+        item.url = articleUrl;
+        item.raw_path = rawPath;
+        item.published_at = Date.parse(dateA);
+        item.first_seen = Date.parse('2025-01-03T00:00:00Z');
+        insertItem(db, item);
+      } finally {
+        db.close();
+      }
+      const reprocess = (...args: string[]) => runCli(['src/cli.ts', 'reprocess', 'example', ...args], {
+        RSSIFY_CONFIG_PATH: configPath,
+        RSSIFY_ENV_PATH: envPath,
+        RSSIFY_TEST: '1',
+      });
+      const checkStored = async (raw: string, date: string, version: string) => {
+        assert.equal(await readFile(rawPath, 'utf8'), raw);
+        assert.match(await readFile(contentPath, 'utf8'), new RegExp(`Article version ${version} includes`));
+        const reopened = openTempDb(dir);
+        try {
+          const row = reopened.db.prepare('SELECT raw_path, published_at FROM items').get() as
+            { raw_path: string | null; published_at: number | null } | undefined;
+          assert.equal(row?.raw_path, rawPath);
+          assert.equal(row?.published_at, Date.parse(date));
+        } finally {
+          reopened.db.close();
+        }
+      };
+      const runLocal = async () => {
+        const before = requests;
+        const res = await reprocess();
+        assert.equal(res.status, 0, res.stderr);
+        assert.equal(requests, before, 'local reprocess must not make an HTTP request');
+        return res.stdout;
+      };
+      await runLocal();
+      await checkStored(rawA, dateA, 'A');
+
+      const failed = await reprocess('--refetch');
+      assert.match(failed.stdout + failed.stderr, /404/);
+      assert.match(await runLocal(), /changed=0 same=1 missing\/failed=0/);
+      await checkStored(rawA, dateA, 'A');
+
+      response = {
+        status: 200,
+        raw: `<!doctype html><html><head><meta property="article:published_time" content="${dateB}"></head><body></body></html>`,
+      };
+      const rejected = await reprocess('--refetch');
+      assert.equal(rejected.status, 0, rejected.stderr);
+      assert.match(rejected.stdout, /changed=0 same=0 missing\/failed=1/);
+      await checkStored(rawA, dateA, 'A');
+
+      response = { status: 200, raw: rawB };
+      const updated = await reprocess('--refetch');
+      assert.equal(updated.status, 0, updated.stderr);
+      assert.match(updated.stdout, /changed=1 same=0 missing\/failed=0/);
+      assert.match(await runLocal(), /changed=0 same=1 missing\/failed=0/);
+      await checkStored(rawB, dateB, 'B');
+
+      const contentBefore = await readFile(contentPath, 'utf8');
+      const rawWithComment = rawB.replace('</html>', '<!-- raw-only refresh --></html>');
+      response = { status: 200, raw: rawWithComment };
+      const rawOnly = await reprocess('--refetch');
+      assert.equal(rawOnly.status, 0, rawOnly.stderr);
+      assert.match(rawOnly.stdout, /updated \[raw\] /);
+      assert.match(rawOnly.stdout, /changed=1 same=0 missing\/failed=0/);
+      assert.equal(await readFile(rawPath, 'utf8'), rawWithComment);
+      assert.equal(await readFile(contentPath, 'utf8'), contentBefore);
+      await checkStored(rawWithComment, dateB, 'B');
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+      await removeTempDir(dir);
+    }
+  });
+}
+
+
+test('reprocess --refetch restores existing captures when the item update is rejected', async () => {
+  const dir = await makeTempDir();
+  const configPath = join(dir, 'config.yaml');
+  const envPath = join(dir, '.env');
+  const contentPath = join(dir, 'article.html');
+  const rawPath = join(dir, 'article.raw.html');
+  const dateA = '2025-01-01T10:00:00Z';
+  const dateB = '2025-01-02T10:00:00Z';
+  const oldContent = '<article><p>Old stored body</p></article>';
+  const page = (version: string, date: string) =>
+    `<!doctype html><html><head><title>Test headline</title>` +
+    `<meta property="article:published_time" content="${date}"></head><body>` +
+    `<article><p>${`Article version ${version} includes a substantive paragraph. `.repeat(20)}</p></article></body></html>`;
+  const rawA = page('A', dateA);
+  const rawB = page('B', dateB);
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(rawB);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('test server has no port');
+    await writeFile(configPath, YAML.stringify({
+      storage: { data_dir: join(dir, 'data'), db_path: join(dir, 'state.sqlite') },
+      defaults: { engine: 'plain', store_raw: false, scrape_delay: { lower_sec: 0, upper_sec: 0 } },
+    }));
+    await writeFile(envPath, '');
+    await writeFile(contentPath, oldContent);
+    await writeFile(rawPath, rawA);
+    const { db } = openTempDb(dir);
+    try {
+      insertSite(db, siteRow('example'));
+      insertSection(db, sectionRow('example', 'news'));
+      const item = itemRow('example', 'article-hash', contentPath);
+      item.url = `http://127.0.0.1:${address.port}/news/article`;
+      item.title = 'Test headline';
+      item.published_at = Date.parse(dateA);
+      item.first_seen = Date.parse('2025-01-03T00:00:00Z');
+      item.content_hash = 'old-content-hash';
+      item.raw_path = rawPath;
+      insertItem(db, item);
+      db.exec("CREATE TRIGGER reject_item_update BEFORE UPDATE ON items BEGIN SELECT RAISE(ABORT, 'distinctive_update_trigger_rejection'); END");
+    } finally {
+      db.close();
+    }
+    const res = await runCli(['src/cli.ts', 'reprocess', 'example', '--refetch'], {
+      RSSIFY_CONFIG_PATH: configPath,
+      RSSIFY_ENV_PATH: envPath,
+      RSSIFY_TEST: '1',
+    });
+    assert.equal(res.status, 0, `${res.stderr} ${res.stdout}`);
+    assert.match(res.stdout + res.stderr, /distinctive_update_trigger_rejection/);
+    assert.match(res.stdout, /done: changed=0 same=0 missing\/failed=1/);
+    assert.equal(await readFile(rawPath, 'utf8'), rawA);
+    assert.equal(await readFile(contentPath, 'utf8'), oldContent);
+    const reopened = openTempDb(dir);
+    try {
+      const row = reopened.db.prepare('SELECT title, published_at, content_hash, raw_path FROM items').get() as {
+        title: string;
+        published_at: number | null;
+        content_hash: string | null;
+        raw_path: string | null;
+      };
+      assert.deepEqual(row, {
+        title: 'Test headline',
+        published_at: Date.parse(dateA),
+        content_hash: 'old-content-hash',
+        raw_path: rawPath,
+      });
+    } finally {
+      reopened.db.close();
+    }
+    const leftovers = await readdir(dir);
+    for (const name of leftovers) {
+      assert.doesNotMatch(name, /\.(?:tmp|bak)$/);
+    }
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+    await removeTempDir(dir);
+  }
+});
+
+
+function hasAclTools(): boolean {
+  try {
+    execFileSync('getfacl', ['--version'], { stdio: 'ignore' });
+    execFileSync('setfacl', ['--version'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test(
+  'reprocess --refetch refuses an existing capture with an extended ACL',
+  { skip: !hasAclTools() },
+  async () => {
+    const dir = await makeTempDir();
+    const configPath = join(dir, 'config.yaml');
+    const envPath = join(dir, '.env');
+    const contentPath = join(dir, 'article.html');
+    const rawPath = join(dir, 'article.raw.html');
+    const oldContent = '<article><p>Old stored body</p></article>';
+    const rawA = '<!doctype html><html><head><title>Test headline</title></head><body>' +
+      `<article><p>${'Article version A includes a substantive paragraph. '.repeat(20)}</p></article></body></html>`;
+    const rawB = '<!doctype html><html><head><title>Test headline</title></head><body>' +
+      `<article><p>${'Article version B includes a substantive paragraph. '.repeat(20)}</p></article></body></html>`;
+    const server = createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end(rawB);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('test server has no port');
+      await writeFile(configPath, YAML.stringify({
+        storage: { data_dir: join(dir, 'data'), db_path: join(dir, 'state.sqlite') },
+        defaults: { engine: 'plain', store_raw: false, scrape_delay: { lower_sec: 0, upper_sec: 0 } },
+      }));
+      await writeFile(envPath, '');
+      await writeFile(contentPath, oldContent);
+      await writeFile(rawPath, rawA);
+      execFileSync('setfacl', ['-m', 'u:1:r--', rawPath]);
+      const { db } = openTempDb(dir);
+      try {
+        insertSite(db, siteRow('example'));
+        insertSection(db, sectionRow('example', 'news'));
+        const item = itemRow('example', 'article-hash', contentPath);
+        item.url = `http://127.0.0.1:${address.port}/news/article`;
+        item.title = 'Test headline';
+        item.first_seen = Date.parse('2025-01-03T00:00:00Z');
+        item.content_hash = 'old-content-hash';
+        item.raw_path = rawPath;
+        insertItem(db, item);
+      } finally {
+        db.close();
+      }
+      const res = await runCli(['src/cli.ts', 'reprocess', 'example', '--refetch'], {
+        RSSIFY_CONFIG_PATH: configPath,
+        RSSIFY_ENV_PATH: envPath,
+        RSSIFY_TEST: '1',
+      });
+      assert.equal(res.status, 0, `${res.stderr} ${res.stdout}`);
+      assert.match(res.stdout, /extended ACL/);
+      assert.match(res.stdout, /done: changed=0 same=0 missing\/failed=1/);
+      assert.equal(await readFile(rawPath, 'utf8'), rawA);
+      assert.equal(await readFile(contentPath, 'utf8'), oldContent);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+      await removeTempDir(dir);
+    }
+  },
+);
 
 test('reprocess --refetch keeps provider failures nonzero', async () => {
   const cases = [
