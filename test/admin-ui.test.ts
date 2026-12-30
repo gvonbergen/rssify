@@ -1462,6 +1462,189 @@ test('add feed: submit POSTs {url, name, force} and reports the launch in the st
   win.close();
 });
 
+test('add feed: source choices reveal relevant instructions and Alerts registration never polls by URL', async () => {
+  const { win, calls } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
+    fetch: async () => fakeRes(200, {
+      json: { ok: true, status: 'registered', result: { site: 'googlenews', section: 'test-topic' } },
+    }),
+  });
+  const form = addFeedFormEl(win);
+  const name = form.querySelector('#add-name');
+  const force = form.querySelector('#add-force');
+  const select = (type: string) => {
+    const radio = form.querySelector(`input[value="${type}"]`);
+    radio.checked = true;
+    radio.dispatchEvent(new win.Event('change', { bubbles: true }));
+  };
+  assert.equal(name.required, false);
+  assert.equal(force.disabled, false);
+  select('youtube');
+  assert.equal(name.required, true);
+  assert.equal(force.disabled, true);
+  assert.equal(form.querySelector('[data-add-help="youtube"]').hidden, false);
+  assert.match(form.querySelector('[data-add-help="youtube"]').textContent, /@handle.*\/channel\/UC/);
+  select('google-alerts');
+  assert.equal(form.querySelector('[data-add-help="youtube"]').hidden, true);
+  assert.match(form.querySelector('[data-add-help="google-alerts"]').textContent, /RSS feed/);
+  assert.equal(form.querySelector('[data-add-name-label]').textContent, 'Topic name');
+  const url = 'https://www.google.com/alerts/feeds/synthetic-account/synthetic-private-token';
+  name.value = 'Test Topic';
+  form.querySelector('#add-url').value = url;
+  submit(win, form);
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/admin/add');
+  assert.deepEqual(JSON.parse(calls[0].init!.body!), { url, name: 'Test Topic', force: false, type: 'google-alerts' });
+  const result = win.sessionStorage.getItem('rssify-admin-add-result');
+  assert.match(result ?? '', /\/googlenews\/test-topic\.xml/);
+  assert.ok(!result?.includes(url));
+  win.close();
+});
+
+test('add feed: malformed success replies never poll or store the submitted URL', async () => {
+  const malformed = {
+    ok: true,
+    status: 200,
+    url: 'http://localhost/admin/',
+    headers: { get: (h: string) => (h.toLowerCase() === 'content-type' ? 'application/json' : null) },
+    json: async () => { throw new SyntaxError('truncated JSON'); },
+    text: async () => '',
+  };
+  const { win, calls } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
+    fetch: async () => malformed,
+  });
+  const form = addFeedFormEl(win);
+  const url = 'https://www.google.com/alerts/feeds/synthetic-account/synthetic-private-token';
+  const alerts = form.querySelector('input[value="google-alerts"]');
+  alerts.checked = true;
+  alerts.dispatchEvent(new win.Event('change', { bubbles: true }));
+  form.querySelector('#add-name').value = 'Test Topic';
+  form.querySelector('#add-url').value = url;
+  submit(win, form);
+  await tick();
+  assert.deepEqual(calls.map((c: Call) => c.url), ['/admin/add']);
+  assert.equal(win.sessionStorage.getItem('rssify-admin-add-url'), null);
+  assert.equal(win.sessionStorage.getItem('rssify-admin-add-result'), null);
+  assert.match(win.document.querySelector('.admin-alert')!.textContent ?? '', /Could not confirm the Google Alerts registration/);
+  win.close();
+});
+
+test('add feed: Alerts URL variants under Website never enter polling or session storage', async () => {
+  for (const url of [
+    'https://www.google.com./alerts/feeds/synthetic-account/synthetic-private-token',
+    'https://www.google.com/%61lerts/feeds/synthetic-account/synthetic-private-token',
+    'https://www.google.com/%61lerts/feeds/synthetic-account/synthetic-private-%',
+    'https://www.google.com/alerts%2Ffeeds/synthetic-account/synthetic-private-token',
+    'https://www.google.com/%61lerts%2Ffeeds/synthetic-account/synthetic-private-%',
+    'https://www.google.com//alerts/feeds/synthetic-account/synthetic-private-token',
+    'https://www.google.com/%2Falerts/feeds/synthetic-account/synthetic-private-token',
+  ]) {
+    const { win, calls } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
+      fetch: async (requestUrl) => requestUrl === '/admin/add'
+        ? fakeRes(200, { json: { ok: true, status: 'started' } })
+        : fakeRes(200, { json: { ok: true, job: { state: 'running', log: [] } } }),
+    });
+    const form = addFeedFormEl(win);
+    form.querySelector('input[name="url"]').value = url;
+    form.querySelector('input[name="name"]').value = 'Alerts';
+    submit(win, form);
+    await tick();
+    assert.deepEqual(calls.map((c: Call) => c.url), ['/admin/add']);
+    assert.equal(win.sessionStorage.getItem('rssify-admin-add-url'), null);
+    assert.equal(win.sessionStorage.getItem('rssify-admin-add-result'), null);
+    win.close();
+  }
+});
+
+test('add feed: a response-derived Alerts polling URL is rejected before display or storage', async () => {
+  const privateUrl = 'https://www.google.com/alerts/feeds/synthetic-account/synthetic-private-token';
+  const { win, calls } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
+    fetch: async (url) => url === '/admin/add'
+      ? fakeRes(200, { json: { ok: true, status: 'already-running', url: privateUrl } })
+      : fakeRes(200, { json: { ok: true, job: { state: 'running', log: [] } } }),
+  });
+  const form = addFeedFormEl(win);
+  form.querySelector('input[name="url"]').value = ADD_URL;
+  form.querySelector('input[name="name"]').value = 'Example Site';
+  submit(win, form);
+  await tick();
+  assert.deepEqual(calls.map((c: Call) => c.url), ['/admin/add']);
+  assert.equal(win.sessionStorage.getItem('rssify-admin-add-url'), null);
+  assert.ok(!(win.document.querySelector('.admin-status')!.textContent ?? '').includes(privateUrl));
+  assert.ok(!(win.document.querySelector('.admin-alert')!.textContent ?? '').includes(privateUrl));
+  win.close();
+});
+
+test('add feed: incomplete Alerts registration responses do not confirm or reload', async () => {
+  for (const json of [
+    { ok: true, status: 'registered', result: {} },
+    { ok: true, status: 'registered', result: { site: 'googlenews', section: '../bad' } },
+    { ok: true, status: 'registered', result: { site: 'googlenews', section: '-' } },
+    { ok: true, status: 'registered', result: { site: 'googlenews', section: 'a--b' } },
+    { ok: true, status: 'registered', result: { site: 'other', section: 'topic' } },
+    { ok: false, status: 'registered', result: { site: 'googlenews', section: 'topic' } },
+  ]) {
+    const { win, calls, navs } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
+      fetch: async () => fakeRes(200, { json }),
+    });
+    const form = addFeedFormEl(win);
+    const alerts = form.querySelector('input[value="google-alerts"]');
+    alerts.checked = true;
+    alerts.dispatchEvent(new win.Event('change', { bubbles: true }));
+    form.querySelector('#add-name').value = 'Test Topic';
+    form.querySelector('#add-url').value = 'https://www.google.com/alerts/feeds/synthetic-account/synthetic-private-token';
+    submit(win, form);
+    await tick();
+    assert.deepEqual(calls.map((c: Call) => c.url), ['/admin/add']);
+    assert.equal(win.sessionStorage.getItem('rssify-admin-add-result'), null);
+    assert.equal(navs.length, 0);
+    assert.match(win.document.querySelector('.admin-alert')!.textContent ?? '', /Could not confirm/);
+    win.close();
+  }
+});
+
+test('add feed: the submitted type is snapshotted for the background-job decision', async () => {
+  let release: (res: unknown) => void = () => {};
+  const pending = new Promise((resolve) => { release = resolve; });
+  const { win, calls } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
+    fetch: async (url) => {
+      if (url === '/admin/add') return pending;
+      return fakeRes(200, { json: { ok: true, job: { state: 'running', log: [] } } });
+    },
+  });
+  const form = addFeedFormEl(win);
+  form.querySelector('input[name="url"]').value = ADD_URL;
+  form.querySelector('input[name="name"]').value = 'Example Site';
+  submit(win, form);
+  await tick();
+  const alerts = form.querySelector('input[value="google-alerts"]');
+  alerts.checked = true;
+  alerts.dispatchEvent(new win.Event('change', { bubbles: true }));
+  release(fakeRes(200, { json: { ok: true, status: 'started' } }));
+  await tick();
+  assert.deepEqual(calls.map((c: Call) => c.url), [
+    '/admin/add',
+    '/admin/add/status?url=' + encodeURIComponent(ADD_URL),
+  ]);
+  win.close();
+});
+
+test('add feed: a JSON success without a recognized job status is not polled', async () => {
+  const { win, calls } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
+    fetch: async () => fakeRes(200, { json: { ok: true } }),
+  });
+  const form = addFeedFormEl(win);
+  form.querySelector('input[name="url"]').value = ADD_URL;
+  form.querySelector('input[name="name"]').value = 'Example Site';
+  submit(win, form);
+  await tick();
+  assert.deepEqual(calls.map((c: Call) => c.url), ['/admin/add']);
+  assert.equal(win.sessionStorage.getItem('rssify-admin-add-url'), null);
+  assert.match(win.document.querySelector('.admin-alert')!.textContent ?? '', /Add failed/);
+  assert.equal(addSubmitBtn(win).getAttribute('aria-disabled'), null);
+  win.close();
+});
+
 test('add feed: progress lines from the job fill the status slot', async () => {
   const { win } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
     fetch: async (url) => {

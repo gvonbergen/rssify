@@ -1,6 +1,7 @@
 import type { AppConfig } from '../config.ts';
 import { buildBackends } from '../backends/index.ts';
 import { getSite, listSections, updateSiteConfig, type Db } from '../db.ts';
+import { GOOGLE_ALERTS_SITE } from '../googleAlerts.ts';
 import { discoverCandidates, detectMode, type DiscoveryMode } from './discover.ts';
 import { fetchHtml } from './generic.ts';
 
@@ -74,7 +75,7 @@ export default { site, discover, parse };
 /**
  * Live re-probe: refetch the site's index, re-detect its extraction mode, and
  * update the saved config_json. Only meaningful for generic sites. Returns the
- * new mode, 'skipped' for an explicit youtube-channel source, or null if
+ * new mode, 'skipped' for YouTube or Google Alerts, or null if
  * there's nothing to re-probe / nothing changed.
  */
 export async function reprofileSite(
@@ -85,6 +86,10 @@ export async function reprofileSite(
 ): Promise<DiscoveryMode | 'skipped' | null> {
   const row = getSite(db, site);
   if (!row) return null;
+  if (site === GOOGLE_ALERTS_SITE) {
+    log.warn(`reprofile ${site}: skipped — Google Alerts uses private Atom feeds, not website discovery`);
+    return 'skipped';
+  }
   let cfg: Record<string, unknown> = {};
   try {
     cfg = JSON.parse(row.config_json || '{}');

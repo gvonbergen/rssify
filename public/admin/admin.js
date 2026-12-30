@@ -810,6 +810,55 @@
       remove: (k) => { try { window.sessionStorage.removeItem(k); } catch { /* ignore */ } },
     };
     let pollTimer = null;
+    const feedType = () => qs('input[name="type"]:checked', addForm)?.value || 'website';
+    const decodeValidEscapes = (value) => value.replace(/%([0-9a-f]{2})/gi, (match, hex) => {
+      const code = parseInt(hex, 16);
+      return code >= 0x20 && code <= 0x7e ? String.fromCharCode(code) : match;
+    });
+    const looksLikeGoogleAlertsUrl = (value) => {
+      try {
+        const u = new URL(value);
+        const hostname = u.hostname.replace(/\.+$/, '').toLowerCase();
+        if (hostname !== 'google.com' && hostname !== 'www.google.com') return false;
+        const normalized = decodeValidEscapes(u.pathname).replace(/\/{2,}/g, '/');
+        return /^\/alerts(?:\/|$)/i.test(normalized);
+      } catch {
+        return false;
+      }
+    };
+
+    function updateFeedType() {
+      const type = feedType();
+      const website = type === 'website';
+      const alerts = type === 'google-alerts';
+      for (const el of qsa('[data-add-help]', addForm)) el.hidden = el.dataset.addHelp !== type;
+      qs('[data-add-url-label]', addForm).textContent = website ? 'Site or section URL' : alerts ? 'Google Alerts Atom feed URL' : 'YouTube channel URL';
+      qs('[data-add-name-label]', addForm).textContent = alerts ? 'Topic name' : 'Feed name';
+      qs('[data-add-name-required]', addForm).hidden = website;
+      nameInput.required = !website;
+      if (website) nameInput.setAttribute('aria-describedby', 'add-name-help');
+      else nameInput.removeAttribute('aria-describedby');
+      forceInput.disabled = !website;
+    }
+    const applyFeedTypeChange = () => {
+      clearAddFieldErrors();
+      showAlert('');
+      updateFeedType();
+    };
+    const typeRadios = qsa('input[name="type"]', addForm);
+    if (typeRadios.length) {
+      updateFeedType();
+      for (const radio of typeRadios) radio.addEventListener('change', applyFeedTypeChange);
+    }
+    urlInput?.addEventListener('input', () => {
+      if (feedType() === 'website' && looksLikeGoogleAlertsUrl(urlInput.value.trim())) {
+        const alertsRadio = qs('input[name="type"][value="google-alerts"]', addForm);
+        if (alertsRadio) {
+          alertsRadio.checked = true;
+          applyFeedTypeChange();
+        }
+      }
+    });
 
     const carried = store.get(RESULT_KEY);
     if (carried) {
@@ -828,34 +877,41 @@
         // aria-invalid tracks the visible error state (forms guidance: sync
         // the programmatic state with it, clear once resolved).
         input.setAttribute('aria-invalid', 'true');
+        if (el?.id) input.setAttribute('aria-describedby', [input.getAttribute('aria-describedby'), el.id].filter(Boolean).join(' '));
         const wrap = input.closest('.admin-field');
         if (wrap) wrap.classList.add('field-invalid');
       }
     }
-    function clearAddFieldErrors() {
-      for (const el of qsa('.field-error', addForm)) {
+    function clearAddFieldError(input) {
+      const el = qs('.field-error[data-error-for="' + escAttr(input.name) + '"]', addForm);
+      if (el) {
         el.textContent = '';
         el.hidden = true;
+        const ids = (input.getAttribute('aria-describedby') || '').split(/\s+/).filter((id) => id && id !== el.id);
+        if (ids.length) input.setAttribute('aria-describedby', ids.join(' '));
+        else input.removeAttribute('aria-describedby');
       }
-      for (const input of qsa('input[name]', addForm)) {
-        input.removeAttribute('aria-invalid');
-        const wrap = input.closest('.admin-field');
-        if (wrap) wrap.classList.remove('field-invalid');
-      }
+      input.removeAttribute('aria-invalid');
+      input.closest('.admin-field')?.classList.remove('field-invalid');
     }
-    // An error clears as soon as the user edits its field (validate-on-submit
-    // stays; the error must not linger over a fixed value).
-    for (const input of qsa('input[name]', addForm)) {
-      input.addEventListener('input', () => {
-        const el = qs('.field-error[data-error-for="' + escAttr(input.name) + '"]', addForm);
-        if (el && !el.hidden) {
-          el.textContent = '';
-          el.hidden = true;
-        }
-        input.removeAttribute('aria-invalid');
-        const wrap = input.closest('.admin-field');
-        if (wrap) wrap.classList.remove('field-invalid');
-      });
+    function clearAddFieldErrors() {
+      for (const input of [urlInput, nameInput]) clearAddFieldError(input);
+    }
+    for (const input of [urlInput, nameInput]) {
+      input.addEventListener('input', () => clearAddFieldError(input));
+    }
+
+    function reportRegistered(result, fallback, alerts = false) {
+      const r = result || {};
+      const link = r.site && alerts && r.section
+        ? '/' + [r.site, r.section + '.xml'].map(encodeURIComponent).join('/')
+        : r.site ? '/' + encodeURIComponent(r.site) : '';
+      let msg = alerts ? 'Registered Google Alerts topic' : 'Registered feed "' + (r.site || fallback) + '"';
+      if (r.section) msg += ' (section: ' + r.section + ')';
+      if (link) msg += ' — live at ' + link;
+      if (alerts) msg += ' — use Scrape now for the first fetch; restart to pick up scheduling for a newly created feed.';
+      store.set(RESULT_KEY, msg);
+      location.reload();
     }
 
     function stopPolling() {
@@ -867,6 +923,11 @@
 
     function pollAddStatus(url) {
       stopPolling();
+      if (looksLikeGoogleAlertsUrl(url)) {
+        store.remove(URL_KEY);
+        if (submitBtn) submitBtn.removeAttribute('aria-disabled');
+        return;
+      }
       const tick = async () => {
         let res;
         try {
@@ -904,12 +965,7 @@
         store.remove(URL_KEY);
         if (submitBtn) submitBtn.removeAttribute('aria-disabled');
         if (job.state === 'done') {
-          const r = job.result || {};
-          let msg = 'Registered feed "' + (r.site || url) + '"';
-          if (r.section) msg += ' (section: ' + r.section + ')';
-          if (r.site) msg += ' — live at /' + encodeURIComponent(r.site);
-          store.set(RESULT_KEY, msg);
-          location.reload();
+          reportRegistered(job.result, url);
         } else {
           setStatus('');
           showAlert('Add failed: ' + (job.error || 'unknown error'));
@@ -936,12 +992,15 @@
       }
       if (submitBtn) submitBtn.setAttribute('aria-disabled', 'true');
       setStatus('Submitting…');
+      const selectedType = feedType();
+      const submittedName = nameInput && nameInput.value ? nameInput.value.trim() : '';
       let res;
       try {
         res = await postJson(addForm.getAttribute('action') || '/admin/add', {
           url: url,
-          name: nameInput && nameInput.value ? nameInput.value.trim() : '',
-          force: !!(forceInput && forceInput.checked),
+          name: submittedName,
+          force: selectedType === 'website' && !!(forceInput && forceInput.checked),
+          ...(selectedType === 'website' ? {} : { type: selectedType }),
         });
       } catch (err) {
         if (submitBtn) submitBtn.removeAttribute('aria-disabled');
@@ -949,27 +1008,63 @@
         showAlert('Network error: ' + (err && err.message ? err.message : String(err)));
         return;
       }
+      const alertsSubmission = selectedType === 'google-alerts' || looksLikeGoogleAlertsUrl(url);
       if (res.ok && isJson(res)) {
-        const data = await res.json().catch(() => ({}));
-        store.set(URL_KEY, data.url || url);
+        const data = await res.json().catch(() => null);
+        if (alertsSubmission) {
+          const result = data && data.ok === true && data.status === 'registered' ? data.result : null;
+          const section = result && typeof result.section === 'string' ? result.section : '';
+          if (result && result.site === 'googlenews' && section.length <= 40 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(section)) {
+            reportRegistered({ site: 'googlenews', section }, 'Google Alerts', true);
+            return;
+          }
+          if (submitBtn) submitBtn.removeAttribute('aria-disabled');
+          setStatus('');
+          showAlert('Could not confirm the Google Alerts registration — check the Feeds list before submitting again.');
+          return;
+        }
+        const recognizedJob = data && (data.status === 'started' || data.status === 'already-running');
+        if (!recognizedJob) {
+          if (submitBtn) submitBtn.removeAttribute('aria-disabled');
+          setStatus('');
+          showAlert(data && typeof data.error === 'string' ? data.error : 'Add failed (HTTP ' + res.status + ').');
+          return;
+        }
+        const jobUrl = typeof data.url === 'string' && data.url ? data.url : url;
+        if (looksLikeGoogleAlertsUrl(jobUrl)) {
+          if (submitBtn) submitBtn.removeAttribute('aria-disabled');
+          setStatus('');
+          showAlert('Could not follow the add job — check the Feeds list before submitting again.');
+          return;
+        }
+        store.set(URL_KEY, jobUrl);
         if (data.status === 'already-running') {
-          setStatus('An add of ' + (data.url || url) + ' is already running — following its progress.');
+          setStatus('An add of ' + jobUrl + ' is already running — following its progress.');
         } else {
           setStatus('Adding ' + url + ' — discovery runs in the background.');
         }
         // The button stays aria-disabled: the job runs in the background and
         // the poll re-enables it on the outcome.
-        pollAddStatus(data.url || url);
+        pollAddStatus(jobUrl);
         return;
       }
       if (submitBtn) submitBtn.removeAttribute('aria-disabled');
       setStatus('');
       if (isJson(res)) {
-        const data = await res.json().catch(() => ({}));
-        showErrors(typeof data.error === 'string' ? data.error : 'Add failed (HTTP ' + res.status + ').', data.fields);
-        for (const name of Object.keys(data.fields || {})) {
-          addFieldError(name, String((data.fields || {})[name]));
+        const data = (await res.json().catch(() => null)) || {};
+        const fields = data.fields || {};
+        const message = typeof data.error === 'string' ? data.error : 'Add failed (HTTP ' + res.status + ').';
+        const sameSubmission = feedType() === selectedType &&
+          (urlInput?.value.trim() ?? '') === url &&
+          (nameInput?.value.trim() ?? '') === submittedName;
+        if (!sameSubmission) {
+          showAlert(message);
+          return;
         }
+        showErrors(message, fields);
+        const names = Object.keys(fields);
+        for (const name of names) addFieldError(name, String(fields[name]));
+        if (names.length) qs('[name="' + escAttr(names[0]) + '"]', addForm)?.focus();
         return;
       }
       if (await swapLoginPage(res)) return;
@@ -980,9 +1075,13 @@
     // reported; a finished one was already carried via RESULT_KEY.
     const resumeUrl = store.get(URL_KEY);
     if (resumeUrl) {
-      if (submitBtn) submitBtn.setAttribute('aria-disabled', 'true');
-      setStatus('Checking the add of ' + resumeUrl + '…');
-      pollAddStatus(resumeUrl);
+      if (looksLikeGoogleAlertsUrl(resumeUrl)) {
+        store.remove(URL_KEY);
+      } else {
+        if (submitBtn) submitBtn.setAttribute('aria-disabled', 'true');
+        setStatus('Checking the add of ' + resumeUrl + '…');
+        pollAddStatus(resumeUrl);
+      }
     }
   }
 })();

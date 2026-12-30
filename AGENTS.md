@@ -257,7 +257,7 @@ When updating this file, preserve this bar for all agents and keep entries conci
   on the single `defaults.engine`. `loadConfig` only infers `plain` when
   `defaults.engine` is omitted and Firecrawl is unconfigured; an explicit
   setting (including an older generated `firecrawl` or `camofox`) is preserved.
-  Google News feed discovery is hardcoded plain HTTP in `sites/googlenews.ts`.
+  Google Alerts Atom feed discovery is hardcoded plain HTTP in `sites/googlenews.ts`.
   `persistArticle` without a cascade does not advance through fallback
   engines; `engine_priority: []` restores exact single-engine behavior.
 - Tests: test/fetch-cascade.test.ts (resolution rules, near-empty advance,

@@ -21,10 +21,10 @@
  *   delete article (POST)→ removes the item row + its stored artifacts right
  *                          away; the body must carry {"confirm": "<hash>"} —
  *                          a missing or mismatched confirm is a cancel
- *   add feed (POST /add) → launches the shared `rssify add` service in the
- *                          background; the response reports the launch state,
- *                          the job (progress/result/failure) is read from
- *                          GET /add/status — never a forked discovery path
+ *   add feed (POST /add) → Website/YouTube launch the shared `rssify add`
+ *                          service in the background (job state via
+ *                          GET /add/status); Google Alerts registers its topic
+ *                          synchronously through the shared gnews registry
  */
 import { Hono, type Context } from 'hono';
 import { createAdminAuth, requireAdmin, type AdminAuth } from './auth.ts';
@@ -39,6 +39,8 @@ import {
   type SiteSettingsPatch,
 } from './siteSettings.ts';
 import { getAddJob, startAdd } from './addJobs.ts';
+import { detectYouTubeChannelUrl } from '../add.ts';
+import { GOOGLE_ALERTS_SITE, GoogleAlertsRegistrationError, isCanonicalGoogleAlertsFeedUrl, isGoogleAlertsPage, registerGoogleAlerts } from '../googleAlerts.ts';
 import {
   ADMIN_PASSWORD_MANAGED_MESSAGE,
   configSet,
@@ -283,6 +285,7 @@ export function createAdminApp(
     const row = getSite(db, site);
     if (!row) return c.json({ error: `no such site: ${site}` }, 404);
     const sections = listSections(db, site);
+    if (site === GOOGLE_ALERTS_SITE) return c.json({ error: 'Google Alerts feeds do not use sitemaps.' }, 400);
     if (sections.length === 0) return c.json({ error: 'no sections registered' }, 400);
     const config = cfg();
     const siteCfg = parseSiteConfig(row);
@@ -386,40 +389,52 @@ export function createAdminApp(
     }
   });
 
-  // Manual "Add feed" — the registration form on the dashboard. The launch
-  // runs the SAME add() service as `rssify add` (src/add.ts): robots.txt
-  // gate with its explicit force override, auto-discovery, dry run, commit.
-  // No discovery or registration logic is reimplemented here. The add runs
-  // in the background (fetch + dry run can take a while); the response
-  // reports only the launch state — started / already-running — and the
-  // progress/result/failure is read from GET /add/status. Only one admin add
-  // runs at a time; any submission while one is active is answered
-  // already-running with the active job's URL (nothing queued or started).
+  // Manual "Add feed" — the registration form on the dashboard. Website and
+  // YouTube launch the SAME add() service as `rssify add` (src/add.ts) in the
+  // background: the response reports only the launch state — started /
+  // already-running — and the progress/result/failure is read from
+  // GET /add/status. Only one background add runs at a time; any submission
+  // while one is active is answered already-running with the active job's URL
+  // (nothing queued or started). Google Alerts registers synchronously through
+  // the shared gnews registry instead of the job registry.
   app.post('/add', async (c) => {
     const body = await readJson(c);
     if (!body) return c.json({ error: 'Invalid request body: expected JSON {"url": …}' }, 400);
     const url = typeof body['url'] === 'string' ? (body['url'] as string).trim() : '';
-    // Input shape only — the add service owns every registration decision
-    // (robots.txt, name-required-for-new-sites, discovery), and its answers
-    // reach the operator through the job's failure report.
-    const fields: Record<string, string> = {};
-    if (!url) {
-      fields['url'] = 'Enter the site or section URL to register.';
-    } else {
-      let parsed: URL | null = null;
+    const type = body['type'] ?? 'website';
+    if (type !== 'website' && type !== 'youtube' && type !== 'google-alerts') {
+      return c.json({ error: 'Choose Website, YouTube channel, or Google Alerts.' }, 400);
+    }
+    const invalid = (field: 'name' | 'url', message: string) =>
+      c.json({ error: 'Check the feed details', fields: { [field]: message } }, 400);
+    const parsed = URL.parse(url);
+    if (!parsed || !/^https?:$/.test(parsed.protocol)) {
+      return invalid('url', 'Enter a full http(s) URL.');
+    }
+    const name = typeof body['name'] === 'string' ? body['name'].trim() : '';
+    const alertsPage = isGoogleAlertsPage(parsed);
+    const googleNews = /^news\.google\.com\.?$/.test(parsed.hostname);
+    if (type === 'website' && (alertsPage || googleNews)) {
+      return invalid('url', 'Choose Google Alerts and enter the HTTPS Atom feed URL copied after choosing RSS feed delivery (https://www.google.com/alerts/feeds/…). Google News URLs are not supported.');
+    }
+    if (type === 'google-alerts') {
+      if (!isCanonicalGoogleAlertsFeedUrl(url)) {
+        return invalid('url', 'Use the HTTPS Atom feed URL copied from Google Alerts after choosing RSS feed delivery (https://www.google.com/alerts/feeds/…). Google News URLs are not supported.');
+      }
       try {
-        parsed = new URL(url);
-      } catch {
-        /* reported below */
-      }
-      if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
-        fields['url'] = 'Enter a full http(s) URL, e.g. https://example.com/news.';
+        const { site, section } = registerGoogleAlerts(db, cfg().defaults.schedule, name, url);
+        return c.json({ ok: true, status: 'registered', result: { site, section } });
+      } catch (e) {
+        if (!(e instanceof GoogleAlertsRegistrationError)) throw e;
+        return invalid(e.field, e.message);
       }
     }
-    if (Object.keys(fields).length > 0) {
-      return c.json({ error: 'Invalid feed URL', fields }, 400);
+    if (type === 'youtube') {
+      if (!detectYouTubeChannelUrl(url)) {
+        return invalid('url', 'Enter a YouTube channel page (https://www.youtube.com/@handle or https://www.youtube.com/channel/UC…). Videos, playlists, and Atom feed URLs are not supported.');
+      }
+      if (!name) return invalid('name', 'Enter a feed name for the YouTube channel.');
     }
-    const name = typeof body['name'] === 'string' ? (body['name'] as string).trim() : '';
     const force = body['force'] === true;
     const launch = startAdd(db, cfg(), url, name || undefined, force);
     return c.json(
@@ -435,7 +450,7 @@ export function createAdminApp(
   app.get('/add/status', (c) => {
     const url = c.req.query('url') ?? '';
     const job = getAddJob(url);
-    if (!job) return c.json({ error: `no add job for URL: ${url}` }, 404);
+    if (!job) return c.json({ error: 'No add job found.' }, 404);
     return c.json({ ok: true, job });
   });
 
