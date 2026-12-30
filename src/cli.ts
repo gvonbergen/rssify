@@ -517,15 +517,16 @@ program
           }
         };
         const feedItems: { section: string; url: string; title?: string; publishedAt: number }[] = [];
-        let incomplete = false;
         for (const sec of sections) {
-          const xml = await backends.plain.fetch(sec.index_url, {
-            headers: { accept: 'application/atom+xml, application/xml;q=0.9, */*;q=0.8' },
-          });
-          if (!isAtomFeed(xml)) {
-            incomplete = true;
-            break;
+          let xml: string;
+          try {
+            xml = await backends.plain.fetch(sec.index_url, {
+              headers: { accept: 'application/atom+xml, application/xml;q=0.9, */*;q=0.8' },
+            });
+          } catch {
+            continue;
           }
+          if (!isAtomFeed(xml)) continue;
           for (const item of parseGoogleAlertsFeed(xml)) {
             feedEntries++;
             if (!item.publishedAtOverride) continue;
@@ -538,10 +539,6 @@ program
               publishedAt,
             });
           }
-        }
-        if (incomplete) {
-          console.log('Google News date repair skipped: could not read every topic Atom feed');
-          return;
         }
         if (feedItems.length === 0) {
           console.log(`Google News date repair: ${feedEntries} feed entries, 0 stored matches, 0 stored matches updated`);
@@ -559,45 +556,44 @@ program
             url: string;
             title: string;
             published_at: number | null;
+            published_at_explicit: 0 | 1;
             first_seen: number;
             sections: Set<string>;
           };
           const feedUrls = new Set(feedItems.map((item) => item.url));
           const feedTitles = new Set<string>();
           for (const item of feedItems) if (item.title) feedTitles.add(item.title);
-          const rows = db.prepare(
-            `SELECT i.hash, i.url, i.title, i.published_at, i.first_seen, s.section
-             FROM items i
-             LEFT JOIN item_sections s ON s.site = i.site AND s.hash = i.hash
-             WHERE i.site = ?`,
-          );
+          const rows = db.prepare('SELECT hash, url, title, published_at, published_at_explicit, first_seen FROM items WHERE site=?');
           const retainedByHash = new Map<string, ItemMatchRow>();
           const byUrl = new Map<string, ItemMatchRow>();
           const byTitle = new Map<string, { row: ItemMatchRow; count: number }>();
           for (const entry of rows.iterate(GNEWS_SITE)) {
-            const joined = entry as Omit<ItemMatchRow, 'sections'> & { section: string | null };
-            let row = retainedByHash.get(joined.hash);
-            if (!row) {
-              const urlWanted = feedUrls.has(joined.url);
-              const titleWanted = feedTitles.has(joined.title);
-              if (!urlWanted && !titleWanted) continue;
-              row = {
-                hash: joined.hash,
-                url: joined.url,
-                title: joined.title,
-                published_at: joined.published_at,
-                first_seen: joined.first_seen,
-                sections: new Set(),
-              };
-              retainedByHash.set(joined.hash, row);
-              if (urlWanted && !byUrl.has(row.url)) byUrl.set(row.url, row);
-              if (titleWanted) {
-                const existingTitle = byTitle.get(row.title);
-                if (existingTitle) existingTitle.count++;
-                else byTitle.set(row.title, { row, count: 1 });
-              }
+            const stored = entry as Omit<ItemMatchRow, 'sections'>;
+            const urlWanted = feedUrls.has(stored.url);
+            const titleWanted = feedTitles.has(stored.title);
+            if (!urlWanted && !titleWanted) continue;
+            const row: ItemMatchRow = {
+              hash: stored.hash,
+              url: stored.url,
+              title: stored.title,
+              published_at: stored.published_at,
+              published_at_explicit: stored.published_at_explicit,
+              first_seen: stored.first_seen,
+              sections: new Set(),
+            };
+            retainedByHash.set(row.hash, row);
+            if (urlWanted && !byUrl.has(row.url)) byUrl.set(row.url, row);
+            if (titleWanted) {
+              const existingTitle = byTitle.get(row.title);
+              if (existingTitle) existingTitle.count++;
+              else byTitle.set(row.title, { row, count: 1 });
             }
-            if (joined.section) row.sections.add(joined.section);
+          }
+          const memberships = db.prepare('SELECT hash, section FROM item_sections WHERE site=?');
+          for (const entry of memberships.iterate(GNEWS_SITE)) {
+            const membership = entry as { hash: string; section: string };
+            const row = retainedByHash.get(membership.hash);
+            if (row) row.sections.add(membership.section);
           }
           const candidates = new Map<string, {
             existing: ItemMatchRow;
@@ -609,6 +605,7 @@ program
             const titleMatch = !byUrlMatch && feedItem.title ? byTitle.get(feedItem.title) : undefined;
             const existing = byUrlMatch ?? (titleMatch?.count === 1 ? titleMatch.row : undefined);
             if (!existing || !existing.sections.has(feedItem.section)) continue;
+            if (existing.published_at_explicit !== 1 && existing.sections.size !== 1) continue;
             matched++;
             if (feedItem.publishedAt > existing.first_seen + oneDayMs) continue;
             let candidate = candidates.get(existing.hash);

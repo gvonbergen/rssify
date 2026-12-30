@@ -684,20 +684,20 @@ const incompleteEvidenceCases = [
   {
     label: 'non-Atom topic response',
     secondFeed: '<html><body>Sign in to continue</body></html>',
-    expectedDate: Date.parse('2026-12-27T10:00:00Z'),
-    expectedExplicit: 0,
+    expectedDate: Date.parse('2026-12-28T10:00:00Z'),
+    expectedExplicit: 1,
   },
   {
     label: 'truncated Atom topic response',
     secondFeed: '<feed xmlns="http://www.w3.org/2005/Atom">',
-    expectedDate: Date.parse('2026-12-27T10:00:00Z'),
-    expectedExplicit: 0,
+    expectedDate: Date.parse('2026-12-28T10:00:00Z'),
+    expectedExplicit: 1,
   },
   {
     label: 'truncated Atom topic response after child',
     secondFeed: '<feed xmlns="http://www.w3.org/2005/Atom"><entry><link href="https://example.test/article"/>',
-    expectedDate: Date.parse('2026-12-27T10:00:00Z'),
-    expectedExplicit: 0,
+    expectedDate: Date.parse('2026-12-28T10:00:00Z'),
+    expectedExplicit: 1,
   },
   {
     label: 'valid empty Atom feed',
@@ -720,7 +720,7 @@ const incompleteEvidenceCases = [
 ];
 
 for (const testCase of incompleteEvidenceCases) {
-  test(`repair handles ${testCase.label} without treating missing evidence as complete`, async () => {
+  test(`repair keeps complete topic evidence alongside ${testCase.label}`, async () => {
     const dir = await makeTempDir();
     const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: [], store_raw: true });
     const articlePath = join(dir, 'article.html');
@@ -910,6 +910,108 @@ test('repair does not verify a legacy date from a topic the item is not associat
     await removeTempDir(dir);
   }
 });
+
+test('repair skips a legacy row associated with multiple topic sections', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: [], store_raw: true });
+  const articlePath = join(dir, 'article.html');
+  const articleUrl = 'https://example.test/multi-topic-article';
+  const initialDate = Date.parse('2026-12-27T10:00:00Z');
+  const feedDate = '2026-12-30T10:00:00Z';
+  const server = createServer((req, res) => {
+    if (req.url === '/feed-a') {
+      res.end('<feed xmlns="http://www.w3.org/2005/Atom"></feed>');
+      return;
+    }
+    res.end(`<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Alert headline</title><link href="${articleUrl}"/><published>${feedDate}</published></entry></feed>`);
+  });
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const base = `http://127.0.0.1:${address.port}`;
+    await writeFile(articlePath, '<p>Multi topic content</p>');
+    insertSite(db, { ...siteRow('googlenews'), module_path: 'sites/googlenews.ts' });
+    insertSection(db, { ...sectionRow('googlenews', 'alerts-a'), index_url: `${base}/feed-a`, created_at: 1_700_000_000_001 });
+    insertSection(db, { ...sectionRow('googlenews', 'alerts-b'), index_url: `${base}/feed-b`, created_at: 1_700_000_000_002 });
+    insertItem(db, {
+      ...itemRow('googlenews', 'multi-topic', articlePath),
+      url: articleUrl,
+      title: 'Alert headline',
+      published_at: initialDate,
+      published_at_explicit: 0,
+      first_seen: Date.parse(scrapeTime),
+    });
+    addItemSection(db, 'googlenews', 'alerts-a', 'multi-topic');
+    addItemSection(db, 'googlenews', 'alerts-b', 'multi-topic');
+    const configPath = join(dir, 'config.yaml');
+    const envPath = join(dir, '.env');
+    await writeFile(configPath, YAML.stringify({ storage: config.storage, defaults: config.defaults }));
+    await writeFile(envPath, '');
+    await promisify(execFile)(process.execPath, ['src/cli.ts', 'gnews', 'repair-dates'], {
+      env: { ...process.env, RSSIFY_CONFIG_PATH: configPath, RSSIFY_ENV_PATH: envPath, RSSIFY_TEST: '1' },
+    });
+    const row = getItem(db, 'googlenews', 'multi-topic');
+    assert.equal(row?.published_at, initialDate);
+    assert.equal(row?.published_at_explicit, 0);
+  } finally {
+    server.close();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+for (const explicit of [false, true] as const) {
+  test(`equal initial Atom date ${explicit ? 'is retained by provenance' : 'yields to the recovered publisher date'}`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'] });
+    t.mock.timers.setTime(Date.parse(scrapeTime));
+    const dir = await makeTempDir();
+    const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: [], store_raw: true });
+    const undatedPage = `<html><head><title>Publisher headline</title></head>
+<body><article><p>${'Recovered article body sentence. '.repeat(25)}</p></article></body></html>`;
+    const url = 'https://example.test/equal-date-article';
+    const server = createServer((_req, res) => res.end(page));
+    try {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      assert.ok(address && typeof address !== 'string');
+      const articleUrl = `http://127.0.0.1:${address.port}/article`;
+      seedSite(db, 'example', 'latest');
+      const backends = { plain: { async fetch() { return undatedPage; } } } as unknown as Backends;
+      const candidate = explicit
+        ? { url: articleUrl, hintDate: atomDate, publishedAtOverride: atomDate }
+        : { url: articleUrl, hintDate: atomDate };
+      const ctx = makeContext(db, 'example', config, 'latest', 'plain');
+      const article = await createGenericScraper('example').parse(ctx, backends, candidate);
+      assert.equal(article.publishedAt, atomDate);
+      const result = await persistArticle(db, config, 'example', 'latest', candidate, article, backends, siteLogger('example'));
+      assert.equal(result.inserted, 1);
+      const current = () => recentItems(db, 'example', null, 10)[0];
+      assert.equal(current().published_at, Date.parse(atomDate));
+      assert.equal(current().published_at_explicit, explicit ? 1 : 0);
+
+      const configPath = join(dir, 'config.yaml');
+      const envPath = join(dir, '.env');
+      await writeFile(configPath, YAML.stringify({ storage: config.storage, defaults: config.defaults }));
+      await writeFile(envPath, '');
+      await promisify(execFile)(process.execPath, ['src/cli.ts', 'reprocess', 'example', '--refetch'], {
+        env: { ...process.env, RSSIFY_CONFIG_PATH: configPath, RSSIFY_ENV_PATH: envPath, RSSIFY_TEST: '1' },
+      });
+      const expected = explicit ? atomDate : pageDate;
+      assert.equal(current().published_at, Date.parse(expected));
+      assert.equal(current().published_at_explicit, explicit ? 1 : 0);
+      const rss = await (await createApp(db, config).request('http://internal.test/example')).text();
+      const pubDates = [...rss.matchAll(/<pubDate>([^<]+)<\/pubDate>/g)].map((match) => Date.parse(match[1]));
+      assert.deepEqual(pubDates, [Date.parse(expected)], rss);
+    } finally {
+      server.close();
+      db.close();
+      await removeTempDir(dir);
+    }
+  });
+}
 
 test('generic future page dates are not rewritten to first_seen at ingest', async (t) => {
   t.mock.timers.enable({ apis: ['Date'] });
