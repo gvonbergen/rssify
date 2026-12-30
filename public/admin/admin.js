@@ -815,9 +815,11 @@
       try {
         const u = new URL(value);
         const hostname = u.hostname.replace(/\.+$/, '').toLowerCase();
-        let pathname = u.pathname;
-        try { pathname = decodeURIComponent(pathname); } catch { /* keep raw path */ }
-        return (hostname === 'google.com' || hostname === 'www.google.com') && /^\/alerts(?:\/|$)/i.test(pathname);
+        if (hostname !== 'google.com' && hostname !== 'www.google.com') return false;
+        const segment = u.pathname.split('/')[1] ?? '';
+        let decoded = segment;
+        try { decoded = decodeURIComponent(segment); } catch { /* keep raw segment */ }
+        return decoded.toLowerCase() === 'alerts';
       } catch {
         return false;
       }
@@ -1005,9 +1007,9 @@
       if (res.ok && isJson(res)) {
         const data = await res.json().catch(() => null);
         if (alertsSubmission) {
-          const result = data && data.status === 'registered' ? data.result : null;
+          const result = data && data.ok === true && data.status === 'registered' ? data.result : null;
           const section = result && typeof result.section === 'string' ? result.section : '';
-          if (result && result.site === 'googlenews' && /^[a-z0-9-]{1,40}$/.test(section)) {
+          if (result && result.site === 'googlenews' && section.length <= 40 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(section)) {
             reportRegistered({ site: 'googlenews', section }, 'Google Alerts', true);
             return;
           }
@@ -1047,9 +1049,11 @@
         const data = (await res.json().catch(() => null)) || {};
         const fields = data.fields || {};
         showErrors(typeof data.error === 'string' ? data.error : 'Add failed (HTTP ' + res.status + ').', fields);
-        const names = Object.keys(fields);
-        for (const name of names) addFieldError(name, String(fields[name]));
-        if (names.length) qs('[name="' + escAttr(names[0]) + '"]', addForm)?.focus();
+        if (feedType() === selectedType) {
+          const names = Object.keys(fields);
+          for (const name of names) addFieldError(name, String(fields[name]));
+          if (names.length) qs('[name="' + escAttr(names[0]) + '"]', addForm)?.focus();
+        }
         return;
       }
       if (await swapLoginPage(res)) return;

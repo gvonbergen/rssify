@@ -1533,6 +1533,7 @@ test('add feed: Alerts URL variants under Website never enter polling or session
   for (const url of [
     'https://www.google.com./alerts/feeds/synthetic-account/synthetic-private-token',
     'https://www.google.com/%61lerts/feeds/synthetic-account/synthetic-private-token',
+    'https://www.google.com/%61lerts/feeds/synthetic-account/synthetic-private-%',
   ]) {
     const { win, calls } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
       fetch: async (requestUrl) => requestUrl === '/admin/add'
@@ -1574,7 +1575,10 @@ test('add feed: incomplete Alerts registration responses do not confirm or reloa
   for (const json of [
     { ok: true, status: 'registered', result: {} },
     { ok: true, status: 'registered', result: { site: 'googlenews', section: '../bad' } },
+    { ok: true, status: 'registered', result: { site: 'googlenews', section: '-' } },
+    { ok: true, status: 'registered', result: { site: 'googlenews', section: 'a--b' } },
     { ok: true, status: 'registered', result: { site: 'other', section: 'topic' } },
+    { ok: false, status: 'registered', result: { site: 'googlenews', section: 'topic' } },
   ]) {
     const { win, calls, navs } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
       fetch: async () => fakeRes(200, { json }),

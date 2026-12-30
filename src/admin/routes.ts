@@ -40,7 +40,7 @@ import {
 } from './siteSettings.ts';
 import { getAddJob, startAdd } from './addJobs.ts';
 import { detectYouTubeChannelUrl } from '../add.ts';
-import { GOOGLE_ALERTS_SITE, GoogleAlertsRegistrationError, isGoogleAlertsFeed, isGoogleAlertsPage, registerGoogleAlerts } from '../googleAlerts.ts';
+import { GOOGLE_ALERTS_SITE, GoogleAlertsRegistrationError, isCanonicalGoogleAlertsFeedUrl, isGoogleAlertsPage, registerGoogleAlerts } from '../googleAlerts.ts';
 import {
   ADMIN_PASSWORD_MANAGED_MESSAGE,
   configSet,
@@ -419,7 +419,7 @@ export function createAdminApp(
       return invalid('url', 'Choose Google Alerts and enter the HTTPS Atom feed URL copied after choosing RSS feed delivery (https://www.google.com/alerts/feeds/…). Google News URLs are not supported.');
     }
     if (type === 'google-alerts') {
-      if (!isGoogleAlertsFeed(parsed)) {
+      if (!isCanonicalGoogleAlertsFeedUrl(url)) {
         return invalid('url', 'Use the HTTPS Atom feed URL copied from Google Alerts after choosing RSS feed delivery (https://www.google.com/alerts/feeds/…). Google News URLs are not supported.');
       }
       try {

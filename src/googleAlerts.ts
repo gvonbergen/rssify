@@ -5,18 +5,17 @@ export const GOOGLE_ALERTS_SITE = 'googlenews';
 export const GOOGLE_ALERTS_HOME = 'https://www.google.com/alerts';
 export const GOOGLE_ALERTS_TITLE = 'Google Alerts';
 
-function normalizedPathForDetection(pathname: string): string {
-  try {
-    return decodeURIComponent(pathname);
-  } catch {
-    return pathname;
-  }
-}
-
 export function isGoogleAlertsPage(url: URL): boolean {
   const hostname = url.hostname.replace(/\.+$/, '').toLowerCase();
-  return (hostname === 'google.com' || hostname === 'www.google.com') &&
-    /^\/alerts(?:\/|$)/i.test(normalizedPathForDetection(url.pathname));
+  if (hostname !== 'google.com' && hostname !== 'www.google.com') return false;
+  const segment = url.pathname.split('/')[1] ?? '';
+  let decoded = segment;
+  try {
+    decoded = decodeURIComponent(segment);
+  } catch {
+    decoded = segment;
+  }
+  return decoded.toLowerCase() === 'alerts';
 }
 
 export function displaySiteTitle(site: string, title: string | null | undefined): string {
@@ -24,11 +23,8 @@ export function displaySiteTitle(site: string, title: string | null | undefined)
   return title || site;
 }
 
-export function isGoogleAlertsFeed(url: URL): boolean {
-  return url.protocol === 'https:' && url.hostname === 'www.google.com' &&
-    !url.username && !url.password && !url.port &&
-    url.search === '' && url.hash === '' &&
-    /^\/alerts\/feeds\/[\w-]+\/[\w-]+$/.test(url.pathname);
+export function isCanonicalGoogleAlertsFeedUrl(value: string): boolean {
+  return /^https:\/\/www\.google\.com\/alerts\/feeds\/[\w-]+\/[\w-]+$/.test(value);
 }
 
 export class GoogleAlertsRegistrationError extends Error {
