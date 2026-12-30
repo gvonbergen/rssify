@@ -1570,7 +1570,8 @@ export async function discoverSitemapInventory(
       }
       probes += 1;
     } else if (probe.status === 'throttled') {
-      throttleErr = new SitemapThrottledError(
+      // Cached evidence must not replace the throttle that stopped live probing.
+      throttleErr ??= new SitemapThrottledError(
         url,
         hostnameOf(url),
         probe.retryAfterMs,
@@ -1593,7 +1594,7 @@ export async function discoverSitemapInventory(
   const drainQueue = async (allowFetch: boolean): Promise<boolean> => {
     let progressed = false;
     for (; queueCursor < queue.length; queueCursor++) {
-      if (throttleErr) break;
+      if (allowFetch && throttleErr) break;
       const [url, meta] = queue[queueCursor];
       if (probed.has(url)) continue;
       const cached = opts.ctx.sitemapProbeCache?.get(url);
@@ -1602,23 +1603,19 @@ export async function discoverSitemapInventory(
     return progressed;
   };
   await drainQueue(true);
-  if (!throttleErr) {
-    // Candidates beyond the probe budget are still shown, honestly unverified
-    // — UNLESS an earlier probe already cached their XML (the add-time dry
-    // run's index walk fetches the children): that evidence is reused here
-    // without any new fetch, and cached indexes walk their children too.
-    let progressed = true;
-    while (progressed) {
-      progressed = false;
-      for (const [url, meta] of [...candidates]) {
-        if (throttleErr) break;
-        if (probed.has(url)) continue;
-        const cached = opts.ctx.sitemapProbeCache?.get(url);
-        if (!cached) continue;
-        if (await processUrl(url, meta, cached, false)) progressed = true;
-      }
-      if (await drainQueue(false)) progressed = true;
+  // Reuse previously downloaded XML even when a 429 stopped live probing.
+  // Cached indexes may introduce more candidates; uncached ones remain
+  // unverified. Neither this scan nor the queue drain can dispatch a fetch.
+  let progressed = true;
+  while (progressed) {
+    progressed = false;
+    for (const [url, meta] of [...candidates]) {
+      if (probed.has(url)) continue;
+      const cached = opts.ctx.sitemapProbeCache?.get(url);
+      if (!cached) continue;
+      if (await processUrl(url, meta, cached, false)) progressed = true;
     }
+    if (await drainQueue(false)) progressed = true;
   }
   for (const [url, meta] of candidates) {
     if (probed.has(url) || records.has(url)) continue;
