@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Register the .js→.ts relative-import loader hook before anything loads.
 import './loader.ts';
-import { readFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { readFileSync, existsSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Command } from 'commander';
 import { load as cheerioLoad } from 'cheerio';
@@ -35,7 +35,7 @@ import { reprofileSite, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
 import { createApp } from './server.ts';
 import { Scheduler } from './scheduler.ts';
 import { logger, siteLogger, type Logger, ROOT } from './logger.ts';
-import { extractMetadata, withHeroImage } from './clean.ts';
+import { extractMetadata, textFromHtml, withHeroImage } from './clean.ts';
 import { cleanHtmlAsync } from './cleanRunner.ts';
 import { sha1, slugify, isEligiblePublishedDate, isValidIdentifier, normalizeUrl, nowMs } from './util.ts';
 import { parseGoogleAlertsFeed } from '../sites/googlenews.ts';
@@ -877,13 +877,14 @@ program
           const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, log });
           const meta = extractMetadata(raw, row.url);
           const newContent = cleaned ? withHeroImage(cleaned.content, meta.image, row.url) : null;
+          const finalText = cleaned ? textFromHtml(cleaned.content) : '';
           const guarded = opts.refetch && existingRaw !== null;
           if (guarded) {
-            const verdict = cleaned ? looksLikeJunkBody(cleaned.text, cleaned.content) : null;
-            const inBodyPicture = cleaned ? looksLikePictureItem(cleaned.content, cleaned.text) : false;
-            const picture = cleaned && newContent ? looksLikePictureItem(newContent, cleaned.text) : false;
-            const accessWall = cleaned ? looksLikeAccessWall(cleaned.text) : false;
-            const footerPlate = cleaned ? looksLikeFooterPlate(cleaned.text) : false;
+            const verdict = cleaned ? looksLikeJunkBody(finalText, cleaned.content) : null;
+            const inBodyPicture = cleaned ? looksLikePictureItem(cleaned.content, finalText) : false;
+            const picture = cleaned && newContent ? looksLikePictureItem(newContent, finalText) : false;
+            const accessWall = cleaned ? looksLikeAccessWall(finalText) : false;
+            const footerPlate = cleaned ? looksLikeFooterPlate(finalText) : false;
             const paywalled = cleaned ? isPaywalledText(cleaned.text, siteCfg) : false;
             const heroPromotesPicture = picture && !inBodyPicture;
             if (
@@ -907,10 +908,6 @@ program
               updates.content_hash = newHash;
               if (guarded) {
                 files.push({ path: resolve(ROOT, row.content_path), content: newContent });
-              } else if (opts.refetch && !recordedRawPath && !backfilledRaw) {
-                const absContent = resolve(ROOT, row.content_path);
-                mkdirSync(dirname(absContent), { recursive: true });
-                writeFileSync(absContent, newContent, 'utf8');
               } else {
                 localContentFile = { path: resolve(ROOT, row.content_path), content: newContent };
               }
@@ -990,32 +987,15 @@ program
               continue;
             }
             changed++;
-          } else if (backfilledRaw) {
+          } else {
             if (keys.length === 0) {
               same++;
               continue;
             }
-            const outcome = commitLocalItemUpdate(
-              db,
-              row,
-              expectedRaw as ExistingRawSnapshot,
-              updates,
-              localContentFile,
-            );
-            if (outcome === 'stale') {
-              failed++;
-              console.log(`FAIL item changed or was removed during reprocess ${row.url}`);
-              continue;
-            }
-            changed++;
-          } else if (!opts.refetch || recordedRawPath) {
-            if (keys.length === 0) {
-              same++;
-              continue;
-            }
-            const snapshot: RawSnapshot = opts.refetch
-              ? { path: resolve(ROOT, recordedRawPath as string), version: null }
-              : (localRawSnapshot as ExistingRawSnapshot);
+            let snapshot: RawSnapshot | null;
+            if (!opts.refetch) snapshot = localRawSnapshot as ExistingRawSnapshot;
+            else if (recordedRawPath) snapshot = { path: resolve(ROOT, recordedRawPath), version: null };
+            else snapshot = backfilledRaw ? (expectedRaw as ExistingRawSnapshot) : null;
             const outcome = commitLocalItemUpdate(db, row, snapshot, updates, localContentFile);
             if (outcome === 'stale') {
               failed++;
@@ -1023,16 +1003,6 @@ program
               continue;
             }
             changed++;
-          } else {
-            if (keys.length === 0) {
-              same++;
-              continue;
-            }
-            changed++;
-            const setSql = keys.map((k) => `${k}=@${k}`).join(', ');
-            db.prepare(
-              `UPDATE items SET ${setSql} WHERE site=@site AND hash=@hash`,
-            ).run({ site, hash: row.hash, ...updates });
           }
           const bits = [
             updates.content_hash ? 'content' : '',

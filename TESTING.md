@@ -10,6 +10,10 @@ npm run typecheck
 npm test
 ```
 
+The refetch replacement tests require `getfacl`/`setfacl` from the `acl`
+package (Debian/Ubuntu `sudo apt-get install acl`; preinstalled on macOS), which
+the CI workflow provisions.
+
 `npm test` sets `TZ=UTC` so cron and date assertions are deterministic and unsets any inherited `ADMIN_PASSWORD` so file-mode admin tests use their temporary fixtures. Tests use temporary directories and in-memory/mock HTTP boundaries. They do not read the repository's `.env`, `config.yaml`, `data/`, or logs, make external network calls, or leave state behind.
 
 ## Optional live article comparison

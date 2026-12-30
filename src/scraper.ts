@@ -1222,46 +1222,6 @@ export async function persistArticle(
   // again at serve time. ---
   content = withHeroImage(content, meta.image, article.url);
 
-  // --- persist content file ---
-  const dataDir = resolve(ROOT, config.storage.data_dir, site);
-  mkdirSync(dataDir, { recursive: true });
-  const fileName = `${hash}.html`;
-  const contentPath = join(config.storage.data_dir, site, fileName);
-  writeFileSync(join(dataDir, fileName), content, 'utf8');
-
-  // --- keep the raw scrape beside the cleaned article so later reprocessing
-  // (new cleaning rules, date fixes) can re-run locally without re-scraping.
-  // Raw-fetch engines carry raw page HTML in `article.html`; pre-cleaned
-  // site-module articles (`cleaned: true`) have nothing raw to save. ---
-  let rawPath: string | null = null;
-  if (article.cleaned !== true && config.defaults.store_raw) {
-    const siteRow = getSite(db, site);
-    let siteCfg: Record<string, unknown> = {};
-    try {
-      siteCfg = JSON.parse(siteRow?.config_json ?? '{}');
-    } catch {
-      siteCfg = {};
-    }
-    const ext = (siteCfg['extract'] ?? {}) as Record<string, unknown>;
-    const storeRaw =
-      ext['storeRaw'] !== undefined
-        ? Boolean(ext['storeRaw'])
-        : config.defaults.store_raw;
-    if (storeRaw) {
-      const rawFileName = `${hash}.raw.html`;
-      writeFileSync(join(dataDir, rawFileName), article.html, 'utf8');
-      rawPath = join(config.storage.data_dir, site, rawFileName);
-    }
-  }
-
-  if (meta || author || bylineImage) {
-    const sidecar: Record<string, unknown> = {};
-    if (author) sidecar['author'] = author;
-    if (bylineImage) sidecar['bylineImage'] = bylineImage;
-    if (otherMeta(meta)) sidecar['metadata'] = otherMeta(meta);
-    writeFileSync(join(dataDir, `${hash}.meta.json`), JSON.stringify(sidecar, null, 2), 'utf8');
-  }
-
   // Bound the winning attempt's dates against the very same first_seen we
   // insert. An ineligible date must not mask an eligible lower-priority source.
   const firstSeen = nowMs();
@@ -1278,30 +1238,100 @@ export async function persistArticle(
   const explicitDate = overrideEligible;
   const rejectedFuture = dateCandidates.some((timestamp) => timestamp !== null && Number.isFinite(timestamp));
 
-  // --- insert row + membership ---
+  db.exec('BEGIN IMMEDIATE');
+  let committed = false;
   try {
-    insertItem(db, {
-      site,
-      hash,
-      url: canonical,
-      title,
-      published_at: publishedMs ?? (rejectedFuture ? firstSeen : null),
-      published_at_explicit: explicitDate ? 1 : 0,
-      first_seen: firstSeen,
-      content_path: contentPath,
-      content_hash: sha1(content),
-      raw_path: rawPath,
-    });
-  } catch (e) {
-    // Race: another worker inserted the same URL between our dedupe scan and
-    // this INSERT (concurrent scrape). Treat as a duplicate, not a failure.
-    if (e instanceof Error && /UNIQUE constraint failed: items\.site, items\.hash/i.test(e.message)) {
+    if (itemBelongsToSite(db, site, hash)) {
       addItemSection(db, site, section, hash);
+      db.exec('COMMIT');
+      committed = true;
       return { inserted: 0, bodyGood: false, dateGood: false };
     }
-    throw e;
+    if (hs.length > 1 && itemBelongsToSite(db, site, hs[1])) {
+      addItemSection(db, site, section, hs[1]);
+      db.exec('COMMIT');
+      committed = true;
+      return { inserted: 0, bodyGood: false, dateGood: false };
+    }
+
+    // --- persist content file ---
+    const dataDir = resolve(ROOT, config.storage.data_dir, site);
+    mkdirSync(dataDir, { recursive: true });
+    const fileName = `${hash}.html`;
+    const contentPath = join(config.storage.data_dir, site, fileName);
+    writeFileSync(join(dataDir, fileName), content, 'utf8');
+
+    // --- keep the raw scrape beside the cleaned article so later reprocessing
+    // (new cleaning rules, date fixes) can re-run locally without re-scraping.
+    // Raw-fetch engines carry raw page HTML in `article.html`; pre-cleaned
+    // site-module articles (`cleaned: true`) have nothing raw to save. ---
+    let rawPath: string | null = null;
+    if (article.cleaned !== true && config.defaults.store_raw) {
+      const siteRow = getSite(db, site);
+      let siteCfg: Record<string, unknown> = {};
+      try {
+        siteCfg = JSON.parse(siteRow?.config_json ?? '{}');
+      } catch {
+        siteCfg = {};
+      }
+      const ext = (siteCfg['extract'] ?? {}) as Record<string, unknown>;
+      const storeRaw =
+        ext['storeRaw'] !== undefined
+          ? Boolean(ext['storeRaw'])
+          : config.defaults.store_raw;
+      if (storeRaw) {
+        const rawFileName = `${hash}.raw.html`;
+        writeFileSync(join(dataDir, rawFileName), article.html, 'utf8');
+        rawPath = join(config.storage.data_dir, site, rawFileName);
+      }
+    }
+
+    if (meta || author || bylineImage) {
+      const sidecar: Record<string, unknown> = {};
+      if (author) sidecar['author'] = author;
+      if (bylineImage) sidecar['bylineImage'] = bylineImage;
+      if (otherMeta(meta)) sidecar['metadata'] = otherMeta(meta);
+      writeFileSync(join(dataDir, `${hash}.meta.json`), JSON.stringify(sidecar, null, 2), 'utf8');
+    }
+
+    // --- insert row + membership ---
+    try {
+      insertItem(db, {
+        site,
+        hash,
+        url: canonical,
+        title,
+        published_at: publishedMs ?? (rejectedFuture ? firstSeen : null),
+        published_at_explicit: explicitDate ? 1 : 0,
+        first_seen: firstSeen,
+        content_path: contentPath,
+        content_hash: sha1(content),
+        raw_path: rawPath,
+      });
+    } catch (e) {
+      // Race: another worker inserted the same URL between our dedupe scan and
+      // this INSERT (concurrent scrape). Treat as a duplicate, not a failure.
+      if (e instanceof Error && /UNIQUE constraint failed: items\.site, items\.hash/i.test(e.message)) {
+        addItemSection(db, site, section, hash);
+        db.exec('COMMIT');
+        committed = true;
+        return { inserted: 0, bodyGood: false, dateGood: false };
+      }
+      throw e;
+    }
+    addItemSection(db, site, section, hash);
+    db.exec('COMMIT');
+    committed = true;
+  } catch (error) {
+    if (!committed) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        /* transaction may already be closed */
+      }
+    }
+    throw error;
   }
-  addItemSection(db, site, section, hash);
   const bodyGood = text.trim().length >= MIN_QUALITY_BODY;
   // A picture item (photo card: image + caption + scaffolding) is stored like
   // any article, but carries no article body — the quality summary must not

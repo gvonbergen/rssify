@@ -328,7 +328,7 @@ export function commitBackfillRawCapture(
 export function commitLocalItemUpdate(
   db: Db,
   expected: ItemRow,
-  expectedRaw: RawSnapshot,
+  expectedRaw: RawSnapshot | null,
   updates: Record<string, unknown>,
   contentFile?: { path: string; content: string },
 ): ItemCommitResult {
@@ -338,7 +338,7 @@ export function commitLocalItemUpdate(
     if (
       !current ||
       !sameItemState(current, expected) ||
-      rawFileVersion(expectedRaw.path) !== expectedRaw.version
+      (expectedRaw !== null && rawFileVersion(expectedRaw.path) !== expectedRaw.version)
     ) {
       db.exec('ROLLBACK');
       return 'stale';
