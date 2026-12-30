@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import pino from 'pino';
 import { cleanHtml, extractMetadata, inspectStory, type ExpectedStory } from '../src/clean.ts';
+import { recentItems } from '../src/db.ts';
+import { persistArticle } from '../src/scraper.ts';
+import type { Article, Backends, FetchCascade } from '../src/contract.ts';
+import { makeTempDir, openTempDb, removeTempDir, seedSite } from './helpers.ts';
 
 const fixture = readFileSync(new URL('./fixtures/primary-story.html', import.meta.url), 'utf8');
 const lead = 'Council approves bridge repairs', sibling = 'Orchard begins pear harvest';
@@ -21,7 +26,14 @@ const sample = (name: string, html: string, url = bridge, expectedStory: Expecte
     assert.match(result?.text ?? '', /Engineers assessed/);
     assert.doesNotMatch(result?.text ?? '', /Orchard crews/);
     if (name === 'conflicting untitled OG group') {
-      assert.deepEqual(extractMetadata(html, url, {expectedStory}), {title: lead, canonical: bridge});
+      const meta = extractMetadata(html, url, {expectedStory});
+      assert.equal(meta.title, lead);
+      assert.equal(meta.canonical, bridge);
+      assert.equal(meta.ogUrl, undefined);
+      assert.equal(meta.publishedAt, undefined);
+      assert.equal(meta.explicitPublishedAtCandidates, undefined);
+      assert.equal(meta.author, undefined);
+      assert.equal(meta.image, undefined);
     }
   });
 };
@@ -54,3 +66,57 @@ const listing = page('<main><article><h1>Metro News</h1><p>First card</p></artic
 test('registration listing preserves metadata', () => {
   assert.equal(extractMetadata(listing, base + '/').title, 'Metro News');
 });
+
+const logger = pino({ enabled: false });
+const unexpectedFetch = async () => { throw new Error('unexpected backend request'); };
+const backends = {
+  plain: { fetch: unexpectedFetch },
+  camofox: { fetch: unexpectedFetch },
+  firecrawl: { scrape: unexpectedFetch },
+} as unknown as Backends;
+const dated = complete.replace(`<h1>${lead}</h1>`, `<h1>${lead}</h1><time datetime="2024-05-02">May 2, 2024</time>`)
+  .replace(`content="${lead}"`, `content="${sibling}"><meta property="article:published_time" content="2024-05-03T00:00:00Z"`);
+
+for (const scenario of ['stale title', 'winning date', 'ambiguous retry'] as const) {
+  test(`persistArticle replay: ${scenario}`, async () => {
+    const dir = await makeTempDir();
+    const { db, config } = openTempDb(dir);
+    try {
+      seedSite(db);
+      const stale = scenario === 'stale title';
+      const input: Article = {
+        url: bridge,
+        title: stale ? sibling : '',
+        html: stale ? complete.replace(`<h2>${sibling}</h2>`, `<h2>${sibling}</h2><h3>Harvest schedule</h3>`)
+          : scenario === 'ambiguous retry' ? ambiguous : fixture,
+      };
+      const cascade: FetchCascade | undefined = stale ? undefined : {
+        engines: ['plain', 'camofox'],
+        startIndex: 0,
+        refetch: async () => ({
+          url: bridge,
+          title: '',
+          html: scenario === 'ambiguous retry' ? page(orchard.replaceAll('h2', 'h1')) : dated,
+          publishedAt: '2024-05-03T00:00:00Z',
+          publishedAtDerived: true,
+        }),
+      };
+      const result = persistArticle(db, config, 'example', 'news', {
+        url: bridge,
+        hintTitle: stale ? sibling : scenario === 'ambiguous retry' ? lead : undefined,
+      }, input, backends, logger, cascade, 0);
+      if (scenario === 'ambiguous retry') {
+        await assert.rejects(result, /could not extract article content/);
+        assert.equal(recentItems(db, 'example', null, 10).length, 0);
+      } else {
+        assert.equal((await result).inserted, 1);
+        const [row] = recentItems(db, 'example', null, 10);
+        assert.equal(row?.title, lead);
+        if (scenario === 'winning date') assert.equal(row?.published_at, Date.parse('2024-05-02'));
+      }
+    } finally {
+      db.close();
+      await removeTempDir(dir);
+    }
+  });
+}
