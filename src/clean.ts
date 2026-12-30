@@ -754,11 +754,13 @@ export function extractMetadata(rawHtml: string, url: string): ParsedMetadata {
   const jsld = candidates.find(isArticleNode) ?? candidates[0] ?? null;
   let pageIdentityUrls: string[] = [];
   try {
-    const pageOrigin = new URL(url).origin;
+    const page = new URL(url);
+    const canonicalHost = (u: URL): string => u.host.replace(/^www\./i, '');
     const sameOrigin = (candidate: string | undefined): boolean => {
       if (!candidate) return false;
       try {
-        return new URL(candidate).origin === pageOrigin;
+        const c = new URL(candidate);
+        return c.protocol === page.protocol && c.port === page.port && canonicalHost(c) === canonicalHost(page);
       } catch {
         return false;
       }
