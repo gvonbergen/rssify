@@ -499,8 +499,12 @@ program
         let changed = 0;
         const oneDayMs = 24 * 60 * 60 * 1000;
         const isAtomFeed = (xml: string): boolean => {
-          const doc = xml.replace(/^\uFEFF/, '').trim();
-          if (!/<\/feed>\s*$/i.test(doc)) return false;
+          const doc = xml.replace(/^\uFEFF/, '');
+          const withoutComments = doc.replace(/<!--[\s\S]*?-->/g, '').trim();
+          const completeRoot =
+            /^(?:<\?xml[^>]*\?>\s*)?<feed\b[^>]*\/>$/i.test(withoutComments) ||
+            /<\/feed>\s*$/i.test(withoutComments);
+          if (!completeRoot) return false;
           try {
             const $ = cheerioLoad(doc, { xmlMode: true });
             const roots = $.root()
@@ -512,7 +516,7 @@ program
             return false;
           }
         };
-        const feedItems: { url: string; title?: string; publishedAt: number }[] = [];
+        const feedItems: { section: string; url: string; title?: string; publishedAt: number }[] = [];
         let incomplete = false;
         for (const sec of sections) {
           const xml = await backends.plain.fetch(sec.index_url, {
@@ -528,6 +532,7 @@ program
             const publishedAt = Date.parse(item.publishedAtOverride);
             if (!Number.isFinite(publishedAt)) continue;
             feedItems.push({
+              section: sec.section,
               url: normalizeUrl(item.url),
               title: item.hintTitle,
               publishedAt,
@@ -555,20 +560,44 @@ program
             title: string;
             published_at: number | null;
             first_seen: number;
+            sections: Set<string>;
           };
           const feedUrls = new Set(feedItems.map((item) => item.url));
           const feedTitles = new Set<string>();
           for (const item of feedItems) if (item.title) feedTitles.add(item.title);
-          const rows = db.prepare('SELECT hash, url, title, published_at, first_seen FROM items WHERE site=?');
+          const rows = db.prepare(
+            `SELECT i.hash, i.url, i.title, i.published_at, i.first_seen, s.section
+             FROM items i
+             LEFT JOIN item_sections s ON s.site = i.site AND s.hash = i.hash
+             WHERE i.site = ?`,
+          );
+          const retainedByHash = new Map<string, ItemMatchRow>();
           const byUrl = new Map<string, ItemMatchRow>();
           const byTitle = new Map<string, { row: ItemMatchRow; count: number }>();
           for (const entry of rows.iterate(GNEWS_SITE)) {
-            const row = entry as ItemMatchRow;
-            if (feedUrls.has(row.url) && !byUrl.has(row.url)) byUrl.set(row.url, row);
-            if (!feedTitles.has(row.title)) continue;
-            const existingTitle = byTitle.get(row.title);
-            if (existingTitle) existingTitle.count++;
-            else byTitle.set(row.title, { row, count: 1 });
+            const joined = entry as Omit<ItemMatchRow, 'sections'> & { section: string | null };
+            let row = retainedByHash.get(joined.hash);
+            if (!row) {
+              const urlWanted = feedUrls.has(joined.url);
+              const titleWanted = feedTitles.has(joined.title);
+              if (!urlWanted && !titleWanted) continue;
+              row = {
+                hash: joined.hash,
+                url: joined.url,
+                title: joined.title,
+                published_at: joined.published_at,
+                first_seen: joined.first_seen,
+                sections: new Set(),
+              };
+              retainedByHash.set(joined.hash, row);
+              if (urlWanted && !byUrl.has(row.url)) byUrl.set(row.url, row);
+              if (titleWanted) {
+                const existingTitle = byTitle.get(row.title);
+                if (existingTitle) existingTitle.count++;
+                else byTitle.set(row.title, { row, count: 1 });
+              }
+            }
+            if (joined.section) row.sections.add(joined.section);
           }
           const candidates = new Map<string, {
             existing: ItemMatchRow;
@@ -579,7 +608,7 @@ program
             const byUrlMatch = byUrl.get(feedItem.url);
             const titleMatch = !byUrlMatch && feedItem.title ? byTitle.get(feedItem.title) : undefined;
             const existing = byUrlMatch ?? (titleMatch?.count === 1 ? titleMatch.row : undefined);
-            if (!existing) continue;
+            if (!existing || !existing.sections.has(feedItem.section)) continue;
             matched++;
             if (feedItem.publishedAt > existing.first_seen + oneDayMs) continue;
             let candidate = candidates.get(existing.hash);

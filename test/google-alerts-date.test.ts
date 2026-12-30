@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import YAML from 'yaml';
-import { getItem, insertItem, insertSection, insertSite, recentItems, runsForSite } from '../src/db.ts';
+import { addItemSection, getItem, insertItem, insertSection, insertSite, recentItems, runsForSite } from '../src/db.ts';
 import { createGenericScraper } from '../src/extract/generic.ts';
 import { makeContext, persistArticle, runSiteScrape } from '../src/scraper.ts';
 import type { Backends } from '../src/contract.ts';
@@ -146,6 +146,7 @@ test('gnews repair-dates records verified Atom provenance on a matching legacy r
       first_seen: Date.parse(scrapeTime),
       content_hash: null,
     });
+    addItemSection(db, 'googlenews', 'alerts', 'legacy');
 
     const configPath = join(dir, 'config.yaml');
     const envPath = join(dir, '.env');
@@ -241,6 +242,7 @@ test('title-only repair matches never grant or overwrite Atom provenance', async
       published_at_explicit: 0,
       first_seen: Date.parse(scrapeTime),
     });
+    addItemSection(db, 'googlenews', 'alerts', 'unverified');
     const verifiedDate = Date.parse('2026-12-29T10:00:00Z');
     insertItem(db, {
       ...itemRow('googlenews', 'verified', verifiedPath),
@@ -250,6 +252,7 @@ test('title-only repair matches never grant or overwrite Atom provenance', async
       published_at_explicit: 1,
       first_seen: Date.parse(scrapeTime),
     });
+    addItemSection(db, 'googlenews', 'alerts', 'verified');
 
     const configPath = join(dir, 'config.yaml');
     const envPath = join(dir, '.env');
@@ -319,6 +322,7 @@ test('reprocess keeps a repair committed while a refetch is pending', async () =
       first_seen: Date.parse(scrapeTime),
       content_hash: null,
     });
+    addItemSection(db, 'googlenews', 'alerts', 'pending');
     const configPath = join(dir, 'config.yaml');
     const envPath = join(dir, '.env');
     await writeFile(configPath, YAML.stringify({ storage: config.storage, defaults: config.defaults }));
@@ -437,6 +441,8 @@ test('exact-URL repair keeps an already eligible verified date across topics', a
       published_at_explicit: 1,
       first_seen: Date.parse(scrapeTime),
     });
+    addItemSection(db, 'googlenews', 'alerts-a', 'shared');
+    addItemSection(db, 'googlenews', 'alerts-b', 'shared');
 
     const configPath = join(dir, 'config.yaml');
     const envPath = join(dir, '.env');
@@ -494,6 +500,8 @@ for (const orderedTopics of [conflictingTopics, [...conflictingTopics].reverse()
         published_at_explicit: 0,
         first_seen: Date.parse(scrapeTime),
       });
+      addItemSection(db, 'googlenews', 'alerts-a', 'legacy-conflict');
+      addItemSection(db, 'googlenews', 'alerts-b', 'legacy-conflict');
 
       const configPath = join(dir, 'config.yaml');
       const envPath = join(dir, '.env');
@@ -552,6 +560,8 @@ for (const orderedTopics of [mixedTopics, [...mixedTopics].reverse()]) {
         published_at_explicit: 0,
         first_seen: Date.parse(scrapeTime),
       });
+      addItemSection(db, 'googlenews', 'alerts-a', 'legacy-mixed');
+      addItemSection(db, 'googlenews', 'alerts-b', 'legacy-mixed');
 
       const configPath = join(dir, 'config.yaml');
       const envPath = join(dir, '.env');
@@ -627,6 +637,7 @@ test('repair leaves a unique title match untouched when a duplicate title appear
       first_seen: Date.parse(scrapeTime),
       content_hash: null,
     });
+    addItemSection(db, 'googlenews', 'alerts-a', 'legacy');
     const configPath = join(dir, 'config.yaml');
     const envPath = join(dir, '.env');
     await writeFile(configPath, YAML.stringify({ storage: config.storage, defaults: config.defaults }));
@@ -654,6 +665,7 @@ test('repair leaves a unique title match untouched when a duplicate title appear
       first_seen: Date.parse(scrapeTime),
       content_hash: null,
     });
+    addItemSection(db, 'googlenews', 'alerts-b', 'duplicate-title');
     releaseOnce();
     await run;
     const row = getItem(db, 'googlenews', 'legacy');
@@ -693,6 +705,18 @@ const incompleteEvidenceCases = [
     expectedDate: Date.parse('2026-12-28T10:00:00Z'),
     expectedExplicit: 1,
   },
+  {
+    label: 'self-closing empty Atom feed',
+    secondFeed: '<feed xmlns="http://www.w3.org/2005/Atom"/>',
+    expectedDate: Date.parse('2026-12-28T10:00:00Z'),
+    expectedExplicit: 1,
+  },
+  {
+    label: 'empty Atom feed followed by comment',
+    secondFeed: '<feed xmlns="http://www.w3.org/2005/Atom"></feed><!-- cached -->',
+    expectedDate: Date.parse('2026-12-28T10:00:00Z'),
+    expectedExplicit: 1,
+  },
 ];
 
 for (const testCase of incompleteEvidenceCases) {
@@ -728,6 +752,7 @@ for (const testCase of incompleteEvidenceCases) {
         published_at_explicit: 0,
         first_seen: Date.parse(scrapeTime),
       });
+      addItemSection(db, 'googlenews', 'alerts-a', 'evidence');
 
       const configPath = join(dir, 'config.yaml');
       const envPath = join(dir, '.env');
@@ -798,6 +823,7 @@ test('repair skips verification when the registered topic set changes during fee
       published_at_explicit: 0,
       first_seen: Date.parse(scrapeTime),
     });
+    addItemSection(db, 'googlenews', 'alerts-a', 'topic-set');
     const configPath = join(dir, 'config.yaml');
     const envPath = join(dir, '.env');
     await writeFile(configPath, YAML.stringify({ storage: config.storage, defaults: config.defaults }));
@@ -829,6 +855,56 @@ test('repair skips verification when the registered topic set changes during fee
   } finally {
     releaseOnce();
     if (repair) await repair.catch(() => {});
+    server.close();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('repair does not verify a legacy date from a topic the item is not associated with', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: [], store_raw: true });
+  const articlePath = join(dir, 'article.html');
+  const articleUrl = 'https://example.test/different-topic-article';
+  const initialDate = Date.parse('2026-12-27T10:00:00Z');
+  const feedDate = '2026-12-30T10:00:00Z';
+  const server = createServer((req, res) => {
+    if (req.url === '/feed-a') {
+      res.end('<feed xmlns="http://www.w3.org/2005/Atom"></feed>');
+      return;
+    }
+    res.end(`<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Alert headline</title><link href="${articleUrl}"/><published>${feedDate}</published></entry></feed>`);
+  });
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const base = `http://127.0.0.1:${address.port}`;
+    await writeFile(articlePath, '<p>Different topic content</p>');
+    insertSite(db, { ...siteRow('googlenews'), module_path: 'sites/googlenews.ts' });
+    insertSection(db, { ...sectionRow('googlenews', 'alerts-a'), index_url: `${base}/feed-a`, created_at: 1_700_000_000_001 });
+    insertSection(db, { ...sectionRow('googlenews', 'alerts-b'), index_url: `${base}/feed-b`, created_at: 1_700_000_000_002 });
+    insertItem(db, {
+      ...itemRow('googlenews', 'different-topic', articlePath),
+      url: articleUrl,
+      title: 'Alert headline',
+      published_at: initialDate,
+      published_at_explicit: 0,
+      first_seen: Date.parse(scrapeTime),
+    });
+    addItemSection(db, 'googlenews', 'alerts-a', 'different-topic');
+    const configPath = join(dir, 'config.yaml');
+    const envPath = join(dir, '.env');
+    await writeFile(configPath, YAML.stringify({ storage: config.storage, defaults: config.defaults }));
+    await writeFile(envPath, '');
+    await promisify(execFile)(process.execPath, ['src/cli.ts', 'gnews', 'repair-dates'], {
+      env: { ...process.env, RSSIFY_CONFIG_PATH: configPath, RSSIFY_ENV_PATH: envPath, RSSIFY_TEST: '1' },
+    });
+    const row = getItem(db, 'googlenews', 'different-topic');
+    assert.equal(row?.published_at, initialDate);
+    assert.equal(row?.published_at_explicit, 0);
+  } finally {
     server.close();
     db.close();
     await removeTempDir(dir);
