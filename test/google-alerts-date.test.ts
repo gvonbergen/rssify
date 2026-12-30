@@ -682,6 +682,12 @@ const incompleteEvidenceCases = [
     expectedExplicit: 0,
   },
   {
+    label: 'truncated Atom topic response after child',
+    secondFeed: '<feed xmlns="http://www.w3.org/2005/Atom"><entry><link href="https://example.test/article"/>',
+    expectedDate: Date.parse('2026-12-27T10:00:00Z'),
+    expectedExplicit: 0,
+  },
+  {
     label: 'valid empty Atom feed',
     secondFeed: '<feed xmlns="http://www.w3.org/2005/Atom"></feed>',
     expectedDate: Date.parse('2026-12-28T10:00:00Z'),
