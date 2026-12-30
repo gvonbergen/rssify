@@ -719,6 +719,7 @@ async function parseFirstValid(
         lastErr = Object.assign(new Error(`parse returned an invalid Article for ${cand.url} (url and non-empty html required)`), { reason: INVALID_SAMPLE_REASON });
         onEvent?.({ stage: 'candidate-parse-failed', reason: INVALID_SAMPLE_REASON });
       } catch (e) {
+        if (e instanceof LocalDispatchCooldownError) throw e;
         lastErr = e;
         logBuf.push(`dry-run parse of ${cand.url} via ${engine} failed: ${String(e).slice(0, 160)}`);
         if (e instanceof SectionArticlePolicyChangedError) throw e;
@@ -866,8 +867,6 @@ export async function add(
       if (fields && typeof fields === 'object' && 'url' in fields) {
         const { url: _url, ...withoutUrl } = fields as Record<string, unknown>;
         pacingLog.info(withoutUrl, ...rest);
-      } else {
-        pacingLog.info(...args);
       }
     },
   });

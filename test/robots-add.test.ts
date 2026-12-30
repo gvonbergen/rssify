@@ -293,6 +293,32 @@ test('checkAddRobots checks a redirected path on the same origin too', async () 
   assert.equal(denied.status, 'denied');
 });
 
+test('checkAddRobots runs the dispatch guard in the same turn as each preflight fetch', async () => {
+  const released = new Set<string>();
+  const fetched: string[] = [];
+  const fetchImpl = (async (input: Parameters<typeof fetch>[0]) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+    assert.equal(released.has(url), false, `microtask ran before preflight fetch: ${url}`);
+    fetched.push(url);
+    if (url === 'https://same-turn.test/robots.txt') {
+      return new Response('User-agent: *\nDisallow:\n', { status: 200 });
+    }
+    if (url === 'https://same-turn.test/news') return new Response('', { status: 200 });
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  }) as typeof fetch;
+  const result = await checkAddRobots({
+    url: 'https://same-turn.test/news',
+    userAgent: 'rssify-crawler/1.0',
+    beforeRequest: async () => {},
+    beforeDispatch: (url) => {
+      queueMicrotask(() => released.add(url));
+    },
+    fetchImpl,
+  });
+  assert.equal(result.status, 'allowed');
+  assert.deepEqual(fetched, ['https://same-turn.test/robots.txt', 'https://same-turn.test/news']);
+});
+
 // ---------------------------------------------------------------------------
 // enforceAddRobots: the refusal/override policy
 // ---------------------------------------------------------------------------

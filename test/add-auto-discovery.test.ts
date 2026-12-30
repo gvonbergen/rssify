@@ -2605,6 +2605,116 @@ export default { site, discover, parse };
   }
 });
 
+test('plain Add stops sampling on a cooldown refusal without provider fallback', async () => {
+  const id = randomUUID().slice(0, 8);
+  const host = `sample-cooldown-${id}.test`;
+  const origin = `https://${host}`;
+  const candidateUrl = `${origin}/news/2026-08-12/alpha-story`;
+  const ident = `fm-sample-cooldown-${id}`;
+  const modulePath = `sites/${ident}.ts`;
+  const articleHtml = `<html><head><title>Story</title><meta property="article:published_time" content="2026-08-12T00:00:00Z"></head><body><article><p>${'A substantial report about payment technology and markets today. '.repeat(12)}</p></article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, {
+    engine: 'plain',
+    engine_priority: ['plain', 'firecrawl'],
+    scrape_delay: { lower_sec: 0.001, upper_sec: 0.001 },
+  });
+  config.backends.firecrawl.base_url = 'http://firecrawl.test:3002';
+  config.backends.firecrawl.api_key = '';
+  const source = `import { fetchHtml } from '../src/extract/generic.ts';
+import type { Article, Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
+export const site = '${ident}';
+export async function discover(_ctx: ScraperContext, _backends: Backends, _section: SectionRef): Promise<DiscoveredItem[]> {
+  return [{ url: '${candidateUrl}', hintTitle: 'Story' }];
+}
+export async function parse(ctx: ScraperContext, backends: Backends, item: DiscoveredItem): Promise<Article> {
+  return { url: item.url, title: item.hintTitle || '', html: await fetchHtml(backends, ctx.engine ?? 'plain', item.url) };
+}
+export default { site, discover, parse };
+`;
+  const firecrawlTargets: string[] = [];
+  const stub = stubFetch((url, target) => {
+    if (url === `${origin}/robots.txt`) return new Response('', { status: 404 });
+    if (url === `${origin}/extra`) return new Response('', { status: 404 });
+    if (url === candidateUrl) {
+      return new Response(articleHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (url === 'http://firecrawl.test:3002/v2/scrape') {
+      firecrawlTargets.push(String(target));
+      return Response.json({ data: { html: articleHtml, metadata: {} } });
+    }
+    throw new Error(`SENTINEL_UNEXPECTED_FETCH ${url}`);
+  });
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map<number, { due: number; fn: () => void }>();
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    const id = nextId++;
+    timers.set(id, { due: now + Number(ms ?? 0), fn: () => fn(...args) });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  }) as unknown as typeof setTimeout;
+  globalThis.clearTimeout = ((id: unknown) => {
+    timers.delete(Number(id));
+  }) as typeof clearTimeout;
+  const flush = async (): Promise<void> => {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  const waitFor = async (condition: () => boolean): Promise<void> => {
+    for (let i = 0; i < 10000 && !condition(); i++) await flush();
+    assert.ok(condition(), 'timed out waiting for the next pacing timer');
+  };
+  const fireEarliest = async (): Promise<void> => {
+    let earliest: [number, { due: number; fn: () => void }] | undefined;
+    for (const entry of timers) {
+      if (!earliest || entry[1].due < earliest[1].due) earliest = entry;
+    }
+    assert.ok(earliest, 'expected a pending pacing timer');
+    const [id, entry] = earliest;
+    now = entry.due;
+    timers.delete(id);
+    entry.fn();
+    await flush();
+  };
+  let created = false;
+  let failure: unknown;
+  try {
+    await writeFile(modulePath, source, { encoding: 'utf8', flag: 'wx' });
+    created = true;
+    insertSite(db, {
+      ...siteRow(ident),
+      url: origin,
+      config_json: JSON.stringify({ template: 'generic', extract: { mode: 'auto' } }),
+      module_path: modulePath,
+    });
+    insertSection(db, sectionRow(ident, 'news'));
+    const promise = add(db, config, `${origin}/extra`).catch((e: unknown) => {
+      failure = e;
+    });
+    for (let i = 0; i < 2; i++) {
+      await waitFor(() => timers.size > 0 || failure !== undefined);
+      assert.equal(failure, undefined);
+      await fireEarliest();
+    }
+    await waitFor(() => timers.size > 0 || failure !== undefined);
+    assert.equal(failure, undefined);
+    sitemapBackoffSet(db, host, Date.now() + 60_000);
+    await fireEarliest();
+    await promise;
+    assert.match(String((failure as unknown as Error)?.message ?? ''), /sitemap cooldown/);
+    assert.ok(!stub.fetched.includes(candidateUrl));
+    assert.deepEqual(firecrawlTargets, []);
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    stub.restore();
+    db.close();
+    await removeTempDir(dir);
+    if (created) rmSync(join(ROOT, modulePath), { force: true });
+  }
+});
+
 test('plain Add selects cached eligible children after an inventory 429 without further requests', async () => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine: 'plain', discover_max: 3 });
