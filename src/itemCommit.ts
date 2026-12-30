@@ -96,8 +96,51 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+let accessProbeKind: 'gnu' | 'darwin' | null = null;
+
+function requireAccessProbe(): 'gnu' | 'darwin' {
+  if (accessProbeKind) return accessProbeKind;
+  if (process.platform === 'darwin') {
+    accessProbeKind = 'darwin';
+    return accessProbeKind;
+  }
+  let version: string;
+  try {
+    version = execFileSync('ls', ['--version'], {
+      encoding: 'utf8',
+      env: { ...process.env, LC_ALL: 'C' },
+    });
+  } catch (error) {
+    throw new Error(
+      `refusing capture replacement: cannot verify ACL support (GNU coreutils ls unavailable): ${errorMessage(error)}`,
+    );
+  }
+  if (!/^ls \(GNU coreutils\)/.test(version)) {
+    throw new Error('refusing capture replacement: cannot verify ACL support (GNU coreutils ls required)');
+  }
+  accessProbeKind = 'gnu';
+  return accessProbeKind;
+}
+
 function assertBasicAccessOnly(path: string): void {
+  const kind = requireAccessProbe();
   let listing: string;
+  if (kind === 'darwin') {
+    try {
+      listing = execFileSync('ls', ['-lde', path], {
+        encoding: 'utf8',
+        env: { ...process.env, LC_ALL: 'C' },
+      });
+    } catch (error) {
+      throw new Error(`could not verify effective access for capture ${path}: ${errorMessage(error)}`);
+    }
+    const lines = listing.trim().split('\n');
+    const modeToken = lines[0]?.trim().split(/\s+/)[0] ?? '';
+    if (!/^-[rwxXsStT-]{9}$/.test(modeToken) || lines.slice(1).some((line) => /^\s*\d+:/.test(line))) {
+      throw new Error(`refusing to replace capture with unverifiable effective access: ${path}`);
+    }
+    return;
+  }
   try {
     listing = execFileSync('ls', ['-ld', path], {
       encoding: 'utf8',
@@ -272,7 +315,7 @@ export function commitItemFilesAndMetadata(
 export function commitLocalItemUpdate(
   db: Db,
   expected: ItemRow,
-  expectedRaw: ExistingRawSnapshot,
+  expectedRaw: RawSnapshot,
   updates: Record<string, unknown>,
   contentFile?: { path: string; content: string },
 ): ItemCommitResult {

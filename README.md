@@ -239,9 +239,12 @@ cleaned, raw, and metadata files. It does not alter the site, sections,
 schedule, or configuration. `rssify remove` retains its existing whole-site or
 section meaning.
 
-`rssify reprocess <site> --refetch` atomically replaces existing captures at
-the same paths and restores the previous files on handled failures; process
-termination during a refresh is not crash-recovered.
+`rssify reprocess <site> --refetch` atomically replaces each existing capture
+file at the same path and restores the previous files on handled failures;
+readers can briefly observe new files with the old database row between the
+rename and metadata commit, and process termination during a refresh is not
+crash-recovered. Replacement is refused when effective file access cannot be
+verified and preserved.
 
 ## robots.txt at add time (`rssify add --force`)
 

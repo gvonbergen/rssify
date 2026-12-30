@@ -901,7 +901,7 @@ program
               updates.content_hash = newHash;
               if (guarded) {
                 files.push({ path: resolve(ROOT, row.content_path), content: newContent });
-              } else if (opts.refetch) {
+              } else if (opts.refetch && !recordedRawPath) {
                 const absContent = resolve(ROOT, row.content_path);
                 mkdirSync(dirname(absContent), { recursive: true });
                 writeFileSync(absContent, newContent, 'utf8');
@@ -984,18 +984,15 @@ program
               continue;
             }
             changed++;
-          } else if (!opts.refetch) {
+          } else if (!opts.refetch || recordedRawPath) {
             if (keys.length === 0) {
               same++;
               continue;
             }
-            const outcome = commitLocalItemUpdate(
-              db,
-              row,
-              localRawSnapshot as ExistingRawSnapshot,
-              updates,
-              localContentFile,
-            );
+            const snapshot: RawSnapshot = opts.refetch
+              ? { path: resolve(ROOT, recordedRawPath as string), version: null }
+              : (localRawSnapshot as ExistingRawSnapshot);
+            const outcome = commitLocalItemUpdate(db, row, snapshot, updates, localContentFile);
             if (outcome === 'stale') {
               failed++;
               console.log(`FAIL item changed or was removed during reprocess ${row.url}`);
