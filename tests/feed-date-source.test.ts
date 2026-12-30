@@ -190,12 +190,14 @@ test('article save bounds dates from every engine and local reprocess preserves 
       { title: 'Second explicit candidate', engines: ['plain'], date: '2027-01-15T10:00:00Z', ogDate: '2026-12-28T10:00:00Z', expected: Date.parse('2026-12-28T10:00:00Z') },
       { title: 'Related JSON-LD ignored', engines: ['plain'], jsonLd: [JSON.stringify({ '@type': 'NewsArticle', datePublished: '2027-01-15T10:00:00Z' }), JSON.stringify({ '@type': 'NewsArticle', url: 'https://example.test/other-story', datePublished: '2026-12-28T10:00:00Z' })], expected: firstSeen },
       { title: 'Unrelated primary JSON-LD ignored', engines: ['plain'], date: '2027-01-15T10:00:00Z', ogDate: '2026-12-28T10:00:00Z', jsonLd: [JSON.stringify({ '@type': 'NewsArticle', url: '/other-story', datePublished: '2026-12-20T10:00:00Z' })], expected: Date.parse('2026-12-28T10:00:00Z') },
+      { title: 'Canonical alias JSON-LD kept', engines: ['plain'], date: '2027-01-15T10:00:00Z', ogDate: '2026-12-28T10:00:00Z', canonical: 'https://example.test/news/full-story', jsonLd: [JSON.stringify({ '@type': 'NewsArticle', url: 'https://example.test/news/full-story', datePublished: '2026-12-27T10:00:00Z' })], expected: Date.parse('2026-12-27T10:00:00Z') },
     ];
     const scraper = createGenericScraper('example');
     const log = { info() {}, warn() {} } as unknown as Logger;
-    for (const [i, { title, engines, date, hintDate, explicit, noSidebar, ogDate, jsonLd }] of cases.entries()) {
+    for (const [i, { title, engines, date, hintDate, explicit, noSidebar, ogDate, jsonLd, canonical }] of cases.entries()) {
       const cand = { url: `https://example.test/news/story-${i}`, hintTitle: title, hintDate };
-      const raw = '<html><head>' + (date ? `<meta property="article:published_time" content="${date}">` : '') +
+      const raw = '<html><head>' + (canonical ? `<link rel="canonical" href="${canonical}">` : '') +
+        (date ? `<meta property="article:published_time" content="${date}">` : '') +
         (ogDate ? `<meta property="og:article:published_time" content="${ogDate}">` : '') +
         (jsonLd ?? []).map((script) => `<script type="application/ld+json">${script}</script>`).join('') +
         '</head><body><article><p>' + 'The newsroom interviewed residents about the new footbridge. '.repeat(12) +
@@ -322,6 +324,15 @@ test('reprocess --refetch applies an eligible publisher date discovered later', 
         })}</script>` +
         `<meta property="article:published_time" content="2027-01-15T10:00:00Z">` +
         `<meta property="article:published_time" content="${published}"></head>`;
+    } else if (path.includes('canonical-alias')) {
+      head =
+        `<html><head><link rel="canonical" href="/news/full-story">` +
+        `<script type="application/ld+json">${JSON.stringify({
+          '@type': 'NewsArticle',
+          url: '/news/full-story',
+          datePublished: published,
+        })}</script>` +
+        `<meta property="article:published_time" content="2027-01-15T10:00:00Z"></head>`;
     } else if (path.includes('numeric-jsonld')) {
       head =
         `<html><head><script type="application/ld+json">${JSON.stringify({
@@ -403,6 +414,12 @@ test('reprocess --refetch applies an eligible publisher date discovered later', 
     mismatchedFirst.first_seen = firstSeen;
     mismatchedFirst.raw_path = null;
     insertItem(db, mismatchedFirst);
+    const canonicalAlias = itemRow('example', 'canonical-alias', join(dir, 'canonical-alias.html'));
+    canonicalAlias.url = `http://127.0.0.1:${port}/canonical-alias`;
+    canonicalAlias.published_at = Date.parse('2027-01-15T10:00:00Z');
+    canonicalAlias.first_seen = firstSeen;
+    canonicalAlias.raw_path = null;
+    insertItem(db, canonicalAlias);
     db.close();
 
     const expectedDates = new Map([
@@ -417,6 +434,7 @@ test('reprocess --refetch applies an eligible publisher date discovered later', 
       ['numeric-jsonld', refetchedDate],
       ['body-og', firstSeen],
       ['mismatched-first', refetchedDate],
+      ['canonical-alias', refetchedDate],
     ]);
     const assertStored = () => {
       const reopened = openTempDb(dir);

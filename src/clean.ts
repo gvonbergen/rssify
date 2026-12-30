@@ -489,16 +489,18 @@ function isArticleNode(n: Record<string, unknown>): boolean {
   return types.some((x) => ARTICLE_TYPES.has(String(x)));
 }
 
-function jsonLdDeclaresOtherStory(node: Record<string, unknown>, pageUrl: string): boolean {
+function jsonLdDeclaresOtherStory(node: Record<string, unknown>, pageUrls: string[]): boolean {
   const raw = node['url'];
   if (typeof raw !== 'string' || raw.trim() === '') return false;
   try {
-    const declared = new URL(resolveHref(raw.trim(), pageUrl));
-    const page = new URL(pageUrl);
-    if (declared.origin !== page.origin) return true;
+    const declared = new URL(resolveHref(raw.trim(), pageUrls[0]));
     const declaredPath = declared.pathname.replace(/\/+$/, '') || '/';
-    const pagePath = page.pathname.replace(/\/+$/, '') || '/';
-    return declaredPath !== pagePath;
+    for (const pageUrl of pageUrls) {
+      const page = new URL(pageUrl);
+      const pagePath = page.pathname.replace(/\/+$/, '') || '/';
+      if (declared.origin === page.origin && declaredPath === pagePath) return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -744,7 +746,15 @@ export function extractMetadata(rawHtml: string, url: string): ParsedMetadata {
   };
   const candidates = collectJsonLdNodes($);
   const jsld = candidates.find(isArticleNode) ?? candidates[0] ?? null;
-  const jsldUnrelated = jsld ? jsonLdDeclaresOtherStory(jsld, url) : false;
+  const pageIdentityUrls = [url];
+  for (const candidate of [out.canonical, out.ogUrl]) {
+    if (!candidate) continue;
+    try {
+      if (new URL(candidate).origin === new URL(url).origin) pageIdentityUrls.push(candidate);
+    } catch {
+    }
+  }
+  const jsldUnrelated = jsld ? jsonLdDeclaresOtherStory(jsld, pageIdentityUrls) : false;
   const explicitCandidates: string[] = [];
   if (jsld) {
     const title = first(jsld['headline'], jsld['name'], jsld['title']);
