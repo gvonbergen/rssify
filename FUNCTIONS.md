@@ -86,7 +86,7 @@ All commands open the DB via `withDb()` (creates config if missing). Invoke:
 | `images <site> [action]` | View/set picture stripping: `on \| off \| none`. Applied at serve time. | |
 | `reprofile <site>` | Re-fetch index, re-detect extraction mode, update saved profile. Skips explicit `youtube-channel` sources (never rewrites their channel config). | |
 | `sitemap refresh <site>` | Read the site's robots.txt ONCE on demand and save its advertised `Sitemap:` URLs to the existing feed (`discovery.sitemaps`) — the explicit opt-in for feeds registered before the add-time capture ([§20c](#20c-srcsitemap-refreshts--explicit-sitemap-hint-refresh)). Discovery modules that cannot use hints (`youtube-channel`, googlenews) are refused before any fetch/write; failed/empty reads never erase valid persisted hints. | `--sitemap-url <url>` (repeatable; saves explicit URLs instead of reading robots.txt); `--dry-run` |
-| `reprocess <site>` | Re-clean **stored items from saved raw HTML** (no re-scrape). Updates content hash, title; page date only when plausible (`<= first_seen + 1 day`), and an implausible future `published_at` is reset to `first_seen`. For an explicit `youtube-channel` source it never re-cleans stored summaries but instead runs that module's in-place premature-item refresh (`refreshStoredItems` with `explicit: true`, §18c). | `--refetch` (re-fetch pages instead of using raw) |
+| `reprocess <site>` | Re-clean **stored items from saved raw HTML** (no re-scrape). Updates content hash, title; page date only for items without an explicit source-selected date and when plausible (`<= first_seen + 1 day`), and an implausible future `published_at` is reset to `first_seen` with its explicit provenance cleared. A verified Google Alerts Atom date is marked explicit only by ingest; `gnews repair-dates` only updates unverified legacy dates without granting provenance, because current topic membership and URL cannot prove the original Alert occurrence (legacy rows associated with multiple topics or with conflicting eligible matches in their section are left untouched; other topics' matches are ignored), already-verified dates are preserved, and older rows lacking verified Atom evidence stay unprotected (provenance is never guessed or bulk-marked). For an explicit `youtube-channel` source it never re-cleans stored summaries but instead runs that module's in-place premature-item refresh (`refreshStoredItems` with `explicit: true`, §18c). | `--refetch` (re-fetch pages instead of using raw) |
 | `scrape <site> [section]` | Manual scrape; `<site>` may be `<site>/<section>`. | `--force` |
 | `serve` | Start HTTP server + scheduler. | `--port`, `--host`, `--all`, `--limit <n>` |
 | `remove <site> [section]` | Unregister site (deletes `sites/<site>.ts` + `.config.json` only when the site owns that module path; keeps `data/` unless `--purge`) or one section. | `--purge` |
@@ -198,7 +198,7 @@ adapters — network access only via the injected `backends`.
 |---|---|---|
 | `Logger` | interface | pino-shaped logger (`info/warn/error/debug`, optional `child`) |
 | `SectionRef` | interface | `{ section: string; indexUrl: string }` |
-| `DiscoveredItem` | interface | `{ url; hintTitle?; hintDate?; sitemapPriorEmittedAt?; payload? }` — `payload` carries source-specific data (e.g. the full Atom feed entry) into `parse`; `sitemapPriorEmittedAt` preserves a sitemap candidate's prior emission marker so a pre-dispatch cooldown block can restore it |
+| `DiscoveredItem` | interface | `{ url; hintTitle?; hintDate?; publishedAtOverride?; sitemapPriorEmittedAt?; payload? }` — `hintDate` is an ordinary listing hint that page metadata may replace, while `publishedAtOverride` is a source-selected publication date (Google Alerts Atom) honored once at shared persistence only when within one day of `first_seen` (then marked explicit; otherwise Alerts uses an eligible publisher date or `first_seen`); `payload` carries source-specific data (e.g. the full Atom feed entry) into `parse`; `sitemapPriorEmittedAt` preserves a sitemap candidate's prior emission marker so a pre-dispatch cooldown block can restore it |
 | `Article` | interface | `{ url; title; html; cleaned?; metadata?; publishedAt?; publishedAtDerived?; author?; bylineImage?; skip? }` — `cleaned: true` = pre-cleaned main content, unset = raw page for Readability; `publishedAtDerived: true` marks a generic-parse page/hint date (module date overrides clear it); `skip` = a module-declared transient deferral (the candidate is not indexed now and the module retries it later — `html` may be empty) |
 | `ScraperKV` | interface | per-site kv: `get/set/del` (backed by `scratch_kv` table) |
 | `SitemapBackoffStore` | interface | `{ notBefore(host) → Promise<number>; setNotBefore(host, ms) → Promise<void> }` — per-host 429 cooldown over the `sitemap_backoff` table (sitemap discovery and article fetches use separate key namespaces); app-wired, optional on `ScraperContext` (dry-run/test contexts omit it) |
@@ -563,7 +563,9 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
    including sitemap and listing caps) skips only dispatched-exhausted URLs
    in later sections of the same run (§8b).
 4. **quality tracking** (via `summarizeParseResults`): `bodyGood` = cleaned text
-   ≥ `MIN_QUALITY_BODY` (200); `dateGood` = parsed `published_at`. Picture items
+   ≥ `MIN_QUALITY_BODY` (200); `dateGood` = a trusted parsed date (the item's
+   publisher/meta date or an eligible explicit override within the one-day
+   window, not a fallback written to `published_at`). Picture items
    (`looksLikePictureItem`: ≥1 img + text < 500 + substantial-paragraph ratio
    < 0.7 — a photo card, not a text article) are stored normally but excluded
    from the rates. If body/date rate < 0.6 on a generic site,
@@ -651,7 +653,7 @@ Tables (all created idempotently by `openDb`):
 |---|---|---|
 | `sites` | `site PK, url, title, description, schedule, config_json, module_path, private, created_at, last_scrape_at, last_scrape_status, last_error` | `config_json` = all per-site knobs |
 | `sections` | `site FK→sites, section, index_url, title, description, created_at` | PK `(site, section)`; cascade delete |
-| `items` | `site FK→sites, hash, url, title, published_at, first_seen, content_path, content_hash, raw_path` | PK `(site, hash)`; index on `(site, first_seen DESC)` |
+| `items` | `site FK→sites, hash, url, title, published_at, published_at_explicit, first_seen, content_path, content_hash, raw_path` | PK `(site, hash)`; index on `(site, first_seen DESC)` |
 | `item_sections` | `site, section, hash` | PK `(site, section, hash)`; FKs → items + sections, cascade |
 | `scrape_runs` | `id PK AUTOINCREMENT, site, started_at, finished_at, status, discovered, new_items, error, log_excerpt, quality_json, attempts, succeeded` | quality_json, attempts and succeeded added by migrations |
 | `scratch_kv` | `site, key, value` | PK `(site, key)`; per-site module persistence |

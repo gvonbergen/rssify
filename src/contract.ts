@@ -31,6 +31,8 @@ export interface DiscoveredItem {
   url: string;
   hintTitle?: string;
   hintDate?: string;
+  /** Valid source-selected publication date, not an ordinary listing hint. */
+  publishedAtOverride?: string;
   sitemapPriorEmittedAt?: number;
   /**
    * Module-owned payload passed through from discover() to parse() (the app

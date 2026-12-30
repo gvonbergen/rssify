@@ -1151,7 +1151,23 @@ export async function persistArticle(
   const title = article.title || meta.title || cand.hintTitle || 'Untitled';
   const author = article.author ?? meta.author ?? undefined;
   const bylineImage = article.bylineImage ?? meta.image ?? undefined;
-  const publishedMs = parseIso(article.publishedAt ?? meta.publishedAt);
+  const firstSeenMs = nowMs();
+  const oneDayMs = 24 * 60 * 60 * 1000;
+  const overrideMs = parseIso(cand.publishedAtOverride);
+  let publishedMs = parseIso(article.publishedAt ?? meta.publishedAt);
+  let dateParsed = publishedMs !== null;
+  let explicitDate = false;
+  if (overrideMs !== null) {
+    if (overrideMs <= firstSeenMs + oneDayMs) {
+      publishedMs = overrideMs;
+      dateParsed = true;
+      explicitDate = true;
+    } else {
+      const eligiblePublisher = publishedMs !== null && publishedMs <= firstSeenMs + oneDayMs;
+      publishedMs = eligiblePublisher ? publishedMs : firstSeenMs;
+      dateParsed = eligiblePublisher;
+    }
+  }
 
   // --- canonical URL → hash; re-check dedup (canonical may differ) ---
   // Only SAME-ORIGIN canonicals are trusted: a cross-domain canonical (e.g.
@@ -1267,7 +1283,8 @@ export async function persistArticle(
       url: canonical,
       title,
       published_at: publishedMs,
-      first_seen: nowMs(),
+      published_at_explicit: explicitDate ? 1 : 0,
+      first_seen: firstSeenMs,
       content_path: contentPath,
       content_hash: sha1(content),
       raw_path: rawPath,
@@ -1287,7 +1304,7 @@ export async function persistArticle(
   // any article, but carries no article body — the quality summary must not
   // score it as a text article (see summarizeParseResults).
   const pictureItem = looksLikePictureItem(content, text);
-  return { inserted: 1, bodyGood, dateGood: publishedMs != null, pictureItem };
+  return { inserted: 1, bodyGood, dateGood: dateParsed, pictureItem };
 }
 
 /** Absolutize relative src/href in already-cleaned HTML (pre-cleaned module path). */

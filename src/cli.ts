@@ -5,6 +5,7 @@ import { readFileSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Command } from 'commander';
+import { load as cheerioLoad } from 'cheerio';
 import { serve } from '@hono/node-server';
 import { ensureConfig, loadConfig, configSet, resolveBoilerplateMarkers, resolveServeBind } from './config.ts';
 import {
@@ -23,7 +24,6 @@ import {
   updateSiteConfig,
   updateSiteSchedule,
   updateSiteTitle,
-  updateItemPublishedAtByUrl,
   updateItemPublishedAtByHash,
   type Db,
 } from './db.ts';
@@ -496,36 +496,138 @@ program
         let feedEntries = 0;
         let matched = 0;
         let changed = 0;
+        let skippedTopics = 0;
+        const oneDayMs = 24 * 60 * 60 * 1000;
+        const isAtomFeed = (xml: string): boolean => {
+          const doc = xml.replace(/^\uFEFF/, '');
+          const withoutComments = doc.replace(/<!--[\s\S]*?-->/g, '').trim();
+          const completeRoot =
+            /^(?:<\?xml[^>]*\?>\s*)?<feed\b[^>]*\/>$/i.test(withoutComments) ||
+            /<\/feed>\s*$/i.test(withoutComments);
+          if (!completeRoot) return false;
+          try {
+            const $ = cheerioLoad(doc, { xmlMode: true });
+            const roots = $.root()
+              .children()
+              .toArray()
+              .filter((node) => typeof (node as { tagName?: unknown }).tagName === 'string');
+            return roots.length === 1 && (roots[0] as { tagName?: string }).tagName?.toLowerCase() === 'feed';
+          } catch {
+            return false;
+          }
+        };
+        const feedItems: { section: string; url: string; title?: string; publishedAt: number }[] = [];
         for (const sec of sections) {
-          const xml = await backends.plain.fetch(sec.index_url, {
-            headers: { accept: 'application/atom+xml, application/xml;q=0.9, */*;q=0.8' },
-          });
+          let xml: string;
+          try {
+            xml = await backends.plain.fetch(sec.index_url, {
+              headers: { accept: 'application/atom+xml, application/xml;q=0.9, */*;q=0.8' },
+            });
+          } catch {
+            skippedTopics++;
+            continue;
+          }
+          if (!isAtomFeed(xml)) {
+            skippedTopics++;
+            continue;
+          }
           for (const item of parseGoogleAlertsFeed(xml)) {
             feedEntries++;
-            if (!item.hintDate) continue;
-            const publishedAt = Date.parse(item.hintDate);
+            if (!item.publishedAtOverride) continue;
+            const publishedAt = Date.parse(item.publishedAtOverride);
             if (!Number.isFinite(publishedAt)) continue;
-            const url = normalizeUrl(item.url);
-            const byUrl = db.prepare('SELECT hash, published_at FROM items WHERE site=? AND url=?').get(GNEWS_SITE, url) as
-              | { hash: string; published_at: number | null }
-              | undefined;
-            // Publishers frequently canonicalize Google Alert URLs during the
-            // initial scrape. Fall back to an unambiguous exact feed title.
-            const byTitle = !byUrl && item.hintTitle
-              ? db.prepare('SELECT hash, published_at FROM items WHERE site=? AND title=? LIMIT 2').all(GNEWS_SITE, item.hintTitle) as
-                  { hash: string; published_at: number | null }[]
-              : [];
-            const existing = byUrl ?? (byTitle.length === 1 ? byTitle[0] : undefined);
-            if (!existing) continue;
-            matched++;
-            if (existing.published_at !== publishedAt) {
-              changed += byUrl
-                ? updateItemPublishedAtByUrl(db, GNEWS_SITE, url, publishedAt)
-                : updateItemPublishedAtByHash(db, GNEWS_SITE, existing.hash, publishedAt);
-            }
+            feedItems.push({
+              section: sec.section,
+              url: normalizeUrl(item.url),
+              title: item.hintTitle,
+              publishedAt,
+            });
           }
         }
-        console.log(`Google News date repair: ${feedEntries} feed entries, ${matched} stored matches, ${changed} dates corrected`);
+        if (feedItems.length === 0) {
+          console.log(`Google News date repair: ${feedEntries} feed entries, 0 stored matches, 0 stored matches updated, ${skippedTopics} skipped topics`);
+          if (skippedTopics === sections.length) process.exitCode = 1;
+          return;
+        }
+        const sectionUrls = new Map(sections.map((sec) => [sec.section, sec.index_url]));
+        const applyRepair = db.transaction(() => {
+          const currentSectionUrls = new Map(listSections(db, GNEWS_SITE).map((sec) => [sec.section, sec.index_url]));
+          type ItemMatchRow = {
+            hash: string;
+            url: string;
+            title: string;
+            published_at: number | null;
+            published_at_explicit: 0 | 1;
+            first_seen: number;
+            sections: Set<string>;
+          };
+          const feedUrls = new Set(feedItems.map((item) => item.url));
+          const feedTitles = new Set<string>();
+          for (const item of feedItems) if (item.title) feedTitles.add(item.title);
+          const rows = db.prepare('SELECT hash, url, title, published_at, published_at_explicit, first_seen FROM items WHERE site=?');
+          const retainedByHash = new Map<string, ItemMatchRow>();
+          const byUrl = new Map<string, ItemMatchRow>();
+          const byTitle = new Map<string, { row: ItemMatchRow; count: number }>();
+          for (const entry of rows.iterate(GNEWS_SITE)) {
+            const stored = entry as Omit<ItemMatchRow, 'sections'>;
+            const urlWanted = feedUrls.has(stored.url);
+            const titleWanted = feedTitles.has(stored.title);
+            if (!urlWanted && !titleWanted) continue;
+            const row: ItemMatchRow = {
+              hash: stored.hash,
+              url: stored.url,
+              title: stored.title,
+              published_at: stored.published_at,
+              published_at_explicit: stored.published_at_explicit,
+              first_seen: stored.first_seen,
+              sections: new Set(),
+            };
+            retainedByHash.set(row.hash, row);
+            if (urlWanted && !byUrl.has(row.url)) byUrl.set(row.url, row);
+            if (titleWanted) {
+              const existingTitle = byTitle.get(row.title);
+              if (existingTitle) existingTitle.count++;
+              else byTitle.set(row.title, { row, count: 1 });
+            }
+          }
+          const memberships = db.prepare('SELECT hash, section FROM item_sections WHERE site=?');
+          for (const entry of memberships.iterate(GNEWS_SITE)) {
+            const membership = entry as { hash: string; section: string };
+            const row = retainedByHash.get(membership.hash);
+            if (row) row.sections.add(membership.section);
+          }
+          const candidates = new Map<string, {
+            existing: ItemMatchRow;
+            timestamps: Set<number>;
+          }>();
+          for (const feedItem of feedItems) {
+            if (currentSectionUrls.get(feedItem.section) !== sectionUrls.get(feedItem.section)) continue;
+            const byUrlMatch = byUrl.get(feedItem.url);
+            const titleMatch = !byUrlMatch && feedItem.title ? byTitle.get(feedItem.title) : undefined;
+            const existing = byUrlMatch ?? (titleMatch?.count === 1 ? titleMatch.row : undefined);
+            if (!existing || !existing.sections.has(feedItem.section)) continue;
+            if (existing.published_at_explicit !== 1 && existing.sections.size !== 1) continue;
+            matched++;
+            if (feedItem.publishedAt > existing.first_seen + oneDayMs) continue;
+            let candidate = candidates.get(existing.hash);
+            if (!candidate) {
+              candidate = { existing, timestamps: new Set() };
+              candidates.set(existing.hash, candidate);
+            }
+            candidate.timestamps.add(feedItem.publishedAt);
+          }
+          for (const candidate of candidates.values()) {
+            const existing = candidate.existing;
+            const timestamps = [...candidate.timestamps];
+            if (timestamps.length !== 1) continue;
+            const publishedAt = timestamps[0];
+            if (existing.published_at !== publishedAt) {
+              changed += updateItemPublishedAtByHash(db, GNEWS_SITE, existing.hash, publishedAt);
+            }
+          }
+        });
+        applyRepair.immediate();
+        console.log(`Google News date repair: ${feedEntries} feed entries, ${matched} stored matches, ${changed} stored matches updated, ${skippedTopics} skipped topics`);
         return;
       }
       if (action === 'rm') {
@@ -762,47 +864,58 @@ program
             }
           }
           const oneDayMs = 24 * 60 * 60 * 1000;
-          if (meta.publishedAt) {
-            const t = Date.parse(meta.publishedAt);
-            // Reprocess reads the page's metadata, whose visible-text fallback
-            // grabs ANY in-text date (a law's effective date, an event
-            // registration date) — including ones in the future. Mirror the
-            // scrape-time choosePublishedDate() clamp (src/extract/generic.ts):
-            // an article cannot have been published more than a day after it
-            // was discovered, so a later page date is implausible and must
-            // never move published_at (it bubbles to the top of feed/overview).
-            if (
-              Number.isFinite(t) &&
-              t !== row.published_at &&
-              t <= row.first_seen + oneDayMs
-            ) {
-              updates.published_at = t;
+          const pageDateMs = meta.publishedAt ? Date.parse(meta.publishedAt) : NaN;
+          let dateWritten: number | null = null;
+          const applyRowUpdates = db.transaction(() => {
+            if (Number.isFinite(pageDateMs)) {
+              // Reprocess reads the page's metadata, whose visible-text fallback
+              // grabs ANY in-text date (a law's effective date, an event
+              // registration date) — including ones in the future. Mirror the
+              // scrape-time choosePublishedDate() clamp (src/extract/generic.ts):
+              // an article cannot have been published more than a day after it
+              // was discovered, so a later page date is implausible and must
+              // never move published_at (it bubbles to the top of feed/overview).
+              const pageUpdate = db.prepare(
+                `UPDATE items SET published_at=?
+                 WHERE site=? AND hash=?
+                   AND published_at_explicit=0
+                   AND first_seen=?
+                   AND published_at IS ?
+                   AND (published_at IS NULL OR published_at != ?)
+                   AND (published_at IS NULL OR published_at <= first_seen + ?)
+                   AND ? <= first_seen + ?`,
+              ).run(pageDateMs, site, row.hash, row.first_seen, row.published_at, pageDateMs, oneDayMs, pageDateMs, oneDayMs);
+              if (pageUpdate.changes > 0) dateWritten = pageDateMs;
             }
-          }
-          if (row.published_at !== null && row.published_at > row.first_seen + oneDayMs) {
-            updates.published_at = row.first_seen;
-          }
-          if ((!row.title || row.title === 'Untitled') && meta.title) {
-            updates.title = meta.title;
-          }
-          const keys = Object.keys(updates);
-          if (keys.length === 0) {
-            same++;
-            continue;
-          }
-          changed++;
-          if (keys.length > 0) {
+            const futureReset = db.prepare(
+              `UPDATE items SET published_at=first_seen, published_at_explicit=0
+               WHERE site=? AND hash=?
+                 AND published_at IS NOT NULL
+                 AND published_at > first_seen + ?
+               RETURNING published_at`,
+            ).get(site, row.hash, oneDayMs) as { published_at: number } | undefined;
+            if (futureReset) dateWritten = futureReset.published_at;
+            if ((!row.title || row.title === 'Untitled') && meta.title) {
+              updates.title = meta.title;
+            }
+            const keys = Object.keys(updates);
+            if (keys.length === 0) return dateWritten !== null;
             const setSql = keys.map((k) => `${k}=@${k}`).join(', ');
             db.prepare(
               `UPDATE items SET ${setSql} WHERE site=@site AND hash=@hash`,
             ).run({ site, hash: row.hash, ...updates });
+            return true;
+          });
+          const rowUpdated = applyRowUpdates.immediate();
+          if (!rowUpdated) {
+            same++;
+            continue;
           }
+          changed++;
           const bits = [
             updates.content_hash ? 'content' : '',
-            updates.published_at
-              ? `date=${new Date(updates.published_at as number).toISOString()}`
-              : '',
-            updates.title ? `title` : '',
+            dateWritten !== null ? `date=${new Date(dateWritten).toISOString()}` : '',
+            updates.title ? 'title' : '',
           ].filter(Boolean);
           console.log(`updated [${bits.join(', ')}] ${row.url}`);
         } catch (e) {
