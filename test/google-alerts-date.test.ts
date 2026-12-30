@@ -7,12 +7,13 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import YAML from 'yaml';
-import { addItemSection, getItem, insertItem, insertSection, insertSite, recentItems, runsForSite } from '../src/db.ts';
+import { addItemSection, deleteItem, getItem, insertItem, insertSection, insertSite, recentItems, runsForSite } from '../src/db.ts';
 import { createGenericScraper } from '../src/extract/generic.ts';
 import { makeContext, persistArticle, runSiteScrape } from '../src/scraper.ts';
 import type { Backends } from '../src/contract.ts';
 import { siteLogger } from '../src/logger.ts';
 import { createApp } from '../src/server.ts';
+import { sha1 } from '../src/util.ts';
 import { itemRow, makeTempDir, openTempDb, removeTempDir, sectionRow, seedSite, siteRow } from './helpers.ts';
 
 const atomDate = '2026-12-29T10:00:00Z';
@@ -275,11 +276,12 @@ test('title-only repair matches never grant or overwrite Atom provenance', async
   }
 });
 
-test('reprocess keeps a repair committed while a refetch is pending', async () => {
+test('reprocess keeps a verified ingest committed while a refetch is pending', async () => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: [], store_raw: true });
   const articlePath = join(dir, 'article.html');
   const initialDate = '2026-12-25T10:00:00Z';
+  let articleRequests = 0;
   let articleRequested!: () => void;
   const requested = new Promise<void>((resolve) => { articleRequested = resolve; });
   let releaseArticle!: () => void;
@@ -299,8 +301,11 @@ test('reprocess keeps a repair committed while a refetch is pending', async () =
       res.end(`<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Alert headline</title><link href="${articleUrl}"/><published>${atomDate}</published></entry></feed>`);
       return;
     }
-    articleRequested();
-    await release;
+    articleRequests++;
+    if (articleRequests === 1) {
+      articleRequested();
+      await release;
+    }
     res.end(page);
   });
   try {
@@ -311,11 +316,12 @@ test('reprocess keeps a repair committed while a refetch is pending', async () =
     const base = `http://127.0.0.1:${address.port}`;
     articleUrl = `${base}/article`;
     feedUrl = `${base}/feed`;
+    const articleHash = sha1(articleUrl);
     await writeFile(articlePath, '<p>Stale article content</p>');
     insertSite(db, { ...siteRow('googlenews'), module_path: 'sites/googlenews.ts' });
     insertSection(db, { ...sectionRow('googlenews', 'alerts'), index_url: feedUrl });
     insertItem(db, {
-      ...itemRow('googlenews', 'pending', articlePath),
+      ...itemRow('googlenews', articleHash, articlePath),
       url: articleUrl,
       title: 'Alert headline',
       published_at: Date.parse(initialDate),
@@ -323,7 +329,7 @@ test('reprocess keeps a repair committed while a refetch is pending', async () =
       first_seen: Date.parse(scrapeTime),
       content_hash: null,
     });
-    addItemSection(db, 'googlenews', 'alerts', 'pending');
+    addItemSection(db, 'googlenews', 'alerts', articleHash);
     const configPath = join(dir, 'config.yaml');
     const envPath = join(dir, '.env');
     await writeFile(configPath, YAML.stringify({ storage: config.storage, defaults: config.defaults }));
@@ -342,14 +348,18 @@ test('reprocess keeps a repair committed while a refetch is pending', async () =
       if (first.error) throw first.error;
       assert.fail('reprocess exited before requesting the article');
     }
-    await promisify(execFile)(process.execPath, ['src/cli.ts', 'gnews', 'repair-dates'], { env });
-    assert.equal(getItem(db, 'googlenews', 'pending')?.published_at_explicit, 1);
+    deleteItem(db, 'googlenews', articleHash);
+    const ingest = await runSiteScrape(db, config, 'googlenews');
+    assert.equal(ingest?.newItems, 1);
+    const ingested = getItem(db, 'googlenews', articleHash);
+    assert.equal(ingested?.published_at, Date.parse(atomDate));
+    assert.equal(ingested?.published_at_explicit, 1);
     releaseOnce();
     await run;
-    const row = getItem(db, 'googlenews', 'pending');
+    const row = getItem(db, 'googlenews', articleHash);
     assert.equal(row?.published_at, Date.parse(atomDate));
     assert.equal(row?.published_at_explicit, 1);
-    assert.match(await readFile(articlePath, 'utf8'), /Recovered article body sentence/);
+    assert.match(await readFile(row!.content_path, 'utf8'), /Recovered article body sentence/);
   } finally {
     releaseOnce();
     if (reprocess) await reprocess.catch(() => {});
@@ -967,6 +977,7 @@ for (const explicit of [false, true] as const) {
     const moduleSource = `import googlenews from './googlenews.ts';
 
 const keepOverride = ${explicit ? 'true' : 'false'};
+export const observed = {};
 
 export default {
   site: googlenews.site,
@@ -977,7 +988,12 @@ export default {
       return keepOverride ? injected : { ...injected, publishedAtOverride: undefined };
     });
   },
-  parse: googlenews.parse,
+  async parse(ctx, backends, item) {
+    const article = await googlenews.parse(ctx, backends, item);
+    observed.initialDate = article.publishedAt;
+    observed.initialDerived = article.publishedAtDerived;
+    return article;
+  },
 };
 `;
     await rm(modulePath, { force: true });
@@ -1016,6 +1032,11 @@ export default {
       const result = await runSiteScrape(db, config, 'example');
       assert.equal(result?.newItems, 1);
       assert.equal(articleFetches, 1);
+      const fake = (await import(`../${modulePath}`)) as {
+        observed: { initialDate?: string; initialDerived?: boolean };
+      };
+      assert.equal(fake.observed.initialDate, atomDate);
+      assert.equal(fake.observed.initialDerived, true);
       const current = () => recentItems(db, 'example', null, 10)[0];
       const expected = explicit ? atomDate : pageDate;
       assert.equal(current().published_at, Date.parse(expected));
