@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import YAML from 'yaml';
-import { getItem, insertItem, insertSection, insertSite, recentItems } from '../src/db.ts';
+import { getItem, insertItem, insertSection, insertSite, recentItems, runsForSite } from '../src/db.ts';
 import { createGenericScraper } from '../src/extract/generic.ts';
 import { makeContext, persistArticle, runSiteScrape } from '../src/scraper.ts';
 import type { Backends } from '../src/contract.ts';
@@ -397,6 +397,10 @@ for (const mode of ['success', '403', 'blocked'] as const) {
         const stored = recentItems(db, 'example', null, 10)[0];
         assert.equal(stored.published_at, Date.parse(testCase.expected));
         assert.equal(stored.published_at_explicit, 0);
+        const run = runsForSite(db, 'example', 1)[0];
+        const quality = JSON.parse(String(run.quality_json)) as { parsed: number; dateGood: number };
+        assert.equal(quality.parsed, 1);
+        assert.equal(quality.dateGood, testCase.expected === scrapeTime ? 0 : 1);
       } finally {
         db.close();
         await removeTempDir(dir);
@@ -411,9 +415,9 @@ test('exact-URL repair keeps an already eligible verified date across topics', a
   const articlePath = join(dir, 'article.html');
   const articleUrl = 'https://example.test/shared-article';
   const verifiedDate = Date.parse('2026-12-29T10:00:00Z');
-  const server = createServer((req, res) => {
-    const published = req.url === '/feed-b' ? '2026-12-30T10:00:00Z' : '2026-12-28T10:00:00Z';
-    res.end(`<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Alert headline</title><link href="${articleUrl}"/><published>${published}</published></entry></feed>`);
+  const replacementDate = '2026-12-30T10:00:00Z';
+  const server = createServer((_req, res) => {
+    res.end(`<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Alert headline</title><link href="${articleUrl}"/><published>${replacementDate}</published></entry></feed>`);
   });
   try {
     server.listen(0, '127.0.0.1');
@@ -499,6 +503,64 @@ for (const orderedTopics of [conflictingTopics, [...conflictingTopics].reverse()
         env: { ...process.env, RSSIFY_CONFIG_PATH: configPath, RSSIFY_ENV_PATH: envPath, RSSIFY_TEST: '1' },
       });
       const row = getItem(db, 'googlenews', 'legacy-conflict');
+      assert.equal(row?.published_at, initialDate);
+      assert.equal(row?.published_at_explicit, 0);
+    } finally {
+      server.close();
+      db.close();
+      await removeTempDir(dir);
+    }
+  });
+}
+
+const mixedTopics = [
+  { section: 'alerts-a', path: '/feed-a', published: '2026-12-30T10:00:00Z', href: 'https://example.test/mixed-article' },
+  { section: 'alerts-b', path: '/feed-b', published: '2026-12-28T10:00:00Z', href: 'https://example.test/mixed-variant' },
+];
+
+for (const orderedTopics of [mixedTopics, [...mixedTopics].reverse()]) {
+  test(`mixed exact and title-only conflicts leave a legacy row unverified (${orderedTopics.map((t) => t.section).join(' then ')})`, async () => {
+    const dir = await makeTempDir();
+    const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: [], store_raw: true });
+    const articlePath = join(dir, 'article.html');
+    const articleUrl = 'https://example.test/mixed-article';
+    const initialDate = Date.parse('2026-12-27T10:00:00Z');
+    const server = createServer((req, res) => {
+      const topic = mixedTopics.find((t) => t.path === req.url);
+      res.end(`<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Daily Market Update</title><link href="${topic?.href ?? articleUrl}"/><published>${topic?.published ?? '2026-12-25T10:00:00Z'}</published></entry></feed>`);
+    });
+    try {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      assert.ok(address && typeof address !== 'string');
+      const base = `http://127.0.0.1:${address.port}`;
+      await writeFile(articlePath, '<p>Mixed legacy content</p>');
+      insertSite(db, { ...siteRow('googlenews'), module_path: 'sites/googlenews.ts' });
+      orderedTopics.forEach((topic, index) => {
+        insertSection(db, {
+          ...sectionRow('googlenews', topic.section),
+          index_url: `${base}${topic.path}`,
+          created_at: 1_700_000_000_001 + index,
+        });
+      });
+      insertItem(db, {
+        ...itemRow('googlenews', 'legacy-mixed', articlePath),
+        url: articleUrl,
+        title: 'Daily Market Update',
+        published_at: initialDate,
+        published_at_explicit: 0,
+        first_seen: Date.parse(scrapeTime),
+      });
+
+      const configPath = join(dir, 'config.yaml');
+      const envPath = join(dir, '.env');
+      await writeFile(configPath, YAML.stringify({ storage: config.storage, defaults: config.defaults }));
+      await writeFile(envPath, '');
+      await promisify(execFile)(process.execPath, ['src/cli.ts', 'gnews', 'repair-dates'], {
+        env: { ...process.env, RSSIFY_CONFIG_PATH: configPath, RSSIFY_ENV_PATH: envPath, RSSIFY_TEST: '1' },
+      });
+      const row = getItem(db, 'googlenews', 'legacy-mixed');
       assert.equal(row?.published_at, initialDate);
       assert.equal(row?.published_at_explicit, 0);
     } finally {

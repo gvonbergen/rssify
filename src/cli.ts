@@ -500,8 +500,7 @@ program
         const candidates = new Map<string, {
           existing: { hash: string; published_at: number | null; published_at_explicit: 0 | 1; first_seen: number };
           exactUrl: string;
-          exactTimestamps: Set<number>;
-          titleTimestamps: Set<number>;
+          timestamps: Set<number>;
         }>();
         for (const sec of sections) {
           const xml = await backends.plain.fetch(sec.index_url, {
@@ -528,34 +527,25 @@ program
             if (publishedAt > existing.first_seen + oneDayMs) continue;
             let candidate = candidates.get(existing.hash);
             if (!candidate) {
-              candidate = { existing, exactUrl: '', exactTimestamps: new Set(), titleTimestamps: new Set() };
+              candidate = { existing, exactUrl: '', timestamps: new Set() };
               candidates.set(existing.hash, candidate);
             }
-            if (byUrl) {
-              candidate.exactUrl = url;
-              candidate.exactTimestamps.add(publishedAt);
-            } else {
-              candidate.titleTimestamps.add(publishedAt);
-            }
+            if (byUrl) candidate.exactUrl = url;
+            candidate.timestamps.add(publishedAt);
           }
         }
         for (const candidate of candidates.values()) {
           const existing = candidate.existing;
-          const verifiedEligible = existing.published_at_explicit === 1 &&
-            existing.published_at !== null &&
-            existing.published_at <= existing.first_seen + oneDayMs;
-          if (verifiedEligible) continue;
-          const exact = [...candidate.exactTimestamps];
-          if (exact.length > 1) continue;
-          if (exact.length === 1) {
-            changed += updateItemPublishedAtByUrl(db, GNEWS_SITE, candidate.exactUrl, exact[0]);
+          const timestamps = [...candidate.timestamps];
+          if (timestamps.length !== 1) continue;
+          const publishedAt = timestamps[0];
+          if (candidate.exactUrl) {
+            changed += updateItemPublishedAtByUrl(db, GNEWS_SITE, candidate.exactUrl, publishedAt);
             continue;
           }
           if (existing.published_at_explicit === 1) continue;
-          const titleOnly = [...candidate.titleTimestamps];
-          if (titleOnly.length !== 1) continue;
-          if (existing.published_at !== titleOnly[0]) {
-            changed += updateItemPublishedAtByHash(db, GNEWS_SITE, existing.hash, titleOnly[0]);
+          if (existing.published_at !== publishedAt) {
+            changed += updateItemPublishedAtByHash(db, GNEWS_SITE, existing.hash, publishedAt);
           }
         }
         console.log(`Google News date repair: ${feedEntries} feed entries, ${matched} stored matches, ${changed} stored matches updated`);
