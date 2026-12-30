@@ -151,9 +151,9 @@ export function detectYouTubeChannelUrl(
     return null;
   }
   if (!/(^|\.)youtube\.com$/i.test(u.hostname)) return null;
-  const ch = u.pathname.match(/^\/channel\/(UC[A-Za-z0-9_-]{22})/);
+  const ch = u.pathname.match(/^\/channel\/(UC[A-Za-z0-9_-]{22})\/?$/);
   if (ch) return { channelId: ch[1], handle: null };
-  const h = u.pathname.match(/^\/@([A-Za-z0-9._-]+)(?:\/|$)/);
+  const h = u.pathname.match(/^\/@([A-Za-z0-9._-]+)\/?$/);
   if (h) return { channelId: null, handle: `@${h[1]}` };
   return null;
 }

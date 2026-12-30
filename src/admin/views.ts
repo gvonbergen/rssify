@@ -78,6 +78,7 @@ import { countItems, listSites, recentItems, runsForSite, type Db } from '../db.
 import { ENGINE_NAMES } from '../engines.ts';
 import { LOG_FILE } from '../logger.ts';
 import { siteItemHref } from '../server.ts';
+import { GOOGLE_ALERTS_SITE, GOOGLE_ALERTS_TITLE } from '../googleAlerts.ts';
 import { ADMIN_PASSWORD_MANAGED_MESSAGE, type AppConfig } from '../config.ts';
 import type { GlobalSettings, LlmEndpointView } from './globalSettings.ts';
 import type { SiteSetting, SiteSettings } from './siteSettings.ts';
@@ -390,7 +391,7 @@ export function dashboardPage(db: Db, config: AppConfig): string {
           ? `${(lastRun.succeeded ?? 0)} out of ${lastRun.attempts} successfully retrieved or parsed`
           : '';
       return `<tr>
-<th scope="row"><a href="/admin/sites/${encodeURIComponent(s.site)}">${esc(s.title || s.site)}</a>
+<th scope="row"><a href="/admin/sites/${encodeURIComponent(s.site)}">${esc(s.site === GOOGLE_ALERTS_SITE ? GOOGLE_ALERTS_TITLE : (s.title || s.site))}</a>
 <span class="muted">${esc(s.site)}</span></th>
 <td>${esc(effSchedule)}${inheritBadge(inherited ? 'default' : 'site')}</td>
 <td>${esc(status)}${summary ? `<span class="muted">: ${esc(summary)}</span>` : ''}<span class="muted"> · ${esc(fmtTime(s.last_scrape_at))}</span></td>
@@ -657,9 +658,10 @@ export function sitePage(
   else if (tab === 'config') content = siteConfig(view);
   else content = siteActivity(db, site);
 
+  const displayTitle = site === GOOGLE_ALERTS_SITE ? GOOGLE_ALERTS_TITLE : (view.title || site);
   return shell({
-    title: `${view.title || site} — feed`,
-    h1: view.title || site,
+    title: `${displayTitle} — feed`,
+    h1: displayTitle,
     current: 'dashboard',
     content: `<p class="muted">${esc(site)} · <a href="/${encodeURIComponent(site)}" target="_blank" rel="noopener">public feed</a></p>
 <nav class="admin-tabs" aria-label="Feed sections">

@@ -378,10 +378,10 @@ response bodies, or other free-form details.
   and raw Atom URLs are not accepted.
 - **Google Alerts:** Create or edit an alert, open **Show options**, choose
   **RSS feed** under **Deliver to**, save the alert, and copy the RSS icon's
-  link. Enter a topic name and that Atom URL. The form also recognizes Alerts
-  URLs pasted under **Website**. This uses `rssify gnews add` registration
-  and keeps the source URL out of RSSify's public pages and logs. Google News
-  RSS URLs are not supported.
+  link. Enter a topic name and that Atom URL. Alerts URLs submitted under
+  **Website** are rejected with guidance to choose **Google Alerts**. This
+  uses `rssify gnews add` registration and keeps the source URL out of
+  RSSify's public pages and logs. Google News RSS URLs are not supported.
 
 It edits non-secret global settings (applied after a server restart) and
 per-feed settings (applied at the next scrape; schedules re-arm on restart).

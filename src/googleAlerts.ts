@@ -3,13 +3,15 @@ import { isValidIdentifier, nowMs, slugify } from './util.ts';
 
 export const GOOGLE_ALERTS_SITE = 'googlenews';
 export const GOOGLE_ALERTS_HOME = 'https://www.google.com/alerts';
+export const GOOGLE_ALERTS_TITLE = 'Google Alerts';
 
 export function isGoogleAlertsPage(url: URL): boolean {
-  return /^((www\.)?google\.com)\.?$/.test(url.hostname) && /^\/alerts(?:\/|$)/i.test(url.pathname);
+  return (url.hostname === 'google.com' || url.hostname === 'www.google.com') &&
+    /^\/alerts(?:\/|$)/i.test(url.pathname);
 }
 
 export function isGoogleAlertsFeed(url: URL): boolean {
-  return isGoogleAlertsPage(url) && /^https?:$/.test(url.protocol) &&
+  return url.protocol === 'https:' && url.hostname === 'www.google.com' &&
     !url.username && !url.password && !url.port &&
     /^\/alerts\/feeds\/[\w-]+\/[\w-]+\/?$/.test(url.pathname);
 }
@@ -45,9 +47,9 @@ export function registerGoogleAlerts(db: Db, schedule: string, topic: string, fe
     if (createdSite) {
       insertSite(db, {
         site,
-        url: 'https://news.google.com/',
-        title: 'Google News',
-        description: 'Google News topics (indexed via Google Alerts feeds)',
+        url: GOOGLE_ALERTS_HOME,
+        title: GOOGLE_ALERTS_TITLE,
+        description: 'Google Alerts topics (private Atom feeds)',
         schedule,
         config_json: '{}',
         module_path: 'sites/googlenews.ts',

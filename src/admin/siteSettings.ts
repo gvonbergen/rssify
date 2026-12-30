@@ -23,6 +23,7 @@
  * preserved — only the admin's own keys are touched.
  */
 import { resolveBoilerplateMarkers, type AppConfig } from '../config.ts';
+import { GOOGLE_ALERTS_SITE, GOOGLE_ALERTS_TITLE } from '../googleAlerts.ts';
 import { resolveSkipUrlPatterns, resolveUrlBlacklist } from '../skip.ts';
 import { validateCron } from '../cron.ts';
 import { llmEndpointOrder, stringList, type FieldError, type LlmOrder } from './globalSettings.ts';
@@ -388,7 +389,7 @@ export function siteSettingsFromRow(
 
   return {
     site: row.site,
-    title: row.title,
+    title: row.site === GOOGLE_ALERTS_SITE ? GOOGLE_ALERTS_TITLE : row.title,
     schedule: {
       value: row.schedule,
       source: 'site',

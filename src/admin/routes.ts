@@ -413,13 +413,14 @@ export function createAdminApp(
       return invalid('url', 'Enter a full http(s) URL.');
     }
     const name = typeof body['name'] === 'string' ? body['name'].trim() : '';
-    // An Alerts URL pasted into the default Website form must never reach
-    // discovery or the URL-keyed job/status API.
     const alertsPage = isGoogleAlertsPage(parsed);
     const googleNews = /^news\.google\.com\.?$/.test(parsed.hostname);
-    if (type === 'google-alerts' || (type === 'website' && (alertsPage || googleNews))) {
+    if (type === 'website' && (alertsPage || googleNews)) {
+      return invalid('url', 'Choose Google Alerts and enter the HTTPS Atom feed URL copied after choosing RSS feed delivery (https://www.google.com/alerts/feeds/…). Google News URLs are not supported.');
+    }
+    if (type === 'google-alerts') {
       if (!isGoogleAlertsFeed(parsed)) {
-        return invalid('url', 'Use the Atom feed URL copied from Google Alerts after choosing RSS feed delivery (https://www.google.com/alerts/feeds/…). Google News URLs are not supported.');
+        return invalid('url', 'Use the HTTPS Atom feed URL copied from Google Alerts after choosing RSS feed delivery (https://www.google.com/alerts/feeds/…). Google News URLs are not supported.');
       }
       try {
         const { site, section } = registerGoogleAlerts(db, cfg().defaults.schedule, name, url);

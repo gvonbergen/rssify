@@ -476,7 +476,7 @@ program
         const sections = listSections(db, GNEWS_SITE);
         console.log(`${s.title} (${s.site}) — ${sections.length} topic(s)`);
         for (const sec of sections) {
-          console.log(`  ${sec.title.trim() || sec.section}  ->  /${GNEWS_SITE}/${sec.section}`);
+          console.log(`  ${sec.title.trim() || sec.section}  ->  /${GNEWS_SITE}/${sec.section}.xml`);
         }
         console.log(`merged feed: http://127.0.0.1:3000/${GNEWS_SITE}`);
       };
@@ -655,7 +655,7 @@ program
         try {
           const { site, section, title, createdSite } = registerGoogleAlerts(db, config.defaults.schedule, topic, feedUrl);
           if (createdSite) console.log(`created site '${site}' (module sites/googlenews.ts)`);
-          console.log(`registered Google Alerts topic '${title}' → /${site}/${section}`);
+          console.log(`registered Google Alerts topic '${title}' → /${site}/${section}.xml`);
           console.log(`  next: \`rssify scrape ${site}\` to fetch its articles`);
         } catch (e) {
           if (!(e instanceof GoogleAlertsRegistrationError)) throw e;

@@ -1496,8 +1496,52 @@ test('add feed: source choices reveal relevant instructions and Alerts registrat
   assert.equal(calls[0].url, '/admin/add');
   assert.deepEqual(JSON.parse(calls[0].init!.body!), { url, name: 'Test Topic', force: false, type: 'google-alerts' });
   const result = win.sessionStorage.getItem('rssify-admin-add-result');
-  assert.match(result ?? '', /\/googlenews\/test-topic/);
+  assert.match(result ?? '', /\/googlenews\/test-topic\.xml/);
   assert.ok(!result?.includes(url));
+  win.close();
+});
+
+test('add feed: malformed success replies never poll or store the submitted URL', async () => {
+  const malformed = {
+    ok: true,
+    status: 200,
+    url: 'http://localhost/admin/',
+    headers: { get: (h: string) => (h.toLowerCase() === 'content-type' ? 'application/json' : null) },
+    json: async () => { throw new SyntaxError('truncated JSON'); },
+    text: async () => '',
+  };
+  const { win, calls } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
+    fetch: async () => malformed,
+  });
+  const form = addFeedFormEl(win);
+  const url = 'https://www.google.com/alerts/feeds/synthetic-account/synthetic-private-token';
+  const alerts = form.querySelector('input[value="google-alerts"]');
+  alerts.checked = true;
+  alerts.dispatchEvent(new win.Event('change', { bubbles: true }));
+  form.querySelector('#add-name').value = 'Test Topic';
+  form.querySelector('#add-url').value = url;
+  submit(win, form);
+  await tick();
+  assert.deepEqual(calls.map((c: Call) => c.url), ['/admin/add']);
+  assert.equal(win.sessionStorage.getItem('rssify-admin-add-url'), null);
+  assert.equal(win.sessionStorage.getItem('rssify-admin-add-result'), null);
+  assert.match(win.document.querySelector('.admin-alert')!.textContent ?? '', /Could not confirm the Google Alerts registration/);
+  win.close();
+});
+
+test('add feed: a JSON success without a recognized job status is not polled', async () => {
+  const { win, calls } = loadAdmin('dashboard.html', 'http://localhost/admin/', {
+    fetch: async () => fakeRes(200, { json: { ok: true } }),
+  });
+  const form = addFeedFormEl(win);
+  form.querySelector('input[name="url"]').value = ADD_URL;
+  form.querySelector('input[name="name"]').value = 'Example Site';
+  submit(win, form);
+  await tick();
+  assert.deepEqual(calls.map((c: Call) => c.url), ['/admin/add']);
+  assert.equal(win.sessionStorage.getItem('rssify-admin-add-url'), null);
+  assert.match(win.document.querySelector('.admin-alert')!.textContent ?? '', /Add failed/);
+  assert.equal(addSubmitBtn(win).getAttribute('aria-disabled'), null);
   win.close();
 });
 

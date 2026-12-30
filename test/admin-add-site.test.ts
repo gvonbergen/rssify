@@ -129,9 +129,18 @@ async function postAdd(fx: Fixture, cookie: string, body: Record<string, unknown
   });
 }
 
-test('Google Alerts registers like gnews add, including when pasted into Website, and keeps the source URL private', async () => {
+test('Google Alerts registers like gnews add and keeps the source URL private', async (t) => {
   const fx = await addFixture();
   const cli = await addFixture();
+  const previousLevel = logger.level;
+  logger.level = 'info';
+  t.after(() => { logger.level = previousLevel; });
+  const logOutput: string[] = [];
+  const write = process.stdout.write.bind(process.stdout);
+  t.mock.method(process.stdout, 'write', (...args: Parameters<typeof write>) => {
+    logOutput.push(String(args[0]));
+    return write(...args);
+  });
   const stub = stubFetch((url) => {
     assert.equal(url, ALERT_URL, 'only the scheduled scraper may fetch the private feed');
     return new Response('', { status: 404 });
@@ -145,15 +154,29 @@ test('Google Alerts registers like gnews add, including when pasted into Website
     const res = await postAdd(fx, cookie, { type: 'google-alerts', url: ALERT_URL, name: ' Private Topic ' });
     assert.equal(res.status, 200);
     assert.deepEqual(await res.json(), { ok: true, status: 'registered', result: { site: 'googlenews', section: 'private-topic' } });
+    const site = getSite(fx.db, 'googlenews')!;
+    assert.equal(site.title, 'Google Alerts');
+    assert.equal(site.url, 'https://www.google.com/alerts');
+    assert.equal(site.module_path, 'sites/googlenews.ts');
+    assert.equal(site.schedule, fx.config.defaults.schedule);
+    const sections = listSections(fx.db, 'googlenews');
+    assert.equal(sections.length, 1);
+    assert.deepEqual(
+      { section: sections[0].section, title: sections[0].title, index_url: sections[0].index_url },
+      { section: 'private-topic', title: 'Private Topic', index_url: ALERT_URL },
+    );
     const omitCreatedAt = <T extends { created_at: number }>({ created_at: _ignored, ...fields }: T) => fields;
-    assert.deepEqual(omitCreatedAt(getSite(fx.db, 'googlenews')!), omitCreatedAt(getSite(cli.db, 'googlenews')!));
-    assert.deepEqual(listSections(fx.db, 'googlenews').map(omitCreatedAt), listSections(cli.db, 'googlenews').map(omitCreatedAt));
+    assert.deepEqual(omitCreatedAt(site), omitCreatedAt(getSite(cli.db, 'googlenews')!));
+    assert.deepEqual(sections.map(omitCreatedAt), listSections(cli.db, 'googlenews').map(omitCreatedAt));
     const pasted = await postAdd(fx, cookie, { url: ALERT_URL, name: 'Pasted Topic', force: true });
-    assert.equal(pasted.status, 200);
-    assert.equal((await pasted.json() as { status: string }).status, 'registered');
+    assert.equal(pasted.status, 400);
+    const pastedText = await pasted.text();
+    assert.match(pastedText, /Google Alerts/);
+    assert.ok(!pastedText.includes(ALERT_URL));
+    assert.equal(listSections(fx.db, 'googlenews').length, 1, 'Website submission must not auto-register an Alerts topic');
     assert.deepEqual(stub.fetched, [], 'registration does not fetch the feed, robots.txt, or sitemaps');
     assert.equal((await jobStatus(fx.app, cookie, ALERT_URL)).status, 404);
-    const duplicate = await postAdd(fx, cookie, { url: ALERT_URL, name: 'Pasted Topic' });
+    const duplicate = await postAdd(fx, cookie, { type: 'google-alerts', url: ALERT_URL, name: 'Pasted Topic' });
     assert.equal(duplicate.status, 400);
     assert.match(await duplicate.text(), /already registered/i);
     fx.config.defaults.scrape_delay = { lower_sec: 0.001, upper_sec: 0.001 };
@@ -162,11 +185,22 @@ test('Google Alerts registers like gnews add, including when pasted into Website
     assert.match(scrape.error ?? '', /could not read the private Google Alerts feed/i);
     assert.ok(!scrape.error?.includes(ALERT_URL));
     assert.deepEqual(stub.fetched, [ALERT_URL]);
-    for (const path of ['/', '/googlenews', '/googlenews/private-topic', '/googlenews/status', '/feed/googlenews/articles']) {
+    const allLogs = logOutput.join('');
+    assert.ok(!allLogs.includes(ALERT_URL));
+    assert.ok(!allLogs.includes('synthetic-account'));
+    assert.ok(!allLogs.includes('synthetic-private-token'));
+    for (const path of ['/', '/googlenews', '/googlenews/private-topic.xml', '/googlenews/status', '/feed/googlenews/articles']) {
       const response = await fx.app.request(BASE + path);
       assert.equal(response.status, 200, path);
-      assert.doesNotMatch(await response.text(), /synthetic-account|synthetic-private-token/, path);
+      const text = await response.text();
+      assert.doesNotMatch(text, /synthetic-account|synthetic-private-token/, path);
+      if (path !== '/googlenews/status') assert.match(text, /Google Alerts/, path);
     }
+    const root = await fx.app.request(BASE + '/');
+    assert.match(await root.text(), /href="\/googlenews\/private-topic\.xml"/);
+    const admin = await fx.app.request(`${BASE}/admin/`, { headers: { cookie } });
+    assert.equal(admin.status, 200);
+    assert.match(await admin.text(), /Google Alerts/);
   } finally {
     stub.restore();
     fx.db.close();
@@ -218,11 +252,16 @@ test('unsupported feed inputs produce guidance without fetching or echoing the U
     for (const [type, url, name, hint] of [
       ['website', 'https://news.google.com/rss/search?q=topic', 'Alerts', /RSS feed delivery/],
       ['website', 'https://www.google.com/alerts', 'Alerts', /RSS feed delivery/],
+      ['website', ALERT_URL, 'Alerts', /Google Alerts/],
       ['google-alerts', 'https://example.test/feed.xml', 'Alerts', /RSS feed delivery/],
+      ['google-alerts', 'http://www.google.com/alerts/feeds/synthetic-account/synthetic-private-token', 'Alerts', /HTTPS/],
+      ['google-alerts', 'https://google.com/alerts/feeds/synthetic-account/synthetic-private-token', 'Alerts', /HTTPS/],
       ['google-alerts', ALERT_URL, '', /topic name/i],
       ['youtube', 'https://www.youtube.com/watch?v=faketest000', 'Videos', /channel page/],
       ['youtube', 'https://www.youtube.com/playlist?list=fake', 'Videos', /channel page/],
       ['youtube', 'https://www.youtube.com/feeds/videos.xml?channel_id=UCfake', 'Videos', /channel page/],
+      ['youtube', 'https://www.youtube.com/@test-channel/live', 'Videos', /channel page/],
+      ['youtube', `https://www.youtube.com/channel/${'UC' + 'a'.repeat(22)}extra`, 'Videos', /channel page/],
       ['youtube', 'https://www.youtube.com/@test-channel', '', /feed name/],
     ] as const) {
       const res = await postAdd(fx, cookie, { type, url, name });
@@ -232,8 +271,30 @@ test('unsupported feed inputs produce guidance without fetching or echoing the U
       if (url !== 'https://www.google.com/alerts') assert.ok(!text.includes(url));
     }
     assert.deepEqual(stub.fetched, []);
+    assert.equal((fx.db.prepare('SELECT COUNT(*) AS n FROM sites').get() as { n: number }).n, 0);
   } finally {
     stub.restore();
+    fx.db.close();
+    await removeTempDir(fx.dir);
+  }
+});
+
+test('authenticated dashboard renders the Add a feed guidance for all three feed types', async () => {
+  const fx = await addFixture();
+  try {
+    const cookie = await login(fx.app);
+    const res = await fx.app.request(`${BASE}/admin/`, { headers: { cookie } });
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.match(html, /value="website"[^>]*checked/);
+    assert.match(html, /value="youtube"/);
+    assert.match(html, /value="google-alerts"/);
+    assert.match(html, /https:\/\/www\.youtube\.com\/@handle/);
+    assert.match(html, /https:\/\/www\.youtube\.com\/channel\/UC/);
+    assert.match(html, /Individual videos, playlists and raw Atom URLs are not channel inputs/);
+    assert.match(html, /choose RSS feed under Deliver to/i);
+    assert.match(html, /https:\/\/www\.google\.com\/alerts\/feeds/);
+  } finally {
     fx.db.close();
     await removeTempDir(fx.dir);
   }
