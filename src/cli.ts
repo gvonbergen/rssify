@@ -734,7 +734,7 @@ program
   .command('reprocess')
   .description('Re-clean stored items from saved raw HTML — no re-scrape. Re-runs readability + metadata extraction on data/<site>/<hash>.raw.html and updates content, publish date, and title where they improved.')
   .argument('<site>', 'site identifier')
-  .option('--refetch', 're-fetches each item through the engine (for sites scraped without saved raw)')
+  .option('--refetch', 're-fetches each item through the engine and refreshes existing raw captures')
   .action(async (site: string, opts: { refetch?: boolean }) => {
     await withDb(async (db, config) => {
       const siteRow = getSite(db, site);
@@ -776,9 +776,8 @@ program
         return;
       }
       // Without --refetch, only items saved with raw HTML can be reprocessed
-      // locally. With --refetch, saved raw is irrelevant — every stored item
-      // is re-fetched through the engine (this is the path for sites scraped
-      // before defaults.store_raw was enabled, where raw_path is NULL).
+      // locally. With --refetch, every stored item is re-fetched through the
+      // engine, whether or not it already has a raw capture.
       const rows = (
         opts.refetch
           ? db.prepare('SELECT * FROM items WHERE site=?').all(site)
@@ -849,6 +848,12 @@ program
           // whole-backlog reprocess runs. cleanHtmlAsync recycles the worker on
           // a byte/item budget so the leak dies with the worker, not the process.
           const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, log });
+          const existingRawPath = opts.refetch ? row.raw_path : null;
+          if (existingRawPath && !cleaned) {
+            failed++;
+            console.log(`FAIL refetched HTML could not be cleaned ${row.url}`);
+            continue;
+          }
           const meta = extractMetadata(raw, row.url);
           const updates: Record<string, unknown> = {};
           if (cleaned) {
@@ -856,6 +861,13 @@ program
             // articles gain the same hero image the scrape path would store.
             const newContent = withHeroImage(cleaned.content, meta.image, row.url);
             const newHash = sha1(newContent);
+            // Keep the input to local reprocess in sync even when the cleaned
+            // body is unchanged. A failed fetch or clean never reaches here.
+            if (existingRawPath) {
+              const absRaw = resolve(ROOT, existingRawPath);
+              mkdirSync(dirname(absRaw), { recursive: true });
+              writeFileSync(absRaw, raw, 'utf8');
+            }
             if (newHash !== row.content_hash) {
               const absContent = resolve(ROOT, row.content_path);
               mkdirSync(dirname(absContent), { recursive: true });
