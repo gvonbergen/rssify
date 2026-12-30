@@ -23,7 +23,7 @@ import {
   updateSiteConfig,
   updateSiteSchedule,
   updateSiteTitle,
-  updateItemPublishedAtByUrl,
+  updateItemPublishedAtVerifiedByHash,
   updateItemPublishedAtByHash,
   type Db,
 } from './db.ts';
@@ -497,11 +497,18 @@ program
         let matched = 0;
         let changed = 0;
         const oneDayMs = 24 * 60 * 60 * 1000;
+        const isAtomFeed = (xml: string): boolean =>
+          /^\uFEFF?\s*(?:<\?xml[^>]*\?>\s*)?<feed(?:\s|>)/i.test(xml);
         const feedItems: { url: string; title?: string; publishedAt: number }[] = [];
+        let incomplete = false;
         for (const sec of sections) {
           const xml = await backends.plain.fetch(sec.index_url, {
             headers: { accept: 'application/atom+xml, application/xml;q=0.9, */*;q=0.8' },
           });
+          if (!isAtomFeed(xml)) {
+            incomplete = true;
+            break;
+          }
           for (const item of parseGoogleAlertsFeed(xml)) {
             feedEntries++;
             if (!item.publishedAtOverride) continue;
@@ -514,32 +521,51 @@ program
             });
           }
         }
+        if (incomplete) {
+          console.log('Google News date repair skipped: could not read every topic Atom feed');
+          return;
+        }
+        const expectedSections = new Map(sections.map((sec) => [sec.section, sec.index_url]));
         const applyRepair = db.transaction(() => {
+          const currentSections = listSections(db, GNEWS_SITE);
+          if (currentSections.length !== sections.length) return false;
+          for (const sec of currentSections) {
+            if (expectedSections.get(sec.section) !== sec.index_url) return false;
+          }
+          type ItemMatchRow = {
+            hash: string;
+            url: string;
+            title: string;
+            published_at: number | null;
+            first_seen: number;
+          };
+          const rows = db.prepare('SELECT hash, url, title, published_at, first_seen FROM items WHERE site=?').all(GNEWS_SITE) as ItemMatchRow[];
+          const byUrl = new Map<string, ItemMatchRow>();
+          const byTitle = new Map<string, { row: ItemMatchRow; count: number }>();
+          for (const row of rows) {
+            if (!byUrl.has(row.url)) byUrl.set(row.url, row);
+            const existingTitle = byTitle.get(row.title);
+            if (existingTitle) existingTitle.count++;
+            else byTitle.set(row.title, { row, count: 1 });
+          }
           const candidates = new Map<string, {
-            existing: { hash: string; published_at: number | null; published_at_explicit: 0 | 1; first_seen: number };
-            exactUrl: string;
+            existing: ItemMatchRow;
+            exactMatch: boolean;
             timestamps: Set<number>;
           }>();
           for (const feedItem of feedItems) {
-            const byUrl = db.prepare('SELECT hash, published_at, published_at_explicit, first_seen FROM items WHERE site=? AND url=?').get(GNEWS_SITE, feedItem.url) as
-              | { hash: string; published_at: number | null; published_at_explicit: 0 | 1; first_seen: number }
-              | undefined;
-            // Publishers frequently canonicalize Google Alert URLs during the
-            // initial scrape. Fall back to an unambiguous exact feed title.
-            const byTitle = !byUrl && feedItem.title
-              ? db.prepare('SELECT hash, published_at, published_at_explicit, first_seen FROM items WHERE site=? AND title=? LIMIT 2').all(GNEWS_SITE, feedItem.title) as
-                  { hash: string; published_at: number | null; published_at_explicit: 0 | 1; first_seen: number }[]
-              : [];
-            const existing = byUrl ?? (byTitle.length === 1 ? byTitle[0] : undefined);
+            const byUrlMatch = byUrl.get(feedItem.url);
+            const titleMatch = !byUrlMatch && feedItem.title ? byTitle.get(feedItem.title) : undefined;
+            const existing = byUrlMatch ?? (titleMatch?.count === 1 ? titleMatch.row : undefined);
             if (!existing) continue;
             matched++;
             if (feedItem.publishedAt > existing.first_seen + oneDayMs) continue;
             let candidate = candidates.get(existing.hash);
             if (!candidate) {
-              candidate = { existing, exactUrl: '', timestamps: new Set() };
+              candidate = { existing, exactMatch: false, timestamps: new Set() };
               candidates.set(existing.hash, candidate);
             }
-            if (byUrl) candidate.exactUrl = feedItem.url;
+            if (byUrlMatch) candidate.exactMatch = true;
             candidate.timestamps.add(feedItem.publishedAt);
           }
           for (const candidate of candidates.values()) {
@@ -547,17 +573,21 @@ program
             const timestamps = [...candidate.timestamps];
             if (timestamps.length !== 1) continue;
             const publishedAt = timestamps[0];
-            if (candidate.exactUrl) {
-              changed += updateItemPublishedAtByUrl(db, GNEWS_SITE, candidate.exactUrl, publishedAt);
+            if (candidate.exactMatch) {
+              changed += updateItemPublishedAtVerifiedByHash(db, GNEWS_SITE, existing.hash, publishedAt);
               continue;
             }
-            if (existing.published_at_explicit === 1) continue;
             if (existing.published_at !== publishedAt) {
               changed += updateItemPublishedAtByHash(db, GNEWS_SITE, existing.hash, publishedAt);
             }
           }
+          return true;
         });
-        applyRepair.immediate();
+        const applied = applyRepair.immediate();
+        if (!applied) {
+          console.log('Google News date repair skipped: registered topics changed while reading feeds');
+          return;
+        }
         console.log(`Google News date repair: ${feedEntries} feed entries, ${matched} stored matches, ${changed} stored matches updated`);
         return;
       }
