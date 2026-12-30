@@ -972,8 +972,8 @@ program
               if (aliasOrigin(candidate) && equivalentCanonical(candidate)) return candidate;
               return null;
             };
-            const trustedCanonical =
-              selectHint(meta.canonical) ?? selectHint(meta.ogUrl) ?? observedDestination;
+            const selectedHint = selectHint(meta.canonical) ?? selectHint(meta.ogUrl);
+            const trustedCanonical = selectedHint ?? observedDestination;
             if (!trustedCanonical || !equivalentCanonical(trustedCanonical)) {
               failed++;
               console.log(`FAIL refetched HTML canonical mismatch ${row.url}`);
@@ -982,19 +982,14 @@ program
             const identityUrls = new Set<string>();
             const addIdentityUrl = (value: string): void => {
               try {
-                const base = new URL(normalizeUrl(value));
-                identityUrls.add(base.toString());
-                const alternate = new URL(base.toString());
-                alternate.hostname = /^www\./i.test(alternate.hostname)
-                  ? alternate.hostname.replace(/^www\./i, '')
-                  : `www.${alternate.hostname}`;
-                identityUrls.add(alternate.toString());
+                identityUrls.add(new URL(normalizeUrl(value)).toString());
               } catch {
                 /* ignore malformed candidate */
               }
             };
+            addIdentityUrl(observedDestination as string);
             addIdentityUrl(row.url);
-            addIdentityUrl(trustedCanonical);
+            if (selectedHint) addIdentityUrl(selectedHint);
             if (hasConflictingJsonLdStory(raw, [...identityUrls])) {
               failed++;
               console.log(`FAIL refetched HTML conflicting JSON-LD story ${row.url}`);

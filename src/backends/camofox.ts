@@ -203,7 +203,7 @@ export class CamofoxBackend {
       // HTTP status of the loaded page comes from the navigation timing entry
       // (Firefox 111+/Chrome 109+); null if the engine can't expose it.
       const statusExpr = wantFinalUrl
-        ? `const nav = performance.getEntriesByType('navigation')[0]; const navUrl = nav && typeof nav.name === 'string' && nav.name ? nav.name : null; const locationUrl = typeof location !== 'undefined' ? location.href : null; return { status: nav && typeof nav.responseStatus === 'number' ? nav.responseStatus : null, url: locationUrl, navigationUrl: navUrl, hasNavigation: !!nav, html: document.documentElement.outerHTML };`
+        ? `const nav = performance.getEntriesByType('navigation')[0]; const navUrl = nav && typeof nav.name === 'string' && nav.name ? nav.name : null; const locationUrl = typeof location !== 'undefined' ? location.href : null; return { status: nav && typeof nav.responseStatus === 'number' ? nav.responseStatus : null, url: locationUrl, navigationUrl: navUrl, html: document.documentElement.outerHTML };`
         : `const nav = performance.getEntriesByType('navigation')[0]; return { status: nav && typeof nav.responseStatus === 'number' ? nav.responseStatus : null, html: document.documentElement.outerHTML };`;
       const js =
         opts?.evaluateJs ??
@@ -226,7 +226,6 @@ export class CamofoxBackend {
             status?: unknown;
             url?: unknown;
             navigationUrl?: unknown;
-            hasNavigation?: unknown;
           };
           const result: {
             html: string;
@@ -240,16 +239,10 @@ export class CamofoxBackend {
             const locationUrl = typeof v.url === 'string' && v.url ? v.url : null;
             const navigationUrl =
               typeof v.navigationUrl === 'string' && v.navigationUrl ? v.navigationUrl : null;
-            if (navigationUrl) {
-              result.finalUrl =
-                locationUrl && sameNavigationDocument(navigationUrl, locationUrl)
-                  ? locationUrl
-                  : null;
-            } else if (v.hasNavigation === true) {
-              result.finalUrl = null;
-            } else {
-              result.finalUrl = locationUrl;
-            }
+            result.finalUrl =
+              navigationUrl && locationUrl && sameNavigationDocument(navigationUrl, locationUrl)
+                ? locationUrl
+                : null;
           }
           if (result.status === 429 && opts?.dispatchGate !== undefined && opts?.onPublisherThrottle) {
             const published = await opts.onPublisherThrottle(url).catch(() => false);
