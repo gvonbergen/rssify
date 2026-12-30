@@ -497,11 +497,7 @@ program
         let matched = 0;
         let changed = 0;
         const oneDayMs = 24 * 60 * 60 * 1000;
-        const candidates = new Map<string, {
-          existing: { hash: string; published_at: number | null; published_at_explicit: 0 | 1; first_seen: number };
-          exactUrl: string;
-          timestamps: Set<number>;
-        }>();
+        const feedItems: { url: string; title?: string; publishedAt: number }[] = [];
         for (const sec of sections) {
           const xml = await backends.plain.fetch(sec.index_url, {
             headers: { accept: 'application/atom+xml, application/xml;q=0.9, */*;q=0.8' },
@@ -511,43 +507,57 @@ program
             if (!item.publishedAtOverride) continue;
             const publishedAt = Date.parse(item.publishedAtOverride);
             if (!Number.isFinite(publishedAt)) continue;
-            const url = normalizeUrl(item.url);
-            const byUrl = db.prepare('SELECT hash, published_at, published_at_explicit, first_seen FROM items WHERE site=? AND url=?').get(GNEWS_SITE, url) as
+            feedItems.push({
+              url: normalizeUrl(item.url),
+              title: item.hintTitle,
+              publishedAt,
+            });
+          }
+        }
+        const applyRepair = db.transaction(() => {
+          const candidates = new Map<string, {
+            existing: { hash: string; published_at: number | null; published_at_explicit: 0 | 1; first_seen: number };
+            exactUrl: string;
+            timestamps: Set<number>;
+          }>();
+          for (const feedItem of feedItems) {
+            const byUrl = db.prepare('SELECT hash, published_at, published_at_explicit, first_seen FROM items WHERE site=? AND url=?').get(GNEWS_SITE, feedItem.url) as
               | { hash: string; published_at: number | null; published_at_explicit: 0 | 1; first_seen: number }
               | undefined;
             // Publishers frequently canonicalize Google Alert URLs during the
             // initial scrape. Fall back to an unambiguous exact feed title.
-            const byTitle = !byUrl && item.hintTitle
-              ? db.prepare('SELECT hash, published_at, published_at_explicit, first_seen FROM items WHERE site=? AND title=? LIMIT 2').all(GNEWS_SITE, item.hintTitle) as
+            const byTitle = !byUrl && feedItem.title
+              ? db.prepare('SELECT hash, published_at, published_at_explicit, first_seen FROM items WHERE site=? AND title=? LIMIT 2').all(GNEWS_SITE, feedItem.title) as
                   { hash: string; published_at: number | null; published_at_explicit: 0 | 1; first_seen: number }[]
               : [];
             const existing = byUrl ?? (byTitle.length === 1 ? byTitle[0] : undefined);
             if (!existing) continue;
             matched++;
-            if (publishedAt > existing.first_seen + oneDayMs) continue;
+            if (feedItem.publishedAt > existing.first_seen + oneDayMs) continue;
             let candidate = candidates.get(existing.hash);
             if (!candidate) {
               candidate = { existing, exactUrl: '', timestamps: new Set() };
               candidates.set(existing.hash, candidate);
             }
-            if (byUrl) candidate.exactUrl = url;
-            candidate.timestamps.add(publishedAt);
+            if (byUrl) candidate.exactUrl = feedItem.url;
+            candidate.timestamps.add(feedItem.publishedAt);
           }
-        }
-        for (const candidate of candidates.values()) {
-          const existing = candidate.existing;
-          const timestamps = [...candidate.timestamps];
-          if (timestamps.length !== 1) continue;
-          const publishedAt = timestamps[0];
-          if (candidate.exactUrl) {
-            changed += updateItemPublishedAtByUrl(db, GNEWS_SITE, candidate.exactUrl, publishedAt);
-            continue;
+          for (const candidate of candidates.values()) {
+            const existing = candidate.existing;
+            const timestamps = [...candidate.timestamps];
+            if (timestamps.length !== 1) continue;
+            const publishedAt = timestamps[0];
+            if (candidate.exactUrl) {
+              changed += updateItemPublishedAtByUrl(db, GNEWS_SITE, candidate.exactUrl, publishedAt);
+              continue;
+            }
+            if (existing.published_at_explicit === 1) continue;
+            if (existing.published_at !== publishedAt) {
+              changed += updateItemPublishedAtByHash(db, GNEWS_SITE, existing.hash, publishedAt);
+            }
           }
-          if (existing.published_at_explicit === 1) continue;
-          if (existing.published_at !== publishedAt) {
-            changed += updateItemPublishedAtByHash(db, GNEWS_SITE, existing.hash, publishedAt);
-          }
-        }
+        });
+        applyRepair.immediate();
         console.log(`Google News date repair: ${feedEntries} feed entries, ${matched} stored matches, ${changed} stored matches updated`);
         return;
       }

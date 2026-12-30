@@ -571,6 +571,103 @@ for (const orderedTopics of [mixedTopics, [...mixedTopics].reverse()]) {
   });
 }
 
+test('repair leaves a unique title match untouched when a duplicate title appears during another topic fetch', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: [], store_raw: true });
+  const row1Path = join(dir, 'row1.html');
+  const row2Path = join(dir, 'row2.html');
+  await writeFile(row1Path, '<p>Legacy content</p>');
+  await writeFile(row2Path, '<p>Duplicate title content</p>');
+  const title = 'Daily Market Update';
+  const legacyUrl = 'https://example.test/legacy';
+  const variantUrl = 'https://example.test/variant';
+  const initialDate = Date.parse('2026-12-27T10:00:00Z');
+  const feedDate = '2026-12-28T10:00:00Z';
+  let feedBRequested!: () => void;
+  const requested = new Promise<void>((resolve) => { feedBRequested = resolve; });
+  let releaseFeedB!: () => void;
+  const release = new Promise<void>((resolve) => { releaseFeedB = resolve; });
+  let released = false;
+  const releaseOnce = () => {
+    if (!released) {
+      released = true;
+      releaseFeedB();
+    }
+  };
+  let repair: Promise<unknown> | undefined;
+  const server = createServer(async (req, res) => {
+    if (req.url === '/feed-a') {
+      res.end(`<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>${title}</title><link href="${variantUrl}"/><published>${feedDate}</published></entry></feed>`);
+      return;
+    }
+    if (req.url === '/feed-b') {
+      feedBRequested();
+      await release;
+      res.end('<feed xmlns="http://www.w3.org/2005/Atom"></feed>');
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const base = `http://127.0.0.1:${address.port}`;
+    insertSite(db, { ...siteRow('googlenews'), module_path: 'sites/googlenews.ts' });
+    insertSection(db, { ...sectionRow('googlenews', 'alerts-a'), index_url: `${base}/feed-a`, created_at: 1_700_000_000_001 });
+    insertSection(db, { ...sectionRow('googlenews', 'alerts-b'), index_url: `${base}/feed-b`, created_at: 1_700_000_000_002 });
+    insertItem(db, {
+      ...itemRow('googlenews', 'legacy', row1Path),
+      url: legacyUrl,
+      title,
+      published_at: initialDate,
+      published_at_explicit: 0,
+      first_seen: Date.parse(scrapeTime),
+      content_hash: null,
+    });
+    const configPath = join(dir, 'config.yaml');
+    const envPath = join(dir, '.env');
+    await writeFile(configPath, YAML.stringify({ storage: config.storage, defaults: config.defaults }));
+    await writeFile(envPath, '');
+    const env = { ...process.env, RSSIFY_CONFIG_PATH: configPath, RSSIFY_ENV_PATH: envPath, RSSIFY_TEST: '1' };
+    const run = (repair = promisify(execFile)(process.execPath, ['src/cli.ts', 'gnews', 'repair-dates'], { env }));
+    const exited = run.then(
+      () => ({ kind: 'exited' as const, error: undefined as unknown }),
+      (error: unknown) => ({ kind: 'exited' as const, error }),
+    );
+    const first = await Promise.race([
+      requested.then(() => ({ kind: 'requested' as const })),
+      exited,
+    ]);
+    if (first.kind === 'exited') {
+      if (first.error) throw first.error;
+      assert.fail('repair exited before requesting the second feed');
+    }
+    insertItem(db, {
+      ...itemRow('googlenews', 'duplicate-title', row2Path),
+      url: 'https://example.test/other',
+      title,
+      published_at: initialDate,
+      published_at_explicit: 0,
+      first_seen: Date.parse(scrapeTime),
+      content_hash: null,
+    });
+    releaseOnce();
+    await run;
+    const row = getItem(db, 'googlenews', 'legacy');
+    assert.equal(row?.published_at, initialDate);
+    assert.equal(row?.published_at_explicit, 0);
+  } finally {
+    releaseOnce();
+    if (repair) await repair.catch(() => {});
+    server.close();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
 test('generic future page dates are not rewritten to first_seen at ingest', async (t) => {
   t.mock.timers.enable({ apis: ['Date'] });
   t.mock.timers.setTime(Date.parse(scrapeTime));
