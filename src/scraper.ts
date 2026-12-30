@@ -429,8 +429,8 @@ export async function runSiteScrape(
     // takes over. Discovery is NOT cascaded and NOT priority-driven — index/
     // listing pages keep the legacy single `defaults.engine` (the browser
     // default that pre-dates the cascade), so existing sites whose listing
-    // pages need a rendered browser keep working; Google News feed discovery
-    // is hardcoded plain HTTP in its module.
+    // pages need a rendered browser keep working; Google Alerts Atom feed
+    // discovery is hardcoded plain HTTP in its module.
     const youtubeChannel = siteCfg.template === YOUTUBE_CHANNEL_TEMPLATE;
     const resolvedEngines = youtubeChannel
       ? { engines: ['plain'] as EngineName[], error: null as string | null }

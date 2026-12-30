@@ -21,10 +21,10 @@
  *   delete article (POST)→ removes the item row + its stored artifacts right
  *                          away; the body must carry {"confirm": "<hash>"} —
  *                          a missing or mismatched confirm is a cancel
- *   add feed (POST /add) → launches the shared `rssify add` service in the
- *                          background; the response reports the launch state,
- *                          the job (progress/result/failure) is read from
- *                          GET /add/status — never a forked discovery path
+ *   add feed (POST /add) → Website/YouTube launch the shared `rssify add`
+ *                          service in the background (job state via
+ *                          GET /add/status); Google Alerts registers its topic
+ *                          synchronously through the shared gnews registry
  */
 import { Hono, type Context } from 'hono';
 import { createAdminAuth, requireAdmin, type AdminAuth } from './auth.ts';
@@ -389,15 +389,14 @@ export function createAdminApp(
     }
   });
 
-  // Manual "Add feed" — the registration form on the dashboard. The launch
-  // runs the SAME add() service as `rssify add` (src/add.ts): robots.txt
-  // gate with its explicit force override, auto-discovery, dry run, commit.
-  // No discovery or registration logic is reimplemented here. The add runs
-  // in the background (fetch + dry run can take a while); the response
-  // reports only the launch state — started / already-running — and the
-  // progress/result/failure is read from GET /add/status. Only one admin add
-  // runs at a time; any submission while one is active is answered
-  // already-running with the active job's URL (nothing queued or started).
+  // Manual "Add feed" — the registration form on the dashboard. Website and
+  // YouTube launch the SAME add() service as `rssify add` (src/add.ts) in the
+  // background: the response reports only the launch state — started /
+  // already-running — and the progress/result/failure is read from
+  // GET /add/status. Only one background add runs at a time; any submission
+  // while one is active is answered already-running with the active job's URL
+  // (nothing queued or started). Google Alerts registers synchronously through
+  // the shared gnews registry instead of the job registry.
   app.post('/add', async (c) => {
     const body = await readJson(c);
     if (!body) return c.json({ error: 'Invalid request body: expected JSON {"url": …}' }, 400);
