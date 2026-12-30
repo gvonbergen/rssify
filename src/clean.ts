@@ -489,12 +489,24 @@ function isArticleNode(n: Record<string, unknown>): boolean {
   return types.some((x) => ARTICLE_TYPES.has(String(x)));
 }
 
+function normalizedWithoutTrailingSlash(u: string): string {
+  const parsed = new URL(u);
+  parsed.pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+  return parsed.toString();
+}
+
 function jsonLdDeclaresOtherStory(node: Record<string, unknown>, pageUrls: string[]): boolean {
   const raw = node['url'];
   if (typeof raw !== 'string' || raw.trim() === '') return false;
   try {
     const declared = normalizeUrl(resolveHref(raw.trim(), pageUrls[0]));
-    return !pageUrls.includes(declared);
+    for (const pageUrl of pageUrls) {
+      if (declared === pageUrl) return false;
+      if (normalizedWithoutTrailingSlash(declared) === normalizedWithoutTrailingSlash(pageUrl)) {
+        return false;
+      }
+    }
+    return true;
   } catch {
     return false;
   }
