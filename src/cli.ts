@@ -828,13 +828,9 @@ program
           ...rawBackends.firecrawl,
           async scrape(url, opts) {
             const result = await rawBackends.firecrawl.scrape(url, opts);
-            const reportedUrl = result.metadata?.['url'] ?? result.metadata?.['sourceURL'];
-            const reportedStatus = Number(result.metadata?.['statusCode']);
+            const reportedUrl = result.metadata?.['url'];
             captureObservation = {
-              status:
-                Number.isFinite(reportedStatus) && reportedStatus >= 100 && reportedStatus <= 599
-                  ? reportedStatus
-                  : null,
+              status: null,
               finalUrl: typeof reportedUrl === 'string' && reportedUrl.length > 0 ? reportedUrl : null,
             };
             return result;
@@ -931,16 +927,28 @@ program
           // (~35–40x doc size) even after close()+GC, which is what OOM-crashed
           // whole-backlog reprocess runs. cleanHtmlAsync recycles the worker on
           // a byte/item budget so the leak dies with the worker, not the process.
+          const observedDestination = (() => {
+            const rawUrl = observedCapture?.finalUrl;
+            if (!rawUrl) return null;
+            try {
+              const parsed = new URL(rawUrl);
+              return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+                ? parsed.toString()
+                : null;
+            } catch {
+              return null;
+            }
+          })();
           const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, log });
-          const meta = extractMetadata(raw, observedCapture?.finalUrl ?? row.url);
+          const meta = extractMetadata(raw, observedDestination ?? row.url);
           const newContent = cleaned ? withHeroImage(cleaned.content, meta.image, row.url) : null;
           const guarded = opts.refetch && existingRaw !== null;
           if (guarded) {
-            const destinationUrl = observedCapture?.finalUrl || row.url;
+            const identityOrigin = observedDestination ?? row.url;
             const sameOrigin = (candidate: string | undefined): candidate is string => {
               if (!candidate) return false;
               try {
-                return new URL(candidate).origin === new URL(destinationUrl).origin;
+                return new URL(candidate).origin === new URL(identityOrigin).origin;
               } catch {
                 return false;
               }
@@ -949,7 +957,7 @@ program
               ? meta.canonical
               : sameOrigin(meta.ogUrl)
                 ? meta.ogUrl
-                : destinationUrl;
+                : observedDestination;
             const equivalentCanonical = (candidate: string): boolean => {
               try {
                 const normalize = (value: string) => {
@@ -962,7 +970,7 @@ program
                 return false;
               }
             };
-            if (!equivalentCanonical(trustedCanonical)) {
+            if (!trustedCanonical || !equivalentCanonical(trustedCanonical)) {
               failed++;
               console.log(`FAIL refetched HTML canonical mismatch ${row.url}`);
               continue;

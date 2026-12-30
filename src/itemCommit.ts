@@ -65,6 +65,7 @@ function sameItemState(a: ItemRow, b: ItemRow): boolean {
     a.url === b.url &&
     a.title === b.title &&
     a.published_at === b.published_at &&
+    (a.published_at_explicit ?? 0) === (b.published_at_explicit ?? 0) &&
     a.first_seen === b.first_seen &&
     a.content_path === b.content_path &&
     a.content_hash === b.content_hash &&

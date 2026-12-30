@@ -76,6 +76,7 @@ export function itemRow(site = 'example', hash = 'hash-1', contentPath = '/tmp/m
     url: `https://${site}.test/news/${hash}`,
     title: `Article ${hash}`,
     published_at: 1_700_000_000_100,
+    published_at_explicit: 0,
     first_seen: 1_700_000_000_200,
     content_path: contentPath,
     content_hash: `content-${hash}`,

@@ -49,12 +49,12 @@ test('reprocess --refetch isolates a Firecrawl target 404 and updates later rows
         res.end(JSON.stringify({
           data: {
             rawHtml: '<!doctype html><html><body><h1>Not found</h1></body></html>',
-            metadata: { statusCode: 404 },
+            metadata: { statusCode: 404, url: payload['url'] },
           },
         }));
       } else {
         res.end(JSON.stringify({
-          data: { rawHtml: goodRawPage, metadata: { statusCode: 200 } },
+          data: { rawHtml: goodRawPage, metadata: { statusCode: 200, url: payload['url'] } },
         }));
       }
     });
@@ -146,13 +146,19 @@ for (const engine of ['plain', 'firecrawl'] as const) {
     const rawB = page('B', dateB);
     let response = { status: 404, raw: rawB };
     let requests = 0;
+    let articleUrl = '';
     const server = createServer((req, res) => {
       requests++;
       req.resume();
       req.on('end', () => {
         if (engine === 'firecrawl') {
           res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ data: { rawHtml: response.raw, metadata: { statusCode: response.status } } }));
+          res.end(JSON.stringify({
+            data: {
+              rawHtml: response.raw,
+              metadata: { statusCode: response.status, url: articleUrl },
+            },
+          }));
         } else {
           res.writeHead(response.status, { 'content-type': 'text/html' });
           res.end(response.raw);
@@ -164,6 +170,7 @@ for (const engine of ['plain', 'firecrawl'] as const) {
       const address = server.address();
       if (!address || typeof address === 'string') throw new Error('test server has no port');
       const baseUrl = `http://127.0.0.1:${address.port}`;
+      articleUrl = `${baseUrl}/news/article`;
       await writeFile(configPath, YAML.stringify({
         storage: { data_dir: join(dir, 'data'), db_path: join(dir, 'state.sqlite') },
         defaults: { engine, store_raw: false, scrape_delay: { lower_sec: 0, upper_sec: 0 } },
@@ -176,7 +183,7 @@ for (const engine of ['plain', 'firecrawl'] as const) {
         insertSite(db, siteRow('example'));
         insertSection(db, sectionRow('example', 'news'));
         const item = itemRow('example', 'article-hash', contentPath);
-        item.url = `${baseUrl}/news/article`;
+        item.url = articleUrl;
         item.raw_path = rawPath;
         item.first_seen = Date.parse('2025-01-03T00:00:00Z');
         insertItem(db, item);

@@ -190,10 +190,11 @@ export class CamofoxBackend {
       // When wantStatus, the expression returns { status, html }: the real
       // HTTP status of the loaded page comes from the navigation timing entry
       // (Firefox 111+/Chrome 109+); null if the engine can't expose it.
+      const statusExpr = `const nav = performance.getEntriesByType('navigation')[0]; return { status: nav && typeof nav.responseStatus === 'number' ? nav.responseStatus : null, ${wantFinalUrl ? "url: typeof location !== 'undefined' ? location.href : null, " : ''}html: document.documentElement.outerHTML };`;
       const js =
         opts?.evaluateJs ??
         (wantStatus
-          ? `(() => { const nav = performance.getEntriesByType('navigation')[0]; return { status: nav && typeof nav.responseStatus === 'number' ? nav.responseStatus : null, url: typeof location !== 'undefined' ? location.href : null, html: document.documentElement.outerHTML }; })()`
+          ? `(() => { ${statusExpr} })()`
           : 'return document.documentElement.outerHTML;');
       const expression = js.trim().replace(/^return\s+/, '').replace(/;\s*$/, '');
       const evalRes = (await this.request('POST', `/tabs/${tabId}/evaluate`, {
