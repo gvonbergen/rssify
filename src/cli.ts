@@ -546,6 +546,7 @@ program
         }
         if (feedItems.length === 0) {
           console.log(`Google News date repair: ${feedEntries} feed entries, 0 stored matches, 0 stored matches updated, ${skippedTopics} skipped topics`);
+          if (skippedTopics === sections.length) process.exitCode = 1;
           return;
         }
         const sectionUrls = new Map(sections.map((sec) => [sec.section, sec.index_url]));
@@ -888,9 +889,10 @@ program
               `UPDATE items SET published_at=first_seen, published_at_explicit=0
                WHERE site=? AND hash=?
                  AND published_at IS NOT NULL
-                 AND published_at > first_seen + ?`,
-            ).run(site, row.hash, oneDayMs);
-            if (futureReset.changes > 0) dateWritten = row.first_seen;
+                 AND published_at > first_seen + ?
+               RETURNING published_at`,
+            ).get(site, row.hash, oneDayMs) as { published_at: number } | undefined;
+            if (futureReset) dateWritten = futureReset.published_at;
             if ((!row.title || row.title === 'Untitled') && meta.title) {
               updates.title = meta.title;
             }

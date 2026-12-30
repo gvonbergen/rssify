@@ -276,7 +276,9 @@ test('title-only repair matches never grant or overwrite Atom provenance', async
   }
 });
 
-test('reprocess keeps a verified ingest committed while a refetch is pending', async () => {
+test('reprocess keeps a verified ingest committed while a refetch is pending', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.setTime(Date.parse(scrapeTime));
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: [], store_raw: true });
   const articlePath = join(dir, 'article.html');
@@ -335,7 +337,8 @@ test('reprocess keeps a verified ingest committed while a refetch is pending', a
     await writeFile(configPath, YAML.stringify({ storage: config.storage, defaults: config.defaults }));
     await writeFile(envPath, '');
     const env = { ...process.env, RSSIFY_CONFIG_PATH: configPath, RSSIFY_ENV_PATH: envPath, RSSIFY_TEST: '1' };
-    const run = (reprocess = promisify(execFile)(process.execPath, ['src/cli.ts', 'reprocess', 'googlenews', '--refetch'], { env }));
+    const run = promisify(execFile)(process.execPath, ['src/cli.ts', 'reprocess', 'googlenews', '--refetch'], { env });
+    reprocess = run;
     const exited = run.then(
       () => ({ kind: 'exited' as const, error: undefined as unknown }),
       (error: unknown) => ({ kind: 'exited' as const, error }),
@@ -355,7 +358,9 @@ test('reprocess keeps a verified ingest committed while a refetch is pending', a
     assert.equal(ingested?.published_at, Date.parse(atomDate));
     assert.equal(ingested?.published_at_explicit, 1);
     releaseOnce();
-    await run;
+    const completed = await run;
+    assert.match(completed.stdout, /done: changed=\d+ same=\d+ missing\/failed=0/);
+    assert.doesNotMatch(completed.stdout, /\bFAIL\b/);
     const row = getItem(db, 'googlenews', articleHash);
     assert.equal(row?.published_at, Date.parse(atomDate));
     assert.equal(row?.published_at_explicit, 1);
