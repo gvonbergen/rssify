@@ -230,7 +230,6 @@ export interface CleanOpts {
   boilerplateMarkers?: string[];
   /** Warning sink for jsdom CSS parse warnings (defaults to the root logger). */
   log?: JsdomWarningSink;
-  identityUrls?: string[];
 }
 
 /**
@@ -405,7 +404,7 @@ function extractFromJsonLdArticleBody(
   primaryJunk: boolean,
 ): CleanResult | null {
   if (primary && !primaryJunk && /<img\b/i.test(primary.content)) return null;
-  const body = articleBodyFromJsonLd(rawHtml, opts.identityUrls);
+  const body = articleBodyFromJsonLd(rawHtml);
   if (!body) return null;
   const built = articleBodyToHtml(body);
   const staged = finalizeClean(built.content, '', baseUrl, opts);
@@ -518,6 +517,20 @@ function jsonLdDeclaresOtherStory(node: Record<string, unknown>, pageUrls: strin
  * `parseJsonLdLenient`) and return the unwrapped typed nodes in document
  * order. Shared by metadata extraction and the `articleBody` body fallback.
  */
+export function hasConflictingJsonLdStory(rawHtml: string, identityUrls: string[]): boolean {
+  let $: ReturnType<typeof load>;
+  try {
+    $ = load(rawHtml);
+  } catch {
+    return false;
+  }
+  const pageUrls = identityUrls.map((u) => normalizeUrl(u));
+  if (pageUrls.length === 0) return false;
+  return collectJsonLdNodes($)
+    .filter(isArticleNode)
+    .some((node) => jsonLdDeclaresOtherStory(node, pageUrls));
+}
+
 function collectJsonLdNodes($: ReturnType<typeof load>): Record<string, unknown>[] {
   const out: Record<string, unknown>[] = [];
   $('script[type="application/ld+json"]').each((_i, el) => {
@@ -537,19 +550,14 @@ function collectJsonLdNodes($: ReturnType<typeof load>): Record<string, unknown>
  * "Substantial" = at least MIN_ARTICLE_BODY_CHARS — a flash-brief-length stub
  * never replaces a cleaned body.
  */
-function articleBodyFromJsonLd(rawHtml: string, identityUrls?: string[]): string | null {
+function articleBodyFromJsonLd(rawHtml: string): string | null {
   let $: ReturnType<typeof load>;
   try {
     $ = load(rawHtml);
   } catch {
     return null;
   }
-  const articleNodes = collectJsonLdNodes($).filter(isArticleNode);
-  const pageUrls = identityUrls?.map((u) => normalizeUrl(u));
-  const articleNode =
-    pageUrls && pageUrls.length > 0
-      ? articleNodes.find((node) => !jsonLdDeclaresOtherStory(node, pageUrls))
-      : articleNodes[0];
+  const articleNode = collectJsonLdNodes($).find(isArticleNode);
   const body = articleNode?.['articleBody'];
   if (typeof body !== 'string') return null;
   const trimmed = body.trim();
@@ -717,11 +725,7 @@ export function textFromHtml(html: string): string {
  * Open Graph/Twitter meta → <time>/microdata, plus canonical URL.
  * Fields the module set explicitly win over this (handled by the caller).
  */
-export function extractMetadata(
-  rawHtml: string,
-  url: string,
-  opts: { identityUrls?: string[] } = {},
-): ParsedMetadata {
+export function extractMetadata(rawHtml: string, url: string): ParsedMetadata {
   const out: ParsedMetadata = {};
   let $: ReturnType<typeof load>;
   try {
@@ -763,41 +767,34 @@ export function extractMetadata(
   const candidates = collectJsonLdNodes($);
   const jsld = candidates.find(isArticleNode) ?? candidates[0] ?? null;
   let pageIdentityUrls: string[] = [];
-  if (opts.identityUrls && opts.identityUrls.length > 0) {
-    pageIdentityUrls = opts.identityUrls.map((u) => normalizeUrl(u));
-  } else {
-    try {
-      const page = new URL(url);
-      const canonicalHost = (u: URL): string => u.host.replace(/^www\./i, '');
-      const sameOrigin = (candidate: string | undefined): boolean => {
-        if (!candidate) return false;
-        try {
-          const c = new URL(candidate);
-          return c.protocol === page.protocol && c.port === page.port && canonicalHost(c) === canonicalHost(page);
-        } catch {
-          return false;
-        }
-      };
-      const effectiveCanonical = sameOrigin(out.canonical)
-        ? out.canonical
-        : sameOrigin(out.ogUrl)
-          ? out.ogUrl
-          : undefined;
-      pageIdentityUrls = [normalizeUrl(url)];
-      if (effectiveCanonical) pageIdentityUrls.push(normalizeUrl(effectiveCanonical));
-    } catch {
-      pageIdentityUrls = [];
-    }
+  try {
+    const page = new URL(url);
+    const canonicalHost = (u: URL): string => u.host.replace(/^www\./i, '');
+    const sameOrigin = (candidate: string | undefined): boolean => {
+      if (!candidate) return false;
+      try {
+        const c = new URL(candidate);
+        return c.protocol === page.protocol && c.port === page.port && canonicalHost(c) === canonicalHost(page);
+      } catch {
+        return false;
+      }
+    };
+    const effectiveCanonical = sameOrigin(out.canonical)
+      ? out.canonical
+      : sameOrigin(out.ogUrl)
+        ? out.ogUrl
+        : undefined;
+    pageIdentityUrls = [normalizeUrl(url)];
+    if (effectiveCanonical) pageIdentityUrls.push(normalizeUrl(effectiveCanonical));
+  } catch {
+    pageIdentityUrls = [];
   }
   const jsldUnrelated =
     jsld && isArticleNode(jsld) ? jsonLdDeclaresOtherStory(jsld, pageIdentityUrls) : false;
   const explicitCandidates: string[] = [];
-  const excludeUnrelatedJsonLd = jsldUnrelated && opts.identityUrls !== undefined;
   if (jsld) {
-    if (!excludeUnrelatedJsonLd) {
-      const title = first(jsld['headline'], jsld['name'], jsld['title']);
-      if (title) out.title = String(title);
-    }
+    const title = first(jsld['headline'], jsld['name'], jsld['title']);
+    if (title) out.title = String(title);
     if (
       !jsldUnrelated &&
       isArticleNode(jsld) &&
@@ -808,12 +805,10 @@ export function extractMetadata(
     }
     const date = jsldUnrelated ? undefined : first(jsld['datePublished'], jsld['dateModified']);
     if (date) out.publishedAt = String(date);
-    if (!excludeUnrelatedJsonLd) {
-      const author = authorFromJsonLd(jsld['author']);
-      if (author) out.author = author;
-      const image = imageFromJsonLd(jsld['image']);
-      if (image) out.image = image;
-    }
+    const author = authorFromJsonLd(jsld['author']);
+    if (author) out.author = author;
+    const image = imageFromJsonLd(jsld['image']);
+    if (image) out.image = image;
   }
 
   const og = (prop: string) => $(`meta[property="${prop}"], meta[name="${prop}"]`).first().attr('content');

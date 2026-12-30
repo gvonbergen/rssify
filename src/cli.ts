@@ -36,7 +36,7 @@ import { reprofileSite, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
 import { createApp } from './server.ts';
 import { Scheduler } from './scheduler.ts';
 import { logger, siteLogger, type Logger, ROOT } from './logger.ts';
-import { extractMetadata, textFromHtml, withHeroImage } from './clean.ts';
+import { extractMetadata, hasConflictingJsonLdStory, textFromHtml, withHeroImage } from './clean.ts';
 import { cleanHtmlAsync } from './cleanRunner.ts';
 import { sha1, slugify, isEligiblePublishedDate, isValidIdentifier, normalizeUrl, nowMs } from './util.ts';
 import { parseGoogleAlertsFeed } from '../sites/googlenews.ts';
@@ -896,9 +896,9 @@ program
             if (!rawUrl) return null;
             try {
               const parsed = new URL(rawUrl);
-              return parsed.protocol === 'http:' || parsed.protocol === 'https:'
-                ? parsed.toString()
-                : null;
+              if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+              parsed.hash = '';
+              return parsed.toString();
             } catch {
               return null;
             }
@@ -912,7 +912,9 @@ program
           if (guarded) {
             const documentKey = (value: string): string | null => {
               try {
-                return new URL(normalizeUrl(value)).toString();
+                const parsed = new URL(value);
+                parsed.hash = '';
+                return parsed.toString();
               } catch {
                 return null;
               }
@@ -924,35 +926,13 @@ program
               continue;
             }
           }
-          const identityUrls = (() => {
-            if (!guarded || !observedDestination) return undefined;
-            const urls = new Set<string>();
-            for (const value of [observedDestination, row.url]) {
-              try {
-                const base = new URL(normalizeUrl(value));
-                urls.add(base.toString());
-                const alternate = new URL(base.toString());
-                alternate.hostname = /^www\./i.test(alternate.hostname)
-                  ? alternate.hostname.replace(/^www\./i, '')
-                  : `www.${alternate.hostname}`;
-                urls.add(alternate.toString());
-              } catch {
-                /* ignore malformed candidate */
-              }
-            }
-            return [...urls];
-          })();
-          const cleaned = await cleanHtmlAsync(raw, row.url, {
-            adMarkers,
-            boilerplateMarkers,
-            log,
-            ...(identityUrls ? { identityUrls } : {}),
-          });
-          const meta = extractMetadata(
-            raw,
-            observedDestination ?? row.url,
-            identityUrls ? { identityUrls } : undefined,
-          );
+          if (guarded && hasConflictingJsonLdStory(raw, [row.url])) {
+            failed++;
+            console.log(`FAIL refetched HTML conflicting JSON-LD story ${row.url}`);
+            continue;
+          }
+          const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, log });
+          const meta = extractMetadata(raw, row.url);
           const newContent = cleaned ? withHeroImage(cleaned.content, meta.image, row.url) : null;
           if (guarded) {
             const identityUrl = new URL(observedDestination as string);
@@ -1048,24 +1028,21 @@ program
           const storedEligible = isEligiblePublishedDate(row.published_at, row.first_seen);
           const eligiblePageDate = isEligiblePublishedDate(pageDate, row.first_seen);
           let dateUpdate: number | undefined;
-          let dateWriteMode: 'invalid' | 'null' | 'replace' | undefined;
+          let clearExplicitDate = false;
           if (row.published_at !== null && !storedEligible) {
             // An implausible future date is healed: to the first eligible
             // explicit publisher date on --refetch, otherwise first_seen. Any
             // stale explicit provenance is cleared because the date changed.
             dateUpdate =
               opts.refetch && explicitPageDate !== undefined ? explicitPageDate : row.first_seen;
-            dateWriteMode = 'invalid';
+            clearExplicitDate = true;
           } else if (row.published_at === null) {
             const fill = opts.refetch && explicitPageDate !== undefined
               ? explicitPageDate
               : eligiblePageDate && pageDate !== null
                 ? pageDate
                 : undefined;
-            if (fill !== undefined) {
-              dateUpdate = fill;
-              dateWriteMode = 'null';
-            }
+            if (fill !== undefined) dateUpdate = fill;
           } else if (
             opts.refetch &&
             row.published_at_explicit !== 1 &&
@@ -1075,14 +1052,13 @@ program
             // A verified source-selected (Atom) date is never replaced by a
             // page-date refetch; only generic stored dates may be upgraded.
             dateUpdate = explicitPageDate;
-            dateWriteMode = 'replace';
           }
           if ((!row.title || row.title === 'Untitled') && meta.title) {
             updates.title = meta.title;
           }
-          if (dateUpdate !== undefined && dateWriteMode !== undefined) {
+          if (dateUpdate !== undefined) {
             updates.published_at = dateUpdate;
-            if (dateWriteMode === 'invalid') updates.published_at_explicit = 0;
+            if (clearExplicitDate) updates.published_at_explicit = 0;
           }
           const keys = Object.keys(updates);
           if (guarded) {
