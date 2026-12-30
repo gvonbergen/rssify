@@ -162,12 +162,6 @@ export function looksLikeJunkBody(text: string, content?: string): JunkVerdict {
     }
   }
 
-  // Structure-thin: a handful of nav/ticker fragments (DNA India stored 17
-  // words of topic-page nav) with no substantial paragraph. Real short posts
-  // (a complete 85-word brief) have substantial paragraphs and never fire.
-  if (words < THIN_BODY_WORDS && !hasSubstantialParagraph(trimmed, content)) {
-    return { junk: true, reason: `structure-thin (${words} words, no substantial paragraph)` };
-  }
   // Subscription offers: two distinct markers, or one in a short body.
   const offerHits = OFFER_MARKERS.filter((m) => norm.includes(m));
   if (offerHits.length >= 2) {
@@ -194,6 +188,12 @@ export function looksLikeJunkBody(text: string, content?: string): JunkVerdict {
     }
   }
 
+  // Structure-thin: a handful of nav/ticker fragments (DNA India stored 17
+  // words of topic-page nav) with no substantial paragraph. Real short posts
+  // (a complete 85-word brief) have substantial paragraphs and never fire.
+  if (words < THIN_BODY_WORDS && !hasSubstantialParagraph(trimmed, content)) {
+    return { junk: true, reason: `structure-thin (${words} words, no substantial paragraph)` };
+  }
   // Copyright/footer-only plates: a short body that LEADS with the ©/rights
   // marker (TradingView's FactSet/ICE plate and CoinDesk's ©+disclosure plate
   // both open with it; a real article only ever mentions such text later, in

@@ -804,7 +804,13 @@ program
         if (opts.refetch) {
           if (row.raw_path) {
             const rawPath = resolve(ROOT, row.raw_path);
-            expectedRaw = { path: rawPath, version: rawFileVersion(rawPath) };
+            try {
+              expectedRaw = { path: rawPath, version: rawFileVersion(rawPath) };
+            } catch (e) {
+              failed++;
+              console.log(`FAIL ${String(e).slice(0, 160)} ${row.url}`);
+              continue;
+            }
           }
           try {
             raw = await fetchRawArticle(backends, engine as string, row.url);
@@ -825,8 +831,14 @@ program
             console.log(`missing raw: ${row.url}`);
             continue;
           }
-          raw = readFileSync(rawPath, 'utf8');
-          expectedRaw = { path: rawPath, version: sha1(raw) };
+          try {
+            raw = readFileSync(rawPath, 'utf8');
+            expectedRaw = { path: rawPath, version: sha1(raw) };
+          } catch (e) {
+            failed++;
+            console.log(`FAIL ${String(e).slice(0, 160)} ${row.url}`);
+            continue;
+          }
         }
         try {
           const ext = (siteCfg['extract'] ?? {}) as Record<string, unknown>;
@@ -842,8 +854,12 @@ program
           if (opts.refetch && row.raw_path) {
             const verdict = cleaned ? looksLikeJunkBody(cleaned.text, cleaned.content) : null;
             const picture = cleaned ? looksLikePictureItem(cleaned.content, cleaned.text) : false;
-            const gate = verdict?.junk === true && (verdict.reason?.startsWith('gate-marker:') ?? false);
-            if (!cleaned || (verdict?.junk === true && (!picture || gate))) {
+            const reason = verdict?.reason ?? '';
+            const accessWall =
+              reason.startsWith('gate-marker:') ||
+              reason.startsWith('subscription-offer') ||
+              reason.startsWith('consent-only');
+            if (!cleaned || (verdict?.junk === true && (!picture || accessWall))) {
               failed++;
               console.log(`FAIL refetched HTML could not be cleaned ${row.url}`);
               continue;
@@ -862,17 +878,19 @@ program
               files.push({
                 path: resolve(ROOT, row.content_path),
                 content: newContent,
-                ensureDir: true,
+                ensureDir: !row.raw_path,
               });
             }
           }
           if (opts.refetch) {
             if (row.raw_path) {
-              files.push({
-                path: resolve(ROOT, row.raw_path),
-                content: raw,
-                ensureDir: false,
-              });
+              if (sha1(raw) !== expectedRaw?.version) {
+                files.push({
+                  path: resolve(ROOT, row.raw_path),
+                  content: raw,
+                  ensureDir: false,
+                });
+              }
             } else if (engine !== 'firecrawl') {
               const rawPath = join(config.storage.data_dir, site, `${row.hash}.raw.html`);
               updates.raw_path = rawPath;
@@ -925,12 +943,20 @@ program
             if (dateWriteMode === 'invalid') updates.published_at_explicit = 0;
           }
           const keys = Object.keys(updates);
-          const outcome = commitItemFilesAndMetadata(db, row, updates, files, expectedRaw);
+          if (keys.length === 0 && files.length === 0) {
+            same++;
+            continue;
+          }
+          const warnings: Array<string> = [];
+          const outcome = commitItemFilesAndMetadata(db, row, updates, files, expectedRaw, (message) =>
+            warnings.push(message),
+          );
           if (outcome === 'stale') {
             failed++;
             console.log(`FAIL item changed or was removed during reprocess ${row.url}`);
             continue;
           }
+          for (const warning of warnings) console.warn(`WARN ${warning} ${row.url}`);
           if (keys.every((key) => key === 'raw_path')) {
             same++;
             continue;

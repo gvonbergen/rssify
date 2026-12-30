@@ -1,8 +1,8 @@
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   closeSync,
   existsSync,
-  fchmodSync,
   linkSync,
   mkdirSync,
   openSync,
@@ -65,9 +65,10 @@ function restoreStagedFiles(staged: StagedWrite[]): void {
     }
     if (item.backup) {
       try {
-        renameSync(item.backup, item.path);
+        if (item.installed) renameSync(item.backup, item.path);
+        else unlinkSync(item.backup);
       } catch (error) {
-        firstError ??= error;
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') firstError ??= error;
       }
     } else if (item.installed) {
       try {
@@ -87,33 +88,41 @@ function errorMessage(error: unknown): string {
 function stageFile(file: ItemFileWrite, staged: StagedWrite[]): void {
   if (file.ensureDir) mkdirSync(dirname(file.path), { recursive: true });
   const temp = join(dirname(file.path), `.${basename(file.path)}.${randomUUID()}.tmp`);
-  let existingMode: number | null = null;
+  let existing = false;
   try {
-    existingMode = statSync(file.path).mode & 0o7777;
+    statSync(file.path);
+    existing = true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
-  const fd = openSync(temp, 'wx', existingMode ?? 0o666);
+  if (existing) {
+    staged.push({ path: file.path, temp, backup: null, installed: false });
+    execFileSync('cp', ['--attributes-only', '--preserve=all', '--', file.path, temp], {
+      stdio: 'ignore',
+    });
+    writeFileSync(temp, file.content, 'utf8');
+    return;
+  }
+  const fd = openSync(temp, 'wx', 0o666);
   staged.push({ path: file.path, temp, backup: null, installed: false });
   try {
-    if (existingMode !== null) fchmodSync(fd, existingMode);
     writeFileSync(fd, file.content, 'utf8');
   } finally {
     closeSync(fd);
   }
 }
 
-function cleanupBackups(staged: StagedWrite[]): void {
-  let firstError: unknown = null;
+function cleanupBackups(staged: StagedWrite[]): Array<string> {
+  const warnings: Array<string> = [];
   for (const item of staged) {
     if (!item.backup) continue;
     try {
       unlinkSync(item.backup);
     } catch (error) {
-      firstError ??= error;
+      warnings.push(`artifact backup cleanup failed (${item.backup}): ${errorMessage(error)}`);
     }
   }
-  if (firstError) throw new Error(`artifact backup cleanup failed: ${errorMessage(firstError)}`);
+  return warnings;
 }
 
 export function commitItemFilesAndMetadata(
@@ -122,6 +131,7 @@ export function commitItemFilesAndMetadata(
   updates: Record<string, unknown>,
   files: ItemFileWrite[],
   expectedRaw?: RawSnapshot,
+  warn: (message: string) => void = (message) => console.warn(message),
 ): ItemCommitResult {
   const staged: StagedWrite[] = [];
   let result: ItemCommitResult = 'stale';
@@ -134,6 +144,15 @@ export function commitItemFilesAndMetadata(
       sameItemState(current, expected) &&
       (!expectedRaw || currentRawVersion === expectedRaw.version)
     ) {
+      if (expectedRaw) {
+        let parentExists = false;
+        try {
+          parentExists = statSync(dirname(expectedRaw.path)).isDirectory();
+        } catch {
+          parentExists = false;
+        }
+        if (!parentExists) throw new Error(`raw capture directory is missing: ${dirname(expectedRaw.path)}`);
+      }
       for (const file of files) stageFile(file, staged);
       for (const item of staged) {
         if (existsSync(item.path)) {
@@ -170,6 +189,6 @@ export function commitItemFilesAndMetadata(
     throw failure;
   }
   if (result === 'stale') return result;
-  cleanupBackups(staged);
+  for (const warning of cleanupBackups(staged)) warn(warning);
   return result;
 }

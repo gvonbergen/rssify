@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import YAML from 'yaml';
@@ -247,6 +247,92 @@ for (const engine of ['plain', 'firecrawl'] as const) {
     }
   });
 }
+
+
+test('reprocess --refetch restores existing captures when the item update is rejected', async () => {
+  const dir = await makeTempDir();
+  const configPath = join(dir, 'config.yaml');
+  const envPath = join(dir, '.env');
+  const contentPath = join(dir, 'article.html');
+  const rawPath = join(dir, 'article.raw.html');
+  const dateA = '2025-01-01T10:00:00Z';
+  const dateB = '2025-01-02T10:00:00Z';
+  const oldContent = '<article><p>Old stored body</p></article>';
+  const page = (version: string, date: string) =>
+    `<!doctype html><html><head><title>Test headline</title>` +
+    `<meta property="article:published_time" content="${date}"></head><body>` +
+    `<article><p>${`Article version ${version} includes a substantive paragraph. `.repeat(20)}</p></article></body></html>`;
+  const rawA = page('A', dateA);
+  const rawB = page('B', dateB);
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(rawB);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('test server has no port');
+    await writeFile(configPath, YAML.stringify({
+      storage: { data_dir: join(dir, 'data'), db_path: join(dir, 'state.sqlite') },
+      defaults: { engine: 'plain', store_raw: false, scrape_delay: { lower_sec: 0, upper_sec: 0 } },
+    }));
+    await writeFile(envPath, '');
+    await writeFile(contentPath, oldContent);
+    await writeFile(rawPath, rawA);
+    const { db } = openTempDb(dir);
+    try {
+      insertSite(db, siteRow('example'));
+      insertSection(db, sectionRow('example', 'news'));
+      const item = itemRow('example', 'article-hash', contentPath);
+      item.url = `http://127.0.0.1:${address.port}/news/article`;
+      item.title = 'Test headline';
+      item.published_at = Date.parse(dateA);
+      item.first_seen = Date.parse('2025-01-03T00:00:00Z');
+      item.content_hash = 'old-content-hash';
+      item.raw_path = rawPath;
+      insertItem(db, item);
+      db.exec("CREATE TRIGGER reject_item_update BEFORE UPDATE ON items BEGIN SELECT RAISE(ABORT, 'rejected'); END");
+    } finally {
+      db.close();
+    }
+    const res = await runCli(['src/cli.ts', 'reprocess', 'example', '--refetch'], {
+      RSSIFY_CONFIG_PATH: configPath,
+      RSSIFY_ENV_PATH: envPath,
+      RSSIFY_TEST: '1',
+    });
+    assert.equal(res.status, 0, `${res.stderr} ${res.stdout}`);
+    assert.match(res.stdout, /done: changed=0 same=0 missing\/failed=1/);
+    assert.equal(await readFile(rawPath, 'utf8'), rawA);
+    assert.equal(await readFile(contentPath, 'utf8'), oldContent);
+    const reopened = openTempDb(dir);
+    try {
+      const row = reopened.db.prepare('SELECT title, published_at, content_hash, raw_path FROM items').get() as {
+        title: string;
+        published_at: number | null;
+        content_hash: string | null;
+        raw_path: string | null;
+      };
+      assert.deepEqual(row, {
+        title: 'Test headline',
+        published_at: Date.parse(dateA),
+        content_hash: 'old-content-hash',
+        raw_path: rawPath,
+      });
+    } finally {
+      reopened.db.close();
+    }
+    const leftovers = await readdir(dir);
+    for (const name of leftovers) {
+      assert.doesNotMatch(name, /\.(?:tmp|bak)$/);
+    }
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+    await removeTempDir(dir);
+  }
+});
 
 test('reprocess --refetch keeps provider failures nonzero', async () => {
   const cases = [

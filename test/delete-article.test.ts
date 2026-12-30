@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -191,6 +191,40 @@ test('deleteStoredArticle refuses cleanly when the site data dir is unusable (no
   }
 });
 
+
+
+test('deleteStoredArticle restores artifacts when the item delete is rejected', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const siteDir = join(config.storage.data_dir, 'example');
+    await mkdir(siteDir, { recursive: true });
+    const content = join(siteDir, `${TARGET_HASH}.html`);
+    const raw = join(siteDir, `${TARGET_HASH}.raw.html`);
+    insertItem(db, {
+      ...itemRow('example', TARGET_HASH, content),
+      raw_path: raw,
+    });
+    addItemSection(db, 'example', 'news', TARGET_HASH);
+    await writeFile(content, '<article>keep cleaned</article>');
+    await writeFile(raw, '<html>keep raw</html>');
+    db.exec("CREATE TRIGGER reject_item_delete BEFORE DELETE ON items BEGIN SELECT RAISE(ABORT, 'rejected'); END");
+
+    assert.throws(
+      () => deleteStoredArticle(db, config, 'example', TARGET_HASH),
+      (error: unknown) => error instanceof DeleteArticleError && /database deletion failed; artifacts restored/.test(error.message),
+    );
+    assert.ok(getItem(db, 'example', TARGET_HASH));
+    assert.equal(await readFile(content, 'utf8'), '<article>keep cleaned</article>');
+    assert.equal(await readFile(raw, 'utf8'), '<html>keep raw</html>');
+    const entries = await readdir(siteDir);
+    assert.deepEqual(entries.filter((name) => name.startsWith('.delete-')), []);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
 
 test('CLI exposes unambiguous delete-article grammar and preserves legacy remove grammar', () => {
   const top = spawnSync(process.execPath, ['src/cli.ts', '--help'], { cwd: process.cwd(), encoding: 'utf8' });
