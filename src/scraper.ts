@@ -1019,9 +1019,10 @@ export async function persistArticle(
   let content: string = '';
   let text: string = '';
   let meta: ReturnType<typeof extractMetadata> = {};
+  let ownedTitle: string | undefined;
   let attempt: Article = article;
   let engineIdx = usedEngineIndex ?? 0;
-  let expectedStory: { title?: string; siblings?: string[] } = {
+  let expectedStory: { title?: string; siblings?: string[]; unresolved?: string[] } = {
     title: cand.hintTitle || article.title || undefined,
   };
 
@@ -1029,6 +1030,7 @@ export async function persistArticle(
     let aContent: string = '';
     let aText: string = '';
     let aMeta: ReturnType<typeof extractMetadata> = {};
+    let aOwnedTitle: string | undefined;
     let ok = false;
     let extractionError: Error | null = null;
 
@@ -1049,22 +1051,23 @@ export async function persistArticle(
       // (worker-threaded cleaner: jsdom 29's per-window retention leak is
       // recycled away by cleanHtmlAsync instead of accumulating in this
       // process)
-      const cleaned = await cleanHtmlAsync(attempt.html, attempt.url, { adMarkers, boilerplateMarkers, expectedStory, log });
-      const evidence = inspectStory(attempt.html, attempt.url, expectedStory);
+      const attemptStory = expectedStory;
+      const cleaned = await cleanHtmlAsync(attempt.html, attempt.url, { adMarkers, boilerplateMarkers, expectedStory: attemptStory, log });
+      const evidence = inspectStory(attempt.html, attempt.url, attemptStory);
       if (evidence) {
-        const evidenceSiblings = new Set(evidence.siblings);
-        const existingTitle = expectedStory.title && !evidenceSiblings.has(storyTitleKey(expectedStory.title))
-          ? expectedStory.title
-          : undefined;
         expectedStory = {
-          title: existingTitle || evidence.title,
+          title: evidence.title ?? expectedStory.title,
           siblings: [...new Set([...(expectedStory.siblings ?? []), ...evidence.siblings])],
+          unresolved: evidence.unresolved?.length
+            ? [...new Set([...(expectedStory.unresolved ?? []), ...evidence.unresolved])]
+            : expectedStory.unresolved,
         };
       }
       if (cleaned) {
         aContent = cleaned.content;
         aText = cleaned.text;
-        aMeta = extractMetadata(attempt.html, attempt.url, { expectedStory });
+        aMeta = extractMetadata(attempt.html, attempt.url, { expectedStory: attemptStory });
+        aOwnedTitle = evidence?.title;
         ok = true;
       } else {
         extractionError = new Error('readability could not extract article content');
@@ -1091,6 +1094,7 @@ export async function persistArticle(
         content = aContent;
         text = aText;
         meta = aMeta;
+        ownedTitle = aOwnedTitle;
         break;
       }
     } else if (!canAdvance) {
@@ -1183,11 +1187,12 @@ export async function persistArticle(
     return { inserted: 0, bodyGood: false, dateGood: false, paywalled: true };
   }
 
-  // --- field precedence: module explicit > structured metadata > hint ---
+  // The scoped raw body and its owned headline are one decision. Otherwise
+  // preserve the ordinary precedence: module explicit > structured metadata > hint.
   const siblingTitles = new Set((expectedStory.siblings ?? []).map(storyTitleKey).filter(Boolean));
   const usableTitle = (value: string | undefined): string | undefined =>
     value && !siblingTitles.has(storyTitleKey(value)) ? value : undefined;
-  const title = usableTitle(article.title) || usableTitle(meta.title) || usableTitle(cand.hintTitle) || 'Untitled';
+  const title = ownedTitle || usableTitle(article.title) || usableTitle(meta.title) || usableTitle(cand.hintTitle) || 'Untitled';
   const author = article.author ?? meta.author ?? undefined;
   const bylineImage = article.bylineImage ?? meta.image ?? undefined;
   // --- canonical URL → hash; re-check dedup (canonical may differ) ---
