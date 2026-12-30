@@ -2,7 +2,6 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   closeSync,
-  existsSync,
   fchmodSync,
   fchownSync,
   fstatSync,
@@ -38,8 +37,14 @@ export interface ExistingRawSnapshot {
 export type ItemCommitResult = 'updated' | 'stale';
 
 export function rawFileVersion(path: string): string | null {
-  if (!existsSync(path)) return null;
-  return sha1(readFileSync(path, 'utf8'));
+  let content: string;
+  try {
+    content = readFileSync(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  return sha1(content);
 }
 
 interface StagedWrite {
@@ -96,61 +101,33 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-let accessProbeKind: 'gnu' | 'darwin' | null = null;
-
-function requireAccessProbe(): 'gnu' | 'darwin' {
-  if (accessProbeKind) return accessProbeKind;
-  if (process.platform === 'darwin') {
-    accessProbeKind = 'darwin';
-    return accessProbeKind;
-  }
-  let version: string;
-  try {
-    version = execFileSync('ls', ['--version'], {
-      encoding: 'utf8',
-      env: { ...process.env, LC_ALL: 'C' },
-    });
-  } catch (error) {
-    throw new Error(
-      `refusing capture replacement: cannot verify ACL support (GNU coreutils ls unavailable): ${errorMessage(error)}`,
-    );
-  }
-  if (!/^ls \(GNU coreutils\)/.test(version)) {
-    throw new Error('refusing capture replacement: cannot verify ACL support (GNU coreutils ls required)');
-  }
-  accessProbeKind = 'gnu';
-  return accessProbeKind;
-}
-
 function assertBasicAccessOnly(path: string): void {
-  const kind = requireAccessProbe();
   let listing: string;
-  if (kind === 'darwin') {
-    try {
-      listing = execFileSync('ls', ['-lde', path], {
-        encoding: 'utf8',
-        env: { ...process.env, LC_ALL: 'C' },
-      });
-    } catch (error) {
-      throw new Error(`could not verify effective access for capture ${path}: ${errorMessage(error)}`);
-    }
-    const lines = listing.trim().split('\n');
-    const modeToken = lines[0]?.trim().split(/\s+/)[0] ?? '';
-    if (!/^-[rwxXsStT-]{9}$/.test(modeToken) || lines.slice(1).some((line) => /^\s*\d+:/.test(line))) {
-      throw new Error(`refusing to replace capture with unverifiable effective access: ${path}`);
-    }
-    return;
-  }
   try {
-    listing = execFileSync('ls', ['-ld', path], {
+    listing = execFileSync('getfacl', ['-cp', path], {
       encoding: 'utf8',
       env: { ...process.env, LC_ALL: 'C' },
     });
   } catch (error) {
+    const failure = error as NodeJS.ErrnoException & { stderr?: unknown };
+    if (failure.code === 'ENOENT') {
+      throw new Error(
+        `refusing capture replacement: cannot verify ACL support (getfacl unavailable; install the Debian acl package)`,
+      );
+    }
     throw new Error(`could not verify effective access for capture ${path}: ${errorMessage(error)}`);
   }
-  const modeToken = listing.trim().split(/\s+/)[0] ?? '';
-  if (!/^-[rwxXsStT-]{9}$/.test(modeToken)) {
+  const seen = new Set<string>();
+  for (const rawLine of listing.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = /^(user|group|other)::[rwxXsStT-]{3}$/.exec(line);
+    if (!match) {
+      throw new Error(`refusing to replace capture with extended ACL: ${path}`);
+    }
+    seen.add(match[1] as string);
+  }
+  if (!seen.has('user') || !seen.has('group') || !seen.has('other')) {
     throw new Error(`refusing to replace capture with unverifiable effective access: ${path}`);
   }
 }
@@ -310,6 +287,42 @@ export function commitItemFilesAndMetadata(
   if (result === 'stale') return result;
   for (const warning of cleanupBackups(staged)) warn(warning);
   return result;
+}
+
+export function commitBackfillRawCapture(
+  db: Db,
+  expected: ItemRow,
+  rawFilePath: string,
+  rawStoredPath: string,
+  rawContent: string,
+): ItemCommitResult {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const current = getItem(db, expected.site, expected.hash);
+    if (
+      !current ||
+      !sameItemState(current, expected) ||
+      current.raw_path !== null
+    ) {
+      db.exec('ROLLBACK');
+      return 'stale';
+    }
+    mkdirSync(dirname(rawFilePath), { recursive: true });
+    writeFileSync(rawFilePath, rawContent, 'utf8');
+    const updateResult = db
+      .prepare('UPDATE items SET raw_path=? WHERE site=? AND hash=?')
+      .run(rawStoredPath, expected.site, expected.hash);
+    if (updateResult.changes !== 1) throw new Error('item changed during commit');
+    db.exec('COMMIT');
+    return 'updated';
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      /* transaction may already be closed */
+    }
+    throw error;
+  }
 }
 
 export function commitLocalItemUpdate(

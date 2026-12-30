@@ -44,6 +44,7 @@ import type { ItemRow } from './db.ts';
 import { deleteStoredArticle } from './delete-article.ts';
 import { looksLikeJunkBody, looksLikeAccessWall, looksLikeFooterPlate } from './quality.ts';
 import {
+  commitBackfillRawCapture,
   commitItemFilesAndMetadata,
   commitLocalItemUpdate,
   rawFileVersion,
@@ -808,6 +809,7 @@ program
         let raw: string;
         let expectedRaw: RawSnapshot | undefined;
         let localRawSnapshot: ExistingRawSnapshot | undefined;
+        let backfilledRaw = false;
         const recordedRawPath = row.raw_path;
         const engine = opts.refetch ? config.defaults.engine : null;
         if (opts.refetch) {
@@ -825,14 +827,18 @@ program
             raw = await fetchRawArticle(backends, engine as string, row.url);
             if (!recordedRawPath && engine !== 'firecrawl') {
               const dataDir = resolve(ROOT, config.storage.data_dir, site);
-              mkdirSync(dataDir, { recursive: true });
               const rawFileName = `${row.hash}.raw.html`;
-              writeFileSync(join(dataDir, rawFileName), raw, 'utf8');
-              db.prepare('UPDATE items SET raw_path=? WHERE site=? AND hash=?').run(
-                join(config.storage.data_dir, site, rawFileName),
-                site,
-                row.hash,
-              );
+              const rawFilePath = join(dataDir, rawFileName);
+              const rawStoredPath = join(config.storage.data_dir, site, rawFileName);
+              const outcome = commitBackfillRawCapture(db, row, rawFilePath, rawStoredPath, raw);
+              if (outcome === 'stale') {
+                failed++;
+                console.log(`FAIL item changed or was removed during reprocess ${row.url}`);
+                continue;
+              }
+              row.raw_path = rawStoredPath;
+              expectedRaw = { path: rawFilePath, version: sha1(raw) };
+              backfilledRaw = true;
             }
           } catch (e) {
             const msg = e instanceof Error ? e.message : String(e);
@@ -901,7 +907,7 @@ program
               updates.content_hash = newHash;
               if (guarded) {
                 files.push({ path: resolve(ROOT, row.content_path), content: newContent });
-              } else if (opts.refetch && !recordedRawPath) {
+              } else if (opts.refetch && !recordedRawPath && !backfilledRaw) {
                 const absContent = resolve(ROOT, row.content_path);
                 mkdirSync(dirname(absContent), { recursive: true });
                 writeFileSync(absContent, newContent, 'utf8');
@@ -981,6 +987,24 @@ program
             for (const warning of warnings) console.warn(`WARN ${warning} ${row.url}`);
             if (keys.length === 0) {
               same++;
+              continue;
+            }
+            changed++;
+          } else if (backfilledRaw) {
+            if (keys.length === 0) {
+              same++;
+              continue;
+            }
+            const outcome = commitLocalItemUpdate(
+              db,
+              row,
+              expectedRaw as ExistingRawSnapshot,
+              updates,
+              localContentFile,
+            );
+            if (outcome === 'stale') {
+              failed++;
+              console.log(`FAIL item changed or was removed during reprocess ${row.url}`);
               continue;
             }
             changed++;
