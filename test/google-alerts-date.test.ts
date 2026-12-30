@@ -374,6 +374,94 @@ test('reprocess keeps a verified ingest committed while a refetch is pending', a
   }
 });
 
+test('reprocess keeps an unverified replacement date when a refetch is pending', async () => {
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: [], store_raw: true });
+  const originalPath = join(dir, 'original.html');
+  const replacementPath = join(dir, 'replacement.html');
+  let articleRequested!: () => void;
+  const requested = new Promise<void>((resolve) => { articleRequested = resolve; });
+  let releaseArticle!: () => void;
+  const release = new Promise<void>((resolve) => { releaseArticle = resolve; });
+  let released = false;
+  const releaseOnce = () => {
+    if (!released) {
+      released = true;
+      releaseArticle();
+    }
+  };
+  let reprocess: Promise<unknown> | undefined;
+  let articleUrl = '';
+  const server = createServer(async (_req, res) => {
+    articleRequested();
+    await release;
+    res.end(page);
+  });
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const base = `http://127.0.0.1:${address.port}`;
+    articleUrl = `${base}/article`;
+    const articleHash = sha1(articleUrl);
+    await writeFile(originalPath, '<p>Original content</p>');
+    await writeFile(replacementPath, '<p>Replacement content</p>');
+    insertSite(db, { ...siteRow('googlenews'), module_path: 'sites/googlenews.ts' });
+    insertItem(db, {
+      ...itemRow('googlenews', articleHash, originalPath),
+      url: articleUrl,
+      title: 'Alert headline',
+      published_at: Date.parse(pageDate),
+      published_at_explicit: 0,
+      first_seen: Date.parse(scrapeTime),
+      content_hash: null,
+    });
+    const configPath = join(dir, 'config.yaml');
+    const envPath = join(dir, '.env');
+    await writeFile(configPath, YAML.stringify({ storage: config.storage, defaults: config.defaults }));
+    await writeFile(envPath, '');
+    const env = { ...process.env, RSSIFY_CONFIG_PATH: configPath, RSSIFY_ENV_PATH: envPath, RSSIFY_TEST: '1' };
+    const run = promisify(execFile)(process.execPath, ['src/cli.ts', 'reprocess', 'googlenews', '--refetch'], { env });
+    reprocess = run;
+    const exited = run.then(
+      () => ({ kind: 'exited' as const, error: undefined as unknown }),
+      (error: unknown) => ({ kind: 'exited' as const, error }),
+    );
+    const first = await Promise.race([
+      requested.then(() => ({ kind: 'requested' as const })),
+      exited,
+    ]);
+    if (first.kind === 'exited') {
+      if (first.error) throw first.error;
+      assert.fail('reprocess exited before requesting the article');
+    }
+    deleteItem(db, 'googlenews', articleHash);
+    const replacementDate = Date.parse('2026-12-22T10:00:00Z');
+    insertItem(db, {
+      ...itemRow('googlenews', articleHash, replacementPath),
+      url: articleUrl,
+      title: 'Alert headline',
+      published_at: replacementDate,
+      published_at_explicit: 0,
+      first_seen: Date.parse(scrapeTime),
+      content_hash: null,
+    });
+    releaseOnce();
+    const completed = await run;
+    assert.match(completed.stdout, /done: changed=\d+ same=\d+ missing\/failed=0/);
+    const row = getItem(db, 'googlenews', articleHash);
+    assert.equal(row?.published_at, replacementDate);
+    assert.equal(row?.published_at_explicit, 0);
+  } finally {
+    releaseOnce();
+    if (reprocess) await reprocess.catch(() => {});
+    server.close();
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
 const futureAtomDate = '2027-01-02T10:00:00Z';
 const articleBody = `<p>${'Recovered article body sentence. '.repeat(25)}</p>`;
 const pageWithPublisherDate = (date?: string) =>

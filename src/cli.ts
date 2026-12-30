@@ -879,10 +879,12 @@ program
                 `UPDATE items SET published_at=?
                  WHERE site=? AND hash=?
                    AND published_at_explicit=0
+                   AND first_seen=?
+                   AND published_at IS ?
                    AND (published_at IS NULL OR published_at != ?)
                    AND (published_at IS NULL OR published_at <= first_seen + ?)
                    AND ? <= first_seen + ?`,
-              ).run(pageDateMs, site, row.hash, pageDateMs, oneDayMs, pageDateMs, oneDayMs);
+              ).run(pageDateMs, site, row.hash, row.first_seen, row.published_at, pageDateMs, oneDayMs, pageDateMs, oneDayMs);
               if (pageUpdate.changes > 0) dateWritten = pageDateMs;
             }
             const futureReset = db.prepare(
