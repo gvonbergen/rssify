@@ -469,3 +469,60 @@ test('amp mapping requires the full mapped /news path', () => {
   const southNestedHead = `<head><title>${sibling}</title><link rel="canonical" href="/south/north/council-update"><script type="application/ld+json">{"@type":"NewsArticle","headline":"${sibling}","url":"/south/north/council-update"}</script></head>`;
   assert.equal(cleanHtml(page(orchardStory, southNestedHead), base + '/amp/north/council-update', { expectedStory: { title: lead } }), null);
 });
+
+test('short competing section still blocks empty lead-header inheritance', () => {
+  const shortSection = `<section><h2>Market opens at noon</h2><p>Stalls open beside the square.</p></section>`;
+  const html = page(`<main><header><h1>${lead}</h1></header>${orchard}${shortSection}</main>`);
+  assert.equal(cleanHtml(html, bridge, { expectedStory: { title: lead } }), null);
+});
+
+test('structured proof renders its verified body instead of unrelated DOM prose', () => {
+  const orchardBody = 'Orchard crews picked pears across the western slope. '.repeat(4);
+  const structuredHead = `<head><title>${lead}</title><link rel="canonical" href="/news/bridge">
+    <script type="application/ld+json">${JSON.stringify({
+      '@type': 'NewsArticle',
+      headline: lead,
+      url: '/news/bridge',
+      articleBody: body,
+    })}</script></head>`;
+  const html = page(`<article><p>${orchardBody}</p></article>`, structuredHead);
+  const cleaned = cleanHtml(html, bridge, { expectedStory: { title: lead, siblings: [sibling.toLowerCase()] } });
+  assert.match(cleaned?.text ?? '', /Engineers assessed/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+  const meta = extractMetadata(html, bridge, { expectedStory: { title: lead, siblings: [sibling.toLowerCase()] } });
+  assert.equal(meta.title, lead);
+});
+
+test('retry canonical alone cannot corroborate an unresolved sibling', () => {
+  const orchardBody = 'Orchard crews picked pears across the western slope. '.repeat(4);
+  const retryPage = `<!doctype html><html><head><title>${sibling}</title>
+    <link rel="canonical" href="/news/orchard">
+    <script type="application/ld+json">${JSON.stringify({
+      '@type': 'NewsArticle',
+      headline: sibling,
+      url: '/news/orchard',
+      articleBody: orchardBody,
+    })}</script>
+  </head><body><article><h1>${sibling}</h1><p>${orchardBody}</p></article></body></html>`;
+  const expectedStory = { unresolved: [lead, sibling] };
+  assert.equal(cleanHtml(retryPage, bridge, { expectedStory }), null);
+  const meta = extractMetadata(retryPage, bridge, { expectedStory });
+  assert.notEqual(meta.title, sibling);
+});
+
+test('late sibling subheading does not veto complete lead with kicker or stale hint', () => {
+  const kicked = fixture
+    .replace(`<h1>${lead}</h1>`, `<h1>Local news</h1><h2>${lead}</h2>`)
+    .replace('Details to follow.', body)
+    .replace(orchard, orchard.replace('</article>', `<h2>${lead}</h2></article>`));
+  const cleaned = cleanHtml(kicked, bridge, { expectedStory: { title: lead } });
+  assert.match(cleaned?.text ?? '', /Engineers assessed/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+  const staleHint = fixture
+    .replace(`<h1>${lead}</h1>`, `<h1>Local news</h1><h2>${lead}</h2>`)
+    .replace('Details to follow.', body)
+    .replace(`<h2>${sibling}</h2>`, `<h2>${sibling}</h2><h3>Harvest schedule</h3>`);
+  const kept = cleanHtml(staleHint, bridge, { expectedStory: { title: 'Harvest schedule' } });
+  assert.match(kept?.text ?? '', /Engineers assessed/);
+  assert.doesNotMatch(kept?.text ?? '', /Orchard crews/);
+});

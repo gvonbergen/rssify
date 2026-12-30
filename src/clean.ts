@@ -428,6 +428,12 @@ function hasAncestor(node: any, ancestor: any): boolean {
   return false;
 }
 
+function isInformationalSection($: ReturnType<typeof load>, section: any): boolean {
+  const heading = $(section).find('h1, h2, h3, h4, h5, h6').first();
+  const title = storyTitleKey(heading.text());
+  return /^(about\b|editorial\b|privacy\b|terms\b|contact\b|accessibility\b|cookies?\b|help\b)/.test(title);
+}
+
 function isIgnoredGapNode($: ReturnType<typeof load>, node: any): boolean {
   return $(node).closest('aside, nav, footer, script, style').length > 0;
 }
@@ -581,7 +587,7 @@ function headingArticleOwner($: ReturnType<typeof load>, el: any): any {
               if (!isStoryContainerNode($, candidate)) return false;
               if ($(candidate).closest('aside, nav, footer').length) return false;
               if ($(candidate).is('section') && !$(candidate).is(STORY_CONTAINER_SELECTOR)
-                && $(candidate).text().replace(/\s+/g, ' ').trim().length < NEAR_EMPTY_BODY_CHARS) {
+                && isInformationalSection($, candidate)) {
                 return false;
               }
               return true;
@@ -638,6 +644,8 @@ interface PageStoryIdentity {
   twitterBelongsToSibling: boolean;
   siblingUrl: string | undefined;
   boundNodes: Record<string, unknown>[];
+  requestedUrlKey: string | undefined;
+  requestedBoundNodes: Record<string, unknown>[];
   independentTitles: Set<string>;
   exactTitles: Set<string>;
 }
@@ -720,6 +728,8 @@ function resolvePageStoryIdentity(
     twitterBelongsToSibling,
     siblingUrl,
     boundNodes,
+    requestedUrlKey,
+    requestedBoundNodes,
     independentTitles,
     exactTitles,
   };
@@ -746,6 +756,7 @@ interface LeadArticleInfo {
   ogBelongsToSibling: boolean;
   twitterBelongsToSibling: boolean;
   siblingUrl: string | undefined;
+  structuredOnly?: boolean;
 }
 
 type LeadDecision =
@@ -798,12 +809,37 @@ function resolveStoryDecision(
       && nodes.some(node => nodeBoundToStory(node, canonicalUrl, baseUrl)
         && storyNodeHeadline(node) === docTitleKey);
   })();
+  const verifiedAmpUrl = (() => {
+    if (!requestedUrl) return undefined;
+    try {
+      const requested = new URL(requestedUrl);
+      if (!/^\/amp\//i.test(requested.pathname)) return undefined;
+      const tail = requested.pathname.replace(/^\/amp\//i, '');
+      return tail ? sameOriginStoryUrl(`${requested.origin}/news/${tail}${requested.search}`, baseUrl) : undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+  const corroboratedNodes = (() => {
+    const nodes = [...identity.requestedBoundNodes];
+    if (verifiedAmpUrl) {
+      const seen = new Set(nodes);
+      for (const node of collectJsonLdNodes($).filter(isArticleNode)) {
+        if (!seen.has(node) && nodeBoundToStory(node, verifiedAmpUrl, baseUrl)) {
+          nodes.push(node);
+          seen.add(node);
+        }
+      }
+    }
+    return nodes;
+  })();
   const corroboratedLeadTitles = new Set<string>();
-  identity.boundNodes.forEach(node => {
+  corroboratedNodes.forEach(node => {
     const title = storyNodeHeadline(node);
     if (title) corroboratedLeadTitles.add(title);
   });
-  if (canonicalUrl && requestedUrl && canonicalUrl === requestedUrl && identity.documentTitleKey) {
+  if (canonicalUrl && requestedUrl && identity.documentTitleKey
+    && (canonicalUrl === requestedUrl || (!!verifiedAmpUrl && canonicalUrl === verifiedAmpUrl))) {
     corroboratedLeadTitles.add(identity.documentTitleKey);
   }
   const matched = new Map<any, { key: string; text: string }>();
@@ -875,7 +911,7 @@ function resolveStoryDecision(
     headline.all.some(entry => entry.key !== headline.key
       && !entry.preBody
       && identity.independentTitles.has(entry.key)
-      && ![...articleHeadlines.values()].some(owner => owner.key === entry.key)));
+      && !matchedKeys.has(entry.key)));
   let decision: LeadDecision;
   if (canonicalConflict) {
     decision = { kind: 'conflict', evidence: conflictEvidenceFor(expectedTitleKey) };
@@ -959,11 +995,14 @@ function resolveStoryDecision(
     decision = { kind: 'none' };
   }
 
-  const expectedLowerOnly = !!expectedTitleKey
-    && !identity.independentTitles.has(expectedTitleKey)
+  const expectedLowerOwner = expectedTitleKey && !identity.independentTitles.has(expectedTitleKey)
     && ![...articleHeadlines.values()].some(headline => headline.key === expectedTitleKey)
-    && [...articleHeadlines.values()].some(headline =>
-      headline.all.some(entry => entry.key === expectedTitleKey));
+    ? [...articleHeadlines].find(([_owner, headline]) =>
+      headline.all.some(entry => entry.key === expectedTitleKey))?.[0]
+    : undefined;
+  const expectedLowerOnly = !!expectedLowerOwner
+    && (decision.kind !== 'resolved'
+      || ((decision.info.lead as any)?.[0] ?? decision.info.lead) === expectedLowerOwner);
   if (expectedLowerOnly && decision.kind !== 'conflict') {
     decision = { kind: 'conflict', evidence: conflictEvidenceFor(expectedTitleKey) };
   }
@@ -987,7 +1026,7 @@ function resolveStoryDecision(
       if (resolvedKey && !conflictingOwner && resolvedOwner) {
         const [owner, headline] = resolvedOwner;
         const entry = headline.all.find(candidate => candidate.key === resolvedKey) ?? headline;
-        const matchingNodes = identity.boundNodes
+        const matchingNodes = corroboratedNodes
           .filter(node => storyNodeHeadline(node) === resolvedKey);
         const bodies = new Set(matchingNodes
           .map(node => typeof node['articleBody'] === 'string' ? node['articleBody'].trim() : '')
@@ -1043,7 +1082,7 @@ function resolveStoryDecision(
     } else if (decision.kind === 'none') {
       const visibleLead = positivelyIdentified
         && [...matched.values()].some(entry => !expectedSiblings.has(entry.key));
-      const structuredLeadBody = identity.boundNodes.some(node => {
+      const structuredLead = corroboratedNodes.find(node => {
         const body = typeof node['articleBody'] === 'string' ? node['articleBody'].trim() : '';
         const key = storyNodeHeadline(node);
         return body.length >= MIN_ARTICLE_BODY_CHARS
@@ -1052,7 +1091,29 @@ function resolveStoryDecision(
           && (!expectedTitleKey || key === expectedTitleKey
             || key === identity.documentTitleKey || key === identity.ogTitleKey);
       });
-      if (!visibleLead && !structuredLeadBody) decision = { kind: 'conflict' };
+      if (!visibleLead && !structuredLead) {
+        decision = { kind: 'conflict' };
+      } else if (!visibleLead && structuredLead) {
+        const body = (structuredLead['articleBody'] as string).trim();
+        const key = storyNodeHeadline(structuredLead);
+        const rawTitle = first(structuredLead['headline'], structuredLead['name'], structuredLead['title']);
+        decision = {
+          kind: 'resolved',
+          info: {
+            lead: null,
+            headline: key,
+            headlineText: typeof rawTitle === 'string' ? rawTitle : key,
+            siblings: [],
+            siblingContainers: [],
+            structuredBody: body,
+            effectiveUrl: identity.effectiveUrl,
+            ogBelongsToSibling: identity.ogBelongsToSibling,
+            twitterBelongsToSibling: identity.twitterBelongsToSibling,
+            siblingUrl: identity.siblingUrl,
+            structuredOnly: true,
+          },
+        };
+      }
     }
   }
   return decision;
@@ -1150,6 +1211,7 @@ export function cleanHtml(
   if (decision.kind === 'conflict') return null;
   if (decision.kind === 'resolved') {
     const info = decision.info;
+    if (info.structuredOnly) return finalizeJsonLdBody(info.structuredBody, baseUrl, opts);
     removeSiblingStories($, info);
     $(info.lead).find('h1').filter((_i, el) => storyTitleKey($(el).text()) === info.headline).remove();
     const rootHtml = $.html(info.lead) ?? '';
@@ -1788,7 +1850,7 @@ export function extractMetadata(
     if (!out.image) out.image = twitter('twitter:image') ?? undefined;
   }
 
-  const scopeRoot: any = lead ? $(lead.lead) : $.root();
+  const scopeRoot: any = lead ? (lead.lead ? $(lead.lead) : $.root().find('__structured_only_scope__')) : $.root();
 
   // <time datetime> fallback for publishedAt
   if (!out.publishedAt) {
