@@ -120,3 +120,124 @@ for (const scenario of ['stale title', 'winning date', 'ambiguous retry'] as con
     }
   });
 }
+
+test('related subheading cannot nominate the wrong owner over a competing story', () => {
+  const orchardStory = `<article class="article-content"><h1>${sibling}</h1><h2>${lead}</h2><p>Orchard crews began the harvest.</p></article>`;
+  const third = `<article><h1>Market opens at noon</h1><p>Stalls open beside the square.</p></article>`;
+  const orchardHead = `<head><title>${sibling}</title></head>`;
+  assert.equal(cleanHtml(page(`${orchardStory}${third}`, orchardHead), bridge, { expectedStory: { title: lead } }), null);
+  assert.equal(cleanHtml(page(orchardStory, orchardHead), bridge, { expectedStory: { title: lead } }), null);
+  const meta = extractMetadata(page(`${orchardStory}${third}`, orchardHead), bridge, { expectedStory: { title: lead } });
+  assert.equal(meta.title, undefined);
+  const retainedMetaHead = head.replace(`<title>${lead}</title>`, `<title>${sibling}</title>`);
+  assert.equal(cleanHtml(page(`${orchardStory}${third}`, retainedMetaHead), bridge, { expectedStory: { title: lead } }), null);
+});
+
+test('external heading binding stops at lead-stub prose and competing headings', () => {
+  const orchardBody = `<p>${'Orchard crews picked pears across the western slope. '.repeat(4)}</p>`;
+  const wrapped = page(main(`<h1>${lead}</h1><p>Details to follow.</p><div><h2>${sibling}</h2><article>${orchardBody}</article></div>`));
+  assert.equal(cleanHtml(wrapped, bridge, { expectedStory: { title: lead } }), null);
+  const headerStub = page(main(`<header><h1>${lead}</h1><p>Details to follow.</p></header><div><h2>${sibling}</h2><article>${orchardBody}</article></div><section><h2>About this site</h2><p>Our editorial policy.</p></section>`));
+  assert.equal(cleanHtml(headerStub, bridge, { expectedStory: { title: lead } }), null);
+});
+
+test('nested heading ownership survives wrapper headers and keeps outer lead prose', () => {
+  const orchardBody = `<p>${'Orchard crews picked pears across the western slope. '.repeat(4)}</p>`;
+  const wrapped = (stub: string) => page(`<article><h1>${lead}</h1><p>${stub}</p><div><header><h2>${sibling}</h2></header><article>${orchardBody}</article></div></article>`);
+  assert.equal(cleanHtml(wrapped('Details to follow.'), bridge, { expectedStory: { title: lead } }), null);
+  const kept = cleanHtml(wrapped(body), bridge, { expectedStory: { title: lead } });
+  assert.match(kept?.text ?? '', /Engineers assessed/);
+  assert.doesNotMatch(kept?.text ?? '', /Orchard crews/);
+  const inverse = page(`<article><h1>${lead}</h1><article><p>Short embed caption.</p></article><p>${body}</p></article><article><h2>${sibling}</h2>${orchardBody}</article>`);
+  const keptOuter = cleanHtml(inverse, bridge, { expectedStory: { title: lead } });
+  assert.match(keptOuter?.text ?? '', /Engineers assessed/);
+  assert.doesNotMatch(keptOuter?.text ?? '', /Orchard crews/);
+});
+
+test('hintless ambiguous conflict exports retry evidence that rejects an Orchard-only retry', async () => {
+  const evidence = inspectStory(ambiguous, bridge);
+  assert.ok(evidence?.siblings.includes(sibling.toLowerCase()));
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const cascade: FetchCascade = {
+      engines: ['plain', 'camofox'],
+      startIndex: 0,
+      refetch: async () => ({ url: bridge, title: '', html: page(orchard.replaceAll('h2', 'h1')) }),
+    };
+    await assert.rejects(
+      persistArticle(db, config, 'example', 'news', { url: bridge }, { url: bridge, title: '', html: ambiguous }, backends, logger, cascade, 0),
+      /could not extract article content/,
+    );
+    assert.equal(recentItems(db, 'example', null, 10).length, 0);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('explicit byline class keeps header lead while narrative prose rejects it', () => {
+  const meta = `<head><title>${lead}</title><link rel="canonical" href="/news/bridge"><meta property="og:title" content="${lead}"></head>`;
+  const html = (byline: string) => page(`<main><header><h1>${lead}</h1></header>${byline}<article><h2>Work starts this spring</h2><p>${body}</p></article></main>${orchard}`, meta);
+  const kept = cleanHtml(html('<p class="article-byline">By Alex Reporter</p>'), bridge, { expectedStory: { title: lead } });
+  assert.match(kept?.text ?? '', /Engineers assessed/);
+  assert.doesNotMatch(kept?.text ?? '', /Orchard crews/);
+  assert.equal(cleanHtml(html('<p>By noon, repairs had stopped.</p>'), bridge, { expectedStory: { title: lead } }), null);
+});
+
+test('shared kicker retry is accepted when requested-JSON-LD identifies the lead without a title tag', async () => {
+  const firstPage = incompleteBridge.replace(`<h2>${sibling}</h2>`, `<h1>Local news</h1><h2>${sibling}</h2>`);
+  const retryPage = `<!doctype html><html><head><title>Example News</title>
+    <link rel="canonical" href="/news/bridge">
+    <script type="application/ld+json">{"@type":"NewsArticle","headline":"${lead}","url":"/news/bridge"}</script>
+  </head><body><article><h1>Local news</h1><h2>${lead}</h2><p>${body}</p></article></body></html>`;
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  try {
+    seedSite(db);
+    const cascade: FetchCascade = {
+      engines: ['plain', 'camofox'],
+      startIndex: 0,
+      refetch: async () => ({ url: bridge, title: '', html: retryPage }),
+    };
+    const res = await persistArticle(db, config, 'example', 'news', { url: bridge }, { url: bridge, title: '', html: firstPage }, backends, logger, cascade, 0);
+    assert.equal(res.inserted, 1);
+    const [row] = recentItems(db, 'example', null, 10);
+    assert.equal(row?.title, lead);
+    assert.match(readFileSync(row!.content_path, 'utf8'), /Engineers assessed/);
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('basename alias does not bind a sibling story from another section', () => {
+  const html = page(orchard.replaceAll('h2', 'h1'), `<head><title>${sibling}</title><link rel="canonical" href="/south/council-update"><script type="application/ld+json">{"@type":"NewsArticle","headline":"${sibling}","url":"/south/council-update"}</script></head>`);
+  assert.equal(cleanHtml(html, base + '/north/council-update', { expectedStory: { title: 'North council update' } }), null);
+});
+
+test('tracking query on canonical and structured article preserves requested-story binding', () => {
+  const tracked = complete
+    .replace('<link rel="canonical" href="/news/bridge">', '<link rel="canonical" href="/news/bridge?utm_source=share">')
+    .replace('"url":"/news/bridge"', '"url":"/news/bridge?utm_source=share"');
+  const cleaned = cleanHtml(tracked, bridge, { expectedStory: { title: 'Bridge vote' } });
+  assert.match(cleaned?.text ?? '', /Engineers assessed/);
+  const meta = extractMetadata(tracked, bridge, { expectedStory: { title: 'Bridge vote' } });
+  assert.equal(meta.canonical, bridge);
+});
+
+test('untitled OG group cannot establish the resolved lead identity or qualify its fields', () => {
+  const html = complete
+    .replace(/<link rel="canonical"[^>]*>/, '')
+    .replace(/<script type="application\/ld\+json">[\s\S]*?<\/script>/, '')
+    .replace(/<meta property="og:title"[^>]*>/, '<meta property="og:url" content="/news/orchard"><meta property="article:published_time" content="2024-05-03T00:00:00Z"><meta property="article:author" content="Orchard Author"><meta property="og:image" content="/orchard.jpg">');
+  const meta = extractMetadata(html, bridge, { expectedStory: { title: lead } });
+  assert.equal(meta.title, lead);
+  assert.equal(meta.canonical, undefined);
+  assert.equal(meta.ogUrl, undefined);
+  assert.equal(meta.publishedAt, undefined);
+  assert.equal(meta.explicitPublishedAtCandidates, undefined);
+  assert.equal(meta.author, undefined);
+  assert.equal(meta.image, undefined);
+});
