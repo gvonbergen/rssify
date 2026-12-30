@@ -563,7 +563,9 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
    including sitemap and listing caps) skips only dispatched-exhausted URLs
    in later sections of the same run (§8b).
 4. **quality tracking** (via `summarizeParseResults`): `bodyGood` = cleaned text
-   ≥ `MIN_QUALITY_BODY` (200); `dateGood` = parsed `published_at`. Picture items
+   ≥ `MIN_QUALITY_BODY` (200); `dateGood` = a trusted parsed date (the item's
+   publisher/meta date or an eligible explicit override within the one-day
+   window, not a fallback written to `published_at`). Picture items
    (`looksLikePictureItem`: ≥1 img + text < 500 + substantial-paragraph ratio
    < 0.7 — a photo card, not a text article) are stored normally but excluded
    from the rates. If body/date rate < 0.6 on a generic site,
