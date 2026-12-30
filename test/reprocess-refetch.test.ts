@@ -185,6 +185,7 @@ for (const engine of ['plain', 'firecrawl'] as const) {
         const item = itemRow('example', 'article-hash', contentPath);
         item.url = articleUrl;
         item.raw_path = rawPath;
+        item.published_at = Date.parse(dateA);
         item.first_seen = Date.parse('2025-01-03T00:00:00Z');
         insertItem(db, item);
       } finally {

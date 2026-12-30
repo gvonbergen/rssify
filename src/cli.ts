@@ -888,8 +888,7 @@ program
               const rawStoredPath = join(config.storage.data_dir, site, rawFileName);
               const outcome = commitBackfillRawCapture(db, row, rawFilePath, rawStoredPath, raw);
               if (outcome === 'stale') {
-                failed++;
-                console.log(`FAIL item changed or was removed during reprocess ${row.url}`);
+                same++;
                 continue;
               }
               row.raw_path = rawStoredPath;
@@ -1074,8 +1073,7 @@ program
               (message) => warnings.push(message),
             );
             if (outcome === 'stale') {
-              failed++;
-              console.log(`FAIL item changed or was removed during reprocess ${row.url}`);
+              same++;
               continue;
             }
             for (const warning of warnings) console.warn(`WARN ${warning} ${row.url}`);
@@ -1096,8 +1094,7 @@ program
             else snapshot = backfilledRaw ? (expectedRaw as ExistingRawSnapshot) : null;
             const outcome = commitLocalItemUpdate(db, row, snapshot, updates, localContentFile);
             if (outcome === 'stale') {
-              failed++;
-              console.log(`FAIL item changed or was removed during reprocess ${row.url}`);
+              same++;
               continue;
             }
             changed++;
