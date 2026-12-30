@@ -25,7 +25,6 @@ import {
   recentItems,
   sanitizeSiteConfig,
   updateItemPublishedAtByHash,
-  updateItemPublishedAtVerifiedByHash,
   updateSiteConfig,
   updateSiteLastScrape,
   updateSiteSchedule,
@@ -79,8 +78,7 @@ test('items are unique per site/hash, section membership is idempotent, and orde
     assert.throws(() => insertItem(db, newest), /UNIQUE constraint failed/);
     assert.equal(getItem(db, 'example', 'nope'), undefined);
     assert.equal(updateItemPublishedAtByHash(db, 'example', 'undated', newest.published_at!), 1);
-    assert.equal(updateItemPublishedAtVerifiedByHash(db, 'example', 'undated', newest.published_at! + 1), 1);
-    assert.equal(getItem(db, 'example', 'undated')?.published_at, newest.published_at! + 1);
+    assert.equal(getItem(db, 'example', 'undated')?.published_at, newest.published_at!);
   } finally {
     db.close();
     await removeTempDir(dir);

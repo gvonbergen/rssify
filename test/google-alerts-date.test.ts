@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -113,7 +113,7 @@ for (const mode of ['success', '403', 'blocked', 'generic'] as const) {
   });
 }
 
-test('gnews repair-dates records verified Atom provenance on a matching legacy row', async () => {
+test('gnews repair-dates updates a matching legacy row without granting provenance', async () => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: [], store_raw: true });
   const articlePath = join(dir, 'article.html');
@@ -156,12 +156,13 @@ test('gnews repair-dates records verified Atom provenance on a matching legacy r
       env: { ...process.env, RSSIFY_CONFIG_PATH: configPath, RSSIFY_ENV_PATH: envPath, RSSIFY_TEST: '1' },
     });
     await cli('gnews', 'repair-dates');
-    assert.equal(getItem(db, 'googlenews', 'legacy')?.published_at_explicit, 1);
+    assert.equal(getItem(db, 'googlenews', 'legacy')?.published_at, Date.parse(atomDate));
+    assert.equal(getItem(db, 'googlenews', 'legacy')?.published_at_explicit, 0);
 
     await cli('reprocess', 'googlenews', '--refetch');
     const row = getItem(db, 'googlenews', 'legacy');
-    assert.equal(row?.published_at, Date.parse(atomDate));
-    assert.equal(row?.published_at_explicit, 1);
+    assert.equal(row?.published_at, Date.parse(pageDate));
+    assert.equal(row?.published_at_explicit, 0);
     assert.match(await readFile(articlePath, 'utf8'), /Recovered article body sentence/);
   } finally {
     server.close();
@@ -461,21 +462,23 @@ test('exact-URL repair keeps an already eligible verified date across topics', a
   }
 });
 
-const conflictingTopics = [
-  { section: 'alerts-a', path: '/feed-a', published: '2026-12-30T10:00:00Z' },
-  { section: 'alerts-b', path: '/feed-b', published: '2026-12-28T10:00:00Z' },
+const exactConflictEntries = [
+  { href: 'https://example.test/conflicting-article', published: '2026-12-30T10:00:00Z' },
+  { href: 'https://example.test/conflicting-article', published: '2026-12-28T10:00:00Z' },
 ];
 
-for (const orderedTopics of [conflictingTopics, [...conflictingTopics].reverse()]) {
-  test(`conflicting eligible Atom dates leave a legacy row unverified (${orderedTopics.map((t) => t.section).join(' then ')})`, async () => {
+for (const orderedEntries of [exactConflictEntries, [...exactConflictEntries].reverse()]) {
+  test(`conflicting eligible exact Atom dates in one topic leave a legacy row unverified (${orderedEntries[0].published} first)`, async () => {
     const dir = await makeTempDir();
     const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: [], store_raw: true });
     const articlePath = join(dir, 'article.html');
     const articleUrl = 'https://example.test/conflicting-article';
     const initialDate = Date.parse('2026-12-27T10:00:00Z');
-    const server = createServer((req, res) => {
-      const topic = conflictingTopics.find((t) => t.path === req.url);
-      res.end(`<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Alert headline</title><link href="${articleUrl}"/><published>${topic?.published ?? '2026-12-25T10:00:00Z'}</published></entry></feed>`);
+    const server = createServer((_req, res) => {
+      const entries = orderedEntries
+        .map((entry) => `<entry><title>Alert headline</title><link href="${entry.href}"/><published>${entry.published}</published></entry>`)
+        .join('');
+      res.end(`<feed xmlns="http://www.w3.org/2005/Atom">${entries}</feed>`);
     });
     try {
       server.listen(0, '127.0.0.1');
@@ -485,13 +488,7 @@ for (const orderedTopics of [conflictingTopics, [...conflictingTopics].reverse()
       const base = `http://127.0.0.1:${address.port}`;
       await writeFile(articlePath, '<p>Legacy content</p>');
       insertSite(db, { ...siteRow('googlenews'), module_path: 'sites/googlenews.ts' });
-      orderedTopics.forEach((topic, index) => {
-        insertSection(db, {
-          ...sectionRow('googlenews', topic.section),
-          index_url: `${base}${topic.path}`,
-          created_at: 1_700_000_000_001 + index,
-        });
-      });
+      insertSection(db, { ...sectionRow('googlenews', 'alerts'), index_url: `${base}/feed`, created_at: 1_700_000_000_001 });
       insertItem(db, {
         ...itemRow('googlenews', 'legacy-conflict', articlePath),
         url: articleUrl,
@@ -500,9 +497,7 @@ for (const orderedTopics of [conflictingTopics, [...conflictingTopics].reverse()
         published_at_explicit: 0,
         first_seen: Date.parse(scrapeTime),
       });
-      addItemSection(db, 'googlenews', 'alerts-a', 'legacy-conflict');
-      addItemSection(db, 'googlenews', 'alerts-b', 'legacy-conflict');
-
+      addItemSection(db, 'googlenews', 'alerts', 'legacy-conflict');
       const configPath = join(dir, 'config.yaml');
       const envPath = join(dir, '.env');
       await writeFile(configPath, YAML.stringify({ storage: config.storage, defaults: config.defaults }));
@@ -521,21 +516,23 @@ for (const orderedTopics of [conflictingTopics, [...conflictingTopics].reverse()
   });
 }
 
-const mixedTopics = [
-  { section: 'alerts-a', path: '/feed-a', published: '2026-12-30T10:00:00Z', href: 'https://example.test/mixed-article' },
-  { section: 'alerts-b', path: '/feed-b', published: '2026-12-28T10:00:00Z', href: 'https://example.test/mixed-variant' },
+const mixedConflictEntries = [
+  { href: 'https://example.test/mixed-article', published: '2026-12-30T10:00:00Z' },
+  { href: 'https://example.test/mixed-variant', published: '2026-12-28T10:00:00Z' },
 ];
 
-for (const orderedTopics of [mixedTopics, [...mixedTopics].reverse()]) {
-  test(`mixed exact and title-only conflicts leave a legacy row unverified (${orderedTopics.map((t) => t.section).join(' then ')})`, async () => {
+for (const orderedEntries of [mixedConflictEntries, [...mixedConflictEntries].reverse()]) {
+  test(`mixed exact and title-only conflicts in one topic leave a legacy row unverified (${orderedEntries[0].published} first)`, async () => {
     const dir = await makeTempDir();
     const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: [], store_raw: true });
     const articlePath = join(dir, 'article.html');
     const articleUrl = 'https://example.test/mixed-article';
     const initialDate = Date.parse('2026-12-27T10:00:00Z');
-    const server = createServer((req, res) => {
-      const topic = mixedTopics.find((t) => t.path === req.url);
-      res.end(`<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Daily Market Update</title><link href="${topic?.href ?? articleUrl}"/><published>${topic?.published ?? '2026-12-25T10:00:00Z'}</published></entry></feed>`);
+    const server = createServer((_req, res) => {
+      const entries = orderedEntries
+        .map((entry) => `<entry><title>Daily Market Update</title><link href="${entry.href}"/><published>${entry.published}</published></entry>`)
+        .join('');
+      res.end(`<feed xmlns="http://www.w3.org/2005/Atom">${entries}</feed>`);
     });
     try {
       server.listen(0, '127.0.0.1');
@@ -545,13 +542,7 @@ for (const orderedTopics of [mixedTopics, [...mixedTopics].reverse()]) {
       const base = `http://127.0.0.1:${address.port}`;
       await writeFile(articlePath, '<p>Mixed legacy content</p>');
       insertSite(db, { ...siteRow('googlenews'), module_path: 'sites/googlenews.ts' });
-      orderedTopics.forEach((topic, index) => {
-        insertSection(db, {
-          ...sectionRow('googlenews', topic.section),
-          index_url: `${base}${topic.path}`,
-          created_at: 1_700_000_000_001 + index,
-        });
-      });
+      insertSection(db, { ...sectionRow('googlenews', 'alerts'), index_url: `${base}/feed`, created_at: 1_700_000_000_001 });
       insertItem(db, {
         ...itemRow('googlenews', 'legacy-mixed', articlePath),
         url: articleUrl,
@@ -560,9 +551,7 @@ for (const orderedTopics of [mixedTopics, [...mixedTopics].reverse()]) {
         published_at_explicit: 0,
         first_seen: Date.parse(scrapeTime),
       });
-      addItemSection(db, 'googlenews', 'alerts-a', 'legacy-mixed');
-      addItemSection(db, 'googlenews', 'alerts-b', 'legacy-mixed');
-
+      addItemSection(db, 'googlenews', 'alerts', 'legacy-mixed');
       const configPath = join(dir, 'config.yaml');
       const envPath = join(dir, '.env');
       await writeFile(configPath, YAML.stringify({ storage: config.storage, defaults: config.defaults }));
@@ -685,37 +674,44 @@ const incompleteEvidenceCases = [
     label: 'non-Atom topic response',
     secondFeed: '<html><body>Sign in to continue</body></html>',
     expectedDate: Date.parse('2026-12-28T10:00:00Z'),
-    expectedExplicit: 1,
+    expectedExplicit: 0,
+  },
+  {
+    label: 'HTTP 503 topic response',
+    secondFeed: 'Service unavailable',
+    secondStatus: 503,
+    expectedDate: Date.parse('2026-12-28T10:00:00Z'),
+    expectedExplicit: 0,
   },
   {
     label: 'truncated Atom topic response',
     secondFeed: '<feed xmlns="http://www.w3.org/2005/Atom">',
     expectedDate: Date.parse('2026-12-28T10:00:00Z'),
-    expectedExplicit: 1,
+    expectedExplicit: 0,
   },
   {
     label: 'truncated Atom topic response after child',
     secondFeed: '<feed xmlns="http://www.w3.org/2005/Atom"><entry><link href="https://example.test/article"/>',
     expectedDate: Date.parse('2026-12-28T10:00:00Z'),
-    expectedExplicit: 1,
+    expectedExplicit: 0,
   },
   {
     label: 'valid empty Atom feed',
     secondFeed: '<feed xmlns="http://www.w3.org/2005/Atom"></feed>',
     expectedDate: Date.parse('2026-12-28T10:00:00Z'),
-    expectedExplicit: 1,
+    expectedExplicit: 0,
   },
   {
     label: 'self-closing empty Atom feed',
     secondFeed: '<feed xmlns="http://www.w3.org/2005/Atom"/>',
     expectedDate: Date.parse('2026-12-28T10:00:00Z'),
-    expectedExplicit: 1,
+    expectedExplicit: 0,
   },
   {
     label: 'empty Atom feed followed by comment',
     secondFeed: '<feed xmlns="http://www.w3.org/2005/Atom"></feed><!-- cached -->',
     expectedDate: Date.parse('2026-12-28T10:00:00Z'),
-    expectedExplicit: 1,
+    expectedExplicit: 0,
   },
 ];
 
@@ -732,6 +728,7 @@ for (const testCase of incompleteEvidenceCases) {
         res.end(`<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Alert headline</title><link href="${articleUrl}"/><published>${feedDate}</published></entry></feed>`);
         return;
       }
+      res.statusCode = 'secondStatus' in testCase ? testCase.secondStatus : 200;
       res.end(testCase.secondFeed);
     });
     try {
@@ -772,7 +769,7 @@ for (const testCase of incompleteEvidenceCases) {
   });
 }
 
-test('repair skips verification when the registered topic set changes during feed collection', async () => {
+test('repair keeps independent topic evidence when an unrelated topic is added during collection', async () => {
   const dir = await makeTempDir();
   const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: [], store_raw: true });
   const articlePath = join(dir, 'article.html');
@@ -850,7 +847,7 @@ test('repair skips verification when the registered topic set changes during fee
     releaseOnce();
     await run;
     const row = getItem(db, 'googlenews', 'topic-set');
-    assert.equal(row?.published_at, initialDate);
+    assert.equal(row?.published_at, Date.parse(feedDate));
     assert.equal(row?.published_at_explicit, 0);
   } finally {
     releaseOnce();
@@ -963,33 +960,65 @@ test('repair skips a legacy row associated with multiple topic sections', async 
 });
 
 for (const explicit of [false, true] as const) {
-  test(`equal initial Atom date ${explicit ? 'is retained by provenance' : 'yields to the recovered publisher date'}`, async (t) => {
+  test(`real Alerts recovery handles an equal injected hint ${explicit ? 'with provenance' : 'as an ordinary hint'}`, async (t) => {
     t.mock.timers.enable({ apis: ['Date'] });
     t.mock.timers.setTime(Date.parse(scrapeTime));
+    const modulePath = `sites/fm-alerts-equal-hint-${explicit ? 'explicit' : 'generic'}.ts`;
+    const moduleSource = `import googlenews from './googlenews.ts';
+
+const keepOverride = ${explicit ? 'true' : 'false'};
+
+export default {
+  site: googlenews.site,
+  async discover(ctx, backends, section) {
+    const items = await googlenews.discover(ctx, backends, section);
+    return items.map((item) => {
+      const injected = { ...item, hintDate: item.publishedAtOverride };
+      return keepOverride ? injected : { ...injected, publishedAtOverride: undefined };
+    });
+  },
+  parse: googlenews.parse,
+};
+`;
+    await rm(modulePath, { force: true });
+    await writeFile(modulePath, moduleSource, 'utf8');
     const dir = await makeTempDir();
     const { db, config } = openTempDb(dir, { engine: 'plain', engine_priority: [], store_raw: true });
-    const undatedPage = `<html><head><title>Publisher headline</title></head>
-<body><article><p>${'Recovered article body sentence. '.repeat(25)}</p></article></body></html>`;
-    const url = 'https://example.test/equal-date-article';
-    const server = createServer((_req, res) => res.end(page));
+    let refetches = 0;
+    const server = createServer((_req, res) => {
+      refetches++;
+      res.end(page.replaceAll('Recovered article', 'Refetched article'));
+    });
     try {
       server.listen(0, '127.0.0.1');
       await once(server, 'listening');
       const address = server.address();
       assert.ok(address && typeof address !== 'string');
-      const articleUrl = `http://127.0.0.1:${address.port}/article`;
+      const url = `http://127.0.0.1:${address.port}/article`;
+      const api = 'https://firecrawl.example.test';
+      config.backends.firecrawl = { ...config.backends.firecrawl, mode: 'cloud', base_url: api, api_key: 'test-key' };
       seedSite(db, 'example', 'latest');
-      const backends = { plain: { async fetch() { return undatedPage; } } } as unknown as Backends;
-      const candidate = explicit
-        ? { url: articleUrl, hintDate: atomDate, publishedAtOverride: atomDate }
-        : { url: articleUrl, hintDate: atomDate };
-      const ctx = makeContext(db, 'example', config, 'latest', 'plain');
-      const article = await createGenericScraper('example').parse(ctx, backends, candidate);
-      assert.equal(article.publishedAt, atomDate);
-      const result = await persistArticle(db, config, 'example', 'latest', candidate, article, backends, siteLogger('example'));
-      assert.equal(result.inserted, 1);
+      db.prepare('UPDATE sites SET module_path=? WHERE site=?').run(modulePath, 'example');
+      let articleFetches = 0;
+      t.mock.method(globalThis, 'fetch', async (input: string) => {
+        if (input === 'https://example.test/latest') {
+          return new Response(`<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Alert headline</title><link href="${url}"/><published>${atomDate}</published></entry></feed>`);
+        }
+        if (input === url) {
+          articleFetches++;
+          return new Response(`<html><body><script src="/cdn-cgi/challenge-platform/test.js">${' '.repeat(200)}</script></body></html>`);
+        }
+        if (input === `${api}/v2/scrape`) {
+          return Response.json({ data: { rawHtml: page, metadata: { statusCode: 200 } } });
+        }
+        throw new Error(`unexpected fetch: ${input}`);
+      });
+      const result = await runSiteScrape(db, config, 'example');
+      assert.equal(result?.newItems, 1);
+      assert.equal(articleFetches, 1);
       const current = () => recentItems(db, 'example', null, 10)[0];
-      assert.equal(current().published_at, Date.parse(atomDate));
+      const expected = explicit ? atomDate : pageDate;
+      assert.equal(current().published_at, Date.parse(expected));
       assert.equal(current().published_at_explicit, explicit ? 1 : 0);
 
       const configPath = join(dir, 'config.yaml');
@@ -999,13 +1028,14 @@ for (const explicit of [false, true] as const) {
       await promisify(execFile)(process.execPath, ['src/cli.ts', 'reprocess', 'example', '--refetch'], {
         env: { ...process.env, RSSIFY_CONFIG_PATH: configPath, RSSIFY_ENV_PATH: envPath, RSSIFY_TEST: '1' },
       });
-      const expected = explicit ? atomDate : pageDate;
       assert.equal(current().published_at, Date.parse(expected));
       assert.equal(current().published_at_explicit, explicit ? 1 : 0);
       const rss = await (await createApp(db, config).request('http://internal.test/example')).text();
       const pubDates = [...rss.matchAll(/<pubDate>([^<]+)<\/pubDate>/g)].map((match) => Date.parse(match[1]));
       assert.deepEqual(pubDates, [Date.parse(expected)], rss);
+      assert.equal(refetches, 1);
     } finally {
+      await rm(modulePath, { force: true });
       server.close();
       db.close();
       await removeTempDir(dir);

@@ -24,7 +24,6 @@ import {
   updateSiteConfig,
   updateSiteSchedule,
   updateSiteTitle,
-  updateItemPublishedAtVerifiedByHash,
   updateItemPublishedAtByHash,
   type Db,
 } from './db.ts';
@@ -497,6 +496,7 @@ program
         let feedEntries = 0;
         let matched = 0;
         let changed = 0;
+        let skippedTopics = 0;
         const oneDayMs = 24 * 60 * 60 * 1000;
         const isAtomFeed = (xml: string): boolean => {
           const doc = xml.replace(/^\uFEFF/, '');
@@ -524,9 +524,13 @@ program
               headers: { accept: 'application/atom+xml, application/xml;q=0.9, */*;q=0.8' },
             });
           } catch {
+            skippedTopics++;
             continue;
           }
-          if (!isAtomFeed(xml)) continue;
+          if (!isAtomFeed(xml)) {
+            skippedTopics++;
+            continue;
+          }
           for (const item of parseGoogleAlertsFeed(xml)) {
             feedEntries++;
             if (!item.publishedAtOverride) continue;
@@ -541,16 +545,12 @@ program
           }
         }
         if (feedItems.length === 0) {
-          console.log(`Google News date repair: ${feedEntries} feed entries, 0 stored matches, 0 stored matches updated`);
+          console.log(`Google News date repair: ${feedEntries} feed entries, 0 stored matches, 0 stored matches updated, ${skippedTopics} skipped topics`);
           return;
         }
-        const expectedSections = new Map(sections.map((sec) => [sec.section, sec.index_url]));
+        const sectionUrls = new Map(sections.map((sec) => [sec.section, sec.index_url]));
         const applyRepair = db.transaction(() => {
-          const currentSections = listSections(db, GNEWS_SITE);
-          if (currentSections.length !== sections.length) return false;
-          for (const sec of currentSections) {
-            if (expectedSections.get(sec.section) !== sec.index_url) return false;
-          }
+          const currentSectionUrls = new Map(listSections(db, GNEWS_SITE).map((sec) => [sec.section, sec.index_url]));
           type ItemMatchRow = {
             hash: string;
             url: string;
@@ -597,10 +597,10 @@ program
           }
           const candidates = new Map<string, {
             existing: ItemMatchRow;
-            exactMatch: boolean;
             timestamps: Set<number>;
           }>();
           for (const feedItem of feedItems) {
+            if (currentSectionUrls.get(feedItem.section) !== sectionUrls.get(feedItem.section)) continue;
             const byUrlMatch = byUrl.get(feedItem.url);
             const titleMatch = !byUrlMatch && feedItem.title ? byTitle.get(feedItem.title) : undefined;
             const existing = byUrlMatch ?? (titleMatch?.count === 1 ? titleMatch.row : undefined);
@@ -610,10 +610,9 @@ program
             if (feedItem.publishedAt > existing.first_seen + oneDayMs) continue;
             let candidate = candidates.get(existing.hash);
             if (!candidate) {
-              candidate = { existing, exactMatch: false, timestamps: new Set() };
+              candidate = { existing, timestamps: new Set() };
               candidates.set(existing.hash, candidate);
             }
-            if (byUrlMatch) candidate.exactMatch = true;
             candidate.timestamps.add(feedItem.publishedAt);
           }
           for (const candidate of candidates.values()) {
@@ -621,22 +620,13 @@ program
             const timestamps = [...candidate.timestamps];
             if (timestamps.length !== 1) continue;
             const publishedAt = timestamps[0];
-            if (candidate.exactMatch) {
-              changed += updateItemPublishedAtVerifiedByHash(db, GNEWS_SITE, existing.hash, publishedAt);
-              continue;
-            }
             if (existing.published_at !== publishedAt) {
               changed += updateItemPublishedAtByHash(db, GNEWS_SITE, existing.hash, publishedAt);
             }
           }
-          return true;
         });
-        const applied = applyRepair.immediate();
-        if (!applied) {
-          console.log('Google News date repair skipped: registered topics changed while reading feeds');
-          return;
-        }
-        console.log(`Google News date repair: ${feedEntries} feed entries, ${matched} stored matches, ${changed} stored matches updated`);
+        applyRepair.immediate();
+        console.log(`Google News date repair: ${feedEntries} feed entries, ${matched} stored matches, ${changed} stored matches updated, ${skippedTopics} skipped topics`);
         return;
       }
       if (action === 'rm') {
