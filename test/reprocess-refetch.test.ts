@@ -237,7 +237,8 @@ for (const engine of ['plain', 'firecrawl'] as const) {
       response = { status: 200, raw: rawWithComment };
       const rawOnly = await reprocess('--refetch');
       assert.equal(rawOnly.status, 0, rawOnly.stderr);
-      assert.match(rawOnly.stdout, /changed=0 same=1 missing\/failed=0/);
+      assert.match(rawOnly.stdout, /updated \[raw\] /);
+      assert.match(rawOnly.stdout, /changed=1 same=0 missing\/failed=0/);
       assert.equal(await readFile(rawPath, 'utf8'), rawWithComment);
       assert.equal(await readFile(contentPath, 'utf8'), contentBefore);
       await checkStored(rawWithComment, dateB, 'B');

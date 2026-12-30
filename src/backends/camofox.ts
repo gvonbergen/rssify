@@ -97,12 +97,12 @@ export class CamofoxBackend {
   async fetchDocument(
     url: string,
     opts?: CamofoxFetchOpts,
-  ): Promise<{ html: string; status: number | null; finalUrl: string }> {
+  ): Promise<{ html: string; status: number | null; finalUrl: string | null }> {
     const result = await this.fetchStatusResult(url, opts, true);
     return {
       html: result.html,
       status: result.status,
-      finalUrl: result.finalUrl ?? url,
+      finalUrl: result.finalUrl ?? null,
     };
   }
 

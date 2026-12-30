@@ -824,6 +824,22 @@ program
             return result.html;
           },
         },
+        firecrawl: {
+          ...rawBackends.firecrawl,
+          async scrape(url, opts) {
+            const result = await rawBackends.firecrawl.scrape(url, opts);
+            const reportedUrl = result.metadata?.['url'] ?? result.metadata?.['sourceURL'];
+            const reportedStatus = Number(result.metadata?.['statusCode']);
+            captureObservation = {
+              status:
+                Number.isFinite(reportedStatus) && reportedStatus >= 100 && reportedStatus <= 599
+                  ? reportedStatus
+                  : null,
+              finalUrl: typeof reportedUrl === 'string' && reportedUrl.length > 0 ? reportedUrl : null,
+            };
+            return result;
+          },
+        },
       };
       const captureBackends = withRateLimit(captureBase, band, site, log);
       let changed = 0;
@@ -857,7 +873,7 @@ program
               if (
                 observedCapture &&
                 observedCapture.status !== null &&
-                (observedCapture.status < 200 || observedCapture.status >= 400)
+                (observedCapture.status < 200 || observedCapture.status >= 300)
               ) {
                 failed++;
                 console.log(`FAIL refetched target status ${observedCapture.status} ${row.url}`);
@@ -916,7 +932,7 @@ program
           // whole-backlog reprocess runs. cleanHtmlAsync recycles the worker on
           // a byte/item budget so the leak dies with the worker, not the process.
           const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, log });
-          const meta = extractMetadata(raw, row.url);
+          const meta = extractMetadata(raw, observedCapture?.finalUrl ?? row.url);
           const newContent = cleaned ? withHeroImage(cleaned.content, meta.image, row.url) : null;
           const guarded = opts.refetch && existingRaw !== null;
           if (guarded) {
@@ -936,7 +952,11 @@ program
                 : destinationUrl;
             const equivalentCanonical = (candidate: string): boolean => {
               try {
-                const normalize = (value: string) => normalizeUrl(value).replace(/\/+$/, '');
+                const normalize = (value: string) => {
+                  const parsed = new URL(normalizeUrl(value));
+                  parsed.pathname = parsed.pathname.replace(/\/+$/, '');
+                  return parsed.toString();
+                };
                 return normalize(candidate) === normalize(row.url);
               } catch {
                 return false;
@@ -1049,7 +1069,8 @@ program
             }
             for (const warning of warnings) console.warn(`WARN ${warning} ${row.url}`);
             if (keys.length === 0) {
-              same++;
+              changed++;
+              console.log(`updated [raw] ${row.url}`);
               continue;
             }
             changed++;

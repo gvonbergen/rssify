@@ -82,11 +82,11 @@ export class PlainBackend {
   async fetchDocument(
     url: string,
     opts?: { headers?: Record<string, string> },
-  ): Promise<{ html: string; status: number; finalUrl: string }> {
+  ): Promise<{ html: string; status: number; finalUrl: string | null }> {
     const res = await this.request(url, opts);
     try {
       const html = await res.text();
-      return { html, status: res.status, finalUrl: res.url || url };
+      return { html, status: res.status, finalUrl: res.url || null };
     } catch (e) {
       throw attachFailureDiagnostic(e, { provider: 'plain', reason: bodyReadFailureReason(e) });
     }

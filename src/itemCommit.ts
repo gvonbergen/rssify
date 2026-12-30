@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   closeSync,
@@ -103,26 +103,29 @@ function errorMessage(error: unknown): string {
 }
 
 function securityXattrs(path: string): string {
-  let output: string;
-  try {
-    output = execFileSync(
-      'getfattr',
-      ['--absolute-names', '--dump', '--match', '^security\\.', path],
-      {
-        encoding: 'utf8',
-        env: { ...process.env, LC_ALL: 'C' },
-      },
-    );
-  } catch (error) {
-    const failure = error as NodeJS.ErrnoException;
+  const result = spawnSync(
+    'getfattr',
+    ['--absolute-names', '--dump', '--match', '^security\\.', path],
+    {
+      encoding: 'utf8',
+      env: { ...process.env, LC_ALL: 'C' },
+    },
+  );
+  if (result.error) {
+    const failure = result.error as NodeJS.ErrnoException;
     if (failure.code === 'ENOENT') {
       throw new Error(
         `refusing capture replacement: cannot verify security xattrs (getfattr unavailable; install the Debian attr package)`,
       );
     }
-    throw new Error(`could not verify security xattrs for capture ${path}: ${errorMessage(error)}`);
+    throw new Error(`could not verify security xattrs for capture ${path}: ${errorMessage(result.error)}`);
   }
-  return output
+  if (result.status !== 0 || (result.stderr ?? '').trim().length > 0) {
+    throw new Error(
+      `could not verify security xattrs for capture ${path}: ${(result.stderr ?? '').trim() || `exit ${result.status}`}`,
+    );
+  }
+  return (result.stdout ?? '')
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !line.startsWith('#'))
