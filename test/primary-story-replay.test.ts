@@ -425,3 +425,47 @@ test('amp prefix with extra section path does not bypass canonical contradiction
   const southHead = `<head><title>${sibling}</title><link rel="canonical" href="/south/council-update"><script type="application/ld+json">{"@type":"NewsArticle","headline":"${sibling}","url":"/south/council-update"}</script></head>`;
   assert.equal(cleanHtml(page(`${orchardStory}${third}`, southHead), base + '/amp/north/council-update', { expectedStory: { title: lead } }), null);
 });
+
+test('headline-only lead header cannot inherit the first competing story', () => {
+  const otherStory = `<article><h1>Market opens at noon</h1><p>${'Market stalls line the square throughout the morning. '.repeat(4)}</p></article>`;
+  const html = page(`<main><header><h1>${lead}</h1></header>${orchard}${otherStory}</main>`);
+  assert.equal(cleanHtml(html, bridge, { expectedStory: { title: lead } }), null);
+});
+
+test('late related-story subheading does not veto a separately owned complete lead', () => {
+  const orchardRelated = orchard.replace('</article>', `<h2>${lead}</h2></article>`);
+  const html = fixture.replace(orchard, orchardRelated).replace('Details to follow.', body);
+  const cleaned = cleanHtml(html, bridge, { expectedStory: { title: lead } });
+  assert.match(cleaned?.text ?? '', /Engineers assessed/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+});
+
+test('inline heading markup is treated as heading content, not prose', () => {
+  const html = page(main(`<h1>${lead}</h1><h2><span>Work starts this spring</span></h2><article><p>${body}</p></article>`) + orchard);
+  const cleaned = cleanHtml(html, bridge, { expectedStory: { title: lead } });
+  assert.match(cleaned?.text ?? '', /Engineers assessed/);
+  assert.doesNotMatch(cleaned?.text ?? '', /Orchard crews/);
+});
+
+test('unbound head title does not settle unresolved competing retry claims', () => {
+  const orchardBody = 'Orchard crews picked pears across the western slope. '.repeat(4);
+  const retryPage = page(`<article><h1>${sibling}</h1><p>${orchardBody}</p></article>`, `<head><title>${sibling}</title></head>`);
+  const expectedStory = { unresolved: [lead, sibling] };
+  assert.equal(cleanHtml(retryPage, bridge, { expectedStory }), null);
+  const meta = extractMetadata(retryPage, bridge, { expectedStory });
+  assert.notEqual(meta.title, sibling);
+});
+
+test('known-sibling capture requires positive ownership before generic recovery', () => {
+  const orchardBody = 'Orchard crews picked pears across the western slope. '.repeat(4);
+  const html = page(`<article><p>${orchardBody}</p></article>`);
+  assert.equal(cleanHtml(html, bridge, {
+    expectedStory: { title: lead, siblings: [sibling.toLowerCase()] },
+  }), null);
+});
+
+test('amp mapping requires the full mapped /news path', () => {
+  const orchardStory = `<article class="article-content"><h1>${sibling}</h1><p>${'Orchard crews picked pears across the western slope. '.repeat(4)}</p></article>`;
+  const southNestedHead = `<head><title>${sibling}</title><link rel="canonical" href="/south/north/council-update"><script type="application/ld+json">{"@type":"NewsArticle","headline":"${sibling}","url":"/south/north/council-update"}</script></head>`;
+  assert.equal(cleanHtml(page(orchardStory, southNestedHead), base + '/amp/north/council-update', { expectedStory: { title: lead } }), null);
+});

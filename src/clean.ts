@@ -443,8 +443,7 @@ function proseTextNode($: ReturnType<typeof load>, node: any): boolean {
   const parent = node.parent;
   if (!parent) return false;
   if (isIgnoredGapNode($, parent)) return false;
-  const parentTag = String(parent.tagName ?? '').toLowerCase();
-  if (/^h[1-6]$/.test(parentTag)) return false;
+  if ($(parent).closest('h1, h2, h3, h4, h5, h6').length) return false;
   if (isBylineLike($, parent)) return false;
   return true;
 }
@@ -578,11 +577,18 @@ function headingArticleOwner($: ReturnType<typeof load>, el: any): any {
             ?? $(header).nextAll('main, [role="main"]').first()[0]
             ?? $(header).parent()[0];
           const regionContainers = headerRegion
-            ? domNodesInOrder($(headerRegion)[0]).filter(candidate =>
-              isStoryContainerNode($, candidate)
-              && !$(candidate).closest('aside, nav, footer').length)
+            ? domNodesInOrder($(headerRegion)[0]).filter(candidate => {
+              if (!isStoryContainerNode($, candidate)) return false;
+              if ($(candidate).closest('aside, nav, footer').length) return false;
+              if ($(candidate).is('section') && !$(candidate).is(STORY_CONTAINER_SELECTOR)
+                && $(candidate).text().replace(/\s+/g, ' ').trim().length < NEAR_EMPTY_BODY_CHARS) {
+                return false;
+              }
+              return true;
+            })
             : [];
-          if ($(next).is(STORY_CONTAINER_SELECTOR) && regionContainers[0] === next
+          if ($(next).is(STORY_CONTAINER_SELECTOR)
+            && regionContainers.length === 1 && regionContainers[0] === next
             && !interveningBefore($, el, next)) return next;
         }
         return undefined;
@@ -782,7 +788,7 @@ function resolveStoryDecision(
         && /^\/amp\//i.test(requested.pathname)
         && !isAmpPath(canonical.pathname)
         && ampTail.length > 0
-        && (canonical.pathname === `/${ampTail}` || canonical.pathname.endsWith(`/${ampTail}`));
+        && canonical.pathname === `/news/${ampTail}`;
       if (ampCanonicalAlias) return false;
     } catch {
       return false;
@@ -792,6 +798,14 @@ function resolveStoryDecision(
       && nodes.some(node => nodeBoundToStory(node, canonicalUrl, baseUrl)
         && storyNodeHeadline(node) === docTitleKey);
   })();
+  const corroboratedLeadTitles = new Set<string>();
+  identity.boundNodes.forEach(node => {
+    const title = storyNodeHeadline(node);
+    if (title) corroboratedLeadTitles.add(title);
+  });
+  if (canonicalUrl && requestedUrl && canonicalUrl === requestedUrl && identity.documentTitleKey) {
+    corroboratedLeadTitles.add(identity.documentTitleKey);
+  }
   const matched = new Map<any, { key: string; text: string }>();
   for (const [owner, headline] of articleHeadlines) {
     const exact = headline.all
@@ -860,7 +874,8 @@ function resolveStoryDecision(
   const bodySubheadingClaims = [...articleHeadlines.values()].some(headline =>
     headline.all.some(entry => entry.key !== headline.key
       && !entry.preBody
-      && identity.independentTitles.has(entry.key)));
+      && identity.independentTitles.has(entry.key)
+      && ![...articleHeadlines.values()].some(owner => owner.key === entry.key)));
   let decision: LeadDecision;
   if (canonicalConflict) {
     decision = { kind: 'conflict', evidence: conflictEvidenceFor(expectedTitleKey) };
@@ -869,11 +884,14 @@ function resolveStoryDecision(
       || unownedClaims.some(claim => claim.key === key)
       || [...articleHeadlines.values()].some(headline =>
         headline.key === key || headline.all.some(entry => entry.key === key));
-    const pageTitleClaims = [...new Set([
-      identity.documentTitleKey,
-      identity.ogTitleKey,
-    ].filter(title => !!title && claimedByPage(title)))];
-    const pagePrimary = pageTitleClaims.length === 1 ? pageTitleClaims[0] : undefined;
+    const agreedPageTitle = identity.documentTitleKey && identity.ogTitleKey
+      && identity.documentTitleKey === identity.ogTitleKey
+      && claimedByPage(identity.documentTitleKey)
+      ? identity.documentTitleKey
+      : undefined;
+    const pagePrimary = agreedPageTitle && corroboratedLeadTitles.has(agreedPageTitle)
+      ? agreedPageTitle
+      : undefined;
     const otherIndependentOwner = [...matched].some(([_owner, entry]) =>
       entry.key !== identity.expectedTitleKey && identity.independentTitles.has(entry.key));
     let primaryKey: string | undefined;
@@ -951,10 +969,10 @@ function resolveStoryDecision(
   }
   const expectedUnresolved = new Set((expected?.unresolved ?? []).map(storyTitleKey).filter(Boolean));
   if (expectedUnresolved.size && decision.kind !== 'conflict') {
-    const independentResolved = [...expectedUnresolved].filter(key => identity.independentTitles.has(key));
+    const independentResolved = [...expectedUnresolved].filter(key => corroboratedLeadTitles.has(key));
     if (decision.kind === 'resolved') {
       if (!(expectedUnresolved.has(decision.info.headline)
-        && identity.independentTitles.has(decision.info.headline))) {
+        && corroboratedLeadTitles.has(decision.info.headline))) {
         decision = { kind: 'conflict', evidence: { siblings: [], unresolved: [...expectedUnresolved] } };
       }
     } else {
@@ -999,26 +1017,14 @@ function resolveStoryDecision(
   const expectedSiblings = new Set((expected?.siblings ?? []).map(storyTitleKey).filter(Boolean));
   if (expectedSiblings.size) {
     if (decision.kind === 'resolved') {
-      const leadOwner = (decision.info.lead as any)[0] ?? decision.info.lead;
-      const topKey = articleHeadlines.get(leadOwner)?.key;
-      const contradictory = !!topKey && topKey !== decision.info.headline
-        && expectedSiblings.has(topKey) && !identity.independentTitles.has(decision.info.headline);
-      return expectedSiblings.has(decision.info.headline) || contradictory ? { kind: 'conflict' } : decision;
+      return expectedSiblings.has(decision.info.headline) ? { kind: 'conflict' } : decision;
     }
     if (decision.kind === 'conflict') return decision;
     const positivelyIdentified = matched.size > 0;
     const matchesExpectedSibling = (entry: { key: string }) => expectedSiblings.has(entry.key);
-    // A lower-level match alone (e.g. a related-story heading) cannot
-    // override the competing article's own headline. A real kicker may be
-    // shared: allow an independently declared lead beneath it.
-    const contradictoryOwner = [...matched].some(([owner, match]) => {
-      const top = articleHeadlines.get(owner)!;
-      return top.key !== match.key && expectedSiblings.has(top.key)
-        && !identity.independentTitles.has(match.key);
-    });
-    let siblingOnPage = contradictoryOwner || (positivelyIdentified
+    let siblingOnPage = positivelyIdentified
       ? [...matched.values()].some(matchesExpectedSibling)
-      : [...articleHeadlines.values()].some(headline => headline.all.some(matchesExpectedSibling)));
+      : [...articleHeadlines.values()].some(headline => headline.all.some(matchesExpectedSibling));
     if (!siblingOnPage && !positivelyIdentified) {
       const declaredTitles = [
         $('head title').first().text(),
@@ -1032,7 +1038,22 @@ function resolveStoryDecision(
         });
       }
     }
-    if (siblingOnPage) decision = { kind: 'conflict' };
+    if (siblingOnPage) {
+      decision = { kind: 'conflict' };
+    } else if (decision.kind === 'none') {
+      const visibleLead = positivelyIdentified
+        && [...matched.values()].some(entry => !expectedSiblings.has(entry.key));
+      const structuredLeadBody = identity.boundNodes.some(node => {
+        const body = typeof node['articleBody'] === 'string' ? node['articleBody'].trim() : '';
+        const key = storyNodeHeadline(node);
+        return body.length >= MIN_ARTICLE_BODY_CHARS
+          && !!key
+          && !expectedSiblings.has(key)
+          && (!expectedTitleKey || key === expectedTitleKey
+            || key === identity.documentTitleKey || key === identity.ogTitleKey);
+      });
+      if (!visibleLead && !structuredLeadBody) decision = { kind: 'conflict' };
+    }
   }
   return decision;
 }
