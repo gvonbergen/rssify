@@ -123,7 +123,7 @@ Override per site
 with
 `{"extract": {"enginePriority": ["plain", "camofox"]}}` in the site's
 config_json. Feed discovery (index/listing pages) is not part of the cascade —
-it always stays on the `engine` setting (Google News feed discovery is
+it always stays on the `engine` setting (Google Alerts Atom feed discovery is
 hardcoded plain HTTP). Generic sites additionally run **sitemap-first
 discovery over explicitly selected sitemap sources**. At add time the app
 inventories every advertised sitemap source (robots.txt `Sitemap:` URLs plus
@@ -303,7 +303,7 @@ unselected candidates). `--dry-run`
 previews without writing, and `--sitemap-url <url>` (repeatable) saves explicit
 URLs instead of reading robots.txt. A failed or empty read never erases valid
 persisted hints, and discovery modules that cannot use sitemap hints (the
-`youtube-channel` source, Google News topics) are refused with a clear message
+`youtube-channel` source, Google Alerts topics) are refused with a clear message
 before anything is fetched or written. An explicit refresh never approves a
 source on your behalf: refreshed advertised URLs appear in the per-feed
 inventory as unverified/unselected and must be selected in Admin.
@@ -381,7 +381,9 @@ response bodies, or other free-form details.
   link. Enter a topic name and that Atom URL. Alerts URLs submitted under
   **Website** are rejected with guidance to choose **Google Alerts**. This
   uses `rssify gnews add` registration and keeps the source URL out of
-  RSSify's public pages and logs. After registering the first topic, use
+  RSSify's public pages and logs; the CLI registers a topic with
+  `rssify gnews add <topic> <feed-url>`, and `rssify add` refuses private
+  Google Alerts feed URLs. After registering the first topic, use
   **Scrape now** for its first fetch; restart RSSify to pick up the schedule
   for a newly created Google Alerts feed. Google News RSS URLs are not
   supported.

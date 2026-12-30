@@ -42,6 +42,7 @@ without re-reading the whole codebase. Written from the source (verified against
 | `bin/rssify.js` | Launcher; imports `src/cli.ts` |
 | `src/cli.ts` | All CLI commands (commander) |
 | `src/add.ts` | `rssify add` — site registration, dry-run |
+| `src/googleAlerts.ts` | Shared Google Alerts registration (`rssify gnews add` + Admin) and Alerts URL classification |
 | `src/robots.ts` | Add-time robots.txt gate for `rssify add` (parse + decide + `--force` override + `Sitemap:` directive harvest) ([§20b](#20b-srcrobotsts--add-time-robotstxt-gate)) |
 | `src/sitemap-refresh.ts` | `rssify sitemap refresh` — explicit per-feed robots.txt read + `discovery.sitemaps` save and unselected inventory sync for feeds that already exist ([§20c](#20c-srcsitemap-refreshts--explicit-sitemap-hint-refresh)) |
 | `src/delete-article.ts` | `rssify delete-article` — deletes one item row + its own artifacts (tombstone staging, DB-commit rollback) |
@@ -77,14 +78,14 @@ All commands open the DB via `withDb()` (creates config if missing). Invoke:
 
 | Command | Description | Options |
 |---|---|---|
-| `add <url>` | Register a site (new domain: auto-extract; existing domain: add a section). A YouTube channel URL registers an explicit `youtube-channel` source instead (see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)). **New sites require `-n/--name`.** Before any discovery/registration side effect, the add-time robots.txt gate refuses a URL the site's robots.txt disallows (see [§20b](#20b-srcrobotsts--add-time-robotstxt-gate)). | `-n, --name <name>`; `--force` (robots override, add-time only) |
+| `add <url>` | Register a site (new domain: auto-extract; existing domain: add a section). A YouTube channel URL registers an explicit `youtube-channel` source instead (see [§18c](#18c-srcyoutubets--sitesyoutube-channelts--youtube-channels)). A private Google Alerts feed URL (normalized `/alerts/feeds/` path) is refused with redacted guidance to use `rssify gnews add`; public Alerts pages are not blocked. **New sites require `-n/--name`.** Before any discovery/registration side effect, the add-time robots.txt gate refuses a URL the site's robots.txt disallows (see [§20b](#20b-srcrobotsts--add-time-robotstxt-gate)). | `-n, --name <name>`; `--force` (robots override, add-time only) |
 | `rename <site> <name>` | Set site display name (feed `<title>`). | |
 | `list` | Table of sites: sections, schedule, last scrape, status, item count. | |
 | `delay <site> [lower] [upper]` | View/set per-site random scrape-delay band (seconds). | |
 | `limit <site> [n\|none]` | View/set per-site discovery candidate cap (`extract.max`). | |
 | `follow <site> [action]` | View/set pagination-follow: `on \| off \| until404 \| <depth 0-8> \| none`. | |
 | `images <site> [action]` | View/set picture stripping: `on \| off \| none`. Applied at serve time. | |
-| `reprofile <site>` | Re-fetch index, re-detect extraction mode, update saved profile. Skips explicit `youtube-channel` sources (never rewrites their channel config). | |
+| `reprofile <site>` | Re-fetch index, re-detect extraction mode, update saved profile. Skips explicit `youtube-channel` sources (never rewrites their channel config) and Google Alerts (`googlenews`, private Atom feeds). | |
 | `sitemap refresh <site>` | Read the site's robots.txt ONCE on demand and save its advertised `Sitemap:` URLs to the existing feed (`discovery.sitemaps`) — the explicit opt-in for feeds registered before the add-time capture ([§20c](#20c-srcsitemap-refreshts--explicit-sitemap-hint-refresh)). Discovery modules that cannot use hints (`youtube-channel`, googlenews) are refused before any fetch/write; failed/empty reads never erase valid persisted hints. | `--sitemap-url <url>` (repeatable; saves explicit URLs instead of reading robots.txt); `--dry-run` |
 | `reprocess <site>` | Re-clean **stored items from saved raw HTML** (no re-scrape). Updates content hash and title. Dates are checked against the stored `first_seen` with the one-day tolerance: an implausible future `published_at` is reset to `first_seen` (or, on `--refetch`, to the first eligible explicit publisher date) with its explicit provenance cleared, an undated row may be filled from eligible page metadata, and `--refetch` may replace a valid generic date with an eligible explicit publisher date; local reprocess preserves valid stored dates. An eligible verified Google Alerts Atom date is marked explicit only by ingest and is never replaced by reprocess (an out-of-window date is still repaired with its provenance cleared); `gnews repair-dates` only updates unverified legacy dates without granting provenance, because current topic membership and URL cannot prove the original Alert occurrence (legacy rows associated with multiple topics or with conflicting eligible matches in their section are left untouched; other topics' matches are ignored), already-verified dates are preserved, and older rows lacking verified Atom evidence stay unprotected (provenance is never guessed or bulk-marked). For an explicit `youtube-channel` source it never re-cleans stored summaries but instead runs that module's in-place premature-item refresh (`refreshStoredItems` with `explicit: true`, §18c). | `--refetch` (re-fetch pages instead of using raw) |
 | `scrape <site> [section]` | Manual scrape; `<site>` may be `<site>/<section>`. | `--force` |
@@ -416,7 +417,7 @@ isolation and the video-only guard), `test/firecrawl-backend.test.ts` (the
 | `YOUTUBE_CHANNEL_TEMPLATE` | const `'youtube-channel'` | Marker for explicit YouTube channel sources (generic maintenance skips it) |
 | `profileFromSnapshot` | `(opts) → Record<string, unknown>` | Builds a sidecar config from a fetched index page: detects mode, bakes only knobs differing from defaults (so later `defaults.*` changes still govern) |
 | `genericModuleSource` | `(site: string) → string` | Source of the thin generic site module |
-| `reprofileSite` | `(db, config, site, log) → Promise<DiscoveryMode \| 'skipped' \| null>` | Refetches index, re-detects mode, updates saved `config_json` while preserving other per-feed `extract` overrides; `'skipped'` for an explicit `youtube-channel` source; null when nothing changed / no index |
+| `reprofileSite` | `(db, config, site, log) → Promise<DiscoveryMode \| 'skipped' \| null>` | Refetches index, re-detects mode, updates saved `config_json` while preserving other per-feed `extract` overrides; `'skipped'` for an explicit `youtube-channel` source or Google Alerts (`googlenews`); null when nothing changed / no index |
 
 ---
 
@@ -545,8 +546,8 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
    the robots-advertised URLs persisted at add time, else the conventional
    `/sitemap.xml` → `/sitemap_index.xml` → `/wp-sitemap.xml` locations over
    plain HTTP (or via the firecrawl scrape backend when the site's engine is
-   firecrawl — the XML sitemap sources never use the cascade), and Google News
-   feed discovery is hardcoded plain HTTP.
+   firecrawl — the XML sitemap sources never use the cascade), and Google Alerts
+   Atom feed discovery is hardcoded plain HTTP.
 1. **discover** via the site module → candidates (deduped by normalized URL).
 2. **pre-parse skip** (no fetch): listing URLs (paths matching any registered
    section index) and already-known items (sha1 of both slash spellings).
@@ -585,7 +586,7 @@ side (`src/cleanWorker.ts`) runs `cleanHtml` and posts results/errors plus
 | `buildBackends` | re-export from `src/backends/index.ts` | |
 | `DelayBand` | interface | `{ lowerMs; upperMs }` |
 | `delayBandMs` | `(siteConfig, globalDefault) → DelayBand` | Per-site `scrape_delay` wins over `defaults.scrape_delay`; ms conversion |
-| `withRateLimit` | `(backends, band, site, log) → Backends` | Wraps every fetch with a random sleep + latency/status logging; warns on throttling (403/429/503/529, rate-limit text), except article deferrals (`ArticleDeferredError`), which log at info as deferred or as a run-local exhausted skip (no host-cooldown/429 attribution). Also wraps the add-time dry-run backends (§20) — the same pacing the runtime applies |
+| `withRateLimit` | `(backends, band, site, log, privateUrls?) → Backends` | Wraps every fetch with a random sleep + latency/status logging; warns on throttling (403/429/503/529, rate-limit text), except article deferrals (`ArticleDeferredError`), which log at info as deferred or as a run-local exhausted skip (no host-cooldown/429 attribution). When `privateUrls` contains the request URL (Google Alerts feeds at scrape time), logs and failure text replace it with `[private feed URL]`. Also wraps the add-time dry-run backends (§20) — the same pacing the runtime applies |
 | `looksBotGated` | `(html) → boolean` | True when HTML carries a bot-protection marker (`BOT_GATE_MARKERS`: Cloudflare `cf-chl`/`challenge-platform`/etc., DataDome `captcha-delivery`/`datadome`). Only consulted when cleaning fails on the legacy single-engine path — with a cascade the fetch advances to the next engine instead |
 | `looksLikePictureItem` | `(content, text) → boolean` | Picture-item gate: ≥1 `<img>` AND text < 500 chars AND paragraphs ≥80 chars / total < 0.7 |
 | `summarizeParseResults` | `(results, quality) → { newItems; paywalled; pictures; deferred }` | Aggregates per-candidate `ParseOutcome`s into the quality tallies; duplicates, paywalls, picture items and module-declared deferrals never count |
@@ -1044,6 +1045,13 @@ channel feed.
 
 `rssify add <url>` / dashboard "Add a feed" flow:
 
+Before any registration branch, `add()` rejects a recognized private Google
+Alerts feed URL (normalized `/alerts/feeds/` path on `google.com` / `www.google.com`)
+with a redacted validation error pointing to `rssify gnews add`; public
+`/alerts` pages are not rejected by this guard. The Admin dashboard also
+rejects Alerts and Google News URLs in Website mode and registers Google Alerts
+synchronously through the shared topic registry.
+
 0. **robots.txt gate (add-time only)**: fetch `<origin>/robots.txt` with the
    actual crawler user agent, evaluate the URL's path+query, and follow its
    redirect chain checking every origin/target — a `denied` result at any hop
@@ -1101,9 +1109,9 @@ gate and the Mode-A snapshot fetch keep their own (unpaced) one-shot fetches.
 | `dryRun` | `(opts) → Promise<{ candidates; article }>` | Discovers + parses the first valid candidate (up to 3 tries). It writes no site/section/content state and no module files, but a sample that receives a publisher `429` persists the shared per-host article cooldown in the DB (Retry-After or the 5 s default). Discovery candidates are filtered by the effective URL blacklist/skip patterns before sampling; `opts.minCandidates` is checked against all discovered candidates BEFORE any article parse (new-site adds require 3, so under-count failures never spend provider credits on sampling). Each candidate is tried across `opts.articleEngines` in configured order. A module-declared deferral (`Article.skip`) moves on to the next candidate; when every inspected candidate was module-deferred it throws `DryRunDeferredError` (registration still succeeds, logged as "indexed once playable"). A publisher article deferral (`ArticleDeferredError`) emits `candidate-parse-failed` with its projected failure fields, moves to the next candidate, and — if no candidate validates — ends in `SampleParseError` (never `DryRunDeferredError`). For `youtube-channel` it resolves transcript + LLM calls (the add-time best-effort check), so AI calls may occur. `opts.onEvent` receives redacted progress events. |
 | `DryRunDeferredError` | class | Thrown by `parseFirstValid` when every inspected dry-run candidate was deferred by the source module itself via `Article.skip` (an upcoming premiere/stream) — not a configuration error, so `youtubeChannelAdd` reports it without a failure warning; publisher `429` deferrals instead end in `SampleParseError` with the bounded `lastSample` failure |
 | `AddResult` | interface | `{ site; section; newDomain; log; sitemapSources? }` — `sitemapSources` is the persisted add-time inventory after the source cap |
-| `add` | `(db, config, url, name?, opts?: { force?: boolean; onLog?: (line: string) => void; onEvent?: (event: AddEvent) => void }) → Promise<AddResult>` | Main registration entry; `opts.force` is the explicit add-time robots override (never persisted); `opts.onLog` receives every progress line as it is produced (the admin "Add feed" launch reports them while the add runs; the CLI passes nothing and keeps the live stderr echo); `opts.onEvent` receives structured progress events for telemetry sinks (the Admin dashboard logs them redacted through the application logger); thrown failures are reduced to `addFailureDetails` before telemetry |
+| `add` | `(db, config, url, name?, opts?: { force?: boolean; onLog?: (line: string) => void; onEvent?: (event: AddEvent) => void }) → Promise<AddResult>` | Main registration entry; rejects recognized private Google Alerts feed paths with redacted guidance to use `rssify gnews add`; `opts.force` is the explicit add-time robots override (never persisted); `opts.onLog` receives every progress line as it is produced (the admin "Add feed" launch reports them while the add runs; the CLI passes nothing and keeps the live stderr echo); `opts.onEvent` receives structured progress events for telemetry sinks (the Admin dashboard logs them redacted through the application logger); thrown failures are reduced to `addFailureDetails` before telemetry |
 | `YOUTUBE_CHANNEL_MODULE` | const | `'sites/youtube-channel.ts'` — module for every channel site |
-| `detectYouTubeChannelUrl` | `(url) → { channelId: string \| null; handle: string \| null } \| null` | Known channel parts for a `youtube.com` channel page (`/channel/UC…`, `/@handle`, …); null otherwise |
+| `detectYouTubeChannelUrl` | `(url) → { channelId: string \| null; handle: string \| null } \| null` | Exact `youtube.com` channel-root shapes `/channel/UC…` (22-char id) and `/@handle`, with optional trailing slash; any extra path or other YouTube URL returns null |
 | `isYouTubeVideoUrl` | `(url) → boolean` | True for a single watch/shorts/embed/live video URL (rejected by `add`) |
 
 Both modes also give dry-run article parses the same per-host article 429
@@ -1182,7 +1190,7 @@ modules included).
 
 | Export | Notes |
 |---|---|
-| `GOOGLENWS_MODULE` | const `'sites/googlenews.ts'` — the shared Google News module path |
+| `GOOGLENWS_MODULE` | const `'sites/googlenews.ts'` — the shared Google Alerts module path |
 | `classifySitemapConsumer(site)` | Classifies the discovery from the site row (module path + `template` marker — the same markers reprofile/reprocess use): `generic` (add-time inventory consumes hints as candidates; runtime scrapes only selected inventory rows), `youtube-channel` / `googlenews` (Atom-feed discovery — hints can never apply; REFUSED before any fetch/write), `custom` (hints saved, consumed only if the module's `discover()` reads `discovery.sitemaps` itself); every verdict carries a clear note for the CLI report |
 | `validateExplicitSitemapUrls(urls)` | `--sitemap-url` values with the robots-harvest rules (absolute http(s) only, `normalizeUrl`ded, deduped, document order); throws listing every invalid value |
 | `refreshSiteSitemaps(db, config, site, opts)` | The command logic: `{ sitemapUrls?, dryRun?, fetchImpl? }` → `SitemapRefreshOutcome` (`updated` / `unchanged` / `dry-run` / `nothing-found` / `no-file` / `fetch-failed` / `unsupported`). Failed/empty auto-detection NEVER erases valid persisted hints; an identical set leaves the config untouched (no churn write) but still syncs unselected inventory rows; throws `no such site` for unknown identifiers |
