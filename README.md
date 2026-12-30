@@ -246,7 +246,8 @@ rename and metadata commit, and process termination during a refresh is not
 crash-recovered. Replacement is refused when effective file access cannot be
 verified and preserved, including POSIX ACLs and direct SELinux/security
 labels, on supported local Linux filesystems; this verification requires Linux
-with `getfacl` (provided by the `acl` package in the Docker image), and
+with `getfacl`/`getfattr` (provided by the `acl` and `attr` packages in the
+Docker image), and
 replacement is refused for unsupported/indeterminate storage or when
 equivalence cannot be established (including on native macOS).
 

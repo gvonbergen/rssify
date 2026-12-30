@@ -11,8 +11,8 @@ npm test
 ```
 
 The refetch replacement tests require Linux with `getfacl`/`setfacl` from the
-`acl` package (`sudo apt-get install acl`), as provisioned by the CI workflow
-and the Docker image. Native macOS replacement is refused without that ACL
+`acl` package and `getfattr` from the `attr` package (`sudo apt-get install acl
+attr`), as provisioned by the CI workflow and the Docker image. Native macOS replacement is refused without that ACL
 probe, so run these tests on Linux or in the container.
 
 `npm test` sets `TZ=UTC` so cron and date assertions are deterministic and unsets any inherited `ADMIN_PASSWORD` so file-mode admin tests use their temporary fixtures. Tests use temporary directories and in-memory/mock HTTP boundaries. They do not read the repository's `.env`, `config.yaml`, `data/`, or logs, make external network calls, or leave state behind.

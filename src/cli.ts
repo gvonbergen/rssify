@@ -801,7 +801,31 @@ program
       }
       const log: Logger = siteLogger(site);
       const band = delayBandMs(siteCfg, config.defaults.scrape_delay);
-      const backends = withRateLimit(buildBackends(config, log), band, site, log);
+      const rawBackends = buildBackends(config, log);
+      const backends = withRateLimit(rawBackends, band, site, log);
+      let captureObservation: { status: number | null; finalUrl: string | null } | null = null;
+      const plainCapture = new PlainBackend(config.backends.plain);
+      const camofoxCapture = new CamofoxBackend(config.backends.camofox);
+      const captureBase: Backends = {
+        ...rawBackends,
+        plain: {
+          ...rawBackends.plain,
+          async fetch(url, opts) {
+            const result = await plainCapture.fetchDocument(url, opts);
+            captureObservation = { status: result.status, finalUrl: result.finalUrl };
+            return result.html;
+          },
+        },
+        camofox: {
+          ...rawBackends.camofox,
+          async fetch(url, opts) {
+            const result = await camofoxCapture.fetchDocument(url, opts);
+            captureObservation = { status: result.status, finalUrl: result.finalUrl };
+            return result.html;
+          },
+        },
+      };
+      const captureBackends = withRateLimit(captureBase, band, site, log);
       let changed = 0;
       let same = 0;
       let failed = 0;
@@ -809,6 +833,7 @@ program
         let raw: string;
         let expectedRaw: RawSnapshot | undefined;
         let localRawSnapshot: ExistingRawSnapshot | undefined;
+        let observedCapture: { status: number | null; finalUrl: string | null } | null = null;
         let backfilledRaw = false;
         const recordedRawPath = row.raw_path;
         const engine = opts.refetch ? config.defaults.engine : null;
@@ -823,8 +848,24 @@ program
               continue;
             }
           }
+          const existingCaptureFetch = Boolean(recordedRawPath && expectedRaw && expectedRaw.version !== null);
           try {
-            raw = await fetchRawArticle(backends, engine as string, row.url);
+            if (existingCaptureFetch) {
+              captureObservation = null;
+              raw = await fetchRawArticle(captureBackends, engine as string, row.url);
+              observedCapture = captureObservation;
+              if (
+                observedCapture &&
+                observedCapture.status !== null &&
+                (observedCapture.status < 200 || observedCapture.status >= 400)
+              ) {
+                failed++;
+                console.log(`FAIL refetched target status ${observedCapture.status} ${row.url}`);
+                continue;
+              }
+            } else {
+              raw = await fetchRawArticle(backends, engine as string, row.url);
+            }
             if (!recordedRawPath && engine !== 'firecrawl') {
               const dataDir = resolve(ROOT, config.storage.data_dir, site);
               const rawFileName = `${row.hash}.raw.html`;
@@ -844,8 +885,7 @@ program
             const msg = e instanceof Error ? e.message : String(e);
             const targetError = e instanceof Error &&
               typeof (e as Error & { status?: unknown }).status === 'number' &&
-              (/^firecrawl (?:target returned|returned no HTML for)/.test(msg) ||
-                /^camofox fetch .* -> \d{3}$/.test(msg));
+              /^firecrawl (?:target returned|returned no HTML for)/.test(msg);
             if (!targetError) throw e;
             failed++;
             console.log(`FAIL ${String(e).slice(0, 160)} ${row.url}`);
@@ -880,10 +920,11 @@ program
           const newContent = cleaned ? withHeroImage(cleaned.content, meta.image, row.url) : null;
           const guarded = opts.refetch && existingRaw !== null;
           if (guarded) {
+            const destinationUrl = observedCapture?.finalUrl || row.url;
             const sameOrigin = (candidate: string | undefined): candidate is string => {
               if (!candidate) return false;
               try {
-                return new URL(candidate).origin === new URL(row.url).origin;
+                return new URL(candidate).origin === new URL(destinationUrl).origin;
               } catch {
                 return false;
               }
@@ -892,7 +933,7 @@ program
               ? meta.canonical
               : sameOrigin(meta.ogUrl)
                 ? meta.ogUrl
-                : row.url;
+                : destinationUrl;
             const equivalentCanonical = (candidate: string): boolean => {
               try {
                 const normalize = (value: string) => normalizeUrl(value).replace(/\/+$/, '');

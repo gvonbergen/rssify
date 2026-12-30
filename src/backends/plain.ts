@@ -79,17 +79,21 @@ export class PlainBackend {
     return res;
   }
 
-  async fetch(url: string, opts?: { headers?: Record<string, string> }): Promise<string> {
+  async fetchDocument(
+    url: string,
+    opts?: { headers?: Record<string, string> },
+  ): Promise<{ html: string; status: number; finalUrl: string }> {
     const res = await this.request(url, opts);
-    const ct = res.headers.get('content-type') ?? '';
-    if (!ct.includes('html') && !ct.includes('text')) {
-      // Not HTML; still return whatever text we can.
-    }
     try {
-      return await res.text();
+      const html = await res.text();
+      return { html, status: res.status, finalUrl: res.url || url };
     } catch (e) {
       throw attachFailureDiagnostic(e, { provider: 'plain', reason: bodyReadFailureReason(e) });
     }
+  }
+
+  async fetch(url: string, opts?: { headers?: Record<string, string> }): Promise<string> {
+    return (await this.fetchDocument(url, opts)).html;
   }
 
   /**

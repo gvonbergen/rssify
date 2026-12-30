@@ -90,16 +90,52 @@ export class CamofoxBackend {
     url: string,
     opts?: CamofoxFetchOpts,
   ): Promise<{ html: string; status: number | null }> {
+    const result = await this.fetchStatusResult(url, opts, false);
+    return { html: result.html, status: result.status };
+  }
+
+  async fetchDocument(
+    url: string,
+    opts?: CamofoxFetchOpts,
+  ): Promise<{ html: string; status: number | null; finalUrl: string }> {
+    const result = await this.fetchStatusResult(url, opts, true);
+    return {
+      html: result.html,
+      status: result.status,
+      finalUrl: result.finalUrl ?? url,
+    };
+  }
+
+  private async fetchStatusResult(
+    url: string,
+    opts: CamofoxFetchOpts | undefined,
+    includeFinalUrl: boolean,
+  ): Promise<{
+    html: string;
+    status: number | null;
+    finalUrl?: string | null;
+    throttlePublished?: boolean;
+  }> {
     let lastErr: unknown;
     const runDispatch = opts?.dispatchGate ?? (<T>(start: () => Promise<T>) => start());
     const articleCall = opts?.dispatchGate !== undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const result = (await runDispatch(() =>
-          this.fetchOnce(url, opts, true) as Promise<
-            string | { html: string; status: number | null; throttlePublished?: boolean }
+          this.fetchOnce(url, opts, true, includeFinalUrl) as Promise<
+            string | {
+              html: string;
+              status: number | null;
+              finalUrl?: string | null;
+              throttlePublished?: boolean;
+            }
           >,
-        )) as { html: string; status: number | null; throttlePublished?: boolean };
+        )) as {
+          html: string;
+          status: number | null;
+          finalUrl?: string | null;
+          throttlePublished?: boolean;
+        };
         if (articleCall && result.status === 429) {
           const err = new Error(`camofox fetch ${url} -> 429`) as Error & {
             status?: number;
@@ -127,7 +163,15 @@ export class CamofoxBackend {
     url: string,
     opts?: CamofoxFetchOpts,
     wantStatus = false,
-  ): Promise<string | { html: string; status: number | null; throttlePublished?: boolean }> {
+    wantFinalUrl = false,
+  ): Promise<
+    string | {
+      html: string;
+      status: number | null;
+      finalUrl?: string | null;
+      throttlePublished?: boolean;
+    }
+  > {
     // camofox-browser v1.13+ requires sessionKey (a tab-group identifier; any
     // label works) alongside userId — we reuse user_id as the group label.
     const tab = (await this.request('POST', '/tabs', {
@@ -149,7 +193,7 @@ export class CamofoxBackend {
       const js =
         opts?.evaluateJs ??
         (wantStatus
-          ? `(() => { const nav = performance.getEntriesByType('navigation')[0]; return { status: nav && typeof nav.responseStatus === 'number' ? nav.responseStatus : null, html: document.documentElement.outerHTML }; })()`
+          ? `(() => { const nav = performance.getEntriesByType('navigation')[0]; return { status: nav && typeof nav.responseStatus === 'number' ? nav.responseStatus : null, url: typeof location !== 'undefined' ? location.href : null, html: document.documentElement.outerHTML }; })()`
           : 'return document.documentElement.outerHTML;');
       const expression = js.trim().replace(/^return\s+/, '').replace(/;\s*$/, '');
       const evalRes = (await this.request('POST', `/tabs/${tabId}/evaluate`, {
@@ -162,18 +206,29 @@ export class CamofoxBackend {
       const val = evalRes.result ?? evalRes.value;
       if (wantStatus) {
         if (val && typeof val === 'object') {
-          const v = val as { html?: unknown; status?: unknown };
-          const result = {
+          const v = val as { html?: unknown; status?: unknown; url?: unknown };
+          const result: {
+            html: string;
+            status: number | null;
+            finalUrl?: string | null;
+          } = {
             html: typeof v.html === 'string' ? v.html : String(v.html ?? ''),
             status: typeof v.status === 'number' ? v.status : null,
           };
+          if (wantFinalUrl) {
+            result.finalUrl = typeof v.url === 'string' && v.url ? v.url : null;
+          }
           if (result.status === 429 && opts?.dispatchGate !== undefined && opts?.onPublisherThrottle) {
             const published = await opts.onPublisherThrottle(url).catch(() => false);
             return { ...result, throttlePublished: published };
           }
           return result;
         }
-        return { html: String(val ?? ''), status: null };
+        return {
+          html: String(val ?? ''),
+          status: null,
+          ...(wantFinalUrl ? { finalUrl: null } : {}),
+        };
       }
       if (typeof val === 'string') return val;
       if (val && typeof val === 'object' && 'html' in (val as object)) {
