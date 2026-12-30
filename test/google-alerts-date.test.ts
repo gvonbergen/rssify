@@ -838,7 +838,7 @@ for (const testCase of incompleteEvidenceCases) {
         res.end(`<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Alert headline</title><link href="${articleUrl}"/><published>${feedDate}</published></entry></feed>`);
         return;
       }
-      res.statusCode = 'secondStatus' in testCase ? testCase.secondStatus : 200;
+      res.statusCode = 'secondStatus' in testCase ? (testCase.secondStatus ?? 200) : 200;
       res.end(testCase.secondFeed);
     });
     try {
