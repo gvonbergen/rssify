@@ -456,15 +456,15 @@ isolation and the video-only guard), `test/firecrawl-backend.test.ts` (the
 |---|---|---|
 | `ParsedMetadata` | interface | `{ title?; author?; publishedAt?; explicitPublishedAtCandidates?: string[]; image?; canonical?; ogUrl? }` |
 | `CleanResult` | interface | `{ content: string; text: string }` |
-| `ExpectedStory` | interface | `{ title?: string; siblings?: string[] }` — requested/stored story identity plus known sibling headlines from earlier attempts |
+| `ExpectedStory` | interface | `{ title?: string; siblings?: string[]; unresolved?: string[] }` — requested/stored story identity plus known sibling headlines and unresolved competing story titles carried from earlier attempts |
 | `CleanOpts` | interface | `{ adMarkers?: string[]; boilerplateMarkers?: string[]; expectedStory?: ExpectedStory; log?: JsdomWarningSink }` |
 | `JsdomWarningSink` | interface | `{ warn(fields, msg) }` — minimal pino-shaped sink the jsdom warning router needs (tests pass a capturing fake) |
 | `openAttributedDom` | `(html, url, sink = logger) → JSDOM` | JSDOM with a virtual console routing recoverable `jsdomError`s — e.g. "Could not parse CSS stylesheet" — to the RSSify logger WITH the page URL and truncated offending-CSS snippet instead of jsdom's bare `console.error`; non-fatal. Every `new JSDOM` in the app builds through here |
 | `stripImages` | `(html) → string` | Text-only mode: removes `<picture>` wrappers, `<img>`, `<figcaption>` (caption without picture = noise) and now-empty `<figure>`/`<div>` wrappers (regex; used at serve time for `ignore_images`) |
 | `stripPrintBoilerplate` | `(html) → string` | Removes print-header/"An article from" paragraphs, breadcrumbs, footers, nav |
 | `stripAdBlocks` | `(html, markers: string[]) → string` | Removes whole blocks (any of div/section/article/…/p/span/a) whose own text (≤600 chars) contains a marker phrase; length guard protects real bodies |
-| `cleanHtml` | `(rawHtml, baseUrl, opts?) → CleanResult \| null` | Resolves story identity before extraction: on clearly labeled multi-story pages it scopes to the identified lead and removes unrelated sibling containers, while a story conflict (an ambiguous multi-match page, an incomplete identified lead beside an unrelated sibling, a page positively identifying a different story, or a conflict with `opts.expectedStory`) returns null so the caller can try another engine. Then runs `revealInlineHiddenContent` (neutralizes inline `visibility:hidden` reveal-clamps that would make Readability drop the real body), JSDOM + `@mozilla/readability` → content, `stripPrintBoilerplate` + optional `stripBoilerplateBlocks` + optional `stripAdBlocks`. When the primary result is missing, junk-classified (§10b), or near-empty (< 200 chars), second-chance recoveries run: (1) re-run Readability scoped to the raw page's largest `<article>` element (accepted only if the recovered body is non-junk and fuller than a merely-near-empty primary), then (2) sanitize an article-typed JSON-LD `articleBody` (≥ 200 chars) into plain `<p>` paragraphs (never replaces a picture-item-shaped primary; rejects nodes bound to a different/sibling story). Recovered content passes the same stripper chain. CSS errors are routed per-URL (non-fatal) and windows closed eagerly; long-lived loops use the worker front end `cleanHtmlAsync` (§10c) |
-| `inspectStory` | `(rawHtml, baseUrl, expected?) → { title?; siblings: string[] } \| null` | Extracts the identified lead headline and sibling container headlines from a page for story-aware cascade evidence |
+| `cleanHtml` | `(rawHtml, baseUrl, opts?) → CleanResult \| null` | Resolves story identity before extraction: on clearly labeled multi-story pages it scopes to the identified lead and removes unrelated sibling containers (and their headings), while a story conflict (an ambiguous multi-match page, an incomplete identified lead beside an unrelated sibling, a page positively identifying a different story, a canonical/AMP contradiction, or a conflict with `opts.expectedStory` siblings, unresolved claims, or non-independent lower heading) returns null so the caller can try another engine. A retry whose identity is positively established only by corroborated JSON-LD `articleBody` renders exactly that verified body and never falls back to unrelated DOM extraction. Then runs `revealInlineHiddenContent` (neutralizes inline `visibility:hidden` reveal-clamps that would make Readability drop the real body), JSDOM + `@mozilla/readability` → content, `stripPrintBoilerplate` + optional `stripBoilerplateBlocks` + optional `stripAdBlocks`. When the primary result is missing, junk-classified (§10b), or near-empty (< 200 chars), second-chance recoveries run: (1) re-run Readability scoped to the raw page's largest `<article>` element (accepted only if the recovered body is non-junk and fuller than a merely-near-empty primary), then (2) sanitize an article-typed JSON-LD `articleBody` (≥ 200 chars) into plain `<p>` paragraphs (never replaces a picture-item-shaped primary; rejects nodes bound to a different/sibling story). Recovered content passes the same stripper chain. CSS errors are routed per-URL (non-fatal) and windows closed eagerly; long-lived loops use the worker front end `cleanHtmlAsync` (§10c) |
+| `inspectStory` | `(rawHtml, baseUrl, expected?) → { title?; siblings: string[]; unresolved?: string[] } \| null` | Extracts story-aware cascade evidence: the identified lead headline and sibling competing headlines on resolution, or conflict evidence (a page primary with its siblings, or the competing unresolved titles) on conflict; null when no story decision applies |
 | `storyTitleKey` | `(value) → string` | Normalizes story titles (NFC, whitespace-collapsed, lowercased) for identity comparison |
 | `revealInlineHiddenContent` | `(html) → string` | Parsed-DOM pre-pass: drops `visibility:hidden` (optional `!important`) declarations from element `style` attributes (declaration-boundary exact, so sibling `content-visibility`/`backface-visibility` are untouched). Neutralizes SSR "reveal clamp" containers (e.g. The Paypers Nuxt site) so Readability's `_isProbablyVisible` does not drop the real body before scoring; script bodies, comments, and onclick handlers (text nodes in the DOM) can never be corrupted |
 | `absolutize` | `(html, baseUrl) → string` | Resolves relative `src/href/srcset` to absolute |
@@ -472,7 +472,7 @@ isolation and the video-only guard), `test/firecrawl-backend.test.ts` (the
 | `stripBoilerplateBlocks` | `(html, markers) → string` | Removes short (< 600 chars, < half the document text) boilerplate blocks matching `defaults.boilerplate_markers` / `extract.boilerplateMarkers` — consent banners, "Preferred Sources" widgets, "Advt" labels, app promos, © footer plates, related-content tails; long article text is never touched |
 | `withHeroImage` | `(content, imageUrl, baseUrl) → string` | Restores the source-declared hero (og:image/JSON-LD) as a `<figure>` right after `<body>` when the cleaned article has no in-body image; http(s) URLs only, relative URLs absolutized; fragments get the figure prepended |
 | `textFromHtml` | `(html) → string` | Plain-text extraction from cleaned HTML |
-| `extractMetadata` | `(rawHtml, url, opts?) → ParsedMetadata` | JSON-LD (prefers Article/NewsArticle/BlogPosting over BreadcrumbList; parsed leniently — raw control characters inside string literals are repaired in one bounded pass instead of discarding the block) → OG/Twitter (incl. `og:article:published_time`) → `<time>` → visible-text date fallback; canonical + og:url. Honors `opts.expectedStory`: returns empty metadata on a story conflict, excludes sibling story containers, OG/Twitter declarations, URLs, and JSON-LD nodes that belong to another story. Also records `explicitPublishedAtCandidates` from the primary article JSON-LD `datePublished` string and page-head Open Graph publication tags, rejecting non-date placeholders; ordinary inference otherwise unchanged, except dates from a primary article-typed JSON-LD node that declares a different story (matching fetched URL or effective canonical, with trailing-slash twin equivalence) are skipped |
+| `extractMetadata` | `(rawHtml, url, opts?) → ParsedMetadata` | JSON-LD (prefers Article/NewsArticle/BlogPosting over BreadcrumbList; parsed leniently — raw control characters inside string literals are repaired in one bounded pass instead of discarding the block) → OG/Twitter (incl. `og:article:published_time`) → `<time>` → visible-text date fallback; canonical + og:url. Honors `opts.expectedStory`: returns empty metadata on a story conflict, excludes sibling story containers and headings, OG/Twitter declarations, URLs, and JSON-LD nodes that belong to another story, scopes date fallbacks to the resolved lead, and uses the resolved lead headline as the title. Also records `explicitPublishedAtCandidates` from the primary article JSON-LD `datePublished` string and page-head Open Graph publication tags, rejecting non-date placeholders; ordinary inference otherwise unchanged, except dates from a primary article-typed JSON-LD node that declares a different story (matching fetched URL or effective canonical, with trailing-slash twin equivalence) are skipped |
 | `hasConflictingJsonLdStory` | `(rawHtml, identityUrls) → boolean` | Checks only the first article-typed JSON-LD node against the verified identity URLs (exact or trailing-slash twin), reading both `url` and `mainEntityOfPage` (string or `@id`); unused and site-level JSON-LD nodes never trigger a conflict |
 | `parseJsonLdLenient` | `(txt) → unknown \| undefined` | Strict `JSON.parse` first; on failure, ONE bounded repair pass escaping raw control characters inside JSON string literals (string-boundary aware; short escapes for `\n\r\t\b\f`, `\uXXXX` otherwise), then re-parse; any other malformation stays discarded (undefined) |
 
@@ -649,11 +649,12 @@ content), the next engine in `cascade.engines` is re-fetched via `refetch`
 and the attempt repeats; a weak body on the final attempt is stored (flagged
 weak) when the list is exhausted, and the winning attempt feeds
 title/date/metadata downstream. Story identity is carried across attempts
-(`expectedStory`: candidate title plus `inspectStory` lead/sibling evidence);
-clean/metadata rejections due to a conflicting or sibling story prevent that
-attempt from being stored, so exhausting the cascade on a rejection throws
-instead of publishing a mismatched body. Sibling titles are filtered from the final
-title. Page dates are taken from the first eligible candidate (≤ `first_seen + 1 day`)
+(`expectedStory`: candidate title plus `inspectStory` lead/sibling/unresolved
+competing-story evidence); clean/metadata rejections due to a conflicting or
+sibling story prevent that attempt from being stored, so exhausting the cascade
+on a rejection throws instead of publishing a mismatched body. A verified
+structured-only retry body is stored together with its owned headline, and
+sibling titles are filtered from the final title. Page dates are taken from the first eligible candidate (≤ `first_seen + 1 day`)
 among the Atom `publishedAtOverride`, the winning attempt's date (module explicit,
 or for `publishedAtDerived` recomputed from the winning scoped metadata with
 `choosePublishedDate`), explicit metadata candidates, ordinary metadata and the
@@ -669,14 +670,15 @@ re-deriving a generic-parsed date).
    + `stripAdBlocks` + `textFromHtml`; raw path (Firecrawl/camofox/plain) → `cleanHtmlAsync(raw, url, { adMarkers,
    boilerplateMarkers, expectedStory, log })` (worker-threaded, §10c; jsdom CSS
    warnings attributed to the URL), with `inspectStory` updating expected
-   lead/sibling evidence for later attempts. Near-empty, junk-classified, or
+   lead/sibling/unresolved evidence for later attempts. Near-empty, junk-classified, or
    story-rejected cleaned bodies advance the cascade (step 2 repeats through
    `refetch`).
 3. **Paywall filter** (before any insert): if `extract.paywall_markers` non-empty
    and the cleaned plain text contains any marker → returns
    `{ inserted: 0, paywalled: true }` (never stored, not counted as failure).
-4. Field precedence: module explicit > `extractMetadata` > hint > `Untitled`;
-   known sibling titles are excluded from each candidate title. The stored date
+4. Field precedence: the cleaned story's owned headline > module explicit >
+   `extractMetadata` > hint > `Untitled`; known sibling titles are excluded
+   from each candidate title. The stored date
    is the first eligible candidate (≤ `first_seen + 1 day`) among the Atom
    `publishedAtOverride`, the winning attempt's date (module explicit, or
    recomputed from the winning scoped metadata when `publishedAtDerived`),
