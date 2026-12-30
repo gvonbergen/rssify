@@ -12,6 +12,18 @@ import {
  * not raw CDP: POST /tabs creates a tab, POST /tabs/:id/evaluate runs JS to
  * grab `document.documentElement.outerHTML`, DELETE /tabs/:id cleans up.
  */
+function sameNavigationDocument(a: string, b: string): boolean {
+  try {
+    const ua = new URL(a);
+    const ub = new URL(b);
+    ua.hash = '';
+    ub.hash = '';
+    return ua.toString() === ub.toString();
+  } catch {
+    return false;
+  }
+}
+
 export class CamofoxBackend {
   name = 'camofox';
   cfg: BackendCamofoxConfig;
@@ -190,7 +202,9 @@ export class CamofoxBackend {
       // When wantStatus, the expression returns { status, html }: the real
       // HTTP status of the loaded page comes from the navigation timing entry
       // (Firefox 111+/Chrome 109+); null if the engine can't expose it.
-      const statusExpr = `const nav = performance.getEntriesByType('navigation')[0]; return { status: nav && typeof nav.responseStatus === 'number' ? nav.responseStatus : null, ${wantFinalUrl ? "url: typeof location !== 'undefined' ? location.href : null, " : ''}html: document.documentElement.outerHTML };`;
+      const statusExpr = wantFinalUrl
+        ? `const nav = performance.getEntriesByType('navigation')[0]; const navUrl = nav && typeof nav.name === 'string' && nav.name ? nav.name : null; const locationUrl = typeof location !== 'undefined' ? location.href : null; return { status: nav && typeof nav.responseStatus === 'number' ? nav.responseStatus : null, url: locationUrl, navigationUrl: navUrl, hasNavigation: !!nav, html: document.documentElement.outerHTML };`
+        : `const nav = performance.getEntriesByType('navigation')[0]; return { status: nav && typeof nav.responseStatus === 'number' ? nav.responseStatus : null, html: document.documentElement.outerHTML };`;
       const js =
         opts?.evaluateJs ??
         (wantStatus
@@ -207,7 +221,13 @@ export class CamofoxBackend {
       const val = evalRes.result ?? evalRes.value;
       if (wantStatus) {
         if (val && typeof val === 'object') {
-          const v = val as { html?: unknown; status?: unknown; url?: unknown };
+          const v = val as {
+            html?: unknown;
+            status?: unknown;
+            url?: unknown;
+            navigationUrl?: unknown;
+            hasNavigation?: unknown;
+          };
           const result: {
             html: string;
             status: number | null;
@@ -217,7 +237,19 @@ export class CamofoxBackend {
             status: typeof v.status === 'number' ? v.status : null,
           };
           if (wantFinalUrl) {
-            result.finalUrl = typeof v.url === 'string' && v.url ? v.url : null;
+            const locationUrl = typeof v.url === 'string' && v.url ? v.url : null;
+            const navigationUrl =
+              typeof v.navigationUrl === 'string' && v.navigationUrl ? v.navigationUrl : null;
+            if (navigationUrl) {
+              result.finalUrl =
+                locationUrl && sameNavigationDocument(navigationUrl, locationUrl)
+                  ? locationUrl
+                  : null;
+            } else if (v.hasNavigation === true) {
+              result.finalUrl = null;
+            } else {
+              result.finalUrl = locationUrl;
+            }
           }
           if (result.status === 429 && opts?.dispatchGate !== undefined && opts?.onPublisherThrottle) {
             const published = await opts.onPublisherThrottle(url).catch(() => false);

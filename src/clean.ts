@@ -526,9 +526,9 @@ export function hasConflictingJsonLdStory(rawHtml: string, identityUrls: string[
   }
   const pageUrls = identityUrls.map((u) => normalizeUrl(u));
   if (pageUrls.length === 0) return false;
-  return collectJsonLdNodes($)
-    .filter(isArticleNode)
-    .some((node) => jsonLdDeclaresOtherStory(node, pageUrls));
+  const nodes = collectJsonLdNodes($);
+  const selected = nodes.find(isArticleNode) ?? nodes[0];
+  return selected ? jsonLdDeclaresOtherStory(selected, pageUrls) : false;
 }
 
 function collectJsonLdNodes($: ReturnType<typeof load>): Record<string, unknown>[] {

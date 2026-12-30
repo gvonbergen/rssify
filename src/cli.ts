@@ -926,11 +926,6 @@ program
               continue;
             }
           }
-          if (guarded && hasConflictingJsonLdStory(raw, [row.url])) {
-            failed++;
-            console.log(`FAIL refetched HTML conflicting JSON-LD story ${row.url}`);
-            continue;
-          }
           const cleaned = await cleanHtmlAsync(raw, row.url, { adMarkers, boilerplateMarkers, log });
           const meta = extractMetadata(raw, row.url);
           const newContent = cleaned ? withHeroImage(cleaned.content, meta.image, row.url) : null;
@@ -982,6 +977,27 @@ program
             if (!trustedCanonical || !equivalentCanonical(trustedCanonical)) {
               failed++;
               console.log(`FAIL refetched HTML canonical mismatch ${row.url}`);
+              continue;
+            }
+            const identityUrls = new Set<string>();
+            const addIdentityUrl = (value: string): void => {
+              try {
+                const base = new URL(normalizeUrl(value));
+                identityUrls.add(base.toString());
+                const alternate = new URL(base.toString());
+                alternate.hostname = /^www\./i.test(alternate.hostname)
+                  ? alternate.hostname.replace(/^www\./i, '')
+                  : `www.${alternate.hostname}`;
+                identityUrls.add(alternate.toString());
+              } catch {
+                /* ignore malformed candidate */
+              }
+            };
+            addIdentityUrl(row.url);
+            addIdentityUrl(trustedCanonical);
+            if (hasConflictingJsonLdStory(raw, [...identityUrls])) {
+              failed++;
+              console.log(`FAIL refetched HTML conflicting JSON-LD story ${row.url}`);
               continue;
             }
             const finalText = cleaned ? textFromHtml(cleaned.content) : '';

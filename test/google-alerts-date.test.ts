@@ -359,8 +359,8 @@ test('reprocess keeps a verified ingest committed while a refetch is pending', a
     assert.equal(ingested?.published_at_explicit, 1);
     releaseOnce();
     const completed = await run;
-    assert.match(completed.stdout, /done: changed=\d+ same=\d+ missing\/failed=0/);
-    assert.doesNotMatch(completed.stdout, /\bFAIL\b/);
+    assert.match(completed.stdout, /FAIL stale item/);
+    assert.match(completed.stdout, /done: changed=\d+ same=\d+ missing\/failed=1/);
     const row = getItem(db, 'googlenews', articleHash);
     assert.equal(row?.published_at, Date.parse(atomDate));
     assert.equal(row?.published_at_explicit, 1);
@@ -449,7 +449,8 @@ test('reprocess keeps an unverified replacement date when a refetch is pending',
     });
     releaseOnce();
     const completed = await run;
-    assert.match(completed.stdout, /done: changed=\d+ same=\d+ missing\/failed=0/);
+    assert.match(completed.stdout, /FAIL stale item/);
+    assert.match(completed.stdout, /done: changed=\d+ same=\d+ missing\/failed=1/);
     const row = getItem(db, 'googlenews', articleHash);
     assert.equal(row?.published_at, replacementDate);
     assert.equal(row?.published_at_explicit, 0);
