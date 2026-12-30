@@ -65,6 +65,7 @@ test('extractMetadata prefers typed JSON-LD and falls back to head/visible metad
     publishedAt: '2026-08-05T12:00:00Z',
     author: 'Jane',
     image: '/hero.jpg',
+    explicitPublishedAtCandidates: ['2026-08-05T12:00:00Z'],
   });
 
   const fallback = extractMetadata('<html><head><meta property="og:title" content="Fallback"></head><body>Published July 28, 2026</body></html>', 'https://example.test/x');

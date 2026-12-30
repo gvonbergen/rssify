@@ -48,6 +48,7 @@ export interface ParsedMetadata {
   title?: string;
   author?: string;
   publishedAt?: string; // ISO 8601
+  explicitPublishedAtCandidates?: string[];
   image?: string;
   canonical?: string;
   ogUrl?: string;
@@ -488,6 +489,29 @@ function isArticleNode(n: Record<string, unknown>): boolean {
   return types.some((x) => ARTICLE_TYPES.has(String(x)));
 }
 
+function normalizedWithoutTrailingSlash(u: string): string {
+  const parsed = new URL(u);
+  parsed.pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+  return parsed.toString();
+}
+
+function jsonLdDeclaresOtherStory(node: Record<string, unknown>, pageUrls: string[]): boolean {
+  const raw = node['url'];
+  if (typeof raw !== 'string' || raw.trim() === '') return false;
+  try {
+    const declared = normalizeUrl(resolveHref(raw.trim(), pageUrls[0]));
+    for (const pageUrl of pageUrls) {
+      if (declared === pageUrl) return false;
+      if (normalizedWithoutTrailingSlash(declared) === normalizedWithoutTrailingSlash(pageUrl)) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Parse every `<script type="application/ld+json">` block (leniently — see
  * `parseJsonLdLenient`) and return the unwrapped typed nodes in document
@@ -721,12 +745,51 @@ export function extractMetadata(rawHtml: string, url: string): ParsedMetadata {
   // lenient (see parseJsonLdLenient): raw control characters inside string
   // literals — e.g. Moneycontrol's multi-line `articleBody` — no longer
   // discard the whole block (which also cost the page its date and author).
+  const isDateLike = (value: string): boolean => {
+    const trimmed = value.trim();
+    if (trimmed === '' || /^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) return false;
+    return !Number.isNaN(Date.parse(trimmed));
+  };
   const candidates = collectJsonLdNodes($);
   const jsld = candidates.find(isArticleNode) ?? candidates[0] ?? null;
+  let pageIdentityUrls: string[] = [];
+  try {
+    const page = new URL(url);
+    const canonicalHost = (u: URL): string => u.host.replace(/^www\./i, '');
+    const sameOrigin = (candidate: string | undefined): boolean => {
+      if (!candidate) return false;
+      try {
+        const c = new URL(candidate);
+        return c.protocol === page.protocol && c.port === page.port && canonicalHost(c) === canonicalHost(page);
+      } catch {
+        return false;
+      }
+    };
+    const effectiveCanonical = sameOrigin(out.canonical)
+      ? out.canonical
+      : sameOrigin(out.ogUrl)
+        ? out.ogUrl
+        : undefined;
+    pageIdentityUrls = [normalizeUrl(url)];
+    if (effectiveCanonical) pageIdentityUrls.push(normalizeUrl(effectiveCanonical));
+  } catch {
+    pageIdentityUrls = [];
+  }
+  const jsldUnrelated =
+    jsld && isArticleNode(jsld) ? jsonLdDeclaresOtherStory(jsld, pageIdentityUrls) : false;
+  const explicitCandidates: string[] = [];
   if (jsld) {
     const title = first(jsld['headline'], jsld['name'], jsld['title']);
     if (title) out.title = String(title);
-    const date = first(jsld['datePublished'], jsld['dateModified']);
+    if (
+      !jsldUnrelated &&
+      isArticleNode(jsld) &&
+      typeof jsld['datePublished'] === 'string' &&
+      isDateLike(jsld['datePublished'])
+    ) {
+      explicitCandidates.push(jsld['datePublished']);
+    }
+    const date = jsldUnrelated ? undefined : first(jsld['datePublished'], jsld['dateModified']);
     if (date) out.publishedAt = String(date);
     const author = authorFromJsonLd(jsld['author']);
     if (author) out.author = author;
@@ -738,6 +801,12 @@ export function extractMetadata(rawHtml: string, url: string): ParsedMetadata {
   const twitter = (name: string) => $(`meta[name="${name}"]`).first().attr('content');
 
   if (!out.title) out.title = og('og:title') ?? twitter('twitter:title') ?? undefined;
+  for (const prop of ['article:published_time', 'og:article:published_time']) {
+    for (const el of $(`head meta[property="${prop}"], head meta[name="${prop}"]`).toArray()) {
+      const content = $(el).attr('content');
+      if (typeof content === 'string' && isDateLike(content)) explicitCandidates.push(content);
+    }
+  }
   if (!out.publishedAt)
     out.publishedAt =
       og('article:published_time') ??
@@ -775,6 +844,7 @@ export function extractMetadata(rawHtml: string, url: string): ParsedMetadata {
       );
     if (m) out.publishedAt = m[0];
   }
+  if (explicitCandidates.length > 0) out.explicitPublishedAtCandidates = explicitCandidates;
   return out;
 }
 

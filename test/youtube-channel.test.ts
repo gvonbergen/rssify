@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DEFAULT_CONFIG, type AppConfig } from '../src/config.ts';
+import type { Logger } from '../src/logger.ts';
 import {
   defaultLlmFetch,
   llmChat,
@@ -25,7 +26,7 @@ import {
 import type { Backends, DiscoveredItem, ScraperContext, SectionRef } from '../src/contract.ts';
 import { add } from '../src/add.ts';
 import { getSite, insertSection, insertSite } from '../src/db.ts';
-import { runSiteScrape } from '../src/scraper.ts';
+import { persistArticle, runSiteScrape } from '../src/scraper.ts';
 import { createApp } from '../src/server.ts';
 import {
   makeTempDir,
@@ -688,22 +689,41 @@ test('youtube-channel parse: auto language uses the spoken language, not a trans
   assert.ok(prompts[0].includes('zz-test'));
 });
 
-test('youtube-channel parse: a future Atom published date is clamped to the discovery window', async () => {
+test('youtube-channel parse preserves the Atom date; save accepts the inclusive 24h boundary and rejects beyond it', async (t) => {
   const mod = await import('../sites/youtube-channel.ts');
-  const future = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-  const article = await mod.parse(
-    moduleCtx(),
-    stubBackends(async (url) => {
+  const firstSeen = Date.parse('2026-12-29T12:00:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now: firstSeen });
+  const exact = new Date(firstSeen + 24 * 60 * 60 * 1000).toISOString();
+  const beyond = new Date(firstSeen + 24 * 60 * 60 * 1000 + 1).toISOString();
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir);
+  const log = { info() {}, warn() {} } as unknown as Logger;
+  try {
+    seedSite(db);
+    db.prepare('UPDATE sites SET config_json=? WHERE site=?').run(
+      JSON.stringify({ extract: { urlBlacklist: [], skipUrlPatterns: [], enginePriority: ['plain'] } }),
+      'example',
+    );
+    const backends = stubBackends(async (url) => {
       if (url.includes('/watch?v=')) return playerResponsePage(undefined);
       throw new Error(`unexpected url ${url}`);
-    }),
-    { ...ITEM_WITH_PAYLOAD, hintDate: future },
-  );
-  assert.ok(article.publishedAt);
-  const published = Date.parse(article.publishedAt!);
-  assert.ok(Number.isFinite(published));
-  assert.ok(published <= Date.now() + 24 * 60 * 60 * 1000);
-  assert.notEqual(article.publishedAt, future);
+    });
+    for (const [i, [hintDate, expected]] of ([[exact, firstSeen + 86_400_000], [beyond, firstSeen]] as const).entries()) {
+      const cand = { ...ITEM_WITH_PAYLOAD, url: `${ITEM_WITH_PAYLOAD.url}&case=${i}`, hintDate };
+      const article = await mod.parse(moduleCtx(), backends, cand);
+      assert.equal(article.publishedAt, hintDate);
+      const res = await persistArticle(db, config, 'example', 'news', cand, article, backends, log);
+      assert.equal(res.inserted, 1);
+      const row = db
+        .prepare('SELECT published_at, first_seen FROM items WHERE site=? AND url=?')
+        .get('example', article.url) as { published_at: number | null; first_seen: number };
+      assert.equal(row.first_seen, firstSeen);
+      assert.equal(row.published_at, expected);
+    }
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
 });
 
 test('youtube-channel parse: no transcript (page without caption tracks) → the Atom description becomes the body, no LLM call', async () => {

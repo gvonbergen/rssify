@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import Database from 'better-sqlite3';
 import { ROOT } from './logger.ts';
-import { normalizeUrl, sha1 } from './util.ts';
+import { normalizeUrl, PUBLISHED_DATE_TOLERANCE_MS, sha1 } from './util.ts';
 import type { AppConfig } from './config.ts';
 import { SITEMAP_EMIT_RETRY_MS } from './contract.ts';
 import type {
@@ -327,7 +327,8 @@ export function deleteItem(db: Db, site: string, hash: string): number {
   return db.prepare('DELETE FROM items WHERE site=? AND hash=?').run(site, hash).changes;
 }
 export function updateItemPublishedAtByHash(db: Db, site: string, hash: string, publishedAt: number): number {
-  return db.prepare('UPDATE items SET published_at=? WHERE site=? AND hash=? AND published_at_explicit=0').run(publishedAt, site, hash).changes;
+  return db.prepare('UPDATE items SET published_at=? WHERE site=? AND hash=? AND published_at_explicit=0 AND ? <= first_seen + ?')
+    .run(publishedAt, site, hash, publishedAt, PUBLISHED_DATE_TOLERANCE_MS).changes;
 }
 export function addItemSection(db: Db, site: string, section: string, hash: string): void {
   db.prepare('INSERT OR IGNORE INTO item_sections (site,section,hash) VALUES (?,?,?)').run(site, section, hash);

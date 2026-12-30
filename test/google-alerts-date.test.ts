@@ -1218,7 +1218,7 @@ test('repair exits nonzero for a sole failed topic and zero for a sole valid emp
   }
 });
 
-test('generic future page dates are not rewritten to first_seen at ingest', async (t) => {
+test('generic future page dates are clamped to first_seen at ingest', async (t) => {
   t.mock.timers.enable({ apis: ['Date'] });
   t.mock.timers.setTime(Date.parse(scrapeTime));
   const dir = await makeTempDir();
@@ -1239,7 +1239,7 @@ test('generic future page dates are not rewritten to first_seen at ingest', asyn
     const result = await persistArticle(db, config, 'example', 'latest', candidate, article, backends, siteLogger('example'));
     assert.equal(result.inserted, 1);
     const stored = recentItems(db, 'example', null, 10)[0];
-    assert.equal(stored.published_at, Date.parse(futurePage));
+    assert.equal(stored.published_at, Date.parse(scrapeTime));
     assert.equal(stored.published_at_explicit, 0);
   } finally {
     db.close();

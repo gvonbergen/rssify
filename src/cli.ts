@@ -37,7 +37,7 @@ import { Scheduler } from './scheduler.ts';
 import { logger, siteLogger, type Logger, ROOT } from './logger.ts';
 import { extractMetadata, withHeroImage } from './clean.ts';
 import { cleanHtmlAsync } from './cleanRunner.ts';
-import { sha1, slugify, isValidIdentifier, normalizeUrl, nowMs } from './util.ts';
+import { sha1, slugify, isEligiblePublishedDate, isValidIdentifier, normalizeUrl, nowMs } from './util.ts';
 import { parseGoogleAlertsFeed } from '../sites/googlenews.ts';
 import { validateCron, nextCronRun } from './cron.ts';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -863,58 +863,90 @@ program
               updates.content_hash = newHash;
             }
           }
-          const oneDayMs = 24 * 60 * 60 * 1000;
-          const pageDateMs = meta.publishedAt ? Date.parse(meta.publishedAt) : NaN;
-          let dateWritten: number | null = null;
-          const applyRowUpdates = db.transaction(() => {
-            if (Number.isFinite(pageDateMs)) {
-              // Reprocess reads the page's metadata, whose visible-text fallback
-              // grabs ANY in-text date (a law's effective date, an event
-              // registration date) — including ones in the future. Mirror the
-              // scrape-time choosePublishedDate() clamp (src/extract/generic.ts):
-              // an article cannot have been published more than a day after it
-              // was discovered, so a later page date is implausible and must
-              // never move published_at (it bubbles to the top of feed/overview).
-              const pageUpdate = db.prepare(
-                `UPDATE items SET published_at=?
-                 WHERE site=? AND hash=?
-                   AND published_at_explicit=0
-                   AND first_seen=?
-                   AND published_at IS ?
-                   AND (published_at IS NULL OR published_at != ?)
-                   AND (published_at IS NULL OR published_at <= first_seen + ?)
-                   AND ? <= first_seen + ?`,
-              ).run(pageDateMs, site, row.hash, row.first_seen, row.published_at, pageDateMs, oneDayMs, pageDateMs, oneDayMs);
-              if (pageUpdate.changes > 0) dateWritten = pageDateMs;
+          // Use the original first_seen, not the time of reprocessing: a
+          // future event in the raw page must not become a publication date.
+          const pageDate = meta.publishedAt ? Date.parse(meta.publishedAt) : null;
+          const explicitPageDate = (meta.explicitPublishedAtCandidates ?? [])
+            .map((candidate) => Date.parse(candidate))
+            .find((timestamp) => isEligiblePublishedDate(timestamp, row.first_seen));
+          const storedEligible = isEligiblePublishedDate(row.published_at, row.first_seen);
+          const eligiblePageDate = isEligiblePublishedDate(pageDate, row.first_seen);
+          let dateUpdate: number | undefined;
+          let dateWriteMode: 'invalid' | 'null' | 'replace' | undefined;
+          if (row.published_at !== null && !storedEligible) {
+            // An implausible future date is healed: to the first eligible
+            // explicit publisher date on --refetch, otherwise first_seen. Any
+            // stale explicit provenance is cleared because the date changed.
+            dateUpdate =
+              opts.refetch && explicitPageDate !== undefined ? explicitPageDate : row.first_seen;
+            dateWriteMode = 'invalid';
+          } else if (row.published_at === null) {
+            const fill = opts.refetch && explicitPageDate !== undefined
+              ? explicitPageDate
+              : eligiblePageDate && pageDate !== null
+                ? pageDate
+                : undefined;
+            if (fill !== undefined) {
+              dateUpdate = fill;
+              dateWriteMode = 'null';
             }
-            const futureReset = db.prepare(
-              `UPDATE items SET published_at=first_seen, published_at_explicit=0
-               WHERE site=? AND hash=?
-                 AND published_at IS NOT NULL
-                 AND published_at > first_seen + ?
-               RETURNING published_at`,
-            ).get(site, row.hash, oneDayMs) as { published_at: number } | undefined;
-            if (futureReset) dateWritten = futureReset.published_at;
-            if ((!row.title || row.title === 'Untitled') && meta.title) {
-              updates.title = meta.title;
+          } else if (
+            opts.refetch &&
+            row.published_at_explicit !== 1 &&
+            explicitPageDate !== undefined &&
+            explicitPageDate !== row.published_at
+          ) {
+            // A verified source-selected (Atom) date is never replaced by a
+            // page-date refetch; only generic stored dates may be upgraded.
+            dateUpdate = explicitPageDate;
+            dateWriteMode = 'replace';
+          }
+          if ((!row.title || row.title === 'Untitled') && meta.title) {
+            updates.title = meta.title;
+          }
+          const keys = Object.keys(updates);
+          if (keys.length === 0 && dateUpdate === undefined) {
+            same++;
+            continue;
+          }
+          let applied = false;
+          let dateApplied = false;
+          const applyRowUpdate = db.transaction(() => {
+            if (keys.length > 0) {
+              const setSql = keys.map((k) => `${k}=@${k}`).join(', ');
+              db.prepare(
+                `UPDATE items SET ${setSql} WHERE site=@site AND hash=@hash`,
+              ).run({ site, hash: row.hash, ...updates });
+              applied = true;
             }
-            const keys = Object.keys(updates);
-            if (keys.length === 0) return dateWritten !== null;
-            const setSql = keys.map((k) => `${k}=@${k}`).join(', ');
-            db.prepare(
-              `UPDATE items SET ${setSql} WHERE site=@site AND hash=@hash`,
-            ).run({ site, hash: row.hash, ...updates });
-            return true;
+            if (dateUpdate !== undefined && dateWriteMode !== undefined) {
+              let res;
+              if (dateWriteMode === 'replace') {
+                res = db.prepare(
+                  'UPDATE items SET published_at=? WHERE site=? AND hash=? AND published_at IS ? AND first_seen=? AND published_at_explicit=0',
+                ).run(dateUpdate, site, row.hash, row.published_at, row.first_seen);
+              } else if (dateWriteMode === 'null') {
+                res = db.prepare(
+                  'UPDATE items SET published_at=? WHERE site=? AND hash=? AND published_at IS NULL AND first_seen=?',
+                ).run(dateUpdate, site, row.hash, row.first_seen);
+              } else {
+                res = db.prepare(
+                  'UPDATE items SET published_at=?, published_at_explicit=0 WHERE site=? AND hash=? AND published_at IS ? AND first_seen=?',
+                ).run(dateUpdate, site, row.hash, row.published_at, row.first_seen);
+              }
+              dateApplied = res.changes > 0;
+              if (dateApplied) applied = true;
+            }
           });
-          const rowUpdated = applyRowUpdates.immediate();
-          if (!rowUpdated) {
+          applyRowUpdate();
+          if (!applied) {
             same++;
             continue;
           }
           changed++;
           const bits = [
             updates.content_hash ? 'content' : '',
-            dateWritten !== null ? `date=${new Date(dateWritten).toISOString()}` : '',
+            dateApplied ? `date=${new Date(dateUpdate as number).toISOString()}` : '',
             updates.title ? 'title' : '',
           ].filter(Boolean);
           console.log(`updated [${bits.join(', ')}] ${row.url}`);
