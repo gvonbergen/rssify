@@ -1207,6 +1207,11 @@ async function tryGenericAdd(
     });
   } catch (e) {
     onEvent?.({ stage: 'dry-run-failed' });
+    if (e instanceof LocalDispatchCooldownError) {
+      rmSync(join(ROOT, modulePath), { force: true });
+      rmSync(configFile, { force: true });
+      throw e;
+    }
     let why: string;
     if (e instanceof DryRunInsufficientCandidatesError) {
       log.push(`auto-extraction found only ${e.count} candidate(s)`);

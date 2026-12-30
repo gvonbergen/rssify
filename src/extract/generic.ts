@@ -1,3 +1,4 @@
+import { LocalDispatchCooldownError } from '../contract.ts';
 import type {
   Article,
   Backends,
@@ -144,6 +145,7 @@ export function createGenericScraper(site: string): SiteScraper {
             pageStatus = 200;
           }
         } catch (e) {
+          if (e instanceof LocalDispatchCooldownError) throw e;
           if (isIndex) throw e;
           // The plain engine reports the status in the error message
           // ("plain fetch <url> -> 404").

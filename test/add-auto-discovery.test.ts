@@ -2679,6 +2679,7 @@ export default { site, discover, parse };
   };
   let created = false;
   let failure: unknown;
+  let settled = false;
   try {
     await writeFile(modulePath, source, { encoding: 'utf8', flag: 'wx' });
     created = true;
@@ -2689,18 +2690,24 @@ export default { site, discover, parse };
       module_path: modulePath,
     });
     insertSection(db, sectionRow(ident, 'news'));
-    const promise = add(db, config, `${origin}/extra`).catch((e: unknown) => {
-      failure = e;
-    });
+    const promise = add(db, config, `${origin}/extra`).then(
+      () => { settled = true; },
+      (e: unknown) => { failure = e; settled = true; },
+    );
     for (let i = 0; i < 2; i++) {
-      await waitFor(() => timers.size > 0 || failure !== undefined);
-      assert.equal(failure, undefined);
+      await waitFor(() => timers.size > 0 || settled);
+      assert.equal(settled, false);
       await fireEarliest();
     }
-    await waitFor(() => timers.size > 0 || failure !== undefined);
-    assert.equal(failure, undefined);
+    await waitFor(() => timers.size > 0 || settled);
+    assert.equal(settled, false);
     sitemapBackoffSet(db, host, Date.now() + 60_000);
     await fireEarliest();
+    for (let i = 0; i < 100 && !settled; i++) {
+      if (timers.size > 0) assert.fail('unexpected pacing timer after cooldown refusal');
+      await flush();
+    }
+    assert.ok(settled, 'Add did not settle after cooldown refusal');
     await promise;
     assert.match(String((failure as unknown as Error)?.message ?? ''), /sitemap cooldown/);
     assert.ok(!stub.fetched.includes(candidateUrl));

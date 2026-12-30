@@ -295,10 +295,19 @@ test('checkAddRobots checks a redirected path on the same origin too', async () 
 
 test('checkAddRobots runs the dispatch guard in the same turn as each preflight fetch', async () => {
   const released = new Set<string>();
+  const guardCalls = new Map<string, number>();
+  const fetchCalls = new Map<string, number>();
   const fetched: string[] = [];
   const fetchImpl = (async (input: Parameters<typeof fetch>[0]) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+    const priorFetches = fetchCalls.get(url) ?? 0;
+    assert.equal(
+      guardCalls.get(url) ?? 0,
+      priorFetches + 1,
+      `expected a synchronous dispatch guard before preflight fetch: ${url}`,
+    );
     assert.equal(released.has(url), false, `microtask ran before preflight fetch: ${url}`);
+    fetchCalls.set(url, priorFetches + 1);
     fetched.push(url);
     if (url === 'https://same-turn.test/robots.txt') {
       return new Response('User-agent: *\nDisallow:\n', { status: 200 });
@@ -311,6 +320,7 @@ test('checkAddRobots runs the dispatch guard in the same turn as each preflight 
     userAgent: 'rssify-crawler/1.0',
     beforeRequest: async () => {},
     beforeDispatch: (url) => {
+      guardCalls.set(url, (guardCalls.get(url) ?? 0) + 1);
       queueMicrotask(() => released.add(url));
     },
     fetchImpl,
