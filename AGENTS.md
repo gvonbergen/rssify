@@ -56,12 +56,15 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   must derive every article's date from ONE database-backed value:
   `published_at ?? first_seen` (ordering in `recentItems`, rendering in
   `articleItemHtml`/`siteFeedHtml`, all in `src/server.ts`).
-  `published_at` must never be more than a day after `first_seen`: `choosePublishedDate`
-  (src/extract/generic.ts) clamps at scrape time, `sites/youtube-channel.ts` applies
-  the same one-day window to the Atom `<published>`, and `rssify reprocess`
-  (src/cli.ts) mirrors that clamp (never writes an implausible future page date)
-  and heals an already-polluted future `published_at` back to `first_seen`
-  (regression tests in tests/feed-date-source.test.ts).
+  `published_at` must never be more than a day after `first_seen`: article
+  persistence (`persistArticle` in `src/scraper.ts`) and `rssify reprocess`
+  (`src/cli.ts`) check the same one-day tolerance against the stored `first_seen`.
+  Generic date selection (`choosePublishedDate` in `src/extract/generic.ts`)
+  also applies the tolerance relative to a valid discovery hint. Reprocess
+  heals an already-polluted future `published_at` back to `first_seen`
+  (or the eligible refetched publisher date on `reprocess --refetch`; local
+  reprocess preserves valid stored dates). Regression tests live in
+  `tests/feed-date-source.test.ts`.
 
 ## Cleaning pipeline
 

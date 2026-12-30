@@ -493,16 +493,6 @@ async function parseVideo(
     body = fallback.replace(/^<p(?=[ >])/, `<p ${PREMATURE_MARKER}="1"`);
   }
 
-  const now = Date.now();
-  const oneDayMs = 24 * 60 * 60 * 1000;
-  let publishedAt = item.hintDate || undefined;
-  if (publishedAt) {
-    const t = Date.parse(publishedAt);
-    if (Number.isFinite(t) && t > now + oneDayMs) {
-      publishedAt = new Date(now).toISOString();
-    }
-  }
-
   return {
     article: {
       url: item.url,
@@ -512,9 +502,9 @@ async function parseVideo(
       // The thumbnail feeds the og:image hero recovery in persistArticle
       // (withHeroImage) — the stored article view shows the video's thumbnail.
       metadata: video.thumbnail ? { image: video.thumbnail } : undefined,
-      // The Atom <published> is the authoritative feed date, clamped by the
-      // same one-day discovery window as the generic scrape path.
-      publishedAt,
+      // The Atom <published> is the authoritative feed date; the save
+      // boundary enforces the one-day discovery window.
+      publishedAt: item.hintDate || undefined,
     },
     transcriptStatus,
   };

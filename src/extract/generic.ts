@@ -6,7 +6,7 @@ import type {
   SectionRef,
   SiteScraper,
 } from '../contract.ts';
-import { normalizeUrl } from '../util.ts';
+import { isEligiblePublishedDate, normalizeUrl } from '../util.ts';
 import { extractMetadata } from '../clean.ts';
 import { fetchRawArticle } from '../articleFetch.ts';
 import {
@@ -77,8 +77,7 @@ export function choosePublishedDate(
   if (!Number.isFinite(pageMs)) return discoveryDate;
   if (!Number.isFinite(discoveryMs)) return pageDate;
 
-  const oneDayMs = 24 * 60 * 60 * 1000;
-  return pageMs > discoveryMs + oneDayMs ? discoveryDate : pageDate;
+  return isEligiblePublishedDate(pageMs, discoveryMs) ? pageDate : discoveryDate;
 }
 
 export function createGenericScraper(site: string): SiteScraper {

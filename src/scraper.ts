@@ -30,7 +30,7 @@ export { buildBackends };
 import { absolutize, extractMetadata, stripAdBlocks, stripBoilerplateBlocks, textFromHtml, withHeroImage } from './clean.ts';
 import { cleanHtmlAsync } from './cleanRunner.ts';
 import { load } from 'cheerio';
-import { normalizeUrl, sha1, nowMs } from './util.ts';
+import { isEligiblePublishedDate, normalizeUrl, sha1, nowMs } from './util.ts';
 import { ROOT, siteLogger, type Logger } from './logger.ts';
 import { choosePublishedDate } from './extract/generic.ts';
 import { reprofileSite, GENERIC_TEMPLATE, YOUTUBE_CHANNEL_TEMPLATE } from './extract/profile.ts';
@@ -1151,23 +1151,6 @@ export async function persistArticle(
   const title = article.title || meta.title || cand.hintTitle || 'Untitled';
   const author = article.author ?? meta.author ?? undefined;
   const bylineImage = article.bylineImage ?? meta.image ?? undefined;
-  const firstSeenMs = nowMs();
-  const oneDayMs = 24 * 60 * 60 * 1000;
-  const overrideMs = parseIso(cand.publishedAtOverride);
-  let publishedMs = parseIso(article.publishedAt ?? meta.publishedAt);
-  let dateParsed = publishedMs !== null;
-  let explicitDate = false;
-  if (overrideMs !== null) {
-    if (overrideMs <= firstSeenMs + oneDayMs) {
-      publishedMs = overrideMs;
-      dateParsed = true;
-      explicitDate = true;
-    } else {
-      const eligiblePublisher = publishedMs !== null && publishedMs <= firstSeenMs + oneDayMs;
-      publishedMs = eligiblePublisher ? publishedMs : firstSeenMs;
-      dateParsed = eligiblePublisher;
-    }
-  }
 
   // --- canonical URL → hash; re-check dedup (canonical may differ) ---
   // Only SAME-ORIGIN canonicals are trusted: a cross-domain canonical (e.g.
@@ -1275,6 +1258,22 @@ export async function persistArticle(
     writeFileSync(join(dataDir, `${hash}.meta.json`), JSON.stringify(sidecar, null, 2), 'utf8');
   }
 
+  // Bound the winning attempt's dates against the very same first_seen we
+  // insert. An ineligible date must not mask an eligible lower-priority source.
+  const firstSeen = nowMs();
+  const overrideMs = parseIso(cand.publishedAtOverride);
+  const overrideEligible = isEligiblePublishedDate(overrideMs, firstSeen);
+  const dateCandidates = [
+    overrideMs,
+    parseIso(article.publishedAt),
+    ...(meta.explicitPublishedAtCandidates ?? []).map(parseIso),
+    parseIso(meta.publishedAt),
+    parseIso(cand.hintDate),
+  ];
+  const publishedMs = dateCandidates.find((timestamp) => isEligiblePublishedDate(timestamp, firstSeen));
+  const explicitDate = overrideEligible;
+  const rejectedFuture = dateCandidates.some((timestamp) => timestamp !== null && Number.isFinite(timestamp));
+
   // --- insert row + membership ---
   try {
     insertItem(db, {
@@ -1282,9 +1281,9 @@ export async function persistArticle(
       hash,
       url: canonical,
       title,
-      published_at: publishedMs,
+      published_at: publishedMs ?? (rejectedFuture ? firstSeen : null),
       published_at_explicit: explicitDate ? 1 : 0,
-      first_seen: firstSeenMs,
+      first_seen: firstSeen,
       content_path: contentPath,
       content_hash: sha1(content),
       raw_path: rawPath,
@@ -1304,7 +1303,7 @@ export async function persistArticle(
   // any article, but carries no article body — the quality summary must not
   // score it as a text article (see summarizeParseResults).
   const pictureItem = looksLikePictureItem(content, text);
-  return { inserted: 1, bodyGood, dateGood: dateParsed, pictureItem };
+  return { inserted: 1, bodyGood, dateGood: publishedMs !== undefined, pictureItem };
 }
 
 /** Absolutize relative src/href in already-cleaned HTML (pre-cleaned module path). */

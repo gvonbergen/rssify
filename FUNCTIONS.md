@@ -86,7 +86,7 @@ All commands open the DB via `withDb()` (creates config if missing). Invoke:
 | `images <site> [action]` | View/set picture stripping: `on \| off \| none`. Applied at serve time. | |
 | `reprofile <site>` | Re-fetch index, re-detect extraction mode, update saved profile. Skips explicit `youtube-channel` sources (never rewrites their channel config). | |
 | `sitemap refresh <site>` | Read the site's robots.txt ONCE on demand and save its advertised `Sitemap:` URLs to the existing feed (`discovery.sitemaps`) — the explicit opt-in for feeds registered before the add-time capture ([§20c](#20c-srcsitemap-refreshts--explicit-sitemap-hint-refresh)). Discovery modules that cannot use hints (`youtube-channel`, googlenews) are refused before any fetch/write; failed/empty reads never erase valid persisted hints. | `--sitemap-url <url>` (repeatable; saves explicit URLs instead of reading robots.txt); `--dry-run` |
-| `reprocess <site>` | Re-clean **stored items from saved raw HTML** (no re-scrape). Updates content hash, title; page date only for items without an explicit source-selected date and when plausible (`<= first_seen + 1 day`), and an implausible future `published_at` is reset to `first_seen` with its explicit provenance cleared. A verified Google Alerts Atom date is marked explicit only by ingest; `gnews repair-dates` only updates unverified legacy dates without granting provenance, because current topic membership and URL cannot prove the original Alert occurrence (legacy rows associated with multiple topics or with conflicting eligible matches in their section are left untouched; other topics' matches are ignored), already-verified dates are preserved, and older rows lacking verified Atom evidence stay unprotected (provenance is never guessed or bulk-marked). For an explicit `youtube-channel` source it never re-cleans stored summaries but instead runs that module's in-place premature-item refresh (`refreshStoredItems` with `explicit: true`, §18c). | `--refetch` (re-fetch pages instead of using raw) |
+| `reprocess <site>` | Re-clean **stored items from saved raw HTML** (no re-scrape). Updates content hash and title. Dates are checked against the stored `first_seen` with the one-day tolerance: an implausible future `published_at` is reset to `first_seen` (or, on `--refetch`, to the first eligible explicit publisher date) with its explicit provenance cleared, an undated row may be filled from eligible page metadata, and `--refetch` may replace a valid generic date with an eligible explicit publisher date; local reprocess preserves valid stored dates. A verified Google Alerts Atom date is marked explicit only by ingest and is never replaced by reprocess; `gnews repair-dates` only updates unverified legacy dates without granting provenance, because current topic membership and URL cannot prove the original Alert occurrence (legacy rows associated with multiple topics or with conflicting eligible matches in their section are left untouched; other topics' matches are ignored), already-verified dates are preserved, and older rows lacking verified Atom evidence stay unprotected (provenance is never guessed or bulk-marked). For an explicit `youtube-channel` source it never re-cleans stored summaries but instead runs that module's in-place premature-item refresh (`refreshStoredItems` with `explicit: true`, §18c). | `--refetch` (re-fetch pages instead of using raw) |
 | `scrape <site> [section]` | Manual scrape; `<site>` may be `<site>/<section>`. | `--force` |
 | `serve` | Start HTTP server + scheduler. | `--port`, `--host`, `--all`, `--limit <n>` |
 | `remove <site> [section]` | Unregister site (deletes `sites/<site>.ts` + `.config.json` only when the site owns that module path; keeps `data/` unless `--purge`) or one section. | `--purge` |
@@ -424,7 +424,7 @@ isolation and the video-only guard), `test/firecrawl-backend.test.ts` (the
 
 | Export | Signature | Notes |
 |---|---|---|
-| `ParsedMetadata` | interface | `{ title?; author?; publishedAt?; image?; canonical?; ogUrl? }` |
+| `ParsedMetadata` | interface | `{ title?; author?; publishedAt?; explicitPublishedAtCandidates?: string[]; image?; canonical?; ogUrl? }` |
 | `CleanResult` | interface | `{ content: string; text: string }` |
 | `CleanOpts` | interface | `{ adMarkers?: string[]; boilerplateMarkers?: string[]; log?: JsdomWarningSink }` |
 | `JsdomWarningSink` | interface | `{ warn(fields, msg) }` — minimal pino-shaped sink the jsdom warning router needs (tests pass a capturing fake) |
@@ -439,7 +439,7 @@ isolation and the video-only guard), `test/firecrawl-backend.test.ts` (the
 | `stripBoilerplateBlocks` | `(html, markers) → string` | Removes short (< 600 chars, < half the document text) boilerplate blocks matching `defaults.boilerplate_markers` / `extract.boilerplateMarkers` — consent banners, "Preferred Sources" widgets, "Advt" labels, app promos, © footer plates, related-content tails; long article text is never touched |
 | `withHeroImage` | `(content, imageUrl, baseUrl) → string` | Restores the source-declared hero (og:image/JSON-LD) as a `<figure>` right after `<body>` when the cleaned article has no in-body image; http(s) URLs only, relative URLs absolutized; fragments get the figure prepended |
 | `textFromHtml` | `(html) → string` | Plain-text extraction from cleaned HTML |
-| `extractMetadata` | `(rawHtml, url) → ParsedMetadata` | JSON-LD (prefers Article/NewsArticle/BlogPosting over BreadcrumbList; parsed leniently — raw control characters inside string literals are repaired in one bounded pass instead of discarding the block) → OG/Twitter (incl. `og:article:published_time`) → `<time>` → visible-text date fallback; canonical + og:url |
+| `extractMetadata` | `(rawHtml, url) → ParsedMetadata` | JSON-LD (prefers Article/NewsArticle/BlogPosting over BreadcrumbList; parsed leniently — raw control characters inside string literals are repaired in one bounded pass instead of discarding the block) → OG/Twitter (incl. `og:article:published_time`) → `<time>` → visible-text date fallback; canonical + og:url. Also records `explicitPublishedAtCandidates` from the primary article JSON-LD `datePublished` string and page-head Open Graph publication tags, rejecting non-date placeholders; ordinary inference is unchanged |
 | `parseJsonLdLenient` | `(txt) → unknown \| undefined` | Strict `JSON.parse` first; on failure, ONE bounded repair pass escaping raw control characters inside JSON string literals (string-boundary aware; short escapes for `\n\r\t\b\f`, `\uXXXX` otherwise), then re-parse; any other malformation stays discarded (undefined) |
 
 Internal: `first`, `unwrapJsonLd`, `authorFromJsonLd`, `imageFromJsonLd`, plus the second-chance recovery helpers (`finalizeClean`, `extractFromArticleElement`, `extractFromJsonLdArticleBody`, `articleBodyFromJsonLd`, `articleBodyToHtml`, `collectJsonLdNodes`, `isArticleNode`, `repairJsonLdControlChars`).
@@ -623,6 +623,10 @@ re-deriving a generic-parsed date).
    and the cleaned plain text contains any marker → returns
    `{ inserted: 0, paywalled: true }` (never stored, not counted as failure).
 4. Field precedence: module explicit > `extractMetadata` > hint > `Untitled`.
+   The stored date is the first eligible candidate (≤ `first_seen + 1 day`) among
+   module explicit, explicit metadata candidates, ordinary metadata and the
+   discovery hint; when finite candidates exist but none is eligible it stores
+   `first_seen`, otherwise `NULL`.
 5. Canonical URL (same-origin only, fallback `og:url` → fetched URL) → sha1 hash;
    re-checks dedup (slash-insensitive) → `addItemSection` if known.
 6. Writes `data/<site>/<hash>.html` (+ `.raw.html` when `storeRaw`,
@@ -680,6 +684,7 @@ Tables (all created idempotently by `openDb`):
 | `deleteOrphanItems` | `(db, site)` | Deletes items no longer in any section |
 | `getItem` | `(db, site, hash) → ItemRow?` | |
 | `deleteItem` | `(db, site, hash) → number` | Deletes one exact item; `item_sections` rows cascade |
+| `updateItemPublishedAtByUrl` / `updateItemPublishedAtByHash` | `(db, site, url\|hash, publishedAt) → number` | Update `published_at` only when it stays within the one-day tolerance of `first_seen` |
 | `itemSectionHashes` | `(db, site, section) → Set<string>` | |
 | `itemBelongsToSite` | `(db, site, hash) → boolean` | |
 | `insertItem` / `addItemSection` | | Item + membership (INSERT OR IGNORE) |
@@ -889,6 +894,8 @@ telemetry.
 | `slugify` | `(s) → string` | URL-safe identifier |
 | `isValidIdentifier` | `(id, max=40) → boolean` | `[a-z0-9-]`, non-empty, ≤ max |
 | `nowMs` | `() → number` | `Date.now()` |
+| `PUBLISHED_DATE_TOLERANCE_MS` | const `24h` | Maximum allowed publication-date lead over `first_seen`/discovery |
+| `isEligiblePublishedDate` | `(timestamp, referenceMs) → timestamp is number` | True when `timestamp` is finite and `<= referenceMs + PUBLISHED_DATE_TOLERANCE_MS` |
 | `rfc822` | `(epochMs) → string` | RSS-required RFC-822 GMT |
 
 ---
@@ -1002,7 +1009,7 @@ queued videos once their backoff has elapsed even after they age out of the
 `refreshStoredItems` (see its export table above). LLM output and the description are untrusted plain text,
 escaped via `textToHtml`. It returns `Article` with `cleaned: true`, pre-built
 summary/description HTML, the thumbnail as `metadata.image`, and the Atom
-`<published>` as `publishedAt` (clamped to the one-day discovery window). The
+`<published>` as `publishedAt` (the save boundary enforces the one-day discovery window). The
 channel name lives in the site metadata, not on each item.
 
 `rssify add <channel-url>` (`src/add.ts`) detects the channel, resolves the

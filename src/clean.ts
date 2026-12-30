@@ -48,6 +48,7 @@ export interface ParsedMetadata {
   title?: string;
   author?: string;
   publishedAt?: string; // ISO 8601
+  explicitPublishedAtCandidates?: string[];
   image?: string;
   canonical?: string;
   ogUrl?: string;
@@ -721,11 +722,24 @@ export function extractMetadata(rawHtml: string, url: string): ParsedMetadata {
   // lenient (see parseJsonLdLenient): raw control characters inside string
   // literals — e.g. Moneycontrol's multi-line `articleBody` — no longer
   // discard the whole block (which also cost the page its date and author).
+  const isDateLike = (value: string): boolean => {
+    const trimmed = value.trim();
+    if (trimmed === '' || /^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) return false;
+    return !Number.isNaN(Date.parse(trimmed));
+  };
   const candidates = collectJsonLdNodes($);
   const jsld = candidates.find(isArticleNode) ?? candidates[0] ?? null;
+  const explicitCandidates: string[] = [];
   if (jsld) {
     const title = first(jsld['headline'], jsld['name'], jsld['title']);
     if (title) out.title = String(title);
+    if (
+      isArticleNode(jsld) &&
+      typeof jsld['datePublished'] === 'string' &&
+      isDateLike(jsld['datePublished'])
+    ) {
+      explicitCandidates.push(jsld['datePublished']);
+    }
     const date = first(jsld['datePublished'], jsld['dateModified']);
     if (date) out.publishedAt = String(date);
     const author = authorFromJsonLd(jsld['author']);
@@ -738,13 +752,19 @@ export function extractMetadata(rawHtml: string, url: string): ParsedMetadata {
   const twitter = (name: string) => $(`meta[name="${name}"]`).first().attr('content');
 
   if (!out.title) out.title = og('og:title') ?? twitter('twitter:title') ?? undefined;
-  if (!out.publishedAt)
-    out.publishedAt =
-      og('article:published_time') ??
-      // Moneycontrol (and other sites) emit the OG article namespace WITH the
-      // `og:` prefix — `property="og:article:published_time"`.
-      og('og:article:published_time') ??
-      undefined;
+  const ogPublishedAt =
+    og('article:published_time') ??
+    // Moneycontrol (and other sites) emit the OG article namespace WITH the
+    // `og:` prefix — `property="og:article:published_time"`.
+    og('og:article:published_time') ??
+    undefined;
+  for (const prop of ['article:published_time', 'og:article:published_time']) {
+    for (const el of $(`head meta[property="${prop}"], head meta[name="${prop}"]`).toArray()) {
+      const content = $(el).attr('content');
+      if (typeof content === 'string' && isDateLike(content)) explicitCandidates.push(content);
+    }
+  }
+  if (!out.publishedAt) out.publishedAt = ogPublishedAt;
   if (!out.author) out.author = og('article:author') ?? twitter('twitter:creator') ?? undefined;
   if (!out.image) {
     out.image =
@@ -775,6 +795,7 @@ export function extractMetadata(rawHtml: string, url: string): ParsedMetadata {
       );
     if (m) out.publishedAt = m[0];
   }
+  if (explicitCandidates.length > 0) out.explicitPublishedAtCandidates = explicitCandidates;
   return out;
 }
 

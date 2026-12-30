@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import YAML from 'yaml';
 import { createApp } from '../src/server.ts';
 import type { AppConfig } from '../src/config.ts';
-import { insertItem, type Db } from '../src/db.ts';
+import { insertItem, type ItemRow } from '../src/db.ts';
+import { createGenericScraper } from '../src/extract/generic.ts';
+import { makeContext, persistArticle } from '../src/scraper.ts';
+import type { Backends } from '../src/contract.ts';
+import type { Logger } from '../src/logger.ts';
 import { rfc822 } from '../src/util.ts';
 import { itemRow, makeTempDir, openTempDb, removeTempDir, seedSite } from '../test/helpers.ts';
 
@@ -153,12 +157,278 @@ async function writeCliConfig(dir: string): Promise<Record<string, string>> {
     configPath,
     YAML.stringify({
       storage: { data_dir: join(dir, 'data'), db_path: join(dir, 'state.sqlite') },
+      defaults: { scrape_delay: { lower_sec: 0, upper_sec: 0 } },
     }),
     'utf8',
   );
   await writeFile(envPath, '', 'utf8');
   return { RSSIFY_CONFIG_PATH: configPath, RSSIFY_ENV_PATH: envPath };
 }
+
+test('article save bounds dates from every engine and local reprocess preserves them', async (t) => {
+  const firstSeen = Date.parse('2026-12-29T12:00:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now: firstSeen });
+  const dir = await makeTempDir();
+  const { db, config } = openTempDb(dir, { store_raw: true });
+  try {
+    seedSite(db);
+    const cliEnv = await writeCliConfig(dir);
+    const laterClock = join(dir, 'later-clock.mjs');
+    await writeFile(laterClock, `Date.now = () => ${Date.parse('2027-02-01T12:00:00Z')};`);
+    const cases = [
+      { title: 'Sidebar only', engines: ['plain'], expected: firstSeen },
+      { title: 'Valid hint', engines: ['camofox'], hintDate: '2026-12-29T11:00:00Z', expected: firstSeen - 3_600_000 },
+      { title: 'Historical', engines: ['firecrawl'], date: '2021-03-10T09:30:00Z', expected: Date.parse('2021-03-10T09:30:00Z') },
+      { title: 'Boundary UTC', engines: ['plain', 'camofox'], date: '2026-12-30T12:00:00Z', expected: firstSeen + 86_400_000 },
+      { title: 'Boundary offset', engines: ['plain', 'camofox', 'firecrawl'], date: '2026-12-30T07:00:00-05:00', expected: firstSeen + 86_400_000 },
+      { title: 'Beyond boundary', engines: ['plain', 'camofox', 'firecrawl'], date: '2026-12-30T17:30:00.001+05:30', expected: firstSeen },
+      { title: 'Winner equals first_seen', engines: ['plain'], explicit: new Date(firstSeen).toISOString(), date: '2026-12-29T09:00:00Z', expected: firstSeen },
+      { title: 'Hint beats future page date', engines: ['plain'], hintDate: '2026-12-20T10:00:00Z', date: '2026-12-28T10:00:00Z', expected: Date.parse('2026-12-20T10:00:00Z') },
+      { title: 'Ineligible module date', engines: ['plain'], explicit: '2027-01-20T10:00:00Z', date: '2026-12-29T09:00:00Z', expected: firstSeen - 10_800_000 },
+      { title: 'Undated no metadata', engines: ['plain'], expected: null, noSidebar: true },
+      { title: 'Malformed metadata date', engines: ['plain'], date: 'not-a-date', expected: null, noSidebar: true },
+      { title: 'Second explicit candidate', engines: ['plain'], date: '2027-01-15T10:00:00Z', ogDate: '2026-12-28T10:00:00Z', expected: Date.parse('2026-12-28T10:00:00Z') },
+      { title: 'Related JSON-LD ignored', engines: ['plain'], jsonLd: [JSON.stringify({ '@type': 'NewsArticle', datePublished: '2027-01-15T10:00:00Z' }), JSON.stringify({ '@type': 'NewsArticle', url: 'https://example.test/other-story', datePublished: '2026-12-28T10:00:00Z' })], expected: firstSeen },
+    ];
+    const scraper = createGenericScraper('example');
+    const log = { info() {}, warn() {} } as unknown as Logger;
+    for (const [i, { title, engines, date, hintDate, explicit, noSidebar, ogDate, jsonLd }] of cases.entries()) {
+      const cand = { url: `https://example.test/news/story-${i}`, hintTitle: title, hintDate };
+      const raw = '<html><head>' + (date ? `<meta property="article:published_time" content="${date}">` : '') +
+        (ogDate ? `<meta property="og:article:published_time" content="${ogDate}">` : '') +
+        (jsonLd ?? []).map((script) => `<script type="application/ld+json">${script}</script>`).join('') +
+        '</head><body><article><p>' + 'The newsroom interviewed residents about the new footbridge. '.repeat(12) +
+        '</p></article>' + (noSidebar ? '' : '<aside class="sidebar">Community event: January 15, 2027</aside>') + '</body></html>';
+      const fetched: string[] = [];
+      const fetch = async (engine: string) => {
+        fetched.push(engine);
+        return engine === engines.at(-1) ? raw : '<p>stub</p>';
+      };
+      const backends = {
+        plain: { fetch: () => fetch('plain') },
+        camofox: { fetch: () => fetch('camofox') },
+        firecrawl: { scrape: async () => ({ html: await fetch('firecrawl'), metadata: {} }) },
+      } as unknown as Backends;
+      const parse = async (engine: string) => {
+        const article = await scraper.parse(makeContext(db, 'example', config, 'news', engine), backends, cand);
+        return explicit ? { ...article, publishedAt: explicit, publishedAtDerived: false } : article;
+      };
+      const res = await persistArticle(db, config, 'example', 'news', cand, await parse(engines[0]), backends, log,
+        { engines, startIndex: 0, refetch: parse }, 0);
+      assert.equal(res.inserted, 1);
+      assert.deepEqual(fetched, engines);
+    }
+    const rows = () => db.prepare('SELECT * FROM items').all() as ItemRow[];
+    const checkDatesAndFeed = async () => {
+      const stored = new Map(rows().map((r) => [r.url, [r.published_at, r.first_seen]]));
+      for (const [i, { expected }] of cases.entries()) {
+        assert.deepEqual(stored.get(`https://example.test/news/story-${i}`), [expected, firstSeen]);
+      }
+      const rss = parseRss(
+        await (await createApp(db, config, { feedLimit: 0 }).request('http://internal.test/example')).text(),
+      );
+      const undatedTitles = new Set(cases.filter(({ expected }) => expected === null).map(({ title }) => title));
+      const firstUndated = rss.findIndex(({ title }) => undatedTitles.has(title));
+      if (firstUndated >= 0) {
+        assert.ok(rss.slice(firstUndated).every(({ title }) => undatedTitles.has(title)));
+      }
+      const positions = new Map(rss.map(({ title }, i) => [title, i]));
+      const datedCases = cases.filter(({ expected }) => expected !== null);
+      const distinctDates = [...new Set(datedCases.map(({ expected }) => expected as number))].sort((a, b) => b - a);
+      for (let i = 0; i + 1 < distinctDates.length; i++) {
+        const newer = datedCases
+          .filter(({ expected }) => expected === distinctDates[i])
+          .map(({ title }) => positions.get(title)!);
+        const older = datedCases
+          .filter(({ expected }) => expected === distinctDates[i + 1])
+          .map(({ title }) => positions.get(title)!);
+        assert.ok(Math.max(...newer) < Math.min(...older));
+      }
+      assert.deepEqual(new Map(rss.map(({ title, pubDate }) => [title, pubDate])),
+        new Map(cases.map(({ title, expected }) => [title, expected ?? firstSeen])));
+    };
+    assert.doesNotMatch(await readFile(rows()[0].content_path, 'utf8'), /January 15, 2027/);
+    await checkDatesAndFeed();
+    const run = await runCli(['--import', laterClock, 'src/cli.ts', 'reprocess', 'example'], cliEnv);
+    assert.equal(run.status, 0, `${run.stderr} ${run.stdout}`);
+    await checkDatesAndFeed();
+    const rerun = await runCli(['--import', laterClock, 'src/cli.ts', 'reprocess', 'example'], cliEnv);
+    assert.equal(rerun.status, 0, `${rerun.stderr} ${rerun.stdout}`);
+    await checkDatesAndFeed();
+  } finally {
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('reprocess --refetch applies an eligible publisher date discovered later', async () => {
+  const { createServer } = await import('node:http');
+  const firstSeen = Date.parse('2026-12-29T12:00:00Z');
+  const refetchedDate = Date.parse('2026-12-28T10:00:00Z');
+  const dir = await makeTempDir();
+  const { db } = openTempDb(dir);
+  const server = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    const path = req.url ?? '';
+    const published = new Date(refetchedDate).toISOString();
+    const body =
+      '<body><article><p>' + 'The newsroom interviewed residents about the new footbridge. '.repeat(12) +
+      '</p></article>' +
+      (path.includes('in-text') || path.includes('valid-store')
+        ? '<aside>Registration opens on December 30, 2026</aside>'
+        : '') +
+      (path.includes('body-og')
+        ? `<div class="related-story"><meta property="article:published_time" content="${published}"></div>`
+        : '') +
+      '</body></html>';
+    let head = `<html><head><meta property="article:published_time" content="${published}"></head>`;
+    if (path.includes('in-text') || path.includes('valid-store')) {
+      head = '<html><head></head>';
+    } else if (path.includes('competing-polluted')) {
+      head =
+        `<html><head><script type="application/ld+json">${JSON.stringify({
+          '@type': 'NewsArticle',
+          datePublished: '2027-01-15T10:00:00Z',
+        })}</script>` +
+        `<meta property="og:article:published_time" content="${published}"></head>`;
+    } else if (path.includes('competing-null')) {
+      head =
+        `<html><head><script type="application/ld+json">${JSON.stringify({
+          '@type': 'NewsArticle',
+          dateModified: '2026-12-29T10:00:00Z',
+        })}</script>` +
+        `<meta property="article:published_time" content="${published}"></head>`;
+    } else if (path.includes('unrelated-jsonld')) {
+      head =
+        `<html><head><script type="application/ld+json">${JSON.stringify({
+          '@type': 'VideoObject',
+          datePublished: published,
+        })}</script></head>`;
+    } else if (path.includes('repeated-tags')) {
+      head =
+        `<html><head><meta property="article:published_time" content="2027-01-15T10:00:00Z">` +
+        `<meta property="article:published_time" content="0">` +
+        `<meta property="article:published_time" content="${published}"></head>`;
+    } else if (path.includes('body-og')) {
+      head =
+        `<html><head><meta property="article:published_time" content="2027-01-15T10:00:00Z"></head>`;
+    } else if (path.includes('numeric-jsonld')) {
+      head =
+        `<html><head><script type="application/ld+json">${JSON.stringify({
+          '@type': 'NewsArticle',
+          datePublished: 2026,
+        })}</script>` +
+        `<meta property="article:published_time" content="${published}"></head>`;
+    }
+    res.end(head + body);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    seedSite(db);
+    const cliEnv = await writeCliConfig(dir);
+    const item = itemRow('example', 'hint-only', join(dir, 'hint-only.html'));
+    item.url = `http://127.0.0.1:${port}/hint-only`;
+    item.published_at = Date.parse('2026-12-20T10:00:00Z');
+    item.first_seen = firstSeen;
+    item.raw_path = null;
+    insertItem(db, item);
+    const polluted = itemRow('example', 'polluted-date', join(dir, 'polluted-date.html'));
+    polluted.url = `http://127.0.0.1:${port}/polluted-date`;
+    polluted.published_at = Date.parse('2027-01-15T10:00:00Z');
+    polluted.first_seen = firstSeen;
+    polluted.raw_path = null;
+    insertItem(db, polluted);
+    const pollutedInText = itemRow('example', 'polluted-in-text', join(dir, 'polluted-in-text.html'));
+    pollutedInText.url = `http://127.0.0.1:${port}/in-text-only`;
+    pollutedInText.published_at = Date.parse('2027-01-15T10:00:00Z');
+    pollutedInText.first_seen = firstSeen;
+    pollutedInText.raw_path = null;
+    insertItem(db, pollutedInText);
+    const validStore = itemRow('example', 'valid-store', join(dir, 'valid-store.html'));
+    validStore.url = `http://127.0.0.1:${port}/valid-store`;
+    validStore.published_at = Date.parse('2026-12-20T10:00:00Z');
+    validStore.first_seen = firstSeen;
+    validStore.raw_path = null;
+    insertItem(db, validStore);
+    const competingPolluted = itemRow('example', 'competing-polluted', join(dir, 'competing-polluted.html'));
+    competingPolluted.url = `http://127.0.0.1:${port}/competing-polluted`;
+    competingPolluted.published_at = Date.parse('2027-01-15T10:00:00Z');
+    competingPolluted.first_seen = firstSeen;
+    competingPolluted.raw_path = null;
+    insertItem(db, competingPolluted);
+    const competingNull = itemRow('example', 'competing-null', join(dir, 'competing-null.html'));
+    competingNull.url = `http://127.0.0.1:${port}/competing-null`;
+    competingNull.published_at = null;
+    competingNull.first_seen = firstSeen;
+    competingNull.raw_path = null;
+    insertItem(db, competingNull);
+    const unrelatedJsonld = itemRow('example', 'unrelated-jsonld', join(dir, 'unrelated-jsonld.html'));
+    unrelatedJsonld.url = `http://127.0.0.1:${port}/unrelated-jsonld`;
+    unrelatedJsonld.published_at = Date.parse('2026-12-20T10:00:00Z');
+    unrelatedJsonld.first_seen = firstSeen;
+    unrelatedJsonld.raw_path = null;
+    insertItem(db, unrelatedJsonld);
+    const repeatedTags = itemRow('example', 'repeated-tags', join(dir, 'repeated-tags.html'));
+    repeatedTags.url = `http://127.0.0.1:${port}/repeated-tags`;
+    repeatedTags.published_at = Date.parse('2027-01-15T10:00:00Z');
+    repeatedTags.first_seen = firstSeen;
+    repeatedTags.raw_path = null;
+    insertItem(db, repeatedTags);
+    const numericJsonld = itemRow('example', 'numeric-jsonld', join(dir, 'numeric-jsonld.html'));
+    numericJsonld.url = `http://127.0.0.1:${port}/numeric-jsonld`;
+    numericJsonld.published_at = null;
+    numericJsonld.first_seen = firstSeen;
+    numericJsonld.raw_path = null;
+    insertItem(db, numericJsonld);
+    const bodyOg = itemRow('example', 'body-og', join(dir, 'body-og.html'));
+    bodyOg.url = `http://127.0.0.1:${port}/body-og`;
+    bodyOg.published_at = Date.parse('2027-01-15T10:00:00Z');
+    bodyOg.first_seen = firstSeen;
+    bodyOg.raw_path = null;
+    insertItem(db, bodyOg);
+    db.close();
+
+    const expectedDates = new Map([
+      ['hint-only', refetchedDate],
+      ['polluted-date', refetchedDate],
+      ['polluted-in-text', firstSeen],
+      ['valid-store', Date.parse('2026-12-20T10:00:00Z')],
+      ['competing-polluted', refetchedDate],
+      ['competing-null', refetchedDate],
+      ['unrelated-jsonld', Date.parse('2026-12-20T10:00:00Z')],
+      ['repeated-tags', refetchedDate],
+      ['numeric-jsonld', refetchedDate],
+      ['body-og', firstSeen],
+    ]);
+    const assertStored = () => {
+      const reopened = openTempDb(dir);
+      try {
+        const placeholders = expectedDates.size;
+        const rows = reopened.db
+          .prepare(`SELECT hash, published_at, first_seen FROM items WHERE site=? AND hash IN (${Array(placeholders).fill('?').join(',')})`)
+          .all('example', ...expectedDates.keys()) as { hash: string; published_at: number | null; first_seen: number }[];
+        assert.equal(rows.length, expectedDates.size);
+        for (const row of rows) {
+          assert.equal(row.published_at, expectedDates.get(row.hash));
+          assert.equal(row.first_seen, firstSeen);
+        }
+      } finally {
+        reopened.db.close();
+      }
+    };
+
+    const firstRun = await runCli(['src/cli.ts', 'reprocess', '--refetch', 'example'], cliEnv);
+    assert.equal(firstRun.status, 0, `${firstRun.stderr} ${firstRun.stdout}`);
+    assertStored();
+    const secondRun = await runCli(['src/cli.ts', 'reprocess', '--refetch', 'example'], cliEnv);
+    assert.equal(secondRun.status, 0, `${secondRun.stderr} ${secondRun.stdout}`);
+    assertStored();
+  } finally {
+    server.close();
+    await removeTempDir(dir);
+  }
+});
 
 test('reprocess never writes a future in-text page date into published_at', async () => {
   // Production reproduction (googlenews): the raw page carries NO structured

@@ -72,6 +72,13 @@ export function nowMs(): number {
   return Date.now();
 }
 
+export const PUBLISHED_DATE_TOLERANCE_MS = 24 * 60 * 60 * 1000;
+
+/** A publication date can be at most 24 hours after its reference timestamp. */
+export function isEligiblePublishedDate(timestamp: number | null, referenceMs: number): timestamp is number {
+  return timestamp !== null && Number.isFinite(timestamp) && timestamp <= referenceMs + PUBLISHED_DATE_TOLERANCE_MS;
+}
+
 /** Format epoch ms as RFC-822 GMT, the date format RSS 2.0 requires. */
 export function rfc822(epochMs: number): string {
   return new Date(epochMs).toUTCString();
